@@ -449,7 +449,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 9)
+        self.assertEqual(report["tools"]["count"], 10)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -474,6 +474,12 @@ class RealBinarySmokeTest(unittest.TestCase):
             "symbols_location_wrong_pin_409",
             "symbols_location_no_readable_200",
             "symbols_location_hard_limit_500",
+            "symbols_prefix_chain",
+            "symbols_prefix_orphan_no_location",
+            "symbols_prefix_local_structural_400",
+            "symbols_prefix_forwarded_limit_400",
+            "symbols_prefix_forwarded_literal_400",
+            "symbols_prefix_wrong_pin_409",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -510,6 +516,17 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["symbols_location_no_readable_200"]["has_location"], False)
         self.assertEqual(checks["symbols_location_hard_limit_500"]["code"], "symbol_location_limit_exceeded")
         self.assertEqual(checks["symbols_location_hard_limit_500"]["http_status"], 500)
+        self.assertEqual(checks["symbols_prefix_chain"]["steps"], 4)
+        self.assertIs(checks["symbols_prefix_chain"]["explicit_pin_each_step"], True)
+        self.assertIs(checks["symbols_prefix_chain"]["explicit_selection"], True)
+        self.assertIs(checks["symbols_prefix_chain"]["auto_selected"], False)
+        self.assertEqual(checks["symbols_prefix_chain"]["prefix"], "qualified_")
+        self.assertEqual(checks["symbols_prefix_orphan_no_location"]["selected_status"], "no_readable_location")
+        self.assertIs(checks["symbols_prefix_orphan_no_location"]["selected_has_location"], False)
+        self.assertEqual(checks["symbols_prefix_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["symbols_prefix_forwarded_limit_400"]["case_count"], 6)
+        self.assertEqual(checks["symbols_prefix_forwarded_literal_400"]["case_count"], 3)
+        self.assertIs(checks["symbols_prefix_wrong_pin_409"]["pin_priority_with_invalid_prefix_and_limit"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -517,7 +534,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 32)
+        self.assertEqual(report["proxy_requests"]["a_count"], 49)
         self.assertEqual(report["proxy_requests"]["b_count"], 8)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:

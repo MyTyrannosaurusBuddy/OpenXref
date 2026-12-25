@@ -4266,7 +4266,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   回退 `2024-11-05`；不支持的方法返回 JSON-RPC `-32601`，解析失败 `-32700`，
   非法 request `-32600`，未知工具/非法 params `-32602`。不实现 resources/prompts/
   远程 transport。
-- 仅暴露九个工具（`tools/list` 只返回这九个；均标注 `readOnlyHint=true`、
+- 仅暴露十个工具（`tools/list` 只返回这十个；均标注 `readOnlyHint=true`、
   `destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`）：
   - `openxref_workspace`（#135）：唯一允许显式不带 pin 的发现工具，必填
     `mode`（JSON Schema `enum=["discover","pinned"]`，缺省/未知/非字符串本地
@@ -4344,7 +4344,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
       `evidence_partial`/`origins_truncated`/`untargeted_origins_truncated` 与
       page budget（`evidence_budget_reached=true` + `terminal=false` +
       `next_cursor`）不可混淆。
-    - 工具 schema：保留九工具与 `openxref_refs` required
+    - 工具 schema：保留十工具与 `openxref_refs` required
       `["snapshot_id","symbol_id"]`/`additionalProperties=false`；新增可选
       `exact_path`（`type:string,minLength:1,maxLength:4096`）并在 description
       明示字面/不归一化/单 GET/无 offset/terminal 与 evidence 区别/typed 409
@@ -4445,7 +4445,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     typed 拒绝）。缺 `exact_path` 的 legacy refs item 保持原严格本地 typed
     schema：`offset` 未知字段、`limit=-1`/非整数等仍本地 typed 400 零后端请求，
     `limit:null` 旧省略语义/旧响应 shape/旧错误隔离不变；其它 item、未知字段、
-    九工具名单/旧七工具、URL/method 与其它 endpoint 均不扩。适配器仍每次调用最多一次
+    十工具名单/旧七工具、URL/method 与其它 endpoint 均不扩。适配器仍每次调用最多一次
     固定 loopback POST（无预发/隐藏 GET、无跨端点、无自动 retry/repin/分页/
     本地过滤）；响应逐字段保真（`item.data` 含 `exact_path`/`terminal`/
     `complete`/`next_cursor`/`evidence_*`/`partial_reason`/`work`，每 item
@@ -4534,6 +4534,39 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     openxref_file/openxref_refs` 链每步独立固定 pin，以及 location 负例
     （本地结构零请求、整数边界转发 400、未知 id 404、错 pin pin 优先 409、
     no_readable_location 200、4097 硬上限 500）同步更新。
+  - **#157 `openxref_symbols_prefix`**：薄映射已验收 #103
+    `GET /api/v1/symbols/name-prefix`，只读有界符号名前缀 Top-K 候选发现。
+    必填显式非空 `snapshot_id`、必填 UTF-8 字面 `prefix`，可选严格整数
+    `limit`（默认20、1..=100，不 clamp）；schema `required=["snapshot_id",
+    "prefix"]`、`additionalProperties=false`、`prefix minLength=1/
+    maxLength=4096`、`limit type=integer minimum=1 maximum=100 default=20`。
+    `prefix` 不 trim、不大小写折叠、不 NFC/NFD 归一化、不拆 `::`/`.`、不把
+    `%`/`_`/`*` 当通配符，按一次 percent/form 编码原样转发（字面 `+` 为
+    `%2B`、`%` 为 `%25`）；无 capability 预检 GET、无隐式 location/file
+    查询、无自动 repin/retry/fallback/分页、无隐式补 pin。结构错误（缺/空/
+    空白/非字符串 pin、缺/null/错类型 prefix、non-integer/null/float/
+    wrong-type limit、未知字段）本地 typed `400 bad_request` 零后端请求；
+    字面空/NUL/超 4096 字节 prefix 与精确 64 位整数 limit（含 0/负数/
+    i64::MIN/>i64 至 u64::MAX）原样一次转发，由后端 typed 400 并保留 pin
+    优先（错 pin + 上述非法值仍 409 snapshot_mismatch + re-pin hint）；超
+    u64 整数（无法精确保留）本地 400。合法结构恰一次固定 loopback GET，响应
+    五字段 `snapshot_id/prefix/limit/entries/truncated` 逐字段保真：entry
+    仅含 `symbol_id/name/scheme/kind/lang/container`（`container` JSON null
+    保留），按 `name` UTF-8 字节序再 `symbol_id` 序，不重排/合并/过滤，不
+    join `symbol_locations`（无位置 orphan 身份仍返回且不伪造位置），不生成
+    `total`/`cursor`/`next_cursor`/`work`/位置字段，`truncated=true` 仅由
+    K+1 lookahead 证明且不宣称完整。`structuredContent` 为 `{snapshot_id,
+    requested:{prefix,limit}, provenance:{endpoint:"/api/v1/symbols/
+    name-prefix",snapshot_id}, response}`，`text` JSON == `structuredContent`。
+    真实 Git A/B 两代 + 真实 TCP/stdio recording proxy 测试在
+    `crates/xref-cli/tests/symbol_name_prefix_serve.rs`（同名不同 scheme/
+    container/kind/lang 身份、空/null container 与 orphan、literal `%`/`+`/
+    空格/NFC/NFD/大小写、4096/4097 字节、K/K+1/default/1/100、非法参数及
+    错/跨代 pin 优先、dirty 工作树排除、每成功/后端错误恰一 GET 或本地结构
+    错误零请求、与同 pin #103 HTTP 及 #102 库逐字段对拍），官方 SDK 1.27.0
+    正例 `openxref_symbols_prefix → 显式选择 symbol_id → openxref_symbols_
+    location → 显式 openxref_file/openxref_refs` 链（同名不自动选择、orphan
+    不伪造位置、每步独立固定 pin）及 prefix 负例/状态控制同步更新。
   - 除 `openxref_workspace` 的显式 `mode=discover` 外，每次工具调用要求非空
     显式 `snapshot_id`（`openxref_workspace mode=pinned` 同样要求非空），适配器
     将其原样传给对应 GET endpoint 或固定 POST context body；缺 pin/空 pin/
@@ -4602,7 +4635,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   `xref mcp` 子进程经 pipes 完成 stdio 会话，逐字段对比对应 v1 JSON、证明
   stdout 每行均为 JSON-RPC 响应（含错误/畸形输入时无日志污染）、覆盖 UTF-16、
   no-hit、404、缺 pin、旧 pin 在后端换 generation 后的 409 + re-pin 提示、
-  discovery 仅九个工具（workspace/file/xref/refs/relationships/context/search/symbols_qualified/symbols_location）
+  discovery 仅十个工具（workspace/file/xref/refs/relationships/context/search/symbols_qualified/symbols_location/symbols_prefix）
   和非 loopback backend 启动拒绝。relationships 额外覆盖真实 Git A/B + 两 origin
   SCIP 单跳
   fixture 的 MCP/同 pin HTTP 逐字段对拍（incoming/outgoing、raw spelling、四个
@@ -4650,7 +4683,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     所选 mount 且未选 mount 的 `/file` 404/`/search` 0 hits；旧 legacy manifest
     去掉 modern provenance 后 discover 原样透传 `unknown`/`null`（不伪造
     commit/不读 live Git）且与直接 HTTP 一致；
-  - mock 受控 TCP backend：tools/list 九工具 schema、discover 仅一次无 query
+  - mock 受控 TCP backend：tools/list 十工具 schema、discover 仅一次无 query
     GET、pinned 特殊 pin 精确一次编码、discover 拒绝任何 snapshot_id（含
     null/空）、缺/未知/冲突字段本地 typed 400 零请求、pinned 错 pin 409/
     200 错 snapshot_id 409/no retry/带 re-pin hint、503 busy/32 MiB GET 上限

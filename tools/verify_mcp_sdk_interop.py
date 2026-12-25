@@ -55,6 +55,7 @@ REQUIRED_TOOLS = (
     "openxref_context",
     "openxref_symbols_qualified",
     "openxref_symbols_location",
+    "openxref_symbols_prefix",
 )
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
@@ -1641,7 +1642,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact nine tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact ten tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -1816,6 +1817,29 @@ async def verify_interop(
             "schema_failed",
             "openxref_symbols_location schema mismatch",
             {"schema": location_schema},
+        )
+        prefix_schema = by_name["openxref_symbols_prefix"].inputSchema
+        prefix_desc = by_name["openxref_symbols_prefix"].description
+        prefix_props = prefix_schema.get("properties", {})
+        check(
+            prefix_schema.get("required") == ["snapshot_id", "prefix"]
+            and prefix_schema.get("additionalProperties") is False
+            and prefix_props.get("prefix", {}).get("type") == "string"
+            and prefix_props.get("prefix", {}).get("minLength") == 1
+            and prefix_props.get("prefix", {}).get("maxLength") == 4096
+            and prefix_props.get("limit", {}).get("type") == "integer"
+            and prefix_props.get("limit", {}).get("minimum") == 1
+            and prefix_props.get("limit", {}).get("maximum") == 100
+            and prefix_props.get("limit", {}).get("default") == 20
+            and "GET /api/v1/symbols/name-prefix" in prefix_desc
+            and "No capability preflight GET" in prefix_desc
+            and "wildcard interpretation" in prefix_desc
+            and "container null preserved" in prefix_desc
+            and "no total/cursor/work/location fields" in prefix_desc
+            and "truncated proves a K+1 lookahead" in prefix_desc,
+            "schema_failed",
+            "openxref_symbols_prefix schema mismatch",
+            {"schema": prefix_schema},
         )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
@@ -3289,6 +3313,420 @@ async def verify_interop(
             automatic_retry=False,
         )
 
+        # 9f. Prefix -> explicit identity selection -> location -> explicit
+        # file/refs chain (#157): each step uses an explicit fixed pin and
+        # exactly one GET; same-name entries are never auto-selected.
+        prefix_args = {"snapshot_id": pin_a, "prefix": "qualified_", "limit": 10}
+        prefix_call = await client_a.call_raw("openxref_symbols_prefix", prefix_args)
+        prefix_request = expect_one_request(
+            prefix_call, "GET", "/api/v1/symbols/name-prefix?"
+        )
+        prefix_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(prefix_request["target"]).query
+        )
+        check(
+            prefix_qs
+            == {"snapshot_id": [pin_a], "prefix": ["qualified_"], "limit": ["10"]},
+            "request_mismatch",
+            "symbols prefix request query mismatch",
+            {"query": prefix_qs},
+        )
+        direct_prefix = direct_get(
+            server_a, "/api/v1/symbols/name-prefix", prefix_args, args.timeout
+        )
+        prefix_structured = parity_with_direct(
+            prefix_call, pin_a, "/api/v1/symbols/name-prefix", direct_prefix
+        )
+        check(
+            direct_prefix.get("snapshot_id") == pin_a
+            and direct_prefix.get("prefix") == "qualified_"
+            and direct_prefix.get("limit") == 10
+            and isinstance(direct_prefix.get("truncated"), bool)
+            and isinstance(direct_prefix.get("entries"), list)
+            and all(
+                isinstance(entry, dict)
+                and set(entry.keys())
+                == {"symbol_id", "name", "scheme", "kind", "lang", "container"}
+                for entry in direct_prefix.get("entries", [])
+            )
+            and prefix_structured.get("requested")
+            == {"prefix": "qualified_", "limit": 10}
+            and prefix_structured.get("response") == direct_prefix
+            and "work" not in prefix_structured
+            and "total" not in prefix_structured
+            and "cursor" not in prefix_structured
+            and "next_cursor" not in prefix_structured
+            and "location" not in prefix_structured
+            and "work" not in direct_prefix
+            and "total" not in direct_prefix
+            and "cursor" not in direct_prefix
+            and "next_cursor" not in direct_prefix
+            and "location" not in direct_prefix,
+            "parity_failed",
+            "symbols prefix response must be exact 5 fields with identity-only entries",
+            {"structured": prefix_structured, "direct": direct_prefix},
+        )
+        selected_prefix_entries = [
+            entry
+            for entry in direct_prefix.get("entries", [])
+            if entry.get("name") == "qualified_method"
+        ]
+        check(
+            len(selected_prefix_entries) == 1
+            and selected_prefix_entries[0].get("symbol_id") == qualified_symbol_id,
+            "fixture_error",
+            "explicit prefix selection must find qualified_method",
+            {"entries": direct_prefix.get("entries")},
+        )
+        selected_prefix_id = selected_prefix_entries[0]["symbol_id"]
+        prefix_location_args = {"snapshot_id": pin_a, "symbol_id": selected_prefix_id}
+        prefix_location_call = await client_a.call_raw(
+            "openxref_symbols_location", prefix_location_args
+        )
+        expect_one_request(prefix_location_call, "GET", "/api/v1/symbols/location?")
+        direct_prefix_location = direct_get(
+            server_a, "/api/v1/symbols/location", prefix_location_args, args.timeout
+        )
+        prefix_location_structured = parity_with_direct(
+            prefix_location_call,
+            pin_a,
+            "/api/v1/symbols/location",
+            direct_prefix_location,
+        )
+        check(
+            direct_prefix_location.get("status") == "located"
+            and direct_prefix_location.get("symbol_id") == selected_prefix_id
+            and direct_prefix_location.get("location", {}).get("path") == located_path
+            and prefix_location_structured.get("status") == "located",
+            "fixture_error",
+            "prefix-selected identity location mismatch",
+            {"response": direct_prefix_location},
+        )
+        prefix_file_args = {
+            "snapshot_id": pin_a,
+            "path": located_path,
+            "start_line": 0,
+            "end_line": max(3, int(direct_prefix_location["location"]["line"]) + 1),
+        }
+        prefix_file_call = await client_a.call_raw("openxref_file", prefix_file_args)
+        expect_one_request(prefix_file_call, "GET", "/api/v1/file?")
+        direct_prefix_file = direct_get(
+            server_a, "/api/v1/file", prefix_file_args, args.timeout
+        )
+        prefix_file_structured = parity_with_direct(
+            prefix_file_call, pin_a, "/api/v1/file", direct_prefix_file
+        )
+        check(
+            prefix_file_structured["response"]["snapshot_id"] == pin_a
+            and "qualified_method" in "\n".join(direct_prefix_file.get("lines", [])),
+            "fixture_error",
+            "prefix-chain file content mismatch",
+            {"response": direct_prefix_file},
+        )
+        prefix_refs_args = {
+            "snapshot_id": pin_a,
+            "symbol_id": selected_prefix_id,
+            "limit": REFS_PAGE_LIMIT,
+        }
+        prefix_refs_call = await client_a.call_raw("openxref_refs", prefix_refs_args)
+        expect_one_request(prefix_refs_call, "GET", "/api/v1/refs?")
+        direct_prefix_refs = direct_get(
+            server_a, "/api/v1/refs", prefix_refs_args, args.timeout
+        )
+        prefix_refs_structured = parity_with_direct(
+            prefix_refs_call, pin_a, "/api/v1/refs", direct_prefix_refs
+        )
+        check(
+            prefix_refs_structured["response"]["snapshot_id"] == pin_a
+            and isinstance(prefix_refs_structured["response"].get("references"), list),
+            "fixture_error",
+            "prefix-chain refs response mismatch",
+            {"response": direct_prefix_refs},
+        )
+        record(
+            "symbols_prefix_chain",
+            steps=4,
+            explicit_pin_each_step=True,
+            prefix="qualified_",
+            selected_symbol_id=selected_prefix_id,
+            explicit_selection=True,
+            auto_selected=False,
+            location_status="located",
+            location_path=located_path,
+            prefix_http_requests=1,
+            location_http_requests=1,
+            file_http_requests=1,
+            refs_http_requests=1,
+        )
+
+        # Orphan prefix entries expose container null and identity only; the
+        # selected orphan location is 200 no_readable_location with no location.
+        orphan_prefix_args = {"snapshot_id": pin_a, "prefix": "mcp_location_", "limit": 10}
+        orphan_prefix_call = await client_a.call_raw(
+            "openxref_symbols_prefix", orphan_prefix_args
+        )
+        expect_one_request(orphan_prefix_call, "GET", "/api/v1/symbols/name-prefix?")
+        direct_orphan_prefix = direct_get(
+            server_a, "/api/v1/symbols/name-prefix", orphan_prefix_args, args.timeout
+        )
+        orphan_prefix_structured = parity_with_direct(
+            orphan_prefix_call, pin_a, "/api/v1/symbols/name-prefix", direct_orphan_prefix
+        )
+        orphan_entries = direct_orphan_prefix.get("entries", [])
+        orphan_ids = {
+            entry.get("name"): entry.get("symbol_id") for entry in orphan_entries
+        }
+        check(
+            [entry.get("name") for entry in orphan_entries]
+            == ["mcp_location_hard_limit", "mcp_location_no_readable"]
+            and orphan_ids.get("mcp_location_no_readable")
+            == location_fixture_ids["no_readable_id"]
+            and all(
+                entry.get("container") is None and "location" not in entry
+                for entry in orphan_entries
+            )
+            and orphan_prefix_structured.get("response") == direct_orphan_prefix,
+            "fixture_error",
+            "orphan prefix identity/order/container-null mismatch",
+            {"response": direct_orphan_prefix},
+        )
+        orphan_selected_args = {
+            "snapshot_id": pin_a,
+            "symbol_id": orphan_ids["mcp_location_no_readable"],
+        }
+        orphan_selected_call = await client_a.call_raw(
+            "openxref_symbols_location", orphan_selected_args
+        )
+        expect_one_request(orphan_selected_call, "GET", "/api/v1/symbols/location?")
+        direct_orphan_selected = direct_get(
+            server_a, "/api/v1/symbols/location", orphan_selected_args, args.timeout
+        )
+        orphan_selected_structured = parity_with_direct(
+            orphan_selected_call,
+            pin_a,
+            "/api/v1/symbols/location",
+            direct_orphan_selected,
+        )
+        check(
+            direct_orphan_selected.get("status") == "no_readable_location"
+            and "location" not in direct_orphan_selected
+            and "location" not in orphan_selected_structured
+            and direct_orphan_selected.get("symbol_id")
+            == location_fixture_ids["no_readable_id"],
+            "parity_failed",
+            "orphan selected from prefix must not fabricate a location",
+            {"response": direct_orphan_selected},
+        )
+        record(
+            "symbols_prefix_orphan_no_location",
+            entries=len(orphan_entries),
+            names=[entry.get("name") for entry in orphan_entries],
+            container_null_preserved=True,
+            identity_only=True,
+            selected_status="no_readable_location",
+            selected_has_location=False,
+            prefix_http_requests=1,
+            location_http_requests=1,
+        )
+
+        # 9g. Prefix negative controls via official SDK.
+        before_prefix_structural = len(proxy_a.snapshot())
+        prefix_structural_cases = [
+            {"snapshot_id": pin_a},
+            {"snapshot_id": pin_a, "prefix": None},
+            {"snapshot_id": pin_a, "prefix": 7},
+            {"snapshot_id": pin_a, "prefix": True},
+            {"snapshot_id": pin_a, "prefix": []},
+            {"snapshot_id": pin_a, "prefix": {}},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "limit": None},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "limit": 1.5},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "limit": 1.0},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "limit": "10"},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "limit": True},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "limit": []},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "limit": {}},
+            {
+                "snapshot_id": pin_a,
+                "prefix": "qualified_",
+                "limit": 18446744073709551616,
+            },
+            {"snapshot_id": pin_a, "prefix": "qualified_", "extra": True},
+            {"snapshot_id": pin_a, "prefix": "qualified_", "path": located_path},
+            {"snapshot_id": "", "prefix": "qualified_"},
+            {"snapshot_id": " ", "prefix": "qualified_"},
+        ]
+        for bad_args in prefix_structural_cases:
+            call = await client_a.call_raw("openxref_symbols_prefix", bad_args)
+            expect_one_request(call, "GET", "/api/v1/symbols/name-prefix?", allow_empty=True)
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "symbols prefix structural error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_prefix_structural,
+            "request_count_mismatch",
+            "symbols prefix local structural errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_prefix_structural:]},
+        )
+        record(
+            "symbols_prefix_local_structural_400",
+            case_count=len(prefix_structural_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        for raw_limit in (
+            "0",
+            "-1",
+            "101",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "18446744073709551615",
+        ):
+            forwarded_prefix_args = {
+                "snapshot_id": pin_a,
+                "prefix": "qualified_",
+                "limit": json.loads(raw_limit),
+            }
+            call = await client_a.call_raw(
+                "openxref_symbols_prefix", forwarded_prefix_args
+            )
+            request = expect_one_request(call, "GET", "/api/v1/symbols/name-prefix?")
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(request["target"]).query)
+            check(
+                qs
+                == {
+                    "snapshot_id": [pin_a],
+                    "prefix": ["qualified_"],
+                    "limit": [raw_limit],
+                },
+                "request_mismatch",
+                f"forwarded prefix limit {raw_limit} query mismatch",
+                {"query": qs, "raw": raw_limit},
+            )
+            direct_bad_prefix_limit = direct_get(
+                server_a,
+                "/api/v1/symbols/name-prefix",
+                forwarded_prefix_args,
+                args.timeout,
+                expected_status=400,
+            )
+            error = parity_with_direct(
+                call,
+                pin_a,
+                "/api/v1/symbols/name-prefix",
+                direct_bad_prefix_limit,
+                expected_status=400,
+            )
+            check(
+                error["code"] == "bad_request" and error["retryable"] is False,
+                "parity_failed",
+                f"forwarded prefix limit {raw_limit} typed 400 mismatch",
+                {"error": error},
+            )
+        record(
+            "symbols_prefix_forwarded_limit_400",
+            case_count=6,
+            http_requests=6,
+            retryable=False,
+        )
+
+        for bad_prefix in ("", "a\x00b", "x" * 4097):
+            forwarded_literal_args = {"snapshot_id": pin_a, "prefix": bad_prefix}
+            call = await client_a.call_raw(
+                "openxref_symbols_prefix", forwarded_literal_args
+            )
+            request = expect_one_request(call, "GET", "/api/v1/symbols/name-prefix?")
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(request["target"]).query, keep_blank_values=True
+            )
+            check(
+                qs == {"snapshot_id": [pin_a], "prefix": [bad_prefix]},
+                "request_mismatch",
+                "forwarded invalid prefix query mismatch",
+                {"query": qs, "length": len(bad_prefix)},
+            )
+            direct_bad_prefix = direct_get(
+                server_a,
+                "/api/v1/symbols/name-prefix",
+                forwarded_literal_args,
+                args.timeout,
+                expected_status=400,
+            )
+            error = parity_with_direct(
+                call,
+                pin_a,
+                "/api/v1/symbols/name-prefix",
+                direct_bad_prefix,
+                expected_status=400,
+            )
+            check(
+                error["code"] == "bad_request" and error["retryable"] is False,
+                "parity_failed",
+                "forwarded invalid literal prefix typed 400 mismatch",
+                {"error": error},
+            )
+        record(
+            "symbols_prefix_forwarded_literal_400",
+            case_count=3,
+            http_requests=3,
+            retryable=False,
+        )
+
+        for bad_prefix_pin_args in (
+            {"snapshot_id": pin_b, "prefix": ""},
+            {"snapshot_id": pin_b, "prefix": "qualified_", "limit": 0},
+        ):
+            call = await client_a.call_raw(
+                "openxref_symbols_prefix", bad_prefix_pin_args
+            )
+            request = expect_one_request(call, "GET", "/api/v1/symbols/name-prefix?")
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(request["target"]).query, keep_blank_values=True
+            )
+            check(
+                qs.get("snapshot_id") == [pin_b],
+                "request_mismatch",
+                "prefix wrong-pin request must forward explicit pin",
+                {"query": qs},
+            )
+            direct_prefix_wrong_pin = direct_get(
+                server_a,
+                "/api/v1/symbols/name-prefix",
+                bad_prefix_pin_args,
+                args.timeout,
+                expected_status=409,
+            )
+            error = parity_with_direct(
+                call,
+                pin_b,
+                "/api/v1/symbols/name-prefix",
+                direct_prefix_wrong_pin,
+                expected_status=409,
+            )
+            hint = call["meta"].get("hint")
+            check(
+                error["code"] == "snapshot_mismatch"
+                and error["retryable"] is False
+                and isinstance(hint, str)
+                and "re-pin" in hint,
+                "parity_failed",
+                "prefix wrong pin must be pin-priority 409 with re-pin hint",
+                {"error": error, "meta": call["meta"]},
+            )
+        record(
+            "symbols_prefix_wrong_pin_409",
+            case_count=2,
+            http_status=409,
+            http_requests=2,
+            pin_priority_with_invalid_prefix_and_limit=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -3360,6 +3798,7 @@ async def verify_interop(
                 {"container": "QualifiedContainer", "name": "qualified_method"},
             ),
             ("openxref_symbols_location", {"symbol_id": qualified_symbol_id}),
+            ("openxref_symbols_prefix", {"prefix": "qualified_"}),
         ]
         missing_results = []
         for name, bad_args in missing_pin_cases:
@@ -3581,6 +4020,11 @@ async def verify_interop(
             + 2  # location wrong-pin 409 (pin priority, incl invalid symbol_id 0)
             + 1  # location no_readable_location 200
             + 1  # location hard-limit 500
+            + 4  # prefix chain (prefix + location + file + refs)
+            + 2  # orphan prefix + selected orphan location
+            + 6  # prefix forwarded limit typed 400 boundaries
+            + 3  # prefix forwarded invalid literal 400 (empty/NUL/4097)
+            + 2  # prefix wrong-pin 409 (pin priority)
             + 2  # prompt search + file
             + 1  # typed error 404
         )

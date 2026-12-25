@@ -42,7 +42,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `src/partial.c` 的同一 range 注入 512 个不同 SCIP noise occurrence 触发既有
   refs evidence budget partial（不修改 fixture 以外的任何行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 九工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十工具精确
   列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界），并计算 schema digest。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
@@ -67,13 +67,34 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   逐字段对拍，保留 raw role 与 1-based byte column，不伪 UTF-16 → 显式 pin
   的 `openxref_file` 读取该 location path 与 HTTP 对拍 → 显式 pin 的
   `openxref_refs` 用同一 symbol_id 与 HTTP 对拍；每步独立固定 pin、各恰一次
-  GET、text JSON == structuredContent）。
+  GET、text JSON == structuredContent）→ `openxref_symbols_prefix` 显式选择
+  链（#157：固定 pin `prefix="qualified_"` limit=10 单 GET `/api/v1/symbols/
+  name-prefix`，对拍同 pin HTTP 的 5 字段与 identity-only entries，`requested/
+  response` 保真且无 work/total/cursor/next_cursor/location；Python 侧按精确
+  `name=="qualified_method"` 显式选择 `symbol_id`（不自动选第一条），再用该
+  显式 ID 按固定 pin 调 `openxref_symbols_location`（located + raw
+  location）→ 显式 pin `openxref_file`（location path）→ 显式 pin
+  `openxref_refs`（selected ID），每步恰一次 GET 并与直连 HTTP 对拍；另对
+  注入的 `mcp_location_` 前缀验证 container null 保留、identity-only 无
+  location 字段，显式选择无可读位置的 `mcp_location_no_readable` 查 location
+  返回 200 no_readable_location 且无 location，不伪造位置）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
 - 负控：
-  - 缺 pin：8 个读工具（非 workspace discover，含
-    `openxref_symbols_qualified` 与 `openxref_symbols_location`）本地
-    `isError=true` typed `400 bad_request`、`retryable=false`、零后端请求；
+  - 缺 pin：9 个读工具（非 workspace discover，含
+    `openxref_symbols_qualified`、`openxref_symbols_location` 与
+    `openxref_symbols_prefix`）本地 `isError=true` typed `400 bad_request`、
+    `retryable=false`、零后端请求；
+  - `openxref_symbols_prefix` 负例/状态控制（#157）：18 类本地结构错误
+    （缺/null/数字/bool/数组/对象 prefix、limit null/1.5/1.0/字符串/bool/
+    数组/对象/超 u64 整数、未知 extra/path 字段、空/空白 snapshot_id）typed
+    `400 bad_request` 且零请求；64 位整数边界 `0/-1/101/i64::MIN/i64::MAX+1/
+    u64::MAX` 各一次 GET 原样转发并与直连 HTTP `400 bad_request` 逐字段一致；
+    字面空/NUL/4097 字节 prefix 各一次 GET 原样转发并与直连 HTTP `400
+    bad_request` 一致；A 用 B pin 且含空 prefix / limit 0 保持 pin 优先 `409
+    snapshot_mismatch` + re-pin hint 且无 retry/repin；orphan prefix 条目
+    container null 保留、无 location 字段，显式选择 orphan 查 location 得
+    200 no_readable_location 无 location；
   - `openxref_symbols_location` 负例/状态控制（#155）：12 类本地结构错误
     （缺 symbol_id、字符串/浮点/null/bool/数组/对象 symbol_id、未知字段含
     path、空/空白 snapshot_id）typed `400 bad_request` 且零请求；64 位整数边界

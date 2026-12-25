@@ -8,10 +8,12 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -919,4 +921,1293 @@ fn cli_serve_symbols_name_prefix_head_405_and_capabilities() {
         MAX_SYMBOL_PREFIX_LIMIT
     );
     assert_eq!(caps["limits"]["symbols_limit_max"], 500);
+}
+
+// ---------------------------------------------------------------------------
+// #157 MCP stdio openxref_symbols_prefix acceptance helpers
+
+struct McpClient {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    rx: mpsc::Receiver<String>,
+    reader: Option<thread::JoinHandle<()>>,
+    stderr: Option<thread::JoinHandle<String>>,
+    seen: Vec<String>,
+    next_id: u64,
+    expected_responses: usize,
+}
+
+impl McpClient {
+    fn start(binary: &str, backend: &str) -> Self {
+        let mut child = Command::new(binary)
+            .args(["mcp", "--backend", backend])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xref mcp");
+        let stdin = child.stdin.take().expect("mcp stdin");
+        let stdout = child.stdout.take().expect("mcp stdout");
+        let stderr = child.stderr.take().expect("mcp stderr");
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = thread::spawn(move || {
+            let mut text = String::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut text);
+            text
+        });
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            rx,
+            reader: Some(reader),
+            stderr: Some(stderr),
+            seen: Vec::new(),
+            next_id: 0,
+            expected_responses: 0,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+        });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.expected_responses += 1;
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        writeln!(stdin, "{}", serde_json::to_string(&message).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let line = self
+            .rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("timed out waiting for MCP stdout response");
+        self.seen.push(line.clone());
+        let value: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|error| panic!("MCP stdout line is not JSON: {error}: {line:?}"));
+        assert_eq!(value["jsonrpc"], "2.0", "non JSON-RPC stdout line: {line}");
+        assert_eq!(value["id"], id, "response id mismatch: {line}");
+        value
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        let mut message = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        writeln!(stdin, "{}", serde_json::to_string(&message).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn init(&mut self) -> Value {
+        let init = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-symbols-prefix-test", "version": "1.0"}
+            }),
+        );
+        self.notify("notifications/initialized", json!({}));
+        init
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+
+    fn finish(mut self) -> (Vec<String>, String) {
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            panic!("xref mcp did not exit after stdin close");
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        while let Ok(line) = self.rx.try_recv() {
+            self.seen.push(line);
+        }
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        for line in &self.seen {
+            let value: Value = serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("stdout contains non-JSON line {line:?}: {error}"));
+            assert_eq!(value["jsonrpc"], "2.0");
+            assert!(value.get("result").is_some() || value.get("error").is_some());
+        }
+        assert_eq!(self.seen.len(), self.expected_responses);
+        (self.seen, stderr)
+    }
+}
+
+struct RecordingProxy {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RecordingProxy {
+    fn start(target_port: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        client.set_nonblocking(false).ok();
+                        client.set_read_timeout(Some(Duration::from_secs(15))).ok();
+                        client.set_write_timeout(Some(Duration::from_secs(15))).ok();
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let header_end = loop {
+                            match client.read(&mut buf) {
+                                Ok(0) => break None,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+                                        break Some(pos);
+                                    }
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            continue;
+                        };
+                        let request_line = String::from_utf8_lossy(&raw[..header_end])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        thread_requests.lock().unwrap().push(request_line);
+                        let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port))
+                        else {
+                            continue;
+                        };
+                        upstream
+                            .set_read_timeout(Some(Duration::from_secs(15)))
+                            .ok();
+                        upstream
+                            .set_write_timeout(Some(Duration::from_secs(15)))
+                            .ok();
+                        if upstream.write_all(&raw[..header_end + 4]).is_err()
+                            || upstream.flush().is_err()
+                        {
+                            continue;
+                        }
+                        let mut response = Vec::new();
+                        let mut rbuf = [0u8; 8192];
+                        loop {
+                            match upstream.read(&mut rbuf) {
+                                Ok(0) => break,
+                                Ok(n) => response.extend_from_slice(&rbuf[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = client.write_all(&response);
+                        let _ = client.flush();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        let mut guard = self.requests.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl Drop for RecordingProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn percent_decode_once(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+            out.push(u8::from_str_radix(hex, 16).unwrap());
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn parse_captured_get(request_line: &str) -> (String, String, Vec<(String, String)>) {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let (path, query) = target
+        .split_once('?')
+        .map(|(p, q)| (p.to_string(), q.to_string()))
+        .unwrap_or_else(|| (target.clone(), String::new()));
+    let mut pairs = Vec::new();
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            pairs.push((percent_decode_once(k), percent_decode_once(v)));
+        }
+    }
+    (method, path, pairs)
+}
+
+fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn assert_mcp_text_matches_structured(result: &Value) {
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1, "{result}");
+    assert_eq!(content[0]["type"], "text");
+    let text_json: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text_json, result["structuredContent"]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mcp_prefix_success(
+    client: &mut McpClient,
+    proxy: &RecordingProxy,
+    port: u16,
+    oracle: &Searcher,
+    pin: &str,
+    prefix: &str,
+    limit: Option<usize>,
+    raw_fragment: Option<&str>,
+    label: &str,
+) -> Value {
+    let mut args = json!({"snapshot_id": pin, "prefix": prefix});
+    if let Some(limit) = limit {
+        args["limit"] = json!(limit);
+    }
+    let result = client.call_tool("openxref_symbols_prefix", args);
+    let requests = proxy.take_requests();
+    assert_eq!(requests.len(), 1, "{label}: {requests:?}");
+    if let Some(fragment) = raw_fragment {
+        assert!(
+            requests[0].contains(fragment),
+            "{label}: raw request missing {fragment}: {}",
+            requests[0]
+        );
+    }
+    let (method, path, pairs) = parse_captured_get(&requests[0]);
+    assert_eq!(method, "GET", "{label}");
+    assert_eq!(path, "/api/v1/symbols/name-prefix", "{label}");
+    assert_eq!(query_value(&pairs, "snapshot_id"), Some(pin), "{label}");
+    assert_eq!(query_value(&pairs, "prefix"), Some(prefix), "{label}");
+    let limit_text = limit.map(|value| value.to_string());
+    assert_eq!(
+        query_value(&pairs, "limit"),
+        limit_text.as_deref(),
+        "{label}"
+    );
+    let effective = limit.unwrap_or(DEFAULT_SYMBOL_PREFIX_LIMIT);
+    let (status, direct) = http_get(port, &prefix_uri(pin, prefix, limit)).unwrap();
+    assert_eq!(status, 200, "{label}: {direct}");
+    assert_eq!(
+        direct,
+        expected_body(oracle, prefix, effective),
+        "{label}: direct HTTP vs #102 library oracle"
+    );
+    let outer = &result["result"];
+    assert_eq!(outer["isError"], false, "{label}: {outer}");
+    assert_mcp_text_matches_structured(outer);
+    let structured = &outer["structuredContent"];
+    assert_eq!(structured["snapshot_id"], pin, "{label}");
+    assert_eq!(
+        structured["requested"],
+        json!({"prefix": prefix, "limit": limit.map(|value| json!(value)).unwrap_or(Value::Null)}),
+        "{label}"
+    );
+    assert_eq!(
+        structured["provenance"],
+        json!({"endpoint": "/api/v1/symbols/name-prefix", "snapshot_id": pin}),
+        "{label}"
+    );
+    assert_eq!(structured["response"], direct, "{label}");
+    for forbidden in [
+        "work",
+        "total",
+        "cursor",
+        "next_cursor",
+        "location",
+        "entries_extra",
+    ] {
+        assert!(structured.get(forbidden).is_none(), "{label}: {forbidden}");
+        assert!(
+            structured["response"].get(forbidden).is_none(),
+            "{label}: {forbidden}"
+        );
+    }
+    assert_eq!(
+        structured["response"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["entries", "limit", "prefix", "snapshot_id", "truncated"],
+        "{label}: exact response fields"
+    );
+    for entry in structured["response"]["entries"].as_array().unwrap() {
+        assert_eq!(
+            entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["container", "kind", "lang", "name", "scheme", "symbol_id"],
+            "{label}: entries expose only identity fields"
+        );
+        assert!(entry.get("location").is_none(), "{label}");
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mcp_prefix_error(
+    client: &mut McpClient,
+    proxy: &RecordingProxy,
+    port: u16,
+    args: Value,
+    expected_status: u16,
+    expected_code: &str,
+    requests_allowed: usize,
+    expected_fragment: Option<&str>,
+    label: &str,
+) -> Value {
+    let result = client.call_tool("openxref_symbols_prefix", args);
+    let requests = proxy.take_requests();
+    assert_eq!(requests.len(), requests_allowed, "{label}: {requests:?}");
+    if let Some(fragment) = expected_fragment {
+        assert!(
+            requests[0].contains(fragment),
+            "{label}: raw request missing {fragment}: {}",
+            requests[0]
+        );
+    }
+    let outer = &result["result"];
+    assert_eq!(outer["isError"], true, "{label}: {outer}");
+    assert_mcp_text_matches_structured(outer);
+    assert!(
+        outer["structuredContent"].get("entries").is_none(),
+        "{label}"
+    );
+    assert!(
+        outer["structuredContent"].get("response").is_none(),
+        "{label}"
+    );
+    if requests_allowed == 1 {
+        let (method, path, _) = parse_captured_get(&requests[0]);
+        assert_eq!(method, "GET", "{label}");
+        assert_eq!(path, "/api/v1/symbols/name-prefix", "{label}");
+        let target = requests[0].split_whitespace().nth(1).unwrap();
+        let (status, direct) = http_get(port, target).unwrap();
+        assert_eq!(status, expected_status, "{label}: {direct}");
+        assert_eq!(direct["code"], expected_code, "{label}: {direct}");
+        assert_eq!(outer["structuredContent"], direct, "{label}");
+        assert_eq!(outer["_meta"]["http_status"], expected_status, "{label}");
+        if expected_status == 409 {
+            assert!(
+                outer["_meta"]["hint"].as_str().unwrap().contains("re-pin"),
+                "{label}: {outer}"
+            );
+        }
+    } else {
+        assert_eq!(requests_allowed, 0, "{label}");
+        assert_eq!(
+            outer["structuredContent"]["code"], expected_code,
+            "{label}: {outer}"
+        );
+        assert_eq!(outer["structuredContent"]["retryable"], false, "{label}");
+        assert_eq!(outer["_meta"]["http_status"], 400, "{label}");
+    }
+    result
+}
+
+#[test]
+fn mcp_stdio_symbols_prefix_real_git_ab_proxy_states_errors_and_orphans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let index = tmp.path().join("index");
+    init_repo(&repo);
+    write(
+        &repo,
+        "a.c",
+        "int alpha_old(void) { return 1; }\nint alpha_keep(void) { return 2; }\n",
+    );
+    write(&repo, "b.c", "int alpha_remove(void) { return 3; }\n");
+    write(
+        &repo,
+        "c.c",
+        "int Alpha_case(void) { return 4; }\nint alpha_extra(void) { return 5; }\n",
+    );
+    write(&repo, "seed.c", "int seed_symbol(void) { return 0; }\n");
+    commit_all(&repo, "generation A");
+    let gen_a = build_generation(&repo, &index);
+    inject_symbols(&index, &gen_a);
+    let oracle_a = Searcher::open_generation(Path::new(""), &index, &gen_a).unwrap();
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port_a = free_port();
+    let _server_a = start_server(binary, &index, &repo, port_a, Some(&gen_a));
+    let proxy_a = RecordingProxy::start(port_a);
+    let mut client_a = McpClient::start(binary, &proxy_a.url());
+    let init_a = client_a.init();
+    let instructions = init_a["result"]["instructions"].as_str().unwrap();
+    for needle in [
+        "openxref_workspace",
+        "openxref_file",
+        "openxref_xref",
+        "openxref_refs",
+        "openxref_relationships",
+        "openxref_context",
+        "openxref_search",
+        "openxref_symbols_qualified",
+        "openxref_symbols_location",
+        "openxref_symbols_prefix",
+        "GET /api/v1/symbols/name-prefix",
+        "truncated is not a complete claim",
+        "container null preserved",
+        "no total/cursor/work/location fields",
+    ] {
+        assert!(instructions.contains(needle), "{needle}: {instructions}");
+    }
+    let listed = client_a.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_symbols_prefix")
+        .expect("openxref_symbols_prefix tool");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["snapshot_id", "prefix"])
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        tool["inputSchema"]["properties"]["snapshot_id"]["type"],
+        "string"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["snapshot_id"]["minLength"],
+        1
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["prefix"]["type"],
+        "string"
+    );
+    assert_eq!(tool["inputSchema"]["properties"]["prefix"]["minLength"], 1);
+    assert_eq!(
+        tool["inputSchema"]["properties"]["prefix"]["maxLength"],
+        4096
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["limit"]["type"],
+        "integer"
+    );
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["minimum"], 1);
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["maximum"], 100);
+    assert_eq!(tool["inputSchema"]["properties"]["limit"]["default"], 20);
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+    assert_eq!(tool["annotations"]["openWorldHint"], false);
+    let description = tool["description"].as_str().unwrap();
+    for needle in [
+        "GET /api/v1/symbols/name-prefix",
+        "No capability preflight GET, implicit location/file fetch",
+        "wildcard interpretation",
+        "truncated proves a K+1 lookahead and is not a complete claim",
+        "symbol_id/name/scheme/kind/lang/container (container null preserved)",
+        "no total/cursor/work/location fields",
+        "text JSON equals structuredContent",
+    ] {
+        assert!(description.contains(needle), "{needle}: {description}");
+    }
+
+    // Real Git A symbols + injected same-name/different-identity, literal
+    // punctuation/Unicode and orphan identities through MCP stdio + proxy.
+    let alpha = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "alpha",
+        None,
+        None,
+        "A alpha",
+    );
+    let alpha_body = &alpha["result"]["structuredContent"]["response"];
+    assert_eq!(
+        names(alpha_body),
+        vec!["alpha_extra", "alpha_keep", "alpha_old", "alpha_remove"]
+    );
+    assert_eq!(alpha_body["truncated"], false);
+    assert_eq!(alpha_body["limit"], DEFAULT_SYMBOL_PREFIX_LIMIT);
+    let upper = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "Alpha",
+        Some(10),
+        None,
+        "A Alpha",
+    );
+    assert_eq!(
+        names(&upper["result"]["structuredContent"]["response"]),
+        vec!["Alpha_case"]
+    );
+
+    let dup_default = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "dup",
+        None,
+        None,
+        "A dup default",
+    );
+    let dup_default_body = &dup_default["result"]["structuredContent"]["response"];
+    assert_eq!(dup_default_body["entries"].as_array().unwrap().len(), 20);
+    assert_eq!(dup_default_body["truncated"], true);
+    assert_eq!(dup_default_body["limit"], 20);
+    let dup_one = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "dup",
+        Some(1),
+        None,
+        "A dup K=1",
+    );
+    let dup_one_body = &dup_one["result"]["structuredContent"]["response"];
+    assert_eq!(dup_one_body["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(dup_one_body["truncated"], true);
+    let dup_25 = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "dup",
+        Some(25),
+        None,
+        "A dup K=25",
+    );
+    let dup_25_body = &dup_25["result"]["structuredContent"]["response"];
+    assert_eq!(dup_25_body["entries"].as_array().unwrap().len(), 25);
+    assert_eq!(dup_25_body["truncated"], false);
+    let dup_ids: BTreeSet<i64> = dup_25_body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["symbol_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(dup_ids.len(), 25, "same-name identities stay distinct");
+    assert_eq!(dup_25_body["entries"][0]["scheme"], "scip");
+    assert_eq!(dup_25_body["entries"][0]["kind"], "external");
+    assert_eq!(dup_25_body["entries"][0]["container"], "ns");
+    assert_eq!(dup_25_body["entries"][1]["lang"], "cpp");
+    assert_eq!(dup_25_body["entries"][1]["kind"], "method");
+    assert_eq!(dup_25_body["entries"][1]["container"], "ClassDup");
+    assert!(dup_25_body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["container"].is_null()));
+    let dup_max = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "dup",
+        Some(100),
+        None,
+        "A dup K=100",
+    );
+    assert_eq!(
+        dup_max["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        25
+    );
+    assert_eq!(
+        dup_max["result"]["structuredContent"]["response"]["truncated"],
+        false
+    );
+
+    let seven = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "seven_",
+        Some(7),
+        None,
+        "A seven exact K",
+    );
+    assert_eq!(
+        seven["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        seven["result"]["structuredContent"]["response"]["truncated"],
+        false
+    );
+    let eight_7 = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "eight_",
+        Some(7),
+        None,
+        "A eight K+1",
+    );
+    assert_eq!(
+        eight_7["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        eight_7["result"]["structuredContent"]["response"]["truncated"],
+        true
+    );
+    let eight_8 = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "eight_",
+        Some(8),
+        None,
+        "A eight exact K",
+    );
+    assert_eq!(
+        eight_8["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    assert_eq!(
+        eight_8["result"]["structuredContent"]["response"]["truncated"],
+        false
+    );
+
+    // Literal percent/plus/space/NFC/NFD/case and wildcard-looking characters
+    // encoded exactly once; no trim/case-fold/Unicode normalization/wildcards.
+    let pct = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "%_",
+        Some(10),
+        Some("prefix=%25_"),
+        "literal %_",
+    );
+    assert_eq!(
+        names(&pct["result"]["structuredContent"]["response"]),
+        vec!["%_literal", "%_next"]
+    );
+    let plus = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "foo+bar",
+        Some(10),
+        Some("prefix=foo%2Bbar"),
+        "literal +",
+    );
+    assert_eq!(
+        names(&plus["result"]["structuredContent"]["response"]),
+        vec!["foo+bar", "foo+bar2"]
+    );
+    let star = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "star*",
+        Some(10),
+        None,
+        "literal star*",
+    );
+    assert_eq!(
+        names(&star["result"]["structuredContent"]["response"]),
+        vec!["star*name"]
+    );
+    let nfc = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "caf\u{e9}",
+        Some(10),
+        Some("prefix=caf%C3%A9"),
+        "NFC literal",
+    );
+    assert_eq!(
+        names(&nfc["result"]["structuredContent"]["response"]),
+        vec!["caf\u{e9}"]
+    );
+    let nfd = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "cafe\u{0301}",
+        Some(10),
+        Some("prefix=cafe%CC%81"),
+        "NFD literal",
+    );
+    assert_eq!(
+        names(&nfd["result"]["structuredContent"]["response"]),
+        vec!["cafe\u{0301}"]
+    );
+    let zh = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "中文 空格",
+        Some(10),
+        None,
+        "CJK space literal",
+    );
+    assert_eq!(
+        names(&zh["result"]["structuredContent"]["response"]),
+        vec!["中文 空格"]
+    );
+    let spaces = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "  spaces  ",
+        Some(10),
+        Some("prefix=%20%20spaces%20%20"),
+        "not trimmed",
+    );
+    assert_eq!(
+        names(&spaces["result"]["structuredContent"]["response"]),
+        vec!["  spaces  "]
+    );
+    let trimmed_miss = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        " spaces ",
+        Some(10),
+        None,
+        "trimmed miss",
+    );
+    assert_eq!(
+        trimmed_miss["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    let double_pct = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "double%25",
+        Some(10),
+        Some("prefix=double%2525"),
+        "single decode %25",
+    );
+    assert_eq!(
+        names(&double_pct["result"]["structuredContent"]["response"]),
+        vec!["double%25"]
+    );
+    let missing = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "no_such_prefix",
+        None,
+        None,
+        "no hit",
+    );
+    assert_eq!(
+        missing["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    assert_eq!(
+        missing["result"]["structuredContent"]["response"]["truncated"],
+        false
+    );
+    let long_4096 = "x".repeat(4096);
+    let max_prefix = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        &long_4096,
+        Some(10),
+        None,
+        "4096 byte prefix",
+    );
+    assert_eq!(
+        max_prefix["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    assert_eq!(
+        max_prefix["result"]["structuredContent"]["response"]["truncated"],
+        false
+    );
+
+    // Orphan identity without readable location: returned as identity only;
+    // no location fields fabricated and no implicit location/file request.
+    let orphan = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "ext_orphan",
+        None,
+        None,
+        "orphan identity",
+    );
+    let orphan_body = &orphan["result"]["structuredContent"]["response"];
+    assert_eq!(names(orphan_body), vec!["ext_orphan"]);
+    assert_eq!(orphan_body["entries"][0]["scheme"], "scip");
+    assert_eq!(orphan_body["entries"][0]["kind"], "external");
+    assert_eq!(orphan_body["entries"][0]["lang"], "");
+    assert_eq!(orphan_body["entries"][0]["container"], Value::Null);
+    assert!(orphan_body["entries"][0].get("location").is_none());
+    assert!(orphan["result"]["structuredContent"]
+        .get("location")
+        .is_none());
+    assert!(orphan_body.get("location").is_none());
+
+    // Local structural errors: typed 400 bad_request, zero backend requests.
+    let huge_over_u64: Value = serde_json::from_str("18446744073709551616").unwrap();
+    for (args, label) in [
+        (json!({"prefix": "dup"}), "missing snapshot_id"),
+        (
+            json!({"snapshot_id": "", "prefix": "dup"}),
+            "empty snapshot_id",
+        ),
+        (
+            json!({"snapshot_id": " ", "prefix": "dup"}),
+            "blank snapshot_id",
+        ),
+        (
+            json!({"snapshot_id": null, "prefix": "dup"}),
+            "null snapshot_id",
+        ),
+        (
+            json!({"snapshot_id": 7, "prefix": "dup"}),
+            "non-string snapshot_id",
+        ),
+        (json!({"snapshot_id": gen_a}), "missing prefix"),
+        (json!({"snapshot_id": gen_a, "prefix": null}), "null prefix"),
+        (json!({"snapshot_id": gen_a, "prefix": 7}), "number prefix"),
+        (json!({"snapshot_id": gen_a, "prefix": true}), "bool prefix"),
+        (json!({"snapshot_id": gen_a, "prefix": []}), "array prefix"),
+        (json!({"snapshot_id": gen_a, "prefix": {}}), "object prefix"),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": null}),
+            "null limit",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": 1.5}),
+            "float limit",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": 1.0}),
+            "integral float limit",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": "10"}),
+            "string limit",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": true}),
+            "bool limit",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": []}),
+            "array limit",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": {}}),
+            "object limit",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": huge_over_u64}),
+            "limit beyond u64",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "extra": true}),
+            "unknown extra field",
+        ),
+        (
+            json!({"snapshot_id": gen_a, "prefix": "dup", "path": "a.c"}),
+            "unknown path field",
+        ),
+    ] {
+        mcp_prefix_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            args,
+            400,
+            "bad_request",
+            0,
+            None,
+            label,
+        );
+    }
+
+    // Exact 64-bit integer limits (0, negative, out-of-range) are forwarded
+    // once unchanged and match backend typed 400.
+    for raw in [
+        "0",
+        "-1",
+        "101",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "18446744073709551615",
+    ] {
+        let limit: Value = serde_json::from_str(raw).unwrap();
+        let result = mcp_prefix_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            json!({"snapshot_id": gen_a, "prefix": "dup", "limit": limit}),
+            400,
+            "bad_request",
+            1,
+            Some(&format!("limit={raw}")),
+            &format!("forwarded limit {raw}"),
+        );
+        assert_eq!(result["result"]["structuredContent"]["retryable"], false);
+    }
+
+    // Literal invalid prefixes (empty/NUL/4097 bytes) forwarded once to backend
+    // typed 400 (pin priority preserved).
+    for (prefix, fragment) in [
+        ("", Some("prefix=&")),
+        ("a\0b", Some("prefix=a%00b")),
+        (&"x".repeat(4097)[..], None),
+    ] {
+        let args = json!({"snapshot_id": gen_a, "prefix": prefix});
+        let fragment = fragment.map(|value| {
+            if value == "prefix=&" {
+                // No trailing limit param, so the empty prefix is at query end.
+                "prefix="
+            } else {
+                value
+            }
+        });
+        mcp_prefix_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            args,
+            400,
+            "bad_request",
+            1,
+            fragment,
+            "invalid literal prefix forwarded",
+        );
+    }
+
+    // Wrong pin priority over empty/NUL/oversized prefix and invalid limit 0.
+    let long_4097 = "x".repeat(4097);
+    for args in [
+        json!({"snapshot_id": "not-the-loaded-snapshot", "prefix": "dup"}),
+        json!({"snapshot_id": "not-the-loaded-snapshot", "prefix": "", "limit": 0}),
+        json!({"snapshot_id": "not-the-loaded-snapshot", "prefix": long_4097}),
+    ] {
+        let result = mcp_prefix_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            args,
+            409,
+            "snapshot_mismatch",
+            1,
+            None,
+            "wrong pin priority",
+        );
+        assert!(result["result"]["_meta"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("re-pin"));
+    }
+
+    // Generation B rename/add/remove; two fixed pinned servers + dirty tree.
+    write(
+        &repo,
+        "a.c",
+        "int alpha_new(void) { return 1; }\nint alpha_keep(void) { return 2; }\n",
+    );
+    write(&repo, "b.c", "int beta_only(void) { return 3; }\n");
+    write(
+        &repo,
+        "c.c",
+        "int Alpha_case(void) { return 4; }\nint alpha_extra(void) { return 5; }\nint alpha_added(void) { return 6; }\n",
+    );
+    commit_all(&repo, "generation B rename/add/remove");
+    let gen_b = build_generation(&repo, &index);
+    assert_ne!(gen_a, gen_b);
+    inject_symbols(&index, &gen_b);
+    let oracle_b = Searcher::open_generation(Path::new(""), &index, &gen_b).unwrap();
+    let port_b = free_port();
+    let _server_b = start_server(binary, &index, &repo, port_b, Some(&gen_b));
+    let proxy_b = RecordingProxy::start(port_b);
+    let mut client_b = McpClient::start(binary, &proxy_b.url());
+    let _init_b = client_b.init();
+    let gens_after_b = generation_dirs(&index);
+    let current_before = fs::read(index.join("CURRENT")).unwrap();
+
+    // Dirty live worktree after B is invisible to both fixed pinned servers.
+    write(&repo, "dirty.c", "int alpha_dirty(void) { return 9; }\n");
+    write(&repo, "a.c", "int alpha_dirty_edit(void) { return 10; }\n");
+
+    let a_after_b = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "alpha",
+        None,
+        None,
+        "A alpha after B",
+    );
+    assert_eq!(
+        names(&a_after_b["result"]["structuredContent"]["response"]),
+        vec!["alpha_extra", "alpha_keep", "alpha_old", "alpha_remove"]
+    );
+    let a_dirty = mcp_prefix_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &oracle_a,
+        &gen_a,
+        "alpha_dirty",
+        None,
+        None,
+        "A dirty absent",
+    );
+    assert_eq!(
+        a_dirty["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    let b_alpha = mcp_prefix_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &oracle_b,
+        &gen_b,
+        "alpha",
+        None,
+        None,
+        "B alpha",
+    );
+    assert_eq!(
+        names(&b_alpha["result"]["structuredContent"]["response"]),
+        vec!["alpha_added", "alpha_extra", "alpha_keep", "alpha_new"]
+    );
+    let b_old = mcp_prefix_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &oracle_b,
+        &gen_b,
+        "alpha_old",
+        None,
+        None,
+        "B alpha_old removed",
+    );
+    assert_eq!(
+        b_old["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    let b_dirty = mcp_prefix_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &oracle_b,
+        &gen_b,
+        "alpha_dirty",
+        None,
+        None,
+        "B dirty absent",
+    );
+    assert_eq!(
+        b_dirty["result"]["structuredContent"]["response"]["entries"],
+        json!([])
+    );
+    let b_orphan = mcp_prefix_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &oracle_b,
+        &gen_b,
+        "ext_orphan",
+        None,
+        None,
+        "B orphan",
+    );
+    assert_eq!(
+        names(&b_orphan["result"]["structuredContent"]["response"]),
+        vec!["ext_orphan"]
+    );
+
+    // Cross-generation / wrong pin priority on B and on A with B pin.
+    mcp_prefix_error(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        json!({"snapshot_id": gen_b, "prefix": "alpha"}),
+        409,
+        "snapshot_mismatch",
+        1,
+        None,
+        "A server with B pin",
+    );
+    mcp_prefix_error(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        json!({"snapshot_id": gen_b, "prefix": "", "limit": 0}),
+        409,
+        "snapshot_mismatch",
+        1,
+        None,
+        "A server B pin priority over bad prefix/limit",
+    );
+    mcp_prefix_error(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        json!({"snapshot_id": gen_a, "prefix": "alpha"}),
+        409,
+        "snapshot_mismatch",
+        1,
+        None,
+        "B server with A pin",
+    );
+
+    let (stdout_a, stderr_a) = client_a.finish();
+    assert!(!stdout_a.is_empty());
+    assert!(stderr_a.is_empty(), "{stderr_a}");
+    let (stdout_b, stderr_b) = client_b.finish();
+    assert!(!stdout_b.is_empty());
+    assert!(stderr_b.is_empty(), "{stderr_b}");
+    drop(proxy_a);
+    drop(proxy_b);
+    assert_eq!(generation_dirs(&index), gens_after_b);
+    assert_eq!(fs::read(index.join("CURRENT")).unwrap(), current_before);
 }
