@@ -123,6 +123,9 @@ jobs:
       - name: Android17 fixed-snapshot search phase attribution harness tests
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" XREF_PROBE_BIN="$PWD/target/release/examples/search_phase_probe" python3 tools/test_bench_android17_search_phase.py -v
+      - name: Android17 line-table deferral fixed-snapshot A/B harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" XREF_BASELINE_PROBE_BIN="$PWD/target/release/examples/search_phase_probe" XREF_CANDIDATE_PROBE_BIN="$PWD/target/release/examples/line_table_probe" python3 tools/test_bench_android17_line_table_ab.py -v
       - name: Reader pool ownership stress harness tests
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_reader_pool_ownership.py -v
