@@ -118,6 +118,9 @@ jobs:
       - name: Android17 fixed-snapshot search A/B harness tests
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_android17_search_ab.py -v
+      - name: Android17 fixed-snapshot search phase attribution harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" XREF_PROBE_BIN="$PWD/target/release/examples/search_phase_probe" python3 tools/test_bench_android17_search_phase.py -v
       - name: Incremental mutation semantics harness tests and smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_incremental_semantics.py -v

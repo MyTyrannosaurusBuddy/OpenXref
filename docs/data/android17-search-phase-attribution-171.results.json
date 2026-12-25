@@ -1,0 +1,5374 @@
+{
+  "schema": "openxref-android17-search-phase-attribution-v1",
+  "schema_version": 1,
+  "tool": "tools/bench-android17-search-phase.py",
+  "tool_sha256": "60ed731249796029c8572a1e9e1cc70c4247476b269bf356f59d74a3903b220f",
+  "kind": "public-environment-diagnostic",
+  "fixture_kind": "authorized_existing_fixed_snapshot",
+  "status": "passed",
+  "baseline": {
+    "code_commit": "85401c079bacf82361c4d5d51829add8220a500b",
+    "version": "0.1.0",
+    "index_format": 22,
+    "dirty": "false",
+    "probe_binary_sha256": "f2dc6d7895c69c981a574e5a1229680ba0c0f5e4358667999773ab40a064b2cb",
+    "static_elf": true,
+    "musl_release": true,
+    "probe_schema": "openxref-search-phase-probe-v2",
+    "probe_schema_version": 2
+  },
+  "candidate": {
+    "code_commit": "976ccb62ac535b090de52fb745c73feb6146327c",
+    "version": "0.1.0",
+    "index_format": 22,
+    "dirty": "false",
+    "probe_binary_sha256": "b6cb3f25f99260d94a18083f05979ebb51e6487974613136b96a64f9847556d7",
+    "static_elf": true,
+    "musl_release": true,
+    "probe_schema": "openxref-search-phase-probe-v2",
+    "probe_schema_version": 2
+  },
+  "environment": {
+    "os_family": "Linux",
+    "os_arch": "x86_64",
+    "python": "3.8.10",
+    "cpu_logical": 256
+  },
+  "workload": {
+    "public_workload_id": "musl-146-fixed-3mount-mixed-v1",
+    "pin_alias": "pin-current",
+    "mount_aliases": [
+      "repo-a",
+      "repo-b",
+      "repo-c"
+    ],
+    "selected_classes": [
+      "search_no_hit",
+      "search_unique"
+    ],
+    "class_counts": {
+      "search_no_hit": 1,
+      "search_unique": 2
+    },
+    "query_order": [
+      {
+        "class": "search_unique",
+        "slot": 0
+      },
+      {
+        "class": "search_unique",
+        "slot": 1
+      },
+      {
+        "class": "search_no_hit",
+        "slot": 0
+      }
+    ],
+    "groups": 3,
+    "measured_repeats_per_probe": 3,
+    "warmup_runs_per_probe": 1,
+    "schedule": [
+      [
+        "baseline",
+        "candidate"
+      ],
+      [
+        "candidate",
+        "baseline"
+      ],
+      [
+        "baseline",
+        "candidate"
+      ]
+    ],
+    "measurement_order": "normal_then_instrumented",
+    "probe_timeout_s": 180,
+    "single_read": true,
+    "mixed_heavy_included": false
+  },
+  "events": [
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 0,
+      "wall_ns": 276323522,
+      "normal_wall_ns": 272685905,
+      "phase_ns": {
+        "regex_compile_ns": 286113,
+        "candidate_trigram_eval_ns": 2039760,
+        "non_ascii_superset_ns": 220781,
+        "candidate_order_ns": 9202987,
+        "candidate_filter_ns": 1857333,
+        "content_read_ns": 246015015,
+        "verify_match_ns": 14680596,
+        "hit_collect_ns": 23303,
+        "final_sort_ns": 50
+      },
+      "phase_sum_ns": 274325938,
+      "residual_ns": 1997584,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 1,
+      "wall_ns": 275730948,
+      "normal_wall_ns": 275437992,
+      "phase_ns": {
+        "regex_compile_ns": 289750,
+        "candidate_trigram_eval_ns": 2029571,
+        "non_ascii_superset_ns": 204181,
+        "candidate_order_ns": 9243993,
+        "candidate_filter_ns": 1529855,
+        "content_read_ns": 245619942,
+        "verify_match_ns": 14786548,
+        "hit_collect_ns": 25447,
+        "final_sort_ns": 41
+      },
+      "phase_sum_ns": 273729328,
+      "residual_ns": 2001620,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 2,
+      "wall_ns": 282168292,
+      "normal_wall_ns": 275242989,
+      "phase_ns": {
+        "regex_compile_ns": 278098,
+        "candidate_trigram_eval_ns": 2103439,
+        "non_ascii_superset_ns": 220952,
+        "candidate_order_ns": 9806462,
+        "candidate_filter_ns": 1590672,
+        "content_read_ns": 250907904,
+        "verify_match_ns": 15141546,
+        "hit_collect_ns": 23013,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 280072116,
+      "residual_ns": 2096176,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 0,
+      "sequence": 3,
+      "wall_ns": 275181394,
+      "normal_wall_ns": 279386018,
+      "phase_ns": {
+        "regex_compile_ns": 271897,
+        "candidate_trigram_eval_ns": 1072167,
+        "non_ascii_superset_ns": 210994,
+        "candidate_order_ns": 9233864,
+        "candidate_filter_ns": 1535725,
+        "content_read_ns": 246091990,
+        "verify_match_ns": 14748231,
+        "hit_collect_ns": 20458,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 273185356,
+      "residual_ns": 1996038,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 1,
+      "sequence": 4,
+      "wall_ns": 275718165,
+      "normal_wall_ns": 279734938,
+      "phase_ns": {
+        "regex_compile_ns": 287306,
+        "candidate_trigram_eval_ns": 1097114,
+        "non_ascii_superset_ns": 202918,
+        "candidate_order_ns": 9211112,
+        "candidate_filter_ns": 1531442,
+        "content_read_ns": 246284251,
+        "verify_match_ns": 15056149,
+        "hit_collect_ns": 19937,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 273690259,
+      "residual_ns": 2027906,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 2,
+      "sequence": 5,
+      "wall_ns": 281240664,
+      "normal_wall_ns": 276724639,
+      "phase_ns": {
+        "regex_compile_ns": 272247,
+        "candidate_trigram_eval_ns": 1072809,
+        "non_ascii_superset_ns": 200774,
+        "candidate_order_ns": 9333370,
+        "candidate_filter_ns": 1573369,
+        "content_read_ns": 251387877,
+        "verify_match_ns": 15330171,
+        "hit_collect_ns": 20268,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 279190915,
+      "residual_ns": 2049749,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 6,
+      "wall_ns": 261554134,
+      "normal_wall_ns": 255329537,
+      "phase_ns": {
+        "regex_compile_ns": 303595,
+        "candidate_trigram_eval_ns": 798978,
+        "non_ascii_superset_ns": 131294,
+        "candidate_order_ns": 9569671,
+        "candidate_filter_ns": 1470769,
+        "content_read_ns": 232574238,
+        "verify_match_ns": 14772833,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 259621408,
+      "residual_ns": 1932726,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 7,
+      "wall_ns": 256606906,
+      "normal_wall_ns": 257006200,
+      "phase_ns": {
+        "regex_compile_ns": 301011,
+        "candidate_trigram_eval_ns": 754546,
+        "non_ascii_superset_ns": 121807,
+        "candidate_order_ns": 8979070,
+        "candidate_filter_ns": 1449846,
+        "content_read_ns": 228551156,
+        "verify_match_ns": 14533047,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 254690513,
+      "residual_ns": 1916393,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 8,
+      "wall_ns": 259200899,
+      "normal_wall_ns": 254867446,
+      "phase_ns": {
+        "regex_compile_ns": 293688,
+        "candidate_trigram_eval_ns": 742554,
+        "non_ascii_superset_ns": 128169,
+        "candidate_order_ns": 9026217,
+        "candidate_filter_ns": 1937190,
+        "content_read_ns": 230405003,
+        "verify_match_ns": 14693622,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 257226473,
+      "residual_ns": 1974426,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 9,
+      "wall_ns": 280606212,
+      "normal_wall_ns": 283169959,
+      "phase_ns": {
+        "regex_compile_ns": 302774,
+        "candidate_trigram_eval_ns": 1917383,
+        "non_ascii_superset_ns": 203219,
+        "candidate_order_ns": 626096,
+        "candidate_filter_ns": 1808931,
+        "content_read_ns": 259283406,
+        "verify_match_ns": 14312660,
+        "hit_collect_ns": 23052,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 278477561,
+      "residual_ns": 2128651,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 10,
+      "wall_ns": 278532337,
+      "normal_wall_ns": 276741111,
+      "phase_ns": {
+        "regex_compile_ns": 281204,
+        "candidate_trigram_eval_ns": 1909578,
+        "non_ascii_superset_ns": 205503,
+        "candidate_order_ns": 617230,
+        "candidate_filter_ns": 1763958,
+        "content_read_ns": 257429291,
+        "verify_match_ns": 14203425,
+        "hit_collect_ns": 21811,
+        "final_sort_ns": 531
+      },
+      "phase_sum_ns": 276432531,
+      "residual_ns": 2099806,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 11,
+      "wall_ns": 284354695,
+      "normal_wall_ns": 282051815,
+      "phase_ns": {
+        "regex_compile_ns": 278028,
+        "candidate_trigram_eval_ns": 2068514,
+        "non_ascii_superset_ns": 214209,
+        "candidate_order_ns": 610618,
+        "candidate_filter_ns": 1789557,
+        "content_read_ns": 262778761,
+        "verify_match_ns": 14446918,
+        "hit_collect_ns": 22573,
+        "final_sort_ns": 521
+      },
+      "phase_sum_ns": 282209699,
+      "residual_ns": 2144996,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 0,
+      "sequence": 12,
+      "wall_ns": 285998048,
+      "normal_wall_ns": 285089936,
+      "phase_ns": {
+        "regex_compile_ns": 300430,
+        "candidate_trigram_eval_ns": 1014931,
+        "non_ascii_superset_ns": 202547,
+        "candidate_order_ns": 599647,
+        "candidate_filter_ns": 1665194,
+        "content_read_ns": 265092526,
+        "verify_match_ns": 14998625,
+        "hit_collect_ns": 21019,
+        "final_sort_ns": 521
+      },
+      "phase_sum_ns": 283895440,
+      "residual_ns": 2102608,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 1,
+      "sequence": 13,
+      "wall_ns": 292997369,
+      "normal_wall_ns": 284908767,
+      "phase_ns": {
+        "regex_compile_ns": 304988,
+        "candidate_trigram_eval_ns": 1050027,
+        "non_ascii_superset_ns": 222875,
+        "candidate_order_ns": 620286,
+        "candidate_filter_ns": 1693479,
+        "content_read_ns": 271565644,
+        "verify_match_ns": 15342281,
+        "hit_collect_ns": 19927,
+        "final_sort_ns": 701
+      },
+      "phase_sum_ns": 290820208,
+      "residual_ns": 2177161,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 2,
+      "sequence": 14,
+      "wall_ns": 289220451,
+      "normal_wall_ns": 287218672,
+      "phase_ns": {
+        "regex_compile_ns": 302984,
+        "candidate_trigram_eval_ns": 1016073,
+        "non_ascii_superset_ns": 203469,
+        "candidate_order_ns": 617230,
+        "candidate_filter_ns": 1683702,
+        "content_read_ns": 268115902,
+        "verify_match_ns": 15137900,
+        "hit_collect_ns": 20538,
+        "final_sort_ns": 531
+      },
+      "phase_sum_ns": 287098329,
+      "residual_ns": 2122122,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 15,
+      "wall_ns": 267739738,
+      "normal_wall_ns": 264916629,
+      "phase_ns": {
+        "regex_compile_ns": 330285,
+        "candidate_trigram_eval_ns": 681921,
+        "non_ascii_superset_ns": 121587,
+        "candidate_order_ns": 627649,
+        "candidate_filter_ns": 1893678,
+        "content_read_ns": 247365294,
+        "verify_match_ns": 14649504,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 681
+      },
+      "phase_sum_ns": 265670599,
+      "residual_ns": 2069139,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 16,
+      "wall_ns": 268053674,
+      "normal_wall_ns": 269736410,
+      "phase_ns": {
+        "regex_compile_ns": 326408,
+        "candidate_trigram_eval_ns": 683855,
+        "non_ascii_superset_ns": 123821,
+        "candidate_order_ns": 628210,
+        "candidate_filter_ns": 1708604,
+        "content_read_ns": 247757493,
+        "verify_match_ns": 14744904,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 621
+      },
+      "phase_sum_ns": 265973916,
+      "residual_ns": 2079758,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 0,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 17,
+      "wall_ns": 270184013,
+      "normal_wall_ns": 264163887,
+      "phase_ns": {
+        "regex_compile_ns": 405235,
+        "candidate_trigram_eval_ns": 767179,
+        "non_ascii_superset_ns": 135142,
+        "candidate_order_ns": 789251,
+        "candidate_filter_ns": 1939682,
+        "content_read_ns": 249299301,
+        "verify_match_ns": 14745559,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 571
+      },
+      "phase_sum_ns": 268081920,
+      "residual_ns": 2102093,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 18,
+      "wall_ns": 283322473,
+      "normal_wall_ns": 278145897,
+      "phase_ns": {
+        "regex_compile_ns": 281304,
+        "candidate_trigram_eval_ns": 1895541,
+        "non_ascii_superset_ns": 202477,
+        "candidate_order_ns": 603885,
+        "candidate_filter_ns": 1692521,
+        "content_read_ns": 261941463,
+        "verify_match_ns": 14572031,
+        "hit_collect_ns": 23203,
+        "final_sort_ns": 511
+      },
+      "phase_sum_ns": 281212936,
+      "residual_ns": 2109537,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 19,
+      "wall_ns": 280533937,
+      "normal_wall_ns": 281602527,
+      "phase_ns": {
+        "regex_compile_ns": 284510,
+        "candidate_trigram_eval_ns": 1915760,
+        "non_ascii_superset_ns": 216964,
+        "candidate_order_ns": 622330,
+        "candidate_filter_ns": 1677229,
+        "content_read_ns": 259390853,
+        "verify_match_ns": 14297351,
+        "hit_collect_ns": 24486,
+        "final_sort_ns": 581
+      },
+      "phase_sum_ns": 278430064,
+      "residual_ns": 2103873,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 20,
+      "wall_ns": 286520111,
+      "normal_wall_ns": 282670017,
+      "phase_ns": {
+        "regex_compile_ns": 290121,
+        "candidate_trigram_eval_ns": 1967566,
+        "non_ascii_superset_ns": 207166,
+        "candidate_order_ns": 643469,
+        "candidate_filter_ns": 1684270,
+        "content_read_ns": 264998343,
+        "verify_match_ns": 14561272,
+        "hit_collect_ns": 22592,
+        "final_sort_ns": 741
+      },
+      "phase_sum_ns": 284375540,
+      "residual_ns": 2144571,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 0,
+      "sequence": 21,
+      "wall_ns": 285312380,
+      "normal_wall_ns": 288059108,
+      "phase_ns": {
+        "regex_compile_ns": 276906,
+        "candidate_trigram_eval_ns": 1016104,
+        "non_ascii_superset_ns": 209310,
+        "candidate_order_ns": 623652,
+        "candidate_filter_ns": 1696468,
+        "content_read_ns": 264400879,
+        "verify_match_ns": 14928761,
+        "hit_collect_ns": 21109,
+        "final_sort_ns": 591
+      },
+      "phase_sum_ns": 283173780,
+      "residual_ns": 2138600,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 1,
+      "sequence": 22,
+      "wall_ns": 288883904,
+      "normal_wall_ns": 288606949,
+      "phase_ns": {
+        "regex_compile_ns": 281575,
+        "candidate_trigram_eval_ns": 1008058,
+        "non_ascii_superset_ns": 206304,
+        "candidate_order_ns": 632629,
+        "candidate_filter_ns": 1738086,
+        "content_read_ns": 267741590,
+        "verify_match_ns": 15081077,
+        "hit_collect_ns": 21440,
+        "final_sort_ns": 501
+      },
+      "phase_sum_ns": 286711260,
+      "residual_ns": 2172644,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 2,
+      "sequence": 23,
+      "wall_ns": 292516602,
+      "normal_wall_ns": 284869385,
+      "phase_ns": {
+        "regex_compile_ns": 289569,
+        "candidate_trigram_eval_ns": 1077327,
+        "non_ascii_superset_ns": 223817,
+        "candidate_order_ns": 611629,
+        "candidate_filter_ns": 1724155,
+        "content_read_ns": 271161749,
+        "verify_match_ns": 15250028,
+        "hit_collect_ns": 19346,
+        "final_sort_ns": 712
+      },
+      "phase_sum_ns": 290358332,
+      "residual_ns": 2158270,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 24,
+      "wall_ns": 265063492,
+      "normal_wall_ns": 265235153,
+      "phase_ns": {
+        "regex_compile_ns": 298186,
+        "candidate_trigram_eval_ns": 691508,
+        "non_ascii_superset_ns": 123581,
+        "candidate_order_ns": 627790,
+        "candidate_filter_ns": 1659389,
+        "content_read_ns": 245040579,
+        "verify_match_ns": 14575168,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 492
+      },
+      "phase_sum_ns": 263016693,
+      "residual_ns": 2046799,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 25,
+      "wall_ns": 269881549,
+      "normal_wall_ns": 263665027,
+      "phase_ns": {
+        "regex_compile_ns": 311511,
+        "candidate_trigram_eval_ns": 701707,
+        "non_ascii_superset_ns": 123461,
+        "candidate_order_ns": 632779,
+        "candidate_filter_ns": 1698714,
+        "content_read_ns": 249333201,
+        "verify_match_ns": 14953321,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 692
+      },
+      "phase_sum_ns": 267755386,
+      "residual_ns": 2126163,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 26,
+      "wall_ns": 268403876,
+      "normal_wall_ns": 267119644,
+      "phase_ns": {
+        "regex_compile_ns": 293577,
+        "candidate_trigram_eval_ns": 686399,
+        "non_ascii_superset_ns": 123290,
+        "candidate_order_ns": 627138,
+        "candidate_filter_ns": 1701861,
+        "content_read_ns": 248248929,
+        "verify_match_ns": 14643451,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 491
+      },
+      "phase_sum_ns": 266325136,
+      "residual_ns": 2078740,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 27,
+      "wall_ns": 271037934,
+      "normal_wall_ns": 266670317,
+      "phase_ns": {
+        "regex_compile_ns": 279080,
+        "candidate_trigram_eval_ns": 1995197,
+        "non_ascii_superset_ns": 203459,
+        "candidate_order_ns": 8983577,
+        "candidate_filter_ns": 1502743,
+        "content_read_ns": 241589299,
+        "verify_match_ns": 14474297,
+        "hit_collect_ns": 21260,
+        "final_sort_ns": 481
+      },
+      "phase_sum_ns": 269049393,
+      "residual_ns": 1988541,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 28,
+      "wall_ns": 269354588,
+      "normal_wall_ns": 269382740,
+      "phase_ns": {
+        "regex_compile_ns": 283689,
+        "candidate_trigram_eval_ns": 2012901,
+        "non_ascii_superset_ns": 206564,
+        "candidate_order_ns": 8935298,
+        "candidate_filter_ns": 1531340,
+        "content_read_ns": 240157283,
+        "verify_match_ns": 14248389,
+        "hit_collect_ns": 22882,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 267398376,
+      "residual_ns": 1956212,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 29,
+      "wall_ns": 272816047,
+      "normal_wall_ns": 269047005,
+      "phase_ns": {
+        "regex_compile_ns": 282526,
+        "candidate_trigram_eval_ns": 2119069,
+        "non_ascii_superset_ns": 225420,
+        "candidate_order_ns": 9227934,
+        "candidate_filter_ns": 1522953,
+        "content_read_ns": 242895615,
+        "verify_match_ns": 14532108,
+        "hit_collect_ns": 22191,
+        "final_sort_ns": 29
+      },
+      "phase_sum_ns": 270827845,
+      "residual_ns": 1988202,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 0,
+      "sequence": 30,
+      "wall_ns": 276555053,
+      "normal_wall_ns": 277014980,
+      "phase_ns": {
+        "regex_compile_ns": 312282,
+        "candidate_trigram_eval_ns": 1058362,
+        "non_ascii_superset_ns": 204852,
+        "candidate_order_ns": 8954234,
+        "candidate_filter_ns": 1512215,
+        "content_read_ns": 247495156,
+        "verify_match_ns": 14993399,
+        "hit_collect_ns": 20708,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 274551238,
+      "residual_ns": 2003815,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 1,
+      "sequence": 31,
+      "wall_ns": 281089902,
+      "normal_wall_ns": 277350566,
+      "phase_ns": {
+        "regex_compile_ns": 301793,
+        "candidate_trigram_eval_ns": 1065396,
+        "non_ascii_superset_ns": 206635,
+        "candidate_order_ns": 8981404,
+        "candidate_filter_ns": 1542235,
+        "content_read_ns": 251586612,
+        "verify_match_ns": 15330227,
+        "hit_collect_ns": 19576,
+        "final_sort_ns": 671
+      },
+      "phase_sum_ns": 279034549,
+      "residual_ns": 2055353,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 2,
+      "sequence": 32,
+      "wall_ns": 277241342,
+      "normal_wall_ns": 276522743,
+      "phase_ns": {
+        "regex_compile_ns": 293476,
+        "candidate_trigram_eval_ns": 1069032,
+        "non_ascii_superset_ns": 201826,
+        "candidate_order_ns": 8919670,
+        "candidate_filter_ns": 1520621,
+        "content_read_ns": 248153045,
+        "verify_match_ns": 15074501,
+        "hit_collect_ns": 20939,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 275253150,
+      "residual_ns": 1988192,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 33,
+      "wall_ns": 262258677,
+      "normal_wall_ns": 262616984,
+      "phase_ns": {
+        "regex_compile_ns": 303696,
+        "candidate_trigram_eval_ns": 736552,
+        "non_ascii_superset_ns": 122408,
+        "candidate_order_ns": 9192617,
+        "candidate_filter_ns": 1572307,
+        "content_read_ns": 233558026,
+        "verify_match_ns": 14777280,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 260262926,
+      "residual_ns": 1995751,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 34,
+      "wall_ns": 263005277,
+      "normal_wall_ns": 262147820,
+      "phase_ns": {
+        "regex_compile_ns": 323854,
+        "candidate_trigram_eval_ns": 813916,
+        "non_ascii_superset_ns": 135653,
+        "candidate_order_ns": 9522863,
+        "candidate_filter_ns": 1558163,
+        "content_read_ns": 233722847,
+        "verify_match_ns": 14963454,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 261040780,
+      "residual_ns": 1964497,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 1,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 35,
+      "wall_ns": 257151962,
+      "normal_wall_ns": 254947485,
+      "phase_ns": {
+        "regex_compile_ns": 303315,
+        "candidate_trigram_eval_ns": 744317,
+        "non_ascii_superset_ns": 120825,
+        "candidate_order_ns": 9184042,
+        "candidate_filter_ns": 1539570,
+        "content_read_ns": 228864137,
+        "verify_match_ns": 14454116,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 431
+      },
+      "phase_sum_ns": 255210753,
+      "residual_ns": 1941209,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 36,
+      "wall_ns": 276572997,
+      "normal_wall_ns": 275481112,
+      "phase_ns": {
+        "regex_compile_ns": 289289,
+        "candidate_trigram_eval_ns": 2017408,
+        "non_ascii_superset_ns": 205423,
+        "candidate_order_ns": 9093703,
+        "candidate_filter_ns": 1523860,
+        "content_read_ns": 246565682,
+        "verify_match_ns": 14844576,
+        "hit_collect_ns": 22792,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 274562763,
+      "residual_ns": 2010234,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 37,
+      "wall_ns": 275538119,
+      "normal_wall_ns": 274392013,
+      "phase_ns": {
+        "regex_compile_ns": 285723,
+        "candidate_trigram_eval_ns": 2110272,
+        "non_ascii_superset_ns": 210151,
+        "candidate_order_ns": 9063948,
+        "candidate_filter_ns": 1520925,
+        "content_read_ns": 245571676,
+        "verify_match_ns": 14729952,
+        "hit_collect_ns": 21391,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 273514068,
+      "residual_ns": 2024051,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 38,
+      "wall_ns": 273753072,
+      "normal_wall_ns": 272558988,
+      "phase_ns": {
+        "regex_compile_ns": 288598,
+        "candidate_trigram_eval_ns": 2131481,
+        "non_ascii_superset_ns": 204070,
+        "candidate_order_ns": 8955366,
+        "candidate_filter_ns": 1499492,
+        "content_read_ns": 243921570,
+        "verify_match_ns": 14713919,
+        "hit_collect_ns": 22853,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 271737389,
+      "residual_ns": 2015683,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 0,
+      "sequence": 39,
+      "wall_ns": 288196464,
+      "normal_wall_ns": 278435577,
+      "phase_ns": {
+        "regex_compile_ns": 287626,
+        "candidate_trigram_eval_ns": 1150544,
+        "non_ascii_superset_ns": 204711,
+        "candidate_order_ns": 9291041,
+        "candidate_filter_ns": 1603768,
+        "content_read_ns": 257901679,
+        "verify_match_ns": 15607394,
+        "hit_collect_ns": 21460,
+        "final_sort_ns": 60
+      },
+      "phase_sum_ns": 286068283,
+      "residual_ns": 2128181,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 1,
+      "sequence": 40,
+      "wall_ns": 281965854,
+      "normal_wall_ns": 276935783,
+      "phase_ns": {
+        "regex_compile_ns": 297054,
+        "candidate_trigram_eval_ns": 1079802,
+        "non_ascii_superset_ns": 209130,
+        "candidate_order_ns": 9047518,
+        "candidate_filter_ns": 1577726,
+        "content_read_ns": 252350615,
+        "verify_match_ns": 15241941,
+        "hit_collect_ns": 19796,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 279823622,
+      "residual_ns": 2142232,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 2,
+      "sequence": 41,
+      "wall_ns": 278252526,
+      "normal_wall_ns": 285204489,
+      "phase_ns": {
+        "regex_compile_ns": 281634,
+        "candidate_trigram_eval_ns": 1182803,
+        "non_ascii_superset_ns": 207597,
+        "candidate_order_ns": 9092972,
+        "candidate_filter_ns": 1544955,
+        "content_read_ns": 248898672,
+        "verify_match_ns": 14996683,
+        "hit_collect_ns": 19927,
+        "final_sort_ns": 411
+      },
+      "phase_sum_ns": 276225654,
+      "residual_ns": 2026872,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 42,
+      "wall_ns": 259193566,
+      "normal_wall_ns": 258987963,
+      "phase_ns": {
+        "regex_compile_ns": 293156,
+        "candidate_trigram_eval_ns": 729619,
+        "non_ascii_superset_ns": 122138,
+        "candidate_order_ns": 8917726,
+        "candidate_filter_ns": 1453132,
+        "content_read_ns": 231058346,
+        "verify_match_ns": 14678582,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 257252739,
+      "residual_ns": 1940827,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 43,
+      "wall_ns": 258965921,
+      "normal_wall_ns": 257997688,
+      "phase_ns": {
+        "regex_compile_ns": 290992,
+        "candidate_trigram_eval_ns": 731713,
+        "non_ascii_superset_ns": 132868,
+        "candidate_order_ns": 9142615,
+        "candidate_filter_ns": 1473115,
+        "content_read_ns": 230380072,
+        "verify_match_ns": 14859022,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 257010427,
+      "residual_ns": 1955494,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "baseline",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 44,
+      "wall_ns": 257445539,
+      "normal_wall_ns": 260582414,
+      "phase_ns": {
+        "regex_compile_ns": 295972,
+        "candidate_trigram_eval_ns": 738817,
+        "non_ascii_superset_ns": 123951,
+        "candidate_order_ns": 8971585,
+        "candidate_filter_ns": 1445478,
+        "content_read_ns": 229245166,
+        "verify_match_ns": 14709461,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 30
+      },
+      "phase_sum_ns": 255530460,
+      "residual_ns": 1915079,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 45,
+      "wall_ns": 276701727,
+      "normal_wall_ns": 275262385,
+      "phase_ns": {
+        "regex_compile_ns": 281294,
+        "candidate_trigram_eval_ns": 1926881,
+        "non_ascii_superset_ns": 203820,
+        "candidate_order_ns": 620807,
+        "candidate_filter_ns": 1681997,
+        "content_read_ns": 255790664,
+        "verify_match_ns": 14043638,
+        "hit_collect_ns": 21701,
+        "final_sort_ns": 861
+      },
+      "phase_sum_ns": 274571663,
+      "residual_ns": 2130064,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 46,
+      "wall_ns": 282631876,
+      "normal_wall_ns": 282415563,
+      "phase_ns": {
+        "regex_compile_ns": 295141,
+        "candidate_trigram_eval_ns": 1982254,
+        "non_ascii_superset_ns": 221934,
+        "candidate_order_ns": 623351,
+        "candidate_filter_ns": 1678220,
+        "content_read_ns": 261209931,
+        "verify_match_ns": 14421039,
+        "hit_collect_ns": 22442,
+        "final_sort_ns": 541
+      },
+      "phase_sum_ns": 280454853,
+      "residual_ns": 2177023,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 47,
+      "wall_ns": 281016626,
+      "normal_wall_ns": 278042175,
+      "phase_ns": {
+        "regex_compile_ns": 277206,
+        "candidate_trigram_eval_ns": 1972906,
+        "non_ascii_superset_ns": 202387,
+        "candidate_order_ns": 619324,
+        "candidate_filter_ns": 1689077,
+        "content_read_ns": 259577587,
+        "verify_match_ns": 14480797,
+        "hit_collect_ns": 22171,
+        "final_sort_ns": 862
+      },
+      "phase_sum_ns": 278842317,
+      "residual_ns": 2174309,
+      "counts": {
+        "candidate_files": 8187,
+        "scanned_files": 8187,
+        "content_read_files": 8187,
+        "content_read_bytes": 182478473,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 0,
+      "sequence": 48,
+      "wall_ns": 288808054,
+      "normal_wall_ns": 284783976,
+      "phase_ns": {
+        "regex_compile_ns": 277147,
+        "candidate_trigram_eval_ns": 1038235,
+        "non_ascii_superset_ns": 205382,
+        "candidate_order_ns": 610027,
+        "candidate_filter_ns": 1656851,
+        "content_read_ns": 267722002,
+        "verify_match_ns": 15111620,
+        "hit_collect_ns": 21860,
+        "final_sort_ns": 60
+      },
+      "phase_sum_ns": 286643184,
+      "residual_ns": 2164870,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 1,
+      "sequence": 49,
+      "wall_ns": 291246236,
+      "normal_wall_ns": 287878982,
+      "phase_ns": {
+        "regex_compile_ns": 276476,
+        "candidate_trigram_eval_ns": 1096954,
+        "non_ascii_superset_ns": 222143,
+        "candidate_order_ns": 619955,
+        "candidate_filter_ns": 1703845,
+        "content_read_ns": 269886447,
+        "verify_match_ns": 15259106,
+        "hit_collect_ns": 21510,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 289086476,
+      "residual_ns": 2159760,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_unique",
+      "slot": 1,
+      "repeat": 2,
+      "sequence": 50,
+      "wall_ns": 289298367,
+      "normal_wall_ns": 289637629,
+      "phase_ns": {
+        "regex_compile_ns": 285552,
+        "candidate_trigram_eval_ns": 1102724,
+        "non_ascii_superset_ns": 203439,
+        "candidate_order_ns": 621809,
+        "candidate_filter_ns": 1698194,
+        "content_read_ns": 268110828,
+        "verify_match_ns": 15099206,
+        "hit_collect_ns": 20699,
+        "final_sort_ns": 40
+      },
+      "phase_sum_ns": 287142491,
+      "residual_ns": 2155876,
+      "counts": {
+        "candidate_files": 8194,
+        "scanned_files": 8194,
+        "content_read_files": 8194,
+        "content_read_bytes": 188662931,
+        "files_matched": 1,
+        "hits_returned": 1,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 1
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 0,
+      "sequence": 51,
+      "wall_ns": 270185326,
+      "normal_wall_ns": 266283275,
+      "phase_ns": {
+        "regex_compile_ns": 281765,
+        "candidate_trigram_eval_ns": 734168,
+        "non_ascii_superset_ns": 132167,
+        "candidate_order_ns": 646584,
+        "candidate_filter_ns": 1683381,
+        "content_read_ns": 249689570,
+        "verify_match_ns": 14919930,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 551
+      },
+      "phase_sum_ns": 268088116,
+      "residual_ns": 2097210,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 1,
+      "sequence": 52,
+      "wall_ns": 267904025,
+      "normal_wall_ns": 263364035,
+      "phase_ns": {
+        "regex_compile_ns": 293307,
+        "candidate_trigram_eval_ns": 698351,
+        "non_ascii_superset_ns": 122548,
+        "candidate_order_ns": 630275,
+        "candidate_filter_ns": 1655889,
+        "content_read_ns": 247553578,
+        "verify_match_ns": 14849895,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 771
+      },
+      "phase_sum_ns": 265804614,
+      "residual_ns": 2099411,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    },
+    {
+      "group": 2,
+      "side": "candidate",
+      "class": "search_no_hit",
+      "slot": 0,
+      "repeat": 2,
+      "sequence": 53,
+      "wall_ns": 267796725,
+      "normal_wall_ns": 266828611,
+      "phase_ns": {
+        "regex_compile_ns": 297574,
+        "candidate_trigram_eval_ns": 698362,
+        "non_ascii_superset_ns": 123820,
+        "candidate_order_ns": 626207,
+        "candidate_filter_ns": 1678422,
+        "content_read_ns": 247580330,
+        "verify_match_ns": 14706229,
+        "hit_collect_ns": 0,
+        "final_sort_ns": 641
+      },
+      "phase_sum_ns": 265711585,
+      "residual_ns": 2085140,
+      "counts": {
+        "candidate_files": 8184,
+        "scanned_files": 8184,
+        "content_read_files": 8184,
+        "content_read_bytes": 172897494,
+        "files_matched": 0,
+        "hits_returned": 0,
+        "non_ascii_files": 8184,
+        "non_ascii_superset_applied": true,
+        "full_scan": false,
+        "truncated": false
+      },
+      "outcome": {
+        "complete": true,
+        "truncated": false,
+        "degraded": false,
+        "full_scan": false,
+        "hits_returned": 0
+      },
+      "oracle_ok": true,
+      "normal_instrumented_parity_ok": true,
+      "parity_ok": true
+    }
+  ],
+  "summary": {
+    "baseline": {
+      "search_no_hit": {
+        "samples": 9,
+        "wall_ns": {
+          "p50": 259193566,
+          "p95": 263005277,
+          "min": 256606906,
+          "max": 263005277
+        },
+        "normal_wall_ns": {
+          "p50": 257997688,
+          "p95": 262616984,
+          "min": 254867446,
+          "max": 262616984
+        },
+        "residual_ns": {
+          "p50": 1941209,
+          "p95": 1995751,
+          "min": 1915079,
+          "max": 1995751
+        },
+        "phase_sum_ns": {
+          "p50": 257226473,
+          "p95": 261040780,
+          "min": 254690513,
+          "max": 261040780
+        },
+        "phase_ns": {
+          "regex_compile_ns": {
+            "p50": 301011,
+            "p95": 323854
+          },
+          "candidate_trigram_eval_ns": {
+            "p50": 742554,
+            "p95": 813916
+          },
+          "non_ascii_superset_ns": {
+            "p50": 123951,
+            "p95": 135653
+          },
+          "candidate_order_ns": {
+            "p50": 9142615,
+            "p95": 9569671
+          },
+          "candidate_filter_ns": {
+            "p50": 1473115,
+            "p95": 1937190
+          },
+          "content_read_ns": {
+            "p50": 230405003,
+            "p95": 233722847
+          },
+          "verify_match_ns": {
+            "p50": 14709461,
+            "p95": 14963454
+          },
+          "hit_collect_ns": {
+            "p50": 0,
+            "p95": 0
+          },
+          "final_sort_ns": {
+            "p50": 30,
+            "p95": 431
+          }
+        },
+        "observer_overhead": {
+          "normal_p50_ns": 257997688,
+          "instrumented_p50_ns": 259193566,
+          "delta_p50_ns": 1195878,
+          "ratio_p50": 1.004635
+        },
+        "counts": {
+          "numeric": {
+            "candidate_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            },
+            "scanned_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            },
+            "content_read_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            },
+            "content_read_bytes": {
+              "min": 172897494,
+              "max": 172897494,
+              "sum": 1556077446
+            },
+            "files_matched": {
+              "min": 0,
+              "max": 0,
+              "sum": 0
+            },
+            "hits_returned": {
+              "min": 0,
+              "max": 0,
+              "sum": 0
+            },
+            "non_ascii_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            }
+          },
+          "flags": {
+            "non_ascii_superset_applied": {
+              "true": 9,
+              "false": 0
+            },
+            "full_scan": {
+              "true": 0,
+              "false": 9
+            },
+            "truncated": {
+              "true": 0,
+              "false": 9
+            }
+          }
+        },
+        "outcome": {
+          "complete": {
+            "true": 9,
+            "false": 0
+          },
+          "truncated": {
+            "true": 0,
+            "false": 9
+          },
+          "degraded": {
+            "true": 0,
+            "false": 9
+          },
+          "full_scan": {
+            "true": 0,
+            "false": 9
+          },
+          "hits_returned": {
+            "min": 0,
+            "max": 0,
+            "sum": 0
+          }
+        },
+        "oracle_ok_count": 9,
+        "oracle_fail_count": 0,
+        "oracle_all_ok": true,
+        "normal_parity_ok_count": 9,
+        "normal_parity_fail_count": 0,
+        "normal_parity_all_ok": true,
+        "parity_ok_count": 9,
+        "parity_fail_count": 0,
+        "parity_all_ok": true
+      },
+      "search_unique": {
+        "samples": 18,
+        "wall_ns": {
+          "p50": 276439287,
+          "p95": 288196464,
+          "min": 269354588,
+          "max": 288196464
+        },
+        "normal_wall_ns": {
+          "p50": 276001927,
+          "p95": 285204489,
+          "min": 266670317,
+          "max": 285204489
+        },
+        "residual_ns": {
+          "p50": 2012958,
+          "p95": 2142232,
+          "min": 1956212,
+          "max": 2142232
+        },
+        "phase_sum_ns": {
+          "p50": 274438588,
+          "p95": 286068283,
+          "min": 267398376,
+          "max": 286068283
+        },
+        "phase_ns": {
+          "regex_compile_ns": {
+            "p50": 286709,
+            "p95": 312282
+          },
+          "candidate_trigram_eval_ns": {
+            "p50": 1589000,
+            "p95": 2131481
+          },
+          "non_ascii_superset_ns": {
+            "p50": 205993,
+            "p95": 225420
+          },
+          "candidate_order_ns": {
+            "p50": 9093337,
+            "p95": 9806462
+          },
+          "candidate_filter_ns": {
+            "p50": 1531391,
+            "p95": 1857333
+          },
+          "content_read_ns": {
+            "p50": 246424966,
+            "p95": 257901679
+          },
+          "verify_match_ns": {
+            "p50": 14918987,
+            "p95": 15607394
+          },
+          "hit_collect_ns": {
+            "p50": 21325,
+            "p95": 25447
+          },
+          "final_sort_ns": {
+            "p50": 35,
+            "p95": 671
+          }
+        },
+        "observer_overhead": {
+          "normal_p50_ns": 276001927,
+          "instrumented_p50_ns": 276439287,
+          "delta_p50_ns": 437360,
+          "ratio_p50": 1.001585
+        },
+        "counts": {
+          "numeric": {
+            "candidate_files": {
+              "min": 8187,
+              "max": 8194,
+              "sum": 147429
+            },
+            "scanned_files": {
+              "min": 8187,
+              "max": 8194,
+              "sum": 147429
+            },
+            "content_read_files": {
+              "min": 8187,
+              "max": 8194,
+              "sum": 147429
+            },
+            "content_read_bytes": {
+              "min": 182478473,
+              "max": 188662931,
+              "sum": 3340272636
+            },
+            "files_matched": {
+              "min": 1,
+              "max": 1,
+              "sum": 18
+            },
+            "hits_returned": {
+              "min": 1,
+              "max": 1,
+              "sum": 18
+            },
+            "non_ascii_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 147312
+            }
+          },
+          "flags": {
+            "non_ascii_superset_applied": {
+              "true": 18,
+              "false": 0
+            },
+            "full_scan": {
+              "true": 0,
+              "false": 18
+            },
+            "truncated": {
+              "true": 0,
+              "false": 18
+            }
+          }
+        },
+        "outcome": {
+          "complete": {
+            "true": 18,
+            "false": 0
+          },
+          "truncated": {
+            "true": 0,
+            "false": 18
+          },
+          "degraded": {
+            "true": 0,
+            "false": 18
+          },
+          "full_scan": {
+            "true": 0,
+            "false": 18
+          },
+          "hits_returned": {
+            "min": 1,
+            "max": 1,
+            "sum": 18
+          }
+        },
+        "oracle_ok_count": 18,
+        "oracle_fail_count": 0,
+        "oracle_all_ok": true,
+        "normal_parity_ok_count": 18,
+        "normal_parity_fail_count": 0,
+        "normal_parity_all_ok": true,
+        "parity_ok_count": 18,
+        "parity_fail_count": 0,
+        "parity_all_ok": true
+      }
+    },
+    "candidate": {
+      "search_no_hit": {
+        "samples": 9,
+        "wall_ns": {
+          "p50": 268053674,
+          "p95": 270185326,
+          "min": 265063492,
+          "max": 270185326
+        },
+        "normal_wall_ns": {
+          "p50": 265235153,
+          "p95": 269736410,
+          "min": 263364035,
+          "max": 269736410
+        },
+        "residual_ns": {
+          "p50": 2085140,
+          "p95": 2126163,
+          "min": 2046799,
+          "max": 2126163
+        },
+        "phase_sum_ns": {
+          "p50": 265973916,
+          "p95": 268088116,
+          "min": 263016693,
+          "max": 268088116
+        },
+        "phase_ns": {
+          "regex_compile_ns": {
+            "p50": 298186,
+            "p95": 405235
+          },
+          "candidate_trigram_eval_ns": {
+            "p50": 698351,
+            "p95": 767179
+          },
+          "non_ascii_superset_ns": {
+            "p50": 123581,
+            "p95": 135142
+          },
+          "candidate_order_ns": {
+            "p50": 628210,
+            "p95": 789251
+          },
+          "candidate_filter_ns": {
+            "p50": 1698714,
+            "p95": 1939682
+          },
+          "content_read_ns": {
+            "p50": 247757493,
+            "p95": 249689570
+          },
+          "verify_match_ns": {
+            "p50": 14744904,
+            "p95": 14953321
+          },
+          "hit_collect_ns": {
+            "p50": 0,
+            "p95": 0
+          },
+          "final_sort_ns": {
+            "p50": 621,
+            "p95": 771
+          }
+        },
+        "observer_overhead": {
+          "normal_p50_ns": 265235153,
+          "instrumented_p50_ns": 268053674,
+          "delta_p50_ns": 2818521,
+          "ratio_p50": 1.010626
+        },
+        "counts": {
+          "numeric": {
+            "candidate_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            },
+            "scanned_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            },
+            "content_read_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            },
+            "content_read_bytes": {
+              "min": 172897494,
+              "max": 172897494,
+              "sum": 1556077446
+            },
+            "files_matched": {
+              "min": 0,
+              "max": 0,
+              "sum": 0
+            },
+            "hits_returned": {
+              "min": 0,
+              "max": 0,
+              "sum": 0
+            },
+            "non_ascii_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 73656
+            }
+          },
+          "flags": {
+            "non_ascii_superset_applied": {
+              "true": 9,
+              "false": 0
+            },
+            "full_scan": {
+              "true": 0,
+              "false": 9
+            },
+            "truncated": {
+              "true": 0,
+              "false": 9
+            }
+          }
+        },
+        "outcome": {
+          "complete": {
+            "true": 9,
+            "false": 0
+          },
+          "truncated": {
+            "true": 0,
+            "false": 9
+          },
+          "degraded": {
+            "true": 0,
+            "false": 9
+          },
+          "full_scan": {
+            "true": 0,
+            "false": 9
+          },
+          "hits_returned": {
+            "min": 0,
+            "max": 0,
+            "sum": 0
+          }
+        },
+        "oracle_ok_count": 9,
+        "oracle_fail_count": 0,
+        "oracle_all_ok": true,
+        "normal_parity_ok_count": 9,
+        "normal_parity_fail_count": 0,
+        "normal_parity_all_ok": true,
+        "parity_ok_count": 9,
+        "parity_fail_count": 0,
+        "parity_all_ok": true
+      },
+      "search_unique": {
+        "samples": 18,
+        "wall_ns": {
+          "p50": 285655214,
+          "p95": 292997369,
+          "min": 276701727,
+          "max": 292997369
+        },
+        "normal_wall_ns": {
+          "p50": 283976967,
+          "p95": 289637629,
+          "min": 275262385,
+          "max": 289637629
+        },
+        "residual_ns": {
+          "p50": 2144783,
+          "p95": 2177161,
+          "min": 2099806,
+          "max": 2177161
+        },
+        "phase_sum_ns": {
+          "p50": 283534610,
+          "p95": 290820208,
+          "min": 274571663,
+          "max": 290820208
+        },
+        "phase_ns": {
+          "regex_compile_ns": {
+            "p50": 283042,
+            "p95": 304988
+          },
+          "candidate_trigram_eval_ns": {
+            "p50": 1499132,
+            "p95": 2068514
+          },
+          "non_ascii_superset_ns": {
+            "p50": 205903,
+            "p95": 223817
+          },
+          "candidate_order_ns": {
+            "p50": 620120,
+            "p95": 643469
+          },
+          "candidate_filter_ns": {
+            "p50": 1693000,
+            "p95": 1808931
+          },
+          "content_read_ns": {
+            "p50": 264699611,
+            "p95": 271565644
+          },
+          "verify_match_ns": {
+            "p50": 14750396,
+            "p95": 15342281
+          },
+          "hit_collect_ns": {
+            "p50": 21756,
+            "p95": 24486
+          },
+          "final_sort_ns": {
+            "p50": 531,
+            "p95": 862
+          }
+        },
+        "observer_overhead": {
+          "normal_p50_ns": 283976967,
+          "instrumented_p50_ns": 285655214,
+          "delta_p50_ns": 1678247,
+          "ratio_p50": 1.00591
+        },
+        "counts": {
+          "numeric": {
+            "candidate_files": {
+              "min": 8187,
+              "max": 8194,
+              "sum": 147429
+            },
+            "scanned_files": {
+              "min": 8187,
+              "max": 8194,
+              "sum": 147429
+            },
+            "content_read_files": {
+              "min": 8187,
+              "max": 8194,
+              "sum": 147429
+            },
+            "content_read_bytes": {
+              "min": 182478473,
+              "max": 188662931,
+              "sum": 3340272636
+            },
+            "files_matched": {
+              "min": 1,
+              "max": 1,
+              "sum": 18
+            },
+            "hits_returned": {
+              "min": 1,
+              "max": 1,
+              "sum": 18
+            },
+            "non_ascii_files": {
+              "min": 8184,
+              "max": 8184,
+              "sum": 147312
+            }
+          },
+          "flags": {
+            "non_ascii_superset_applied": {
+              "true": 18,
+              "false": 0
+            },
+            "full_scan": {
+              "true": 0,
+              "false": 18
+            },
+            "truncated": {
+              "true": 0,
+              "false": 18
+            }
+          }
+        },
+        "outcome": {
+          "complete": {
+            "true": 18,
+            "false": 0
+          },
+          "truncated": {
+            "true": 0,
+            "false": 18
+          },
+          "degraded": {
+            "true": 0,
+            "false": 18
+          },
+          "full_scan": {
+            "true": 0,
+            "false": 18
+          },
+          "hits_returned": {
+            "min": 1,
+            "max": 1,
+            "sum": 18
+          }
+        },
+        "oracle_ok_count": 18,
+        "oracle_fail_count": 0,
+        "oracle_all_ok": true,
+        "normal_parity_ok_count": 18,
+        "normal_parity_fail_count": 0,
+        "normal_parity_all_ok": true,
+        "parity_ok_count": 18,
+        "parity_fail_count": 0,
+        "parity_all_ok": true
+      }
+    },
+    "by_group": {
+      "0": {
+        "baseline": {
+          "search_no_hit": {
+            "samples": 3,
+            "wall_ns": {
+              "p50": 259200899,
+              "p95": 261554134,
+              "min": 256606906,
+              "max": 261554134
+            },
+            "normal_wall_ns": {
+              "p50": 255329537,
+              "p95": 257006200,
+              "min": 254867446,
+              "max": 257006200
+            },
+            "residual_ns": {
+              "p50": 1932726,
+              "p95": 1974426,
+              "min": 1916393,
+              "max": 1974426
+            },
+            "phase_sum_ns": {
+              "p50": 257226473,
+              "p95": 259621408,
+              "min": 254690513,
+              "max": 259621408
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 301011,
+                "p95": 303595
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 754546,
+                "p95": 798978
+              },
+              "non_ascii_superset_ns": {
+                "p50": 128169,
+                "p95": 131294
+              },
+              "candidate_order_ns": {
+                "p50": 9026217,
+                "p95": 9569671
+              },
+              "candidate_filter_ns": {
+                "p50": 1470769,
+                "p95": 1937190
+              },
+              "content_read_ns": {
+                "p50": 230405003,
+                "p95": 232574238
+              },
+              "verify_match_ns": {
+                "p50": 14693622,
+                "p95": 14772833
+              },
+              "hit_collect_ns": {
+                "p50": 0,
+                "p95": 0
+              },
+              "final_sort_ns": {
+                "p50": 30,
+                "p95": 30
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 255329537,
+              "instrumented_p50_ns": 259200899,
+              "delta_p50_ns": 3871362,
+              "ratio_p50": 1.015162
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "scanned_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_bytes": {
+                  "min": 172897494,
+                  "max": 172897494,
+                  "sum": 518692482
+                },
+                "files_matched": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "hits_returned": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 3,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 3
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 3
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 3,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 3
+              },
+              "degraded": {
+                "true": 0,
+                "false": 3
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 3
+              },
+              "hits_returned": {
+                "min": 0,
+                "max": 0,
+                "sum": 0
+              }
+            },
+            "oracle_ok_count": 3,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 3,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 3,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          },
+          "search_unique": {
+            "samples": 6,
+            "wall_ns": {
+              "p50": 276027235,
+              "p95": 282168292,
+              "min": 275181394,
+              "max": 282168292
+            },
+            "normal_wall_ns": {
+              "p50": 276081315,
+              "p95": 279734938,
+              "min": 272685905,
+              "max": 279734938
+            },
+            "residual_ns": {
+              "p50": 2014763,
+              "p95": 2096176,
+              "min": 1996038,
+              "max": 2096176
+            },
+            "phase_sum_ns": {
+              "p50": 274027633,
+              "p95": 280072116,
+              "min": 273185356,
+              "max": 280072116
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 282105,
+                "p95": 289750
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 1563342,
+                "p95": 2103439
+              },
+              "non_ascii_superset_ns": {
+                "p50": 207587,
+                "p95": 220952
+              },
+              "candidate_order_ns": {
+                "p50": 9238928,
+                "p95": 9806462
+              },
+              "candidate_filter_ns": {
+                "p50": 1554547,
+                "p95": 1857333
+              },
+              "content_read_ns": {
+                "p50": 246188120,
+                "p95": 251387877
+              },
+              "verify_match_ns": {
+                "p50": 14921348,
+                "p95": 15330171
+              },
+              "hit_collect_ns": {
+                "p50": 21735,
+                "p95": 25447
+              },
+              "final_sort_ns": {
+                "p50": 30,
+                "p95": 50
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 276081315,
+              "instrumented_p50_ns": 276027235,
+              "delta_p50_ns": -54080,
+              "ratio_p50": 0.999804
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "scanned_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_bytes": {
+                  "min": 182478473,
+                  "max": 188662931,
+                  "sum": 1113424212
+                },
+                "files_matched": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "hits_returned": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 49104
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 6,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 6
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 6
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 6,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 6
+              },
+              "degraded": {
+                "true": 0,
+                "false": 6
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 6
+              },
+              "hits_returned": {
+                "min": 1,
+                "max": 1,
+                "sum": 6
+              }
+            },
+            "oracle_ok_count": 6,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 6,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 6,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          }
+        },
+        "candidate": {
+          "search_no_hit": {
+            "samples": 3,
+            "wall_ns": {
+              "p50": 268053674,
+              "p95": 270184013,
+              "min": 267739738,
+              "max": 270184013
+            },
+            "normal_wall_ns": {
+              "p50": 264916629,
+              "p95": 269736410,
+              "min": 264163887,
+              "max": 269736410
+            },
+            "residual_ns": {
+              "p50": 2079758,
+              "p95": 2102093,
+              "min": 2069139,
+              "max": 2102093
+            },
+            "phase_sum_ns": {
+              "p50": 265973916,
+              "p95": 268081920,
+              "min": 265670599,
+              "max": 268081920
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 330285,
+                "p95": 405235
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 683855,
+                "p95": 767179
+              },
+              "non_ascii_superset_ns": {
+                "p50": 123821,
+                "p95": 135142
+              },
+              "candidate_order_ns": {
+                "p50": 628210,
+                "p95": 789251
+              },
+              "candidate_filter_ns": {
+                "p50": 1893678,
+                "p95": 1939682
+              },
+              "content_read_ns": {
+                "p50": 247757493,
+                "p95": 249299301
+              },
+              "verify_match_ns": {
+                "p50": 14744904,
+                "p95": 14745559
+              },
+              "hit_collect_ns": {
+                "p50": 0,
+                "p95": 0
+              },
+              "final_sort_ns": {
+                "p50": 621,
+                "p95": 681
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 264916629,
+              "instrumented_p50_ns": 268053674,
+              "delta_p50_ns": 3137045,
+              "ratio_p50": 1.011842
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "scanned_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_bytes": {
+                  "min": 172897494,
+                  "max": 172897494,
+                  "sum": 518692482
+                },
+                "files_matched": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "hits_returned": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 3,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 3
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 3
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 3,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 3
+              },
+              "degraded": {
+                "true": 0,
+                "false": 3
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 3
+              },
+              "hits_returned": {
+                "min": 0,
+                "max": 0,
+                "sum": 0
+              }
+            },
+            "oracle_ok_count": 3,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 3,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 3,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          },
+          "search_unique": {
+            "samples": 6,
+            "wall_ns": {
+              "p50": 285176371,
+              "p95": 292997369,
+              "min": 278532337,
+              "max": 292997369
+            },
+            "normal_wall_ns": {
+              "p50": 284039363,
+              "p95": 287218672,
+              "min": 276741111,
+              "max": 287218672
+            },
+            "residual_ns": {
+              "p50": 2125386,
+              "p95": 2177161,
+              "min": 2099806,
+              "max": 2177161
+            },
+            "phase_sum_ns": {
+              "p50": 283052569,
+              "p95": 290820208,
+              "min": 276432531,
+              "max": 290820208
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 301602,
+                "p95": 304988
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 1479802,
+                "p95": 2068514
+              },
+              "non_ascii_superset_ns": {
+                "p50": 204486,
+                "p95": 222875
+              },
+              "candidate_order_ns": {
+                "p50": 617230,
+                "p95": 626096
+              },
+              "candidate_filter_ns": {
+                "p50": 1728718,
+                "p95": 1808931
+              },
+              "content_read_ns": {
+                "p50": 263935643,
+                "p95": 271565644
+              },
+              "verify_match_ns": {
+                "p50": 14722771,
+                "p95": 15342281
+              },
+              "hit_collect_ns": {
+                "p50": 21415,
+                "p95": 23052
+              },
+              "final_sort_ns": {
+                "p50": 526,
+                "p95": 701
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 284039363,
+              "instrumented_p50_ns": 285176371,
+              "delta_p50_ns": 1137008,
+              "ratio_p50": 1.004003
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "scanned_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_bytes": {
+                  "min": 182478473,
+                  "max": 188662931,
+                  "sum": 1113424212
+                },
+                "files_matched": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "hits_returned": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 49104
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 6,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 6
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 6
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 6,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 6
+              },
+              "degraded": {
+                "true": 0,
+                "false": 6
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 6
+              },
+              "hits_returned": {
+                "min": 1,
+                "max": 1,
+                "sum": 6
+              }
+            },
+            "oracle_ok_count": 6,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 6,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 6,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          }
+        }
+      },
+      "1": {
+        "baseline": {
+          "search_no_hit": {
+            "samples": 3,
+            "wall_ns": {
+              "p50": 262258677,
+              "p95": 263005277,
+              "min": 257151962,
+              "max": 263005277
+            },
+            "normal_wall_ns": {
+              "p50": 262147820,
+              "p95": 262616984,
+              "min": 254947485,
+              "max": 262616984
+            },
+            "residual_ns": {
+              "p50": 1964497,
+              "p95": 1995751,
+              "min": 1941209,
+              "max": 1995751
+            },
+            "phase_sum_ns": {
+              "p50": 260262926,
+              "p95": 261040780,
+              "min": 255210753,
+              "max": 261040780
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 303696,
+                "p95": 323854
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 744317,
+                "p95": 813916
+              },
+              "non_ascii_superset_ns": {
+                "p50": 122408,
+                "p95": 135653
+              },
+              "candidate_order_ns": {
+                "p50": 9192617,
+                "p95": 9522863
+              },
+              "candidate_filter_ns": {
+                "p50": 1558163,
+                "p95": 1572307
+              },
+              "content_read_ns": {
+                "p50": 233558026,
+                "p95": 233722847
+              },
+              "verify_match_ns": {
+                "p50": 14777280,
+                "p95": 14963454
+              },
+              "hit_collect_ns": {
+                "p50": 0,
+                "p95": 0
+              },
+              "final_sort_ns": {
+                "p50": 40,
+                "p95": 431
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 262147820,
+              "instrumented_p50_ns": 262258677,
+              "delta_p50_ns": 110857,
+              "ratio_p50": 1.000423
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "scanned_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_bytes": {
+                  "min": 172897494,
+                  "max": 172897494,
+                  "sum": 518692482
+                },
+                "files_matched": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "hits_returned": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 3,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 3
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 3
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 3,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 3
+              },
+              "degraded": {
+                "true": 0,
+                "false": 3
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 3
+              },
+              "hits_returned": {
+                "min": 0,
+                "max": 0,
+                "sum": 0
+              }
+            },
+            "oracle_ok_count": 3,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 3,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 3,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          },
+          "search_unique": {
+            "samples": 6,
+            "wall_ns": {
+              "p50": 274685550,
+              "p95": 281089902,
+              "min": 269354588,
+              "max": 281089902
+            },
+            "normal_wall_ns": {
+              "p50": 272952741,
+              "p95": 277350566,
+              "min": 266670317,
+              "max": 277350566
+            },
+            "residual_ns": {
+              "p50": 1988371,
+              "p95": 2055353,
+              "min": 1956212,
+              "max": 2055353
+            },
+            "phase_sum_ns": {
+              "p50": 272689541,
+              "p95": 279034549,
+              "min": 267398376,
+              "max": 279034549
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 288582,
+                "p95": 312282
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 1532114,
+                "p95": 2119069
+              },
+              "non_ascii_superset_ns": {
+                "p50": 205708,
+                "p95": 225420
+              },
+              "candidate_order_ns": {
+                "p50": 8967819,
+                "p95": 9227934
+              },
+              "candidate_filter_ns": {
+                "p50": 1521787,
+                "p95": 1542235
+              },
+              "content_read_ns": {
+                "p50": 245195385,
+                "p95": 251586612
+              },
+              "verify_match_ns": {
+                "p50": 14762753,
+                "p95": 15330227
+              },
+              "hit_collect_ns": {
+                "p50": 21099,
+                "p95": 22882
+              },
+              "final_sort_ns": {
+                "p50": 35,
+                "p95": 671
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 272952741,
+              "instrumented_p50_ns": 274685550,
+              "delta_p50_ns": 1732809,
+              "ratio_p50": 1.006348
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "scanned_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_bytes": {
+                  "min": 182478473,
+                  "max": 188662931,
+                  "sum": 1113424212
+                },
+                "files_matched": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "hits_returned": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 49104
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 6,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 6
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 6
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 6,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 6
+              },
+              "degraded": {
+                "true": 0,
+                "false": 6
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 6
+              },
+              "hits_returned": {
+                "min": 1,
+                "max": 1,
+                "sum": 6
+              }
+            },
+            "oracle_ok_count": 6,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 6,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 6,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          }
+        },
+        "candidate": {
+          "search_no_hit": {
+            "samples": 3,
+            "wall_ns": {
+              "p50": 268403876,
+              "p95": 269881549,
+              "min": 265063492,
+              "max": 269881549
+            },
+            "normal_wall_ns": {
+              "p50": 265235153,
+              "p95": 267119644,
+              "min": 263665027,
+              "max": 267119644
+            },
+            "residual_ns": {
+              "p50": 2078740,
+              "p95": 2126163,
+              "min": 2046799,
+              "max": 2126163
+            },
+            "phase_sum_ns": {
+              "p50": 266325136,
+              "p95": 267755386,
+              "min": 263016693,
+              "max": 267755386
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 298186,
+                "p95": 311511
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 691508,
+                "p95": 701707
+              },
+              "non_ascii_superset_ns": {
+                "p50": 123461,
+                "p95": 123581
+              },
+              "candidate_order_ns": {
+                "p50": 627790,
+                "p95": 632779
+              },
+              "candidate_filter_ns": {
+                "p50": 1698714,
+                "p95": 1701861
+              },
+              "content_read_ns": {
+                "p50": 248248929,
+                "p95": 249333201
+              },
+              "verify_match_ns": {
+                "p50": 14643451,
+                "p95": 14953321
+              },
+              "hit_collect_ns": {
+                "p50": 0,
+                "p95": 0
+              },
+              "final_sort_ns": {
+                "p50": 492,
+                "p95": 692
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 265235153,
+              "instrumented_p50_ns": 268403876,
+              "delta_p50_ns": 3168723,
+              "ratio_p50": 1.011947
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "scanned_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_bytes": {
+                  "min": 172897494,
+                  "max": 172897494,
+                  "sum": 518692482
+                },
+                "files_matched": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "hits_returned": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 3,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 3
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 3
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 3,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 3
+              },
+              "degraded": {
+                "true": 0,
+                "false": 3
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 3
+              },
+              "hits_returned": {
+                "min": 0,
+                "max": 0,
+                "sum": 0
+              }
+            },
+            "oracle_ok_count": 3,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 3,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 3,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          },
+          "search_unique": {
+            "samples": 6,
+            "wall_ns": {
+              "p50": 285916245,
+              "p95": 292516602,
+              "min": 280533937,
+              "max": 292516602
+            },
+            "normal_wall_ns": {
+              "p50": 283769701,
+              "p95": 288606949,
+              "min": 278145897,
+              "max": 288606949
+            },
+            "residual_ns": {
+              "p50": 2141585,
+              "p95": 2172644,
+              "min": 2103873,
+              "max": 2172644
+            },
+            "phase_sum_ns": {
+              "p50": 283774660,
+              "p95": 290358332,
+              "min": 278430064,
+              "max": 290358332
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 283042,
+                "p95": 290121
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 1486434,
+                "p95": 1967566
+              },
+              "non_ascii_superset_ns": {
+                "p50": 208238,
+                "p95": 223817
+              },
+              "candidate_order_ns": {
+                "p50": 622991,
+                "p95": 643469
+              },
+              "candidate_filter_ns": {
+                "p50": 1694494,
+                "p95": 1738086
+              },
+              "content_read_ns": {
+                "p50": 264699611,
+                "p95": 271161749
+              },
+              "verify_match_ns": {
+                "p50": 14750396,
+                "p95": 15250028
+              },
+              "hit_collect_ns": {
+                "p50": 22016,
+                "p95": 24486
+              },
+              "final_sort_ns": {
+                "p50": 586,
+                "p95": 741
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 283769701,
+              "instrumented_p50_ns": 285916245,
+              "delta_p50_ns": 2146544,
+              "ratio_p50": 1.007564
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "scanned_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_bytes": {
+                  "min": 182478473,
+                  "max": 188662931,
+                  "sum": 1113424212
+                },
+                "files_matched": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "hits_returned": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 49104
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 6,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 6
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 6
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 6,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 6
+              },
+              "degraded": {
+                "true": 0,
+                "false": 6
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 6
+              },
+              "hits_returned": {
+                "min": 1,
+                "max": 1,
+                "sum": 6
+              }
+            },
+            "oracle_ok_count": 6,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 6,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 6,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          }
+        }
+      },
+      "2": {
+        "baseline": {
+          "search_no_hit": {
+            "samples": 3,
+            "wall_ns": {
+              "p50": 258965921,
+              "p95": 259193566,
+              "min": 257445539,
+              "max": 259193566
+            },
+            "normal_wall_ns": {
+              "p50": 258987963,
+              "p95": 260582414,
+              "min": 257997688,
+              "max": 260582414
+            },
+            "residual_ns": {
+              "p50": 1940827,
+              "p95": 1955494,
+              "min": 1915079,
+              "max": 1955494
+            },
+            "phase_sum_ns": {
+              "p50": 257010427,
+              "p95": 257252739,
+              "min": 255530460,
+              "max": 257252739
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 293156,
+                "p95": 295972
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 731713,
+                "p95": 738817
+              },
+              "non_ascii_superset_ns": {
+                "p50": 123951,
+                "p95": 132868
+              },
+              "candidate_order_ns": {
+                "p50": 8971585,
+                "p95": 9142615
+              },
+              "candidate_filter_ns": {
+                "p50": 1453132,
+                "p95": 1473115
+              },
+              "content_read_ns": {
+                "p50": 230380072,
+                "p95": 231058346
+              },
+              "verify_match_ns": {
+                "p50": 14709461,
+                "p95": 14859022
+              },
+              "hit_collect_ns": {
+                "p50": 0,
+                "p95": 0
+              },
+              "final_sort_ns": {
+                "p50": 30,
+                "p95": 40
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 258987963,
+              "instrumented_p50_ns": 258965921,
+              "delta_p50_ns": -22042,
+              "ratio_p50": 0.999915
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "scanned_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_bytes": {
+                  "min": 172897494,
+                  "max": 172897494,
+                  "sum": 518692482
+                },
+                "files_matched": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "hits_returned": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 3,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 3
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 3
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 3,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 3
+              },
+              "degraded": {
+                "true": 0,
+                "false": 3
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 3
+              },
+              "hits_returned": {
+                "min": 0,
+                "max": 0,
+                "sum": 0
+              }
+            },
+            "oracle_ok_count": 3,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 3,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 3,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          },
+          "search_unique": {
+            "samples": 6,
+            "wall_ns": {
+              "p50": 277412761,
+              "p95": 288196464,
+              "min": 273753072,
+              "max": 288196464
+            },
+            "normal_wall_ns": {
+              "p50": 276208447,
+              "p95": 285204489,
+              "min": 272558988,
+              "max": 285204489
+            },
+            "residual_ns": {
+              "p50": 2025461,
+              "p95": 2142232,
+              "min": 2010234,
+              "max": 2142232
+            },
+            "phase_sum_ns": {
+              "p50": 275394208,
+              "p95": 286068283,
+              "min": 271737389,
+              "max": 286068283
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 288112,
+                "p95": 297054
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 1600105,
+                "p95": 2131481
+              },
+              "non_ascii_superset_ns": {
+                "p50": 206510,
+                "p95": 210151
+              },
+              "candidate_order_ns": {
+                "p50": 9078460,
+                "p95": 9291041
+              },
+              "candidate_filter_ns": {
+                "p50": 1534407,
+                "p95": 1603768
+              },
+              "content_read_ns": {
+                "p50": 247732177,
+                "p95": 257901679
+              },
+              "verify_match_ns": {
+                "p50": 14920629,
+                "p95": 15607394
+              },
+              "hit_collect_ns": {
+                "p50": 21425,
+                "p95": 22853
+              },
+              "final_sort_ns": {
+                "p50": 40,
+                "p95": 411
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 276208447,
+              "instrumented_p50_ns": 277412761,
+              "delta_p50_ns": 1204314,
+              "ratio_p50": 1.00436
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "scanned_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_bytes": {
+                  "min": 182478473,
+                  "max": 188662931,
+                  "sum": 1113424212
+                },
+                "files_matched": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "hits_returned": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 49104
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 6,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 6
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 6
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 6,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 6
+              },
+              "degraded": {
+                "true": 0,
+                "false": 6
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 6
+              },
+              "hits_returned": {
+                "min": 1,
+                "max": 1,
+                "sum": 6
+              }
+            },
+            "oracle_ok_count": 6,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 6,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 6,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          }
+        },
+        "candidate": {
+          "search_no_hit": {
+            "samples": 3,
+            "wall_ns": {
+              "p50": 267904025,
+              "p95": 270185326,
+              "min": 267796725,
+              "max": 270185326
+            },
+            "normal_wall_ns": {
+              "p50": 266283275,
+              "p95": 266828611,
+              "min": 263364035,
+              "max": 266828611
+            },
+            "residual_ns": {
+              "p50": 2097210,
+              "p95": 2099411,
+              "min": 2085140,
+              "max": 2099411
+            },
+            "phase_sum_ns": {
+              "p50": 265804614,
+              "p95": 268088116,
+              "min": 265711585,
+              "max": 268088116
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 293307,
+                "p95": 297574
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 698362,
+                "p95": 734168
+              },
+              "non_ascii_superset_ns": {
+                "p50": 123820,
+                "p95": 132167
+              },
+              "candidate_order_ns": {
+                "p50": 630275,
+                "p95": 646584
+              },
+              "candidate_filter_ns": {
+                "p50": 1678422,
+                "p95": 1683381
+              },
+              "content_read_ns": {
+                "p50": 247580330,
+                "p95": 249689570
+              },
+              "verify_match_ns": {
+                "p50": 14849895,
+                "p95": 14919930
+              },
+              "hit_collect_ns": {
+                "p50": 0,
+                "p95": 0
+              },
+              "final_sort_ns": {
+                "p50": 641,
+                "p95": 771
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 266283275,
+              "instrumented_p50_ns": 267904025,
+              "delta_p50_ns": 1620750,
+              "ratio_p50": 1.006087
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "scanned_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                },
+                "content_read_bytes": {
+                  "min": 172897494,
+                  "max": 172897494,
+                  "sum": 518692482
+                },
+                "files_matched": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "hits_returned": {
+                  "min": 0,
+                  "max": 0,
+                  "sum": 0
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 24552
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 3,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 3
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 3
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 3,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 3
+              },
+              "degraded": {
+                "true": 0,
+                "false": 3
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 3
+              },
+              "hits_returned": {
+                "min": 0,
+                "max": 0,
+                "sum": 0
+              }
+            },
+            "oracle_ok_count": 3,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 3,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 3,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          },
+          "search_unique": {
+            "samples": 6,
+            "wall_ns": {
+              "p50": 285719965,
+              "p95": 291246236,
+              "min": 276701727,
+              "max": 291246236
+            },
+            "normal_wall_ns": {
+              "p50": 283599769,
+              "p95": 289637629,
+              "min": 275262385,
+              "max": 289637629
+            },
+            "residual_ns": {
+              "p50": 2162315,
+              "p95": 2177023,
+              "min": 2130064,
+              "max": 2177023
+            },
+            "phase_sum_ns": {
+              "p50": 283549018,
+              "p95": 289086476,
+              "min": 274571663,
+              "max": 289086476
+            },
+            "phase_ns": {
+              "regex_compile_ns": {
+                "p50": 279250,
+                "p95": 295141
+              },
+              "candidate_trigram_eval_ns": {
+                "p50": 1514802,
+                "p95": 1982254
+              },
+              "non_ascii_superset_ns": {
+                "p50": 204601,
+                "p95": 222143
+              },
+              "candidate_order_ns": {
+                "p50": 620381,
+                "p95": 623351
+              },
+              "candidate_filter_ns": {
+                "p50": 1685537,
+                "p95": 1703845
+              },
+              "content_read_ns": {
+                "p50": 264465966,
+                "p95": 269886447
+              },
+              "verify_match_ns": {
+                "p50": 14790001,
+                "p95": 15259106
+              },
+              "hit_collect_ns": {
+                "p50": 21780,
+                "p95": 22442
+              },
+              "final_sort_ns": {
+                "p50": 300,
+                "p95": 862
+              }
+            },
+            "observer_overhead": {
+              "normal_p50_ns": 283599769,
+              "instrumented_p50_ns": 285719965,
+              "delta_p50_ns": 2120196,
+              "ratio_p50": 1.007476
+            },
+            "counts": {
+              "numeric": {
+                "candidate_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "scanned_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_files": {
+                  "min": 8187,
+                  "max": 8194,
+                  "sum": 49143
+                },
+                "content_read_bytes": {
+                  "min": 182478473,
+                  "max": 188662931,
+                  "sum": 1113424212
+                },
+                "files_matched": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "hits_returned": {
+                  "min": 1,
+                  "max": 1,
+                  "sum": 6
+                },
+                "non_ascii_files": {
+                  "min": 8184,
+                  "max": 8184,
+                  "sum": 49104
+                }
+              },
+              "flags": {
+                "non_ascii_superset_applied": {
+                  "true": 6,
+                  "false": 0
+                },
+                "full_scan": {
+                  "true": 0,
+                  "false": 6
+                },
+                "truncated": {
+                  "true": 0,
+                  "false": 6
+                }
+              }
+            },
+            "outcome": {
+              "complete": {
+                "true": 6,
+                "false": 0
+              },
+              "truncated": {
+                "true": 0,
+                "false": 6
+              },
+              "degraded": {
+                "true": 0,
+                "false": 6
+              },
+              "full_scan": {
+                "true": 0,
+                "false": 6
+              },
+              "hits_returned": {
+                "min": 1,
+                "max": 1,
+                "sum": 6
+              }
+            },
+            "oracle_ok_count": 6,
+            "oracle_fail_count": 0,
+            "oracle_all_ok": true,
+            "normal_parity_ok_count": 6,
+            "normal_parity_fail_count": 0,
+            "normal_parity_all_ok": true,
+            "parity_ok_count": 6,
+            "parity_fail_count": 0,
+            "parity_all_ok": true
+          }
+        }
+      }
+    },
+    "comparison": {
+      "search_no_hit": {
+        "wall_ns": {
+          "baseline_p50": 259193566,
+          "candidate_p50": 268053674,
+          "delta_p50": 8860108,
+          "ratio_p50": 1.034183,
+          "baseline_p95": 263005277,
+          "candidate_p95": 270185326,
+          "delta_p95": 7180049,
+          "ratio_p95": 1.0273
+        },
+        "normal_wall_ns": {
+          "baseline_p50": 257997688,
+          "candidate_p50": 265235153,
+          "delta_p50": 7237465,
+          "ratio_p50": 1.028052,
+          "baseline_p95": 262616984,
+          "candidate_p95": 269736410,
+          "delta_p95": 7119426,
+          "ratio_p95": 1.02711
+        },
+        "residual_ns": {
+          "baseline_p50": 1941209,
+          "candidate_p50": 2085140,
+          "delta_p50": 143931,
+          "ratio_p50": 1.074145,
+          "baseline_p95": 1995751,
+          "candidate_p95": 2126163,
+          "delta_p95": 130412,
+          "ratio_p95": 1.065345
+        },
+        "phase_sum_ns": {
+          "baseline_p50": 257226473,
+          "candidate_p50": 265973916,
+          "delta_p50": 8747443,
+          "ratio_p50": 1.034007,
+          "baseline_p95": 261040780,
+          "candidate_p95": 268088116,
+          "delta_p95": 7047336,
+          "ratio_p95": 1.026997
+        },
+        "phase_ns": {
+          "regex_compile_ns": {
+            "baseline_p50": 301011,
+            "candidate_p50": 298186,
+            "delta_p50": -2825,
+            "ratio_p50": 0.990615,
+            "baseline_p95": 323854,
+            "candidate_p95": 405235,
+            "delta_p95": 81381,
+            "ratio_p95": 1.251289
+          },
+          "candidate_trigram_eval_ns": {
+            "baseline_p50": 742554,
+            "candidate_p50": 698351,
+            "delta_p50": -44203,
+            "ratio_p50": 0.940472,
+            "baseline_p95": 813916,
+            "candidate_p95": 767179,
+            "delta_p95": -46737,
+            "ratio_p95": 0.942578
+          },
+          "non_ascii_superset_ns": {
+            "baseline_p50": 123951,
+            "candidate_p50": 123581,
+            "delta_p50": -370,
+            "ratio_p50": 0.997015,
+            "baseline_p95": 135653,
+            "candidate_p95": 135142,
+            "delta_p95": -511,
+            "ratio_p95": 0.996233
+          },
+          "candidate_order_ns": {
+            "baseline_p50": 9142615,
+            "candidate_p50": 628210,
+            "delta_p50": -8514405,
+            "ratio_p50": 0.068712,
+            "baseline_p95": 9569671,
+            "candidate_p95": 789251,
+            "delta_p95": -8780420,
+            "ratio_p95": 0.082474
+          },
+          "candidate_filter_ns": {
+            "baseline_p50": 1473115,
+            "candidate_p50": 1698714,
+            "delta_p50": 225599,
+            "ratio_p50": 1.153144,
+            "baseline_p95": 1937190,
+            "candidate_p95": 1939682,
+            "delta_p95": 2492,
+            "ratio_p95": 1.001286
+          },
+          "content_read_ns": {
+            "baseline_p50": 230405003,
+            "candidate_p50": 247757493,
+            "delta_p50": 17352490,
+            "ratio_p50": 1.075313,
+            "baseline_p95": 233722847,
+            "candidate_p95": 249689570,
+            "delta_p95": 15966723,
+            "ratio_p95": 1.068315
+          },
+          "verify_match_ns": {
+            "baseline_p50": 14709461,
+            "candidate_p50": 14744904,
+            "delta_p50": 35443,
+            "ratio_p50": 1.00241,
+            "baseline_p95": 14963454,
+            "candidate_p95": 14953321,
+            "delta_p95": -10133,
+            "ratio_p95": 0.999323
+          },
+          "hit_collect_ns": {
+            "baseline_p50": 0,
+            "candidate_p50": 0,
+            "delta_p50": 0,
+            "ratio_p50": null,
+            "baseline_p95": 0,
+            "candidate_p95": 0,
+            "delta_p95": 0,
+            "ratio_p95": null
+          },
+          "final_sort_ns": {
+            "baseline_p50": 30,
+            "candidate_p50": 621,
+            "delta_p50": 591,
+            "ratio_p50": 20.7,
+            "baseline_p95": 431,
+            "candidate_p95": 771,
+            "delta_p95": 340,
+            "ratio_p95": 1.788863
+          }
+        }
+      },
+      "search_unique": {
+        "wall_ns": {
+          "baseline_p50": 276439287,
+          "candidate_p50": 285655214,
+          "delta_p50": 9215927,
+          "ratio_p50": 1.033338,
+          "baseline_p95": 288196464,
+          "candidate_p95": 292997369,
+          "delta_p95": 4800905,
+          "ratio_p95": 1.016658
+        },
+        "normal_wall_ns": {
+          "baseline_p50": 276001927,
+          "candidate_p50": 283976967,
+          "delta_p50": 7975040,
+          "ratio_p50": 1.028895,
+          "baseline_p95": 285204489,
+          "candidate_p95": 289637629,
+          "delta_p95": 4433140,
+          "ratio_p95": 1.015544
+        },
+        "residual_ns": {
+          "baseline_p50": 2012958,
+          "candidate_p50": 2144783,
+          "delta_p50": 131825,
+          "ratio_p50": 1.065488,
+          "baseline_p95": 2142232,
+          "candidate_p95": 2177161,
+          "delta_p95": 34929,
+          "ratio_p95": 1.016305
+        },
+        "phase_sum_ns": {
+          "baseline_p50": 274438588,
+          "candidate_p50": 283534610,
+          "delta_p50": 9096022,
+          "ratio_p50": 1.033144,
+          "baseline_p95": 286068283,
+          "candidate_p95": 290820208,
+          "delta_p95": 4751925,
+          "ratio_p95": 1.016611
+        },
+        "phase_ns": {
+          "regex_compile_ns": {
+            "baseline_p50": 286709,
+            "candidate_p50": 283042,
+            "delta_p50": -3667,
+            "ratio_p50": 0.98721,
+            "baseline_p95": 312282,
+            "candidate_p95": 304988,
+            "delta_p95": -7294,
+            "ratio_p95": 0.976643
+          },
+          "candidate_trigram_eval_ns": {
+            "baseline_p50": 1589000,
+            "candidate_p50": 1499132,
+            "delta_p50": -89868,
+            "ratio_p50": 0.943444,
+            "baseline_p95": 2131481,
+            "candidate_p95": 2068514,
+            "delta_p95": -62967,
+            "ratio_p95": 0.970459
+          },
+          "non_ascii_superset_ns": {
+            "baseline_p50": 205993,
+            "candidate_p50": 205903,
+            "delta_p50": -90,
+            "ratio_p50": 0.999563,
+            "baseline_p95": 225420,
+            "candidate_p95": 223817,
+            "delta_p95": -1603,
+            "ratio_p95": 0.992889
+          },
+          "candidate_order_ns": {
+            "baseline_p50": 9093337,
+            "candidate_p50": 620120,
+            "delta_p50": -8473217,
+            "ratio_p50": 0.068195,
+            "baseline_p95": 9806462,
+            "candidate_p95": 643469,
+            "delta_p95": -9162993,
+            "ratio_p95": 0.065617
+          },
+          "candidate_filter_ns": {
+            "baseline_p50": 1531391,
+            "candidate_p50": 1693000,
+            "delta_p50": 161609,
+            "ratio_p50": 1.105531,
+            "baseline_p95": 1857333,
+            "candidate_p95": 1808931,
+            "delta_p95": -48402,
+            "ratio_p95": 0.97394
+          },
+          "content_read_ns": {
+            "baseline_p50": 246424966,
+            "candidate_p50": 264699611,
+            "delta_p50": 18274645,
+            "ratio_p50": 1.074159,
+            "baseline_p95": 257901679,
+            "candidate_p95": 271565644,
+            "delta_p95": 13663965,
+            "ratio_p95": 1.052981
+          },
+          "verify_match_ns": {
+            "baseline_p50": 14918987,
+            "candidate_p50": 14750396,
+            "delta_p50": -168591,
+            "ratio_p50": 0.9887,
+            "baseline_p95": 15607394,
+            "candidate_p95": 15342281,
+            "delta_p95": -265113,
+            "ratio_p95": 0.983014
+          },
+          "hit_collect_ns": {
+            "baseline_p50": 21325,
+            "candidate_p50": 21756,
+            "delta_p50": 431,
+            "ratio_p50": 1.020211,
+            "baseline_p95": 25447,
+            "candidate_p95": 24486,
+            "delta_p95": -961,
+            "ratio_p95": 0.962235
+          },
+          "final_sort_ns": {
+            "baseline_p50": 35,
+            "candidate_p50": 531,
+            "delta_p50": 496,
+            "ratio_p50": 15.171429,
+            "baseline_p95": 671,
+            "candidate_p95": 862,
+            "delta_p95": 191,
+            "ratio_p95": 1.28465
+          }
+        }
+      }
+    },
+    "parity": {
+      "all_classes_parity_ok": true,
+      "by_class": {
+        "search_no_hit": true,
+        "search_unique": true
+      }
+    }
+  },
+  "controls": {
+    "all_runs_bounded": true,
+    "binary_identity_ok": true,
+    "normal_instrumented_parity_ok": true,
+    "oracle_all_ok": true,
+    "phase_sum_within_tolerance_ok": true,
+    "probe_identity_bound": true,
+    "probe_immutable_read_only": true,
+    "probe_schema_v2_ok": true,
+    "redaction_self_check_ok": true,
+    "result_parity_ok": true,
+    "schedule_interleaved_ok": true,
+    "wrong_pin_rejected": true
+  },
+  "redaction": {
+    "self_check_ok": true,
+    "private_markers_checked": 24
+  },
+  "limitations": [
+    "Fixed existing Android17 three-repo musl snapshot single-read in-process phase attribution only; not a full-tree/Soong/deployment validation, mixed-read isolation test, or production SLO.",
+    "Measurements are same-host warm single-process probe diagnostic observations; no cache drop, concurrency, cross-host or causal claims are made.",
+    "Baseline and candidate probes are exact clean public commits 85401c0 and 976ccb6 built for x86_64-unknown-linux-musl with locked release provenance; no floating main or historical #164 reader binary is substituted.",
+    "HTTP #169 end-to-end wall latency and the in-process probe wall latency are measured separately; their difference cannot be attributed to any single search phase.",
+    "Phase timers are sequential non-overlapping elapsed buckets around existing search work; sum(phases) is checked to be <= metric wall + small tolerance, and residual_ns (wall - phase_sum) is reported separately rather than double-counted.",
+    "content_read_bytes is logical captured content-pack bytes read via mmap, not filesystem or disk I/O bytes.",
+    "The #166 probe schema v2 does not emit #168 candidate_order-specific work fields (candidate_order_full_scan_direct/rank_lookups/sorted_files); no such fields are fabricated or reported for either side, and candidate_order_ns is the only ordering phase evidence.",
+    "The public synthetic fixture scale (when fixture_kind is public_synthetic_git_ab) is not the authorized Android17 snapshot or private AOSP; authorized mode scale is the fixed #146 public aggregate only.",
+    "Paired normal-vs-instrumented wall observations are descriptive observer-overhead evidence only, never a pass threshold.",
+    "In authorized mode the immutable format22 artifact, existing read-only copies and frozen #164 query/oracle/reference counts are reused without capture, index rebuild, HTTP server start, deployment or private repo access; private query/path/source/coordinate/pin/digest/URL/IP/raw-error data never enters this public report.",
+    "Public report contains only public code/tool SHA-256 values, anonymous classes/slots, aggregate counts/scale, timings, status/identity/oracle/parity booleans and fixed text."
+  ],
+  "artifact": {
+    "reused_existing_immutable_artifact": true,
+    "index_rebuilt": false,
+    "capture_performed": false,
+    "probe_immutable_read_only": true,
+    "reader_used_temporary_copy": true,
+    "reader_copies_independent": true,
+    "reader_copies_realpath_distinct": true,
+    "reader_no_shared_hardlinks": true,
+    "reader_matches_source_artifact": true,
+    "artifact_identity_unchanged": true,
+    "full_tree_fingerprint_unchanged": true,
+    "no_wal_shm_current_created": true,
+    "manifest_mounts_verified": true,
+    "reference_report_validated": true,
+    "reference_counts_matched": true
+  },
+  "snapshot_aggregate": {
+    "files": 103033,
+    "symbols": 2866954,
+    "refs": 19139032,
+    "mounts": 3
+  }
+}
