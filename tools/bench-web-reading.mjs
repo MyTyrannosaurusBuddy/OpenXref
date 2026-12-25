@@ -457,6 +457,9 @@ function newBucket(phase) {
   return {
     phase,
     requests: 0,
+    failed_requests: 0,
+    no_body_requests: 0,
+    bytes_unknown_requests: 0,
     total_response_bytes: 0,
     api_requests: 0,
     api_response_bytes: 0,
@@ -468,8 +471,11 @@ function newBucket(phase) {
 }
 
 class BrowserMeter {
-  constructor() {
+  constructor(options = {}) {
     this.bucket = newBucket('idle')
+    this.failClosed = options.failClosed !== false
+    this.records = new WeakMap()
+    this.sequence = 0
   }
 
   begin(phase) {
@@ -479,47 +485,84 @@ class BrowserMeter {
 
   attach(context) {
     context.on('request', (request) => {
-      try {
-        const u = new URL(request.url())
-        if (u.protocol === 'http:' || u.protocol === 'https:') this.bucket.inflight += 1
-      } catch {}
-    })
-    const done = (request) => {
-      try {
-        const u = new URL(request.url())
-        if (u.protocol === 'http:' || u.protocol === 'https:') this.bucket.inflight = Math.max(0, this.bucket.inflight - 1)
-      } catch {}
-    }
-    context.on('requestfinished', done)
-    context.on('requestfailed', done)
-    context.on('response', (response) => {
-      const bucket = this.bucket
       let u
-      try { u = new URL(response.url()) } catch { return }
+      try { u = new URL(request.url()) } catch { return }
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return
+      const bucket = this.bucket
       const api = u.pathname.startsWith('/api/v1/')
       const record = {
-        method: response.request().method(),
+        seq: ++this.sequence,
+        method: request.method(),
         path: u.pathname,
-        status: response.status(),
-        bytes: 0,
+        status: null,
+        bytes: null,
         api,
+        failed: false,
+        failure: null,
+        body_available: false,
+        body_unavailable_reason: null,
+        error: null,
       }
       bucket.exchanges.push(record)
       bucket.requests += 1
+      bucket.inflight += 1
+      if (api) bucket.api_requests += 1
+      this.records.set(request, { bucket, record, settled: false })
+    })
+    const settleRequest = (request) => {
+      const entry = this.records.get(request)
+      if (!entry || entry.settled) return
+      entry.settled = true
+      entry.bucket.inflight = Math.max(0, entry.bucket.inflight - 1)
+    }
+    const markFailed = (entry, failure, reason) => {
+      const { bucket, record } = entry
+      if (record.failed) return
+      record.failed = true
+      record.failure = failure || 'requestfailed'
+      record.error = record.failure
+      record.bytes = null
+      record.body_available = false
+      record.body_unavailable_reason = reason
+      bucket.failed_requests += 1
+      bucket.bytes_unknown_requests += 1
+    }
+    context.on('requestfinished', settleRequest)
+    context.on('requestfailed', (request) => {
+      const entry = this.records.get(request)
+      if (!entry) return
+      const reason = entry.record.status != null ? 'body_read_error' : 'request_failed'
+      markFailed(entry, request.failure()?.errorText || 'requestfailed', reason)
+      settleRequest(request)
+    })
+    context.on('response', (response) => {
+      const request = response.request()
+      const entry = this.records.get(request)
+      if (!entry) return
+      const { bucket, record } = entry
+      record.status = response.status()
+      const noBody = request.method() === 'HEAD' || response.status() === 204 || response.status() === 205 || response.status() === 304 || (response.status() >= 100 && response.status() < 200)
+      if (noBody) {
+        record.bytes = 0
+        record.body_available = false
+        record.body_unavailable_reason = request.method() === 'HEAD' ? 'head_request_no_body' : `no_body_status_${response.status()}`
+        bucket.no_body_requests += 1
+        return
+      }
       const p = response.body()
         .then((buf) => {
           const n = buf ? buf.length : 0
           record.bytes = n
+          record.body_available = true
+          record.body_unavailable_reason = null
+          record.failure = null
+          record.error = null
           bucket.total_response_bytes += n
-          if (api) {
-            bucket.api_requests += 1
-            bucket.api_response_bytes += n
-          }
-          if (api && (u.pathname === '/api/v1/stats' || u.pathname === '/api/v1/capabilities') && buf) {
+          if (record.api) bucket.api_response_bytes += n
+          if (record.api && (record.path === '/api/v1/stats' || record.path === '/api/v1/capabilities') && buf) {
             try {
               const parsed = JSON.parse(buf.toString('utf8'))
-              if (u.pathname === '/api/v1/stats') {
+              if (record.path === '/api/v1/stats') {
                 bucket.captured.stats = {
                   snapshot_id: parsed.snapshot_id,
                   files: parsed.files,
@@ -538,7 +581,9 @@ class BrowserMeter {
             } catch {}
           }
         })
-        .catch((error) => { record.error = String(error) })
+        .catch((error) => {
+          markFailed(entry, String(error), 'body_read_error')
+        })
       bucket.pending.push(p)
     })
   }
@@ -553,17 +598,28 @@ class BrowserMeter {
       await sleep(20)
     }
     await Promise.allSettled(bucket.pending)
-    return this.snapshot()
+    const snapshot = this.snapshot()
+    if (this.failClosed && bucket.failed_requests > 0) {
+      fail('browser_request_failed', 'browser network request failed or response body read failed', {
+        failed_requests: bucket.failed_requests,
+        failed: snapshot.exchanges.filter((e) => e.failed),
+      })
+    }
+    return snapshot
   }
 
   snapshot() {
     const b = this.bucket
+    const apiBytesUnknown = b.exchanges.some((e) => e.api && e.bytes === null)
     return {
       phase: b.phase,
       requests: b.requests,
-      total_response_bytes: b.total_response_bytes,
+      failed_requests: b.failed_requests,
+      no_body_requests: b.no_body_requests,
+      bytes_unknown_requests: b.bytes_unknown_requests,
+      total_response_bytes: b.bytes_unknown_requests > 0 ? null : b.total_response_bytes,
       api_requests: b.api_requests,
-      api_response_bytes: b.api_response_bytes,
+      api_response_bytes: apiBytesUnknown ? null : b.api_response_bytes,
       exchanges: b.exchanges.map((e) => ({ ...e })),
     }
   }
@@ -1122,6 +1178,7 @@ async function runTaskPermalinkNewPage(ctx) {
       line: clipboardParams.line,
       char: clipboardParams.char,
     },
+    new_page_url: newUrl.href,
     new_page_url_params: {
       snapshot_id: newUrl.snapshot_id,
       path: newUrl.path,
@@ -1396,7 +1453,7 @@ async function main() {
       warmup: args.warmup,
       node: process.version,
       platform: `${os.platform()} ${os.release()} ${os.arch()}`,
-      http_measurement: 'Recorded from real Playwright context request/response events: actual decoded response body bytes per exchange, split into initial base-page load and task operations; static assets and API responses are both listed and also split by /api/v1/ (api_*) fields.',
+      http_measurement: 'Requests are registered at real Playwright context request start in the active phase (not at response time); responses attach status/actual decoded body bytes, requestfailed and response.body() read errors are marked failed with unknown null bytes (never a fabricated 0), and expected no-body responses (204/205/304/HEAD/1xx) are marked body_available=false with bytes=0 and an explicit reason. api_requests counts API requests at request start regardless of body availability; the benchmark fails closed on any requestfailed/body read error. Exchanges are split into initial base-page load and task operations and by /api/v1/ (api_*) fields.',
       actions_measurement: 'Explicit Playwright click/key-press/text-input/scroll actions issued by the benchmark plus explicit DOM condition waits (waits/waited_ms); library-internal auto-waits inside click/fill are not counted as separate user actions.',
     },
     tasks: [],
@@ -1516,14 +1573,13 @@ async function main() {
       const initialMsSamples = repeats.map((r) => r.timing?.initial_load_ms ?? 0)
       const allExpected = repeats.every((r) => r.status === task.expected_status && r.classification === task.expected_classification)
       const anyError = repeats.some((r) => r.error)
-      const aggregateHttp = { initial_load: { requests: 0, total_response_bytes: 0, api_requests: 0, api_response_bytes: 0 }, task_operations: { requests: 0, total_response_bytes: 0, api_requests: 0, api_response_bytes: 0 } }
+      const httpKeys = ['requests', 'failed_requests', 'no_body_requests', 'bytes_unknown_requests', 'total_response_bytes', 'api_requests', 'api_response_bytes']
+      const zeroHttp = () => Object.fromEntries(httpKeys.map((key) => [key, 0]))
+      const aggregateHttp = { initial_load: zeroHttp(), task_operations: zeroHttp() }
       for (const r of repeats) {
         if (!r.http) continue
         for (const phase of ['initial_load', 'task_operations']) {
-          aggregateHttp[phase].requests += r.http[phase].requests
-          aggregateHttp[phase].total_response_bytes += r.http[phase].total_response_bytes
-          aggregateHttp[phase].api_requests += r.http[phase].api_requests
-          aggregateHttp[phase].api_response_bytes += r.http[phase].api_response_bytes
+          for (const key of httpKeys) aggregateHttp[phase][key] += r.http[phase][key]
         }
       }
       return {
@@ -1609,16 +1665,21 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  const payload = {
-    schema: SCHEMA,
-    ok: false,
-    status: 'failed',
-    error: error instanceof BenchError
-      ? { code: error.code, message: error.message, details: error.details }
-      : { code: 'internal_error', message: String(error), stack: error?.stack },
-  }
-  process.stdout.write(JSON.stringify(payload, null, 2) + '\n')
-  process.stderr.write(`${error?.message || error}\n`)
-  process.exitCode = 1
-})
+const IS_MAIN = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === SCRIPT_PATH
+if (IS_MAIN) {
+  main().catch((error) => {
+    const payload = {
+      schema: SCHEMA,
+      ok: false,
+      status: 'failed',
+      error: error instanceof BenchError
+        ? { code: error.code, message: error.message, details: error.details }
+        : { code: 'internal_error', message: String(error), stack: error?.stack },
+    }
+    process.stdout.write(JSON.stringify(payload, null, 2) + '\n')
+    process.stderr.write(`${error?.message || error}\n`)
+    process.exitCode = 1
+  })
+}
+
+export { BrowserMeter, BenchError, fail }

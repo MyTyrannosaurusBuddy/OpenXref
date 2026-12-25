@@ -33,7 +33,7 @@
 ## 产物与运行环境（本次归档）
 
 - 机器可读结果：`docs/data/web-reading-linux-v6.12-8dfdec5.results.json`
-  （schema `openxref-web-reading-benchmark-v1`，约 196 KB）
+  （schema `openxref-web-reading-benchmark-v1`，290,394 B）
 - 冻结任务/真值清单：`tools/real-project-web-reading.tasks.json`
   （schema `openxref-web-reading-tasks-v1`）
 - Benchmark：`tools/bench-web-reading.mjs`（Node ESM + Playwright）
@@ -45,7 +45,7 @@
 - 浏览器/环境：Chromium **159.0.8154.108**（`channel=chrome`,
   headless），Node `v24.14.1`，`win32 10.0.26300 x64`；
   viewport 1280×720；真实 `xref serve --snapshot` 固定 pin
-  `gen-1798170687104`；1 个丢弃 warmup pass + 3 个 measured warm repeats；
+  `gen-1798173817068`；1 个丢弃 warmup pass + 3 个 measured warm repeats；
   每次重复新建浏览器 context 并重新加载 base page。
 - 捕获/索引：`xref index` 在临时 capture repo 上索引 7 个真实文件，固定 pin
   加载；索引完成后才在临时 worktree 末尾追加 `DIRTY_LIVE_ONLY_WEB_BENCH_61c2`
@@ -59,12 +59,12 @@ UTF-16 列/字节范围/符号上下文/引用调用点/预览窗口/coverage �
 
 | 任务 id | 冻结阅读任务 | 结果 | 3 次 warm wall-clock min / median / max（ms） | 动作数（click/key/text/scroll=总计，waits） | 首次 repeat HTTP 请求/字节（initial；task operations） |
 |---|---|---|---|---:|---|
-| `search_definition_read` | 搜索 `sugov_update_single_freq` → 打开 cpufreq_schedutil.c:391 读取源码与 L1 xref | `success` / `success` | 153.612 / 154.844 / 160.647 | 1 / 1 / 1 / 0 = 3（waits 7） | init 6 req / 3 API / 942199 B / 13102 API B；ops 6 req / 6 API / 471007 B / 471007 API B |
-| `long_file_outline_find` | 打开 13684 行 fair.c → 展开 563 项真实 Outline → 整文件 Find `update_load_avg` truncated 20 → 选第 20 条加载 6085 行窗口并验证真实可见高亮 | `success` / `success` | 413.201 / 429.761 / 446.557 | 4 / 2 / 2 / 1 = 9（waits 10） | init 6 req / 3 API / 942199 B / 13102 API B；ops 12 req / 12 API / 1487908 B / 1487908 API B |
-| `ambiguous_candidate_selection` | 搜索 `update_load_avg` 调用点 → 观察 L1 ambiguous 2 候选、不自动选择 → 显式选择 `fair.c:4824:20` | `partial` / `partial_ambiguous_l1` | 436.266 / 446.156 / 455.860 | 2 / 1 / 1 / 0 = 4（waits 7） | init 6 req / 3 API / 942199 B / 13102 API B；ops 10 req / 10 API / 3131564 B / 3131564 API B |
-| `refs_preview_and_return` | 打开 `detach_task` 定义 → L1 refs 2 条 → 固定 pin Preview 不改变主编辑器/URL → 关闭 → 点击引用 → Back 返回 | `success` / `success` | 380.890 / 388.506 / 403.876 | 4 / 1 / 1 / 0 = 6（waits 12） | init 6 req / 3 API / 942199 B / 13102 API B；ops 14 req / 14 API / 1439978 B / 1439978 API B |
-| `permalink_new_page` | 复制固定 pin permalink（fair.c:9456）→ 新页面复现同一文件行与源码 | `success` / `success` | 448.403 / 459.774 / 477.057 | 2 / 1 / 1 / 0 = 4（waits 9） | init 6 req / 3 API / 942199 B / 13102 API B；ops 19 req / 16 API / 2381953 B / 1452856 API B |
-| `negative_controls` | L1-only 覆盖、no-hit 字面查找、wrong pin 零数据请求、dirty worktree 排除、declaration-only L1 缺口 | `success` / `negative_controls_verified` | 1030.775 / 1114.987 / 1132.391 | 2 / 4 / 4 / 0 = 10（waits 15） | init 6 req / 3 API / 942199 B / 13102 API B；ops 35 req / 23 API / 7493769 B / 4739695 API B |
+| `search_definition_read` | 搜索 `sugov_update_single_freq` → 打开 cpufreq_schedutil.c:391 读取源码与 L1 xref | `success` / `success` | 155.846 / 161.157 / 170.930 | 1 / 1 / 1 / 0 = 3（waits 7） | init 6 req / 3 API / 942199 B / 13102 API B；ops 6 req / 6 API / 471007 B / 471007 API B |
+| `long_file_outline_find` | 打开 13684 行 fair.c → 展开 563 项真实 Outline → 整文件 Find `update_load_avg` truncated 20 → 选第 20 条加载 6085 行窗口并验证真实可见高亮 | `success` / `success` | 410.999 / 441.862 / 456.543 | 4 / 2 / 2 / 1 = 9（waits 10） | init 6 req / 3 API / 942199 B / 13102 API B；ops 12 req / 12 API / 1487908 B / 1487908 API B |
+| `ambiguous_candidate_selection` | 搜索 `update_load_avg` 调用点 → 观察 L1 ambiguous 2 候选、不自动选择 → 显式选择 `fair.c:4824:20` | `partial` / `partial_ambiguous_l1` | 432.675 / 438.677 / 440.660 | 2 / 1 / 1 / 0 = 4（waits 7） | init 6 req / 3 API / 942199 B / 13102 API B；ops 10 req / 10 API / 3131564 B / 3131564 API B |
+| `refs_preview_and_return` | 打开 `detach_task` 定义 → L1 refs 2 条 → 固定 pin Preview 不改变主编辑器/URL → 关闭 → 点击引用 → Back 返回 | `success` / `success` | 361.251 / 378.205 / 389.950 | 4 / 1 / 1 / 0 = 6（waits 12） | init 6 req / 3 API / 942199 B / 13102 API B；ops 14 req / 14 API / 1439978 B / 1439978 API B |
+| `permalink_new_page` | 复制固定 pin permalink（fair.c:9456）→ 新页面复现同一文件行与源码 | `success` / `success` | 427.279 / 457.839 / 469.705 | 2 / 1 / 1 / 0 = 4（waits 9） | init 6 req / 3 API / 942199 B / 13102 API B；ops 19 req / 16 API / 2381953 B / 1452856 API B |
+| `negative_controls` | L1-only 覆盖、no-hit 字面查找、wrong pin 零数据请求、dirty worktree 排除、declaration-only L1 缺口 | `success` / `negative_controls_verified` | 1030.871 / 1044.834 / 1088.566 | 2 / 4 / 4 / 0 = 10（waits 15） | init 6 req / 3 API / 942199 B / 13102 API B；ops 35 req / 23 API / 7493769 B / 4739695 API B |
 
 - 预期 `partial` 任务为 `ambiguous_candidate_selection`：真实 Linux `fair.c`
   的 `update_load_avg` 调用点有 `#ifdef CONFIG_SMP` 与非 SMP 两个条件定义
@@ -103,14 +103,36 @@ UTF-16 列/字节范围/符号上下文/引用调用点/预览窗口/coverage �
   自然路径操作（搜索输入、搜索结果点击、Outline、Find、xref 候选/Preview、
   Copy permalink 实际剪贴板读回/新页面复现），不注入生产状态、不用直接 API
   替代 UI 操作（仅用 `/api/v1/health` 等待 server ready）。
-- **HTTP 响应字节**：从浏览器 context 的真实 request/response 事件记录，
-  对每个响应读取实际 decoded body 字节并逐条保存 exchange（method/path/
-  status/bytes/api）；报告单列 `initial_load`（base 页面 HTML/JS/CSS 与 bootstrap
-  API，例如 6 req / 3 API / 942,199 B / 13,102 API B）与 `task_operations`
-  （任务期间所有 API 与第二页面请求），并分别累计 `requests`、
-  `total_response_bytes`、`api_requests`、`api_response_bytes`。初始加载静态
-  资产包含在 `total_response_bytes` 中，API 字节另计，避免混淆。
-- 报告校验器对每条 exchange 求和核对声明计数/字节，防止伪造或漏计。
+- **HTTP 请求/响应字节与失败语义**：`BrowserMeter` 在真实 Playwright context
+  的 `request` 事件（请求发起时）登记 request identity 并归属当前 phase（不在
+  `response` 时才用可能已切换的 bucket）；`response` 只补 status 与
+  `response.body()` 的真实 decoded 字节。每个 exchange 固定含 method/path/
+  status/bytes/api/failed/failure/body_available/body_unavailable_reason/error：
+  正常有 body 响应 `body_available=true` 记录实际 bytes；`requestfailed`（如
+  连接中断）记 `failed=true, status=null, bytes=null, body_available=false,
+  body_unavailable_reason=request_failed`；已收到 response 但 `response.body()`
+  读取失败/截断记 `failed=true, bytes=null, body_available=false,
+  body_unavailable_reason=body_read_error`（失败字节绝不伪作已知 0）；
+  204/205/304/HEAD/1xx 等真实无 body 正常响应显式记 `failed=false,
+  body_available=false, bytes=0, body_unavailable_reason=no_body_status_<code>
+  / head_request_no_body`（本归档中 W6 页面资产 304 即此类，单 repeat
+  `no_body_requests=3`）。
+  `api_requests`/`requests` 按请求发起计数（含失败或 body 不可用的请求，不再等于
+  “成功取得 body 的响应数”）；出现任何未预期 `requestfailed` 或 body 读取失败
+  时 benchmark 默认 fail-closed（typed `browser_request_failed`），`total_response_bytes`/
+  `api_response_bytes` 在失败时也不会伪报已知总和（独立 BrowserMeter 测试中为
+  `null`）。
+- 报告单列 `initial_load`（base 页面 HTML/JS/CSS 与 bootstrap API，例如 6 req /
+  3 API / 942,199 B / 13,102 API B）与 `task_operations`（任务期间所有 API 与
+  第二页面请求），并分别累计 `requests`、`failed_requests`、`no_body_requests`、
+  `bytes_unknown_requests`、`total_response_bytes`、`api_requests`、
+  `api_response_bytes`。初始加载静态资产包含在 `total_response_bytes` 中，API
+  字节另计，避免混淆。归档中所有 repeat `failed_requests=0`、
+  `bytes_unknown_requests=0`。
+- 报告校验器对每条 exchange 核对字段语义（拒绝未知/伪造 API 路径、异常 500、
+  非白名单错误状态、非失败/失败的矛盾字段、伪造错误字符串）、逐任务核对必须存在
+  的真实操作 API 路由及状态（W6 仅允许显式 dirty-file 404 负控并必须实际出现），
+  并按 exchange 求和核对声明计数/字节，防止伪造或漏计。
 
 ## 可复跑命令
 
@@ -146,17 +168,29 @@ python3 tools/test_bench_web_reading.py -v
 - `tools/verify_web_reading_report.py` 校验：任务集合与冻结清单精确一致（缺任务/
   多任务/重复/顺序变化拒绝）；每任务 truth 与冻结清单逐字段相等；每 repeat 的
   expected status/classification 与 `partial` 部分证据匹配；DOM/源码/坐标/
-  Preview/permalink/wrong-pin/dirty/coverage 证据逐项对拍；所有 `observed` pin
-  与报告 index pin 相同；每条 HTTP exchange 求和与请求/字节计数一致；动作合计、
-  timing 原始样本与 min/median/max、跨 repeat 聚合、summary 计数一致；clean
-  build-info、pinned corpus hashes、dirty capture 标记和限制声明完整。
-- `tools/test_bench_web_reading.py` 共 **23 tests**：真实归档通过验证器
+  Preview/permalink/wrong-pin/dirty/coverage 证据逐项对拍；W5 从实际
+  `clipboard_url` 与 `new_page_url` 解析 loopback URL/query，逐项对拍 pin/path/
+  line/char 及注释 params（不是只查前缀）；所有 `observed` pin 与报告 index pin
+  相同；HTTP exchange 字段语义、任务必需操作 API 路由/状态、逐 exchange 求和与
+  请求/字节计数一致；动作合计、timing 原始样本与 min/median/max、跨 repeat
+  聚合、summary 计数一致；clean build-info、pinned corpus hashes、dirty capture
+  标记和限制声明完整。
+- `tools/test_bench_web_reading.py` 共 **27 tests**：真实归档通过验证器
   （6 tasks / 18 checked repeats / 5 success + 1 partial），并显式注入缺失任务、
   额外/重复任务、wrong pin、W1/W2 证据篡改、伪造 partial 为 success、task truth
-  篡改、HTTP 请求/字节计数不一致、动作计数不一致、timing 聚合/sample 不一致、
-  repeat 总时间不一致、dirty binary、corpus hash 篡改、伪造失败/ok=false 等
-  负控确认全部拒绝；另有 benchmark CLI 既有输出拒绝覆盖（保留原内容）与非法
-  `--repeats` 参数测试。CI package job 已加入该测试步骤（离线，不联网跑浏览器）。
+  篡改、HTTP 请求/字节计数不一致、伪造操作 API 路径 `/api/v1/not-a-real-endpoint`
+  + 500 + error、已知错路由替代必需 `/api/v1/search`、异常 500 成功、failed
+  exchange、initial-load 未知 endpoint/error、304 资产错误 bytes/reason、动作
+  计数不一致、timing 聚合/sample 不一致、repeat 总时间不一致、dirty binary、
+  corpus hash 篡改、伪造失败/ok=false、W5 实际 clipboard/new-page URL 与注释
+  params 不一致等负控确认全部拒绝；另有 benchmark CLI 既有输出拒绝覆盖（保留
+  原内容）与非法 `--repeats` 参数测试，以及 `tools/test_browser_meter.mjs`
+  真实 Chromium 三端点+204 负控（`/good` 200 5B、`/api/v1/aborted` socket close
+  无 response、`/api/v1/truncated` 200 Content-Length 100 仅 3B 后断开、
+  `/api/v1/204`：5 requests / 2 failed / 1 no-body / api_requests 4，失败
+  bytes=null、totals=null，默认 meter fail-closed）。CI package job 已加入该测试
+  步骤（此前步骤安装了 Playwright Chromium；本地无 bundled browser 时回退本机
+  Chrome channel，测试本身不访问外网）。
 
 ## 限制
 

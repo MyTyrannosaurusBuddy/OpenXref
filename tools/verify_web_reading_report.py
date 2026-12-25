@@ -16,6 +16,7 @@ import json
 import math
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -171,43 +172,7 @@ def validate_manifest(tasks_doc: dict[str, Any], corpus_manifest: dict[str, Any]
             require(decl["declaration_loc_label"] == "kernel/sched/pelt.h:5:5", "truth_mismatch", "W6 declaration loc mismatch")
 
 
-def validate_http_phase(phase: Any, label: str, *, require_api: bool = False) -> dict[str, int]:
-    obj = require_dict(phase, "http_count_mismatch", label)
-    requests = require_int(obj.get("requests"), "http_count_mismatch", f"{label}.requests", minimum=0)
-    total_bytes = require_int(obj.get("total_response_bytes"), "http_count_mismatch", f"{label}.total_response_bytes", minimum=0)
-    api_requests = require_int(obj.get("api_requests"), "http_count_mismatch", f"{label}.api_requests", minimum=0)
-    api_bytes = require_int(obj.get("api_response_bytes"), "http_count_mismatch", f"{label}.api_response_bytes", minimum=0)
-    exchanges = require_list(obj.get("exchanges"), "http_count_mismatch", f"{label}.exchanges")
-    require(len(exchanges) == requests, "http_count_mismatch", f"{label}: requests != len(exchanges)", {"requests": requests, "exchanges": len(exchanges)})
-    computed_total = 0
-    computed_api_count = 0
-    computed_api_bytes = 0
-    for index, raw in enumerate(exchanges):
-        ex = require_dict(raw, "http_count_mismatch", f"{label}.exchanges[{index}]")
-        method = ex.get("method")
-        path = ex.get("path")
-        status = ex.get("status")
-        size = ex.get("bytes")
-        api = ex.get("api")
-        require(isinstance(method, str) and method in {"GET", "POST", "HEAD", "PUT", "DELETE", "PATCH"}, "http_count_mismatch", f"{label}: invalid method", ex)
-        require(isinstance(path, str) and path.startswith("/"), "http_count_mismatch", f"{label}: invalid path", ex)
-        require_int(status, "http_count_mismatch", f"{label}.status", minimum=0)
-        require_int(size, "http_count_mismatch", f"{label}.bytes", minimum=0)
-        require(isinstance(api, bool), "http_count_mismatch", f"{label}: api flag must be bool", ex)
-        require(api == path.startswith("/api/v1/"), "http_count_mismatch", f"{label}: api flag/path mismatch", ex)
-        computed_total += size
-        if api:
-            computed_api_count += 1
-            computed_api_bytes += size
-    require(computed_total == total_bytes, "http_count_mismatch", f"{label}: response byte total does not equal exchange sum", {"declared": total_bytes, "computed": computed_total})
-    require(computed_api_count == api_requests, "http_count_mismatch", f"{label}: api request count does not equal exchange count", {"declared": api_requests, "computed": computed_api_count})
-    require(computed_api_bytes == api_bytes, "http_count_mismatch", f"{label}: api response byte total does not equal exchange sum", {"declared": api_bytes, "computed": computed_api_bytes})
-    if require_api:
-        require(api_requests >= 1 and api_bytes > 0, "http_count_mismatch", f"{label}: expected at least one API response", obj)
-    return {"requests": requests, "total_response_bytes": total_bytes, "api_requests": api_requests, "api_response_bytes": api_bytes}
-
-
-def validate_actions_and_metrics(repeat: dict[str, Any], repeat_label: str) -> dict[str, Any]:
+def validate_actions_and_metrics(repeat: dict[str, Any], repeat_label: str, task_id: str) -> dict[str, Any]:
     actions = require_dict(repeat.get("actions"), "action_count_mismatch", f"{repeat_label}.actions")
     clicks = require_int(actions.get("clicks"), "action_count_mismatch", "clicks", minimum=0)
     keys = require_int(actions.get("key_presses"), "action_count_mismatch", "key_presses", minimum=0)
@@ -224,11 +189,14 @@ def validate_actions_and_metrics(repeat: dict[str, Any], repeat_label: str) -> d
     http = require_dict(repeat.get("http"), "http_count_mismatch", f"{repeat_label}.http")
     init = validate_http_phase(http.get("initial_load"), f"{repeat_label}.http.initial_load", require_api=True)
     ops = validate_http_phase(http.get("task_operations"), f"{repeat_label}.http.task_operations", require_api=True)
+    validate_initial_routes(init["exchanges"], f"{repeat_label}.http.initial_load")
+    validate_operation_routes(task_id, ops["exchanges"], f"{repeat_label}.http.task_operations")
     require(init["total_response_bytes"] > 0 and ops["total_response_bytes"] > 0, "http_count_mismatch", f"{repeat_label}: response bytes must be positive", http)
+    strip_exchanges = lambda d: {k: v for k, v in d.items() if k != "exchanges"}
     return {
         "task_ms": float(timing["task_ms"]),
         "initial_load_ms": float(timing["initial_load_ms"]),
-        "http": {"initial_load": init, "task_operations": ops},
+        "http": {"initial_load": strip_exchanges(init), "task_operations": strip_exchanges(ops)},
         "actions": actions,
     }
 
@@ -336,12 +304,14 @@ def validate_w5(observed: dict[str, Any], truth: dict[str, Any], pin: str) -> No
     require(observed.get("pin") == pin, "pin_mismatch", "W5 observed pin mismatch")
     require(observed.get("clipboard_status") == "Copied", "evidence_mismatch", "W5 clipboard copy status mismatch")
     clipboard_url = observed.get("clipboard_url")
-    require(isinstance(clipboard_url, str) and clipboard_url.startswith("http://127.0.0.1:"), "evidence_mismatch", "W5 clipboard URL invalid", clipboard_url)
+    actual_params = parse_clipboard_params(clipboard_url, truth, pin, "W5 clipboard_url")
     params = require_dict(observed.get("clipboard_url_params"), "evidence_mismatch", "W5 clipboard params")
-    require(params.get("snapshot_id") == pin and params.get("path") == truth["expected_permalink_params"]["path"] and params.get("line") == truth["expected_permalink_params"]["line"] and params.get("char") == truth["expected_permalink_params"]["char"], "pin_mismatch", "W5 clipboard permalink params mismatch", params)
+    require(params == actual_params, "evidence_mismatch", "W5 annotated clipboard_url_params must equal params parsed from the actual clipboard URL", {"parsed": actual_params, "annotated": params})
+    new_page_url = observed.get("new_page_url")
+    require(new_page_url == clipboard_url, "evidence_mismatch", "W5 new page URL must equal the actual copied clipboard URL", {"clipboard_url": clipboard_url, "new_page_url": new_page_url})
+    new_parsed = parse_clipboard_params(new_page_url, truth, pin, "W5 new_page_url")
     new_params = require_dict(observed.get("new_page_url_params"), "evidence_mismatch", "W5 new page params")
-    for key in ("snapshot_id", "path", "line", "char"):
-        require(new_params.get(key) == params.get(key), "evidence_mismatch", f"W5 new page URL param {key} mismatch", new_params)
+    require(new_params == new_parsed, "evidence_mismatch", "W5 annotated new_page_url_params must equal params parsed from the actual new page URL", {"parsed": new_parsed, "annotated": new_params})
     require(observed.get("new_page_filebar_lines") == truth["expected_filebar_lines_text"], "evidence_mismatch", "W5 new page filebar lines mismatch", observed.get("new_page_filebar_lines"))
     require(observed.get("reproduced_line1") == truth["reproduced_line1"] and observed.get("reproduced_line_text") == truth["reproduced_line_text"], "evidence_mismatch", "W5 reproduced line mismatch")
     require(observed.get("new_page_pin_matches") is True, "pin_mismatch", "W5 new page pin mismatch")
@@ -378,6 +348,168 @@ def validate_w6(observed: dict[str, Any], truth: dict[str, Any], pin: str) -> No
     l1 = require_dict(controls.get("l1_only_evidence"), "evidence_mismatch", "W6 L1 evidence")
     require(l1.get("l2_covered") == 0 and l1.get("uncovered_snapshot_files") == 7 and l1.get("active_origin") is None and l1.get("by_origin") == [], "evidence_mismatch", "W6 L1 evidence fields mismatch", l1)
     require(isinstance(l1.get("note"), str) and "L1" in l1["note"] and "SCIP" in l1["note"], "evidence_mismatch", "W6 L1 evidence note missing")
+
+
+REQUIRED_INITIAL_API_PATHS = {"/api/v1/stats", "/api/v1/capabilities", "/api/v1/tree"}
+BASE_OPERATION_API_PATHS = {"/api/v1/search", "/api/v1/file", "/api/v1/file/symbols", "/api/v1/xref", "/api/v1/refs", "/api/v1/xref/spans"}
+REQUIRED_OPERATION_API_PATHS = {
+    "search_definition_read": BASE_OPERATION_API_PATHS,
+    "long_file_outline_find": BASE_OPERATION_API_PATHS | {"/api/v1/file/find"},
+    "ambiguous_candidate_selection": BASE_OPERATION_API_PATHS,
+    "refs_preview_and_return": BASE_OPERATION_API_PATHS,
+    "permalink_new_page": BASE_OPERATION_API_PATHS | REQUIRED_INITIAL_API_PATHS,
+    "negative_controls": BASE_OPERATION_API_PATHS | {"/api/v1/file/find"} | REQUIRED_INITIAL_API_PATHS,
+}
+
+
+def parse_clipboard_params(url: Any, truth: dict[str, Any], pin: str, label: str) -> dict[str, str]:
+    require(isinstance(url, str) and url, "evidence_mismatch", f"{label}: URL missing", url)
+    parsed = urllib.parse.urlsplit(url)
+    require(parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port is not None, "evidence_mismatch", f"{label}: URL must be loopback http://127.0.0.1:<port>", url)
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    require(all(isinstance(values, list) and len(values) == 1 for values in query.values()), "evidence_mismatch", f"{label}: duplicate/ambiguous URL query params", url)
+    actual = {key: values[0] for key, values in query.items()}
+    expected = {
+        "snapshot_id": pin,
+        "path": truth["expected_permalink_params"]["path"],
+        "line": truth["expected_permalink_params"]["line"],
+        "char": truth["expected_permalink_params"]["char"],
+    }
+    require(set(actual.keys()) == set(expected.keys()), "evidence_mismatch", f"{label}: URL query keys mismatch", {"expected": sorted(expected), "actual": sorted(actual)})
+    require(actual["snapshot_id"] == pin, "pin_mismatch", f"{label}: URL snapshot_id mismatch", actual["snapshot_id"])
+    for key in ("path", "line", "char"):
+        require(actual[key] == expected[key], "evidence_mismatch", f"{label}: URL {key} mismatch", {"expected": expected[key], "actual": actual[key]})
+    return actual
+
+
+def validate_http_phase(phase: Any, label: str, *, require_api: bool = False) -> dict[str, Any]:
+    obj = require_dict(phase, "http_count_mismatch", label)
+    requests = require_int(obj.get("requests"), "http_count_mismatch", f"{label}.requests", minimum=0)
+    failed_requests = require_int(obj.get("failed_requests"), "http_count_mismatch", f"{label}.failed_requests", minimum=0)
+    no_body_requests = require_int(obj.get("no_body_requests"), "http_count_mismatch", f"{label}.no_body_requests", minimum=0)
+    bytes_unknown_requests = require_int(obj.get("bytes_unknown_requests"), "http_count_mismatch", f"{label}.bytes_unknown_requests", minimum=0)
+    total_bytes = require_int(obj.get("total_response_bytes"), "http_count_mismatch", f"{label}.total_response_bytes", minimum=0)
+    api_requests = require_int(obj.get("api_requests"), "http_count_mismatch", f"{label}.api_requests", minimum=0)
+    api_bytes = require_int(obj.get("api_response_bytes"), "http_count_mismatch", f"{label}.api_response_bytes", minimum=0)
+    exchanges = require_list(obj.get("exchanges"), "http_count_mismatch", f"{label}.exchanges")
+    require(len(exchanges) == requests, "http_count_mismatch", f"{label}: requests != len(exchanges)", {"requests": requests, "exchanges": len(exchanges)})
+    require(failed_requests == 0 and bytes_unknown_requests == 0, "http_evidence_mismatch", f"{label}: benchmark requests must fail closed (no failed/unknown-byte requests)", {"failed_requests": failed_requests, "bytes_unknown_requests": bytes_unknown_requests})
+    computed_total = 0
+    computed_api_count = 0
+    computed_api_bytes = 0
+    computed_failed = 0
+    computed_no_body = 0
+    computed_unknown = 0
+    for index, raw in enumerate(exchanges):
+        ex = require_dict(raw, "http_count_mismatch", f"{label}.exchanges[{index}]")
+        method = ex.get("method")
+        path = ex.get("path")
+        status = ex.get("status")
+        size = ex.get("bytes")
+        api = ex.get("api")
+        failed = ex.get("failed")
+        body_available = ex.get("body_available")
+        reason = ex.get("body_unavailable_reason")
+        failure = ex.get("failure")
+        error = ex.get("error")
+        require(isinstance(method, str) and method in {"GET", "POST", "HEAD", "PUT", "DELETE", "PATCH"}, "http_count_mismatch", f"{label}: invalid method", ex)
+        require(isinstance(path, str) and path.startswith("/"), "http_count_mismatch", f"{label}: invalid path", ex)
+        require(isinstance(api, bool) and api == path.startswith("/api/v1/"), "http_count_mismatch", f"{label}: api flag/path mismatch", ex)
+        require(isinstance(failed, bool), "http_evidence_mismatch", f"{label}: failed flag missing/non-bool", ex)
+        require(isinstance(body_available, bool), "http_evidence_mismatch", f"{label}: body_available flag missing/non-bool", ex)
+        require(failure is None and error is None and failed is False, "http_evidence_mismatch", f"{label}: failed/error exchange is rejected by fail-closed benchmark", ex)
+        if body_available:
+            require(require_int(status, "http_count_mismatch", f"{label}.status", minimum=100) is not None and size is not None and isinstance(size, int) and not isinstance(size, bool) and size >= 0, "http_evidence_mismatch", f"{label}: successful response must have status and actual integer body bytes", ex)
+            require(reason is None, "http_evidence_mismatch", f"{label}: body_available exchange must not declare body_unavailable_reason", ex)
+            computed_total += size
+            if api:
+                computed_api_count += 1
+                computed_api_bytes += size
+        else:
+            expected_no_body = method == "HEAD" or status in {204, 205, 304} or (isinstance(status, int) and 100 <= status < 200)
+            require(expected_no_body, "http_evidence_mismatch", f"{label}: non-failed response without body is only valid for 204/205/304/HEAD/1xx", ex)
+            require(size == 0 and require_int(size, "http_count_mismatch", f"{label}.bytes", minimum=0) == 0, "http_evidence_mismatch", f"{label}: expected no-body response must record known bytes=0", ex)
+            expected_reason = "head_request_no_body" if method == "HEAD" else f"no_body_status_{status}"
+            require(isinstance(reason, str) and reason == expected_reason, "http_evidence_mismatch", f"{label}: no-body reason mismatch", {"expected": expected_reason, "actual": reason})
+            computed_no_body += 1
+            if api:
+                computed_api_count += 1
+        if failed:
+            computed_failed += 1
+        if size is None:
+            computed_unknown += 1
+    require(computed_failed == 0 and computed_unknown == 0 and computed_no_body == no_body_requests, "http_evidence_mismatch", f"{label}: exchange failure/no-body counters mismatch", {"no_body": {"declared": no_body_requests, "computed": computed_no_body}})
+    require(computed_total == total_bytes, "http_count_mismatch", f"{label}: response byte total does not equal exchange sum", {"declared": total_bytes, "computed": computed_total})
+    require(computed_api_count == api_requests, "http_count_mismatch", f"{label}: api request count does not equal API exchange count", {"declared": api_requests, "computed": computed_api_count})
+    require(computed_api_bytes == api_bytes, "http_count_mismatch", f"{label}: api response byte total does not equal exchange sum", {"declared": api_bytes, "computed": computed_api_bytes})
+    if require_api:
+        require(api_requests >= 1 and api_bytes > 0, "http_count_mismatch", f"{label}: expected at least one API response", obj)
+    return {
+        "requests": requests,
+        "failed_requests": failed_requests,
+        "no_body_requests": no_body_requests,
+        "bytes_unknown_requests": bytes_unknown_requests,
+        "total_response_bytes": total_bytes,
+        "api_requests": api_requests,
+        "api_response_bytes": api_bytes,
+        "exchanges": exchanges,
+    }
+
+
+def validate_initial_routes(exchanges: list[dict[str, Any]], label: str) -> None:
+    seen_api = set()
+    seen_asset = False
+    seen_document = False
+    for index, ex in enumerate(exchanges):
+        path = ex["path"]
+        if path.startswith("/api/v1/"):
+            require(path in REQUIRED_INITIAL_API_PATHS, "http_evidence_mismatch", f"{label}: unexpected initial-load API endpoint", {"index": index, "path": path})
+            require(ex["status"] == 200 and ex["body_available"] is True and ex["bytes"] > 0, "http_evidence_mismatch", f"{label}: initial-load API call must be an available 200 body", ex)
+            seen_api.add(path)
+        elif path == "/":
+            require(ex["status"] == 200 and ex["body_available"] is True and ex["bytes"] > 0, "http_evidence_mismatch", f"{label}: document response invalid", ex)
+            seen_document = True
+        elif path.startswith("/assets/"):
+            if ex["status"] == 200:
+                require(ex["body_available"] is True and ex["bytes"] > 0, "http_evidence_mismatch", f"{label}: asset 200 body invalid", ex)
+            elif ex["status"] == 304:
+                require(ex["body_available"] is False and ex["bytes"] == 0 and ex["body_unavailable_reason"] == "no_body_status_304", "http_evidence_mismatch", f"{label}: asset 304 body semantics invalid", ex)
+            else:
+                raise VerifyError("http_evidence_mismatch", f"{label}: unexpected asset status", ex)
+            seen_asset = True
+        else:
+            raise VerifyError("http_evidence_mismatch", f"{label}: unexpected initial-load path", {"index": index, "path": path})
+    require(seen_document and seen_asset and seen_api == REQUIRED_INITIAL_API_PATHS, "http_evidence_mismatch", f"{label}: initial load missing required document/assets/API evidence", {"document": seen_document, "asset": seen_asset, "api": sorted(seen_api)})
+
+
+def validate_operation_routes(task_id: str, exchanges: list[dict[str, Any]], label: str) -> None:
+    required = REQUIRED_OPERATION_API_PATHS[task_id]
+    seen_success_api = set()
+    seen_w6_dirty_404 = False
+    for index, ex in enumerate(exchanges):
+        path = ex["path"]
+        if path.startswith("/api/v1/"):
+            require(path in required, "http_evidence_mismatch", f"{label}: unexpected/forged task API endpoint", {"task": task_id, "index": index, "path": path})
+            if ex["status"] == 200:
+                require(ex["body_available"] is True and ex["bytes"] > 0, "http_evidence_mismatch", f"{label}: task API 200 must be body-available with positive real bytes", ex)
+                seen_success_api.add(path)
+            elif task_id == "negative_controls" and path == "/api/v1/file" and ex["status"] == 404:
+                require(ex["body_available"] is True and ex["bytes"] > 0, "http_evidence_mismatch", f"{label}: negative control 404 body must be recorded", ex)
+                seen_w6_dirty_404 = True
+            else:
+                raise VerifyError("http_evidence_mismatch", f"{label}: unexpected API status/path in task operations", {"task": task_id, "index": index, "path": path, "status": ex["status"]})
+        elif path == "/" or path.startswith("/assets/"):
+            if ex["status"] == 200:
+                require(ex["body_available"] is True and ex["bytes"] > 0, "http_evidence_mismatch", f"{label}: page asset 200 body invalid", ex)
+            elif ex["status"] == 304:
+                require(ex["body_available"] is False and ex["bytes"] == 0 and ex["body_unavailable_reason"] == "no_body_status_304", "http_evidence_mismatch", f"{label}: page asset 304 semantics invalid", ex)
+            else:
+                raise VerifyError("http_evidence_mismatch", f"{label}: unexpected page/asset status in task operations", ex)
+        else:
+            raise VerifyError("http_evidence_mismatch", f"{label}: unexpected non-API path in task operations", {"index": index, "path": path})
+    require(seen_success_api == required, "http_evidence_mismatch", f"{label}: task operations missing required API evidence", {"task": task_id, "missing": sorted(required - seen_success_api)})
+    if task_id == "negative_controls":
+        require(seen_w6_dirty_404, "http_evidence_mismatch", f"{label}: negative_controls must record the expected dirty-file 404 negative control")
 
 
 TASK_VALIDATORS = {
@@ -474,9 +606,10 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         require(len(task_repeats) == repeats, "task_set_mismatch", f"{task_id}: repeats count mismatch", {"expected": repeats, "actual": len(task_repeats)})
         task_ms_samples: list[float] = []
         initial_ms_samples: list[float] = []
+        http_metric_keys = ["requests", "failed_requests", "no_body_requests", "bytes_unknown_requests", "total_response_bytes", "api_requests", "api_response_bytes"]
         aggregate_http = {
-            "initial_load": {"requests": 0, "total_response_bytes": 0, "api_requests": 0, "api_response_bytes": 0},
-            "task_operations": {"requests": 0, "total_response_bytes": 0, "api_requests": 0, "api_response_bytes": 0},
+            "initial_load": {key: 0 for key in http_metric_keys},
+            "task_operations": {key: 0 for key in http_metric_keys},
         }
         for repeat_index, repeat in enumerate(task_repeats):
             repeat = require_dict(repeat, "schema_error", f"{task_id}.repeats[{repeat_index}]")
@@ -488,7 +621,7 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
             require(repeat.get("expected_status_ok") is True and repeat.get("expected_classification_ok") is True, "forged_success", f"{label}: expected status/classification flags must be true")
             observed = require_dict(repeat.get("observed"), "schema_error", f"{label}.observed")
             TASK_VALIDATORS[task_id](observed, expected_task["truth"], pin)
-            metrics = validate_actions_and_metrics(repeat, label)
+            metrics = validate_actions_and_metrics(repeat, label, task_id)
             task_ms_samples.append(metrics["task_ms"])
             initial_ms_samples.append(metrics["initial_load_ms"])
             repeat_total_task[repeat_index] += metrics["task_ms"]

@@ -158,6 +158,88 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             r["tasks"][3]["repeats"][0]["http"]["task_operations"]["requests"] += 1
         self.mutate_and_expect(mutate, "http_count_mismatch")
 
+    def test_forged_operation_endpoint_status_and_error_rejected(self):
+        def forged_peer_case(r):
+            ex = r["tasks"][0]["repeats"][0]["http"]["task_operations"]["exchanges"][0]
+            ex["path"] = "/api/v1/not-a-real-endpoint"
+            ex["status"] = 500
+            ex["error"] = "body unavailable"
+        self.mutate_and_expect(forged_peer_case, "http_evidence_mismatch")
+
+        def wrong_known_route(r):
+            ex = r["tasks"][0]["repeats"][0]["http"]["task_operations"]["exchanges"][0]
+            ex["path"] = "/api/v1/refs"
+        self.mutate_and_expect(wrong_known_route, "http_evidence_mismatch")
+
+        def unexpected_500_success_body(r):
+            ex = r["tasks"][0]["repeats"][0]["http"]["task_operations"]["exchanges"][0]
+            ex["status"] = 500
+        self.mutate_and_expect(unexpected_500_success_body, "http_evidence_mismatch")
+
+        def failed_exchange(r):
+            ex = r["tasks"][0]["repeats"][0]["http"]["task_operations"]["exchanges"][0]
+            ex["failed"] = True
+            ex["failure"] = "net::ERR_FAILED"
+            ex["bytes"] = None
+        self.mutate_and_expect(failed_exchange, "http_evidence_mismatch")
+
+        def unknown_error_on_initial(r):
+            ex = r["tasks"][0]["repeats"][0]["http"]["initial_load"]["exchanges"][0]
+            ex["error"] = "response.body unavailable"
+        self.mutate_and_expect(unknown_error_on_initial, "http_evidence_mismatch")
+
+        def forged_initial_endpoint(r):
+            ex = r["tasks"][0]["repeats"][0]["http"]["initial_load"]["exchanges"][-1]
+            ex["path"] = "/api/v1/unknown"
+        self.mutate_and_expect(forged_initial_endpoint, "http_evidence_mismatch")
+
+    def test_expected_no_body_304_asset_semantics_validated(self):
+        def wrong_304_bytes(r):
+            for rep in r["tasks"][5]["repeats"]:
+                for ex in rep["http"]["task_operations"]["exchanges"]:
+                    if ex["status"] == 304:
+                        ex["bytes"] = 5
+                        return
+            raise AssertionError("fixture has no 304 asset exchange")
+        self.mutate_and_expect(wrong_304_bytes, "http_evidence_mismatch")
+
+        def wrong_304_reason(r):
+            for rep in r["tasks"][5]["repeats"]:
+                for ex in rep["http"]["task_operations"]["exchanges"]:
+                    if ex["status"] == 304:
+                        ex["body_unavailable_reason"] = "unknown"
+                        return
+            raise AssertionError("fixture has no 304 asset exchange")
+        self.mutate_and_expect(wrong_304_reason, "http_evidence_mismatch")
+
+    def test_w5_actual_clipboard_and_new_page_urls_parsed_and_compared(self):
+        def peer_wrong_url(r):
+            r["tasks"][4]["repeats"][0]["observed"]["clipboard_url"] = "http://127.0.0.1:61670/?path=WRONG.c&snapshot_id=gen-other&line=9"
+        self.mutate_and_expect(peer_wrong_url, "evidence_mismatch")
+
+        def wrong_path_consistently(r):
+            o = r["tasks"][4]["repeats"][0]["observed"]
+            bad = "http://127.0.0.1:61670/?path=WRONG.c&line=9456&char=13&snapshot_id=" + r["index"]["pin"]
+            o["clipboard_url"] = bad
+            o["new_page_url"] = bad
+            o["clipboard_url_params"]["path"] = "WRONG.c"
+            o["new_page_url_params"]["path"] = "WRONG.c"
+        self.mutate_and_expect(wrong_path_consistently, "evidence_mismatch")
+
+        def wrong_url_pin_consistently(r):
+            o = r["tasks"][4]["repeats"][0]["observed"]
+            bad = "http://127.0.0.1:61670/?path=kernel%2Fsched%2Ffair.c&line=9456&char=13&snapshot_id=gen-other"
+            o["clipboard_url"] = bad
+            o["new_page_url"] = bad
+            o["clipboard_url_params"]["snapshot_id"] = "gen-other"
+            o["new_page_url_params"]["snapshot_id"] = "gen-other"
+        self.mutate_and_expect(wrong_url_pin_consistently, "pin_mismatch")
+
+        def new_page_url_differs(r):
+            o = r["tasks"][4]["repeats"][0]["observed"]
+            o["new_page_url"] = o["new_page_url"].replace("line=9456", "line=9457")
+        self.mutate_and_expect(new_page_url_differs, "evidence_mismatch")
+
     def test_http_byte_sum_mismatch_rejected(self):
         def mutate(r):
             r["tasks"][3]["repeats"][0]["http"]["initial_load"]["total_response_bytes"] += 7
@@ -272,6 +354,30 @@ class BenchmarkCliBoundaryTest(unittest.TestCase):
         self.assertIn("worktree_dirty_after_index", source)
         self.assertIn("--fetch", source)
         self.assertIn("playwright", source)
+        self.assertIn("requestfailed", source)
+        self.assertIn("body_read_error", source)
+        self.assertIn("browser_request_failed", source)
+
+    def test_browser_meter_real_request_failures_and_fail_closed(self):
+        harness = TOOLS / "test_browser_meter.mjs"
+        playwright_entry = ROOT / "web" / "node_modules" / "playwright" / "index.mjs"
+        if not playwright_entry.exists():
+            self.skipTest("playwright is not installed in web/node_modules")
+        result = subprocess.run(
+            ["node", str(harness)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["snapshot"]["requests"], 5)
+        self.assertEqual(payload["snapshot"]["failed_requests"], 2)
+        self.assertEqual(payload["snapshot"]["no_body_requests"], 1)
+        self.assertEqual(payload["snapshot"]["api_requests"], 4)
+        self.assertIsNone(payload["snapshot"]["total_response_bytes"])
+        self.assertIsNone(payload["snapshot"]["api_response_bytes"])
 
 
 if __name__ == "__main__":
