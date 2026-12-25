@@ -542,9 +542,9 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["file_find_utf16_byte_work_oracle"]["nfc_nfd_paths"], True)
         self.assertIs(checks["file_find_utf16_byte_work_oracle"]["raw_git_blob_oracle"], True)
         self.assertEqual(checks["file_find_local_structural_400"]["http_requests"], 0)
-        self.assertEqual(checks["file_find_local_structural_400"]["case_count"], 38)
-        self.assertEqual(checks["file_find_boundary_positive"]["case_count"], 3)
-        self.assertEqual(checks["file_find_boundary_positive"]["http_requests"], 3)
+        self.assertEqual(checks["file_find_local_structural_400"]["case_count"], 39)
+        self.assertEqual(checks["file_find_boundary_positive"]["case_count"], 4)
+        self.assertEqual(checks["file_find_boundary_positive"]["http_requests"], 4)
         self.assertEqual(checks["file_find_missing_404"]["code"], "not_found")
         self.assertEqual(checks["file_find_missing_404"]["http_status"], 404)
         self.assertEqual(checks["file_find_wrong_pin_409"]["code"], "snapshot_mismatch")
@@ -562,7 +562,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 63)
+        self.assertEqual(report["proxy_requests"]["a_count"], 64)
         self.assertEqual(report["proxy_requests"]["b_count"], 9)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:

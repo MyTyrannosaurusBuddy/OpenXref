@@ -4001,6 +4001,7 @@ async def verify_interop(
             {"snapshot_id": pin_a, "path": "src//target.c", "needle": "target_fn"},
             {"snapshot_id": pin_a, "path": "a" * 4097, "needle": "x"},
             {"snapshot_id": pin_a, "path": "a" * 10_000, "needle": "x"},
+            {"snapshot_id": pin_a, "path": "\u00e9" * 2048 + "x", "needle": "x"},
             {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a" * 4097},
             {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a" * 100_000},
             {"snapshot_id": pin_a, "path": "src/target.c", "needle": "\u6c49" * 30_000},
@@ -4039,6 +4040,7 @@ async def verify_interop(
         # locally above with zero requests.
         find_boundary_positive_cases = [
             {"snapshot_id": pin_a, "path": "a" * 4096, "needle": "x"},
+            {"snapshot_id": pin_a, "path": "\u00e9" * 2048, "needle": "x"},
             {"snapshot_id": pin_a, "path": TARGET_PATH, "needle": "a" * 4096},
             {"snapshot_id": pin_a, "path": TARGET_PATH, "needle": "\u00e9" * 2048},
         ]
@@ -4487,7 +4489,7 @@ async def verify_interop(
             + 3  # prefix forwarded invalid literal 400 (empty/NUL/4097)
             + 2  # prefix wrong-pin 409 (pin priority)
             + 10  # file_find long/overlap/crlf/unicode/nfc/nfd positives
-            + 3  # file_find exact 4096-byte path/needle boundary positives
+            + 4  # file_find exact 4096-byte ASCII/UTF-8 path/needle boundary positives
             + 1  # file_find missing file 404
             + 2  # prompt search + file
             + 1  # typed error 404

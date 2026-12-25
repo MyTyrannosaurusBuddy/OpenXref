@@ -1596,6 +1596,8 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
     let cjk_30k = "汉".repeat(30_000);
     let needle_4096_utf8 = "é".repeat(2048);
     let needle_4097_utf8 = format!("{}x", "é".repeat(2048));
+    let path_4096_utf8 = "é".repeat(2048);
+    let path_4097_utf8 = format!("{}x", "é".repeat(2048));
     let over_path_10k = "a".repeat(10_000);
     let structural_cases = vec![
         json!({"path": "src/trim.txt", "needle": "needle"}),
@@ -1628,6 +1630,7 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         json!({"snapshot_id": gen_a, "path": "src//trim.txt", "needle": "needle"}),
         json!({"snapshot_id": gen_a, "path": over_path, "needle": "x"}),
         json!({"snapshot_id": gen_a, "path": over_path_10k, "needle": "x"}),
+        json!({"snapshot_id": gen_a, "path": path_4097_utf8, "needle": "x"}),
         json!({"snapshot_id": gen_a, "path": "src/needle_4096.txt", "needle": over_needle.clone()}),
         json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": over_needle_100k}),
         json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": cjk_30k}),
@@ -1685,6 +1688,16 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         "not_found",
         1,
         "mcp exact 4096-byte path valid forwarded 404",
+    );
+    mcp_file_find_error(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        json!({"snapshot_id": gen_a, "path": path_4096_utf8, "needle": "x"}),
+        404,
+        "not_found",
+        1,
+        "mcp exact 4096-byte UTF-8 path valid forwarded 404",
     );
 
     // Missing/skipped content -> 404; sanitized content unavailability -> 409.
@@ -1764,6 +1777,16 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         "bad_request",
         0,
         "mcp wrong pin + overlong needle local 400",
+    );
+    mcp_file_find_error(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        json!({"snapshot_id": gen_a, "path": path_4097_utf8, "needle": "needle"}),
+        400,
+        "bad_request",
+        0,
+        "mcp wrong pin + overlong UTF-8 path local 400",
     );
     mcp_file_find_error(
         &mut client_b,
