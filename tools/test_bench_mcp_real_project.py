@@ -4,11 +4,16 @@
 from __future__ import annotations
 
 import copy
+import http.client
+import http.server
 import importlib.util
 import json
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -24,6 +29,11 @@ spec = importlib.util.spec_from_file_location("verify_mcp_real_project_report", 
 assert spec is not None and spec.loader is not None
 V = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(V)
+
+bench_spec = importlib.util.spec_from_file_location("bench_mcp_real_project", BENCH_PATH)
+assert bench_spec is not None and bench_spec.loader is not None
+B = importlib.util.module_from_spec(bench_spec)
+bench_spec.loader.exec_module(B)
 
 
 class TaskManifestTest(unittest.TestCase):
@@ -135,6 +145,219 @@ class TaskManifestTest(unittest.TestCase):
         with self.assertRaises(V.VerifyError) as ctx4:
             V.validate_manifest(tampered, self.corpus)
         self.assertEqual(ctx4.exception.code, "corpus_mismatch")
+
+
+class RecordingProxyAccountingTest(unittest.TestCase):
+    RESPONSE_BODY = b'{"ok":true,"marker":"recording-proxy-atomic-commit"}'
+    RESPONSE_CONTENT_TYPE = "application/json; charset=utf-8"
+
+    def _start_target(self, received):
+        body = self.RESPONSE_BODY
+        content_type = self.RESPONSE_CONTENT_TYPE
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                request_body = self.rfile.read(length) if length else b""
+                received.append({
+                    "method": self.command,
+                    "path": self.path,
+                    "content_type": self.headers.get("Content-Type"),
+                    "accept": self.headers.get("Accept"),
+                    "body": request_body,
+                })
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+
+    @staticmethod
+    def _stop_target(server, thread):
+        try:
+            server.shutdown()
+        finally:
+            try:
+                server.server_close()
+            finally:
+                thread.join(timeout=5)
+
+    @staticmethod
+    def _start_disconnecting_target():
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.2)
+        port = listener.getsockname()[1]
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def stop_target():
+            stop.set()
+            try:
+                listener.close()
+            except OSError:
+                pass
+            thread.join(timeout=5)
+
+        return port, stop_target
+
+    def _run_with_delayed_proxy_writer(self, proxy, predicate, request):
+        body_written = threading.Event()
+        release_writer = threading.Event()
+        writer_returned = threading.Event()
+        original_write = socketserver._SocketWriter.write
+
+        def gated_write(writer, data):
+            result = original_write(writer, data)
+            try:
+                local_port = writer._sock.getsockname()[1]
+            except OSError:
+                local_port = None
+            if local_port == proxy.port and predicate(bytes(data)):
+                body_written.set()
+                release_writer.wait(timeout=5)
+                writer_returned.set()
+            return result
+
+        conn = None
+        socketserver._SocketWriter.write = gated_write
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+            status, response_body = request(conn)
+            # The real socket already delivered the complete response body, but
+            # the handler's writer has not returned yet (release_writer is unset).
+            self.assertTrue(body_written.wait(timeout=5), "proxy did not write a response body")
+            self.assertFalse(release_writer.is_set())
+            self.assertFalse(writer_returned.is_set())
+            snapshot_before_release = proxy.snapshot()
+            release_writer.set()
+            self.assertTrue(writer_returned.wait(timeout=5), "delayed proxy writer did not return")
+            snapshot_after_release = proxy.snapshot()
+            return status, response_body, snapshot_before_release, snapshot_after_release
+        finally:
+            release_writer.set()
+            if body_written.is_set():
+                writer_returned.wait(timeout=5)
+            if conn is not None:
+                conn.close()
+            socketserver._SocketWriter.write = original_write
+
+    def test_recording_proxy_commits_finalized_record_before_writer_returns(self):
+        received = []
+        target, target_thread = self._start_target(received)
+        target_port = target.server_address[1]
+        proxy = None
+        try:
+            proxy = B.RecordingProxy(f"http://127.0.0.1:{target_port}", timeout=5)
+            path = "/api/v1/context?probe=atomic-record"
+            request_body = b'{"probe":"atomic-record"}'
+
+            def request(conn):
+                conn.request(
+                    "POST",
+                    path,
+                    body=request_body,
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                )
+                response = conn.getresponse()
+                return response.status, response.read()
+
+            status, response_body, before, after = self._run_with_delayed_proxy_writer(
+                proxy,
+                lambda data: data == self.RESPONSE_BODY,
+                request,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(response_body, self.RESPONSE_BODY)
+            expected_record = {
+                "method": "POST",
+                "path": path,
+                "request_body_bytes": len(request_body),
+                "status": 200,
+                "response_body_bytes": len(self.RESPONSE_BODY),
+                "content_type": self.RESPONSE_CONTENT_TYPE,
+            }
+            # Old code appended in finally after wfile.write() returned, so this
+            # snapshot was [] while the delayed writer was still blocked.
+            self.assertEqual(before, [expected_record])
+            self.assertEqual(after, [expected_record])
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]["method"], "POST")
+            self.assertEqual(received[0]["path"], path)
+            self.assertEqual(received[0]["content_type"], "application/json")
+            self.assertEqual(received[0]["accept"], "application/json")
+            self.assertEqual(received[0]["body"], request_body)
+        finally:
+            if proxy is not None:
+                proxy.stop()
+            self._stop_target(target, target_thread)
+
+    def test_recording_proxy_commits_typed_502_record_before_writer_returns(self):
+        target_port, stop_target = self._start_disconnecting_target()
+        proxy = None
+        try:
+            proxy = B.RecordingProxy(f"http://127.0.0.1:{target_port}", timeout=5)
+            path = "/api/v1/workspace?snapshot_id=gen-proxy-502"
+
+            def request(conn):
+                conn.request("GET", path, headers={"Accept": "application/json"})
+                response = conn.getresponse()
+                return response.status, response.read()
+
+            status, response_body, before, after = self._run_with_delayed_proxy_writer(
+                proxy,
+                lambda data: data.startswith(b'{"error": "proxy forwarding failed:'),
+                request,
+            )
+            self.assertEqual(status, 502)
+            payload = json.loads(response_body.decode("utf-8"))
+            self.assertEqual(payload["code"], "internal")
+            self.assertIs(payload["retryable"], False)
+            self.assertIn("proxy forwarding failed", payload["error"])
+            expected_record = {
+                "method": "GET",
+                "path": path,
+                "request_body_bytes": 0,
+                "status": 502,
+                "response_body_bytes": len(response_body),
+                "content_type": "application/json",
+            }
+            # Old code appended only after writing the typed 502 body returned.
+            self.assertEqual(before, [expected_record])
+            self.assertEqual(after, [expected_record])
+        finally:
+            if proxy is not None:
+                proxy.stop()
+            stop_target()
 
 
 class ReportVerifierNegativeControlTest(unittest.TestCase):

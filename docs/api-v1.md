@@ -909,11 +909,18 @@ xref serve -i .xref -r /path/to/local/git/repo --snapshot gen-NEW \
 **请求**：必填 `old_snapshot_id`、`new_snapshot_id`、`path`。两个 pin 必须与
 启动时捕获的 pair **逐端精确匹配**（old 对 old、new 对 new）：交换两端
 （`old=new_pair`/`new=old_pair`）返回 `409 snapshot_mismatch` 并在错误信息
-标明 swapped；未知 pin、同一端重复、任一端不匹配同样返回 `409
-snapshot_mismatch`，绝不回退到 CURRENT/HEAD/工作树/客户端 root，也不会自动
-交换。空或纯空白（含空格/tab/NBSP 等 Unicode 空白）pin 为 `400 bad_request`；
-非空 pin 按原始字节逐字比较，**从不 trim**，因此前后带空格/tab/NBSP 的非空
-pin 仍为 `409 snapshot_mismatch`（不会命中固定 pair，也不会落到路径缺失错误）。
+标明 swapped；当启动配置的 pair 两端不同时，未知 pin、同一端重复（两个 pin
+相同指向配置 pair 的任一端）或任一端不匹配同样返回 `409 snapshot_mismatch`，
+绝不回退到 CURRENT/HEAD/工作树/客户端 root，也不会自动交换。若运维显式把同一
+个 generation 配置为两端（例如 `xref serve --snapshot B --file-diff-old-snapshot
+B`），配置 pair 本身就是 B/B：请求 `old_snapshot_id=B&new_snapshot_id=B` 是
+精确匹配，按 #81 实际 HTTP 语义返回正常 `200` 同快照 diff（两端 pin/commit
+均为 B、`same_blob=true`、`hunks=[]`、`complete=true`）并原样透传，不新增
+特殊能力或响应改写；除该配置 B/B 外的 pin（单 B、A/B、交换、padded 等）仍
+返回 `409 snapshot_mismatch`。空或纯空白（含空格/tab/NBSP 等 Unicode 空白）
+pin 为 `400 bad_request`；非空 pin 按原始字节逐字比较，**从不 trim**，因此
+前后带空格/tab/NBSP 的非空 pin 仍为 `409 snapshot_mismatch`（不会命中固定
+pair，也不会落到路径缺失错误）。
 `path` 是与 history/blame 相同的规范化 repo-relative 路径（非空、`/`
 分隔、无绝对路径/`..`/`.`/空段/反斜杠/控制字符、长度 <=4096；字面 colon 是
 普通字符，路径校验在 pin 精确比较之后且先于 Git 访问）。
@@ -968,10 +975,11 @@ hunk（缺少必需 `\ No newline at end of file` 标记或截断的末 hunk 不
   非法路径（`History(InvalidPath)`）。
 - `409 file_diff_unavailable`：本进程未配置固定 pair
   （未传 `--file-diff-old-snapshot`）。
-- `409 snapshot_mismatch`：两个 pin 交换、任一不匹配启动 pair、未知 pin、
-  非空但前后带空白（ASCII 空格/tab/NBSP 等，不 trim、逐字节比较）pin 或
-  与 serving snapshot 不一致；pin 精确比较先于路径/Git 访问，存在与缺失
-  路径均保持 409。
+- `409 snapshot_mismatch`：两个 pin 交换、任一不匹配启动 pair（配置两端
+  不同的 pair 上的同端重复/等 pin 亦属此列；配置本身 B/B 时 B/B 是精确
+  匹配，不属此错误）、未知 pin、非空但前后带空白（ASCII 空格/tab/NBSP 等，
+  不 trim、逐字节比较）pin 或与 serving snapshot 不一致；pin 精确比较先于
+  路径/Git 访问，存在与缺失路径均保持 409。
 - `409 snapshot_revision_unavailable`：任一端快照 dirty/unknown/legacy/
   非 Git 或 recorded commit 非法（`SnapshotRevisionUnavailable` /
   `InvalidCommitId`）。
@@ -1025,9 +1033,9 @@ new serving pool/reader lease 均在固定 pair 生命周期内持有；不 fetc
   （literal percent/U+FFFD/double-percent/plus 正控；畸形转义/无效 UTF-8/
   畸形 key/重复/未知预算编码 key 400；畸形 query 在未配置 pair 前仍 400；
   仓库不变）。
-- `crates/xref-cli/tests/file_diff_serve.rs` 9 项真实 `xref serve` 进程 +
+- `crates/xref-cli/tests/file_diff_serve.rs` 10 项真实 `xref serve` 进程 +
   TCP HTTP/raw MCP + 只读 `gc-plan --json` 生命周期验证（前 5 项 #81，#170
-  新增后 4 项）：
+  新增后 5 项）：
   - `cli_serve_file_diff_enables_fixed_pair_and_matches_pinned_diff`：默认
     `CURRENT` 为 new + `--file-diff-old-snapshot` 为 old；启动后 `gc-plan`
     显示 old/new 两端各 1 个 active lease；追加 C 并推进 `CURRENT` 后两端仍为
@@ -1049,10 +1057,16 @@ new serving pool/reader lease 均在固定 pair 生命周期内持有；不 fetc
     （真实 `xref serve --snapshot B --file-diff-old-snapshot A` + raw MCP +
     直接 HTTP + 独立 Git diff oracle；多 hunk、无末尾换行、同 blob、NFC/NFD、
     中文/空格/`+`/`%`/colon literal 路径；C/CURRENT 推进与 dirty 工作树不影响
-    已加载 pair；同/交换/未知/space/tab/NBSP padded 两端任一 pin × 存在/缺失
-    路径 409 + hint；本地非法含错 pair 零 GET；4096/4097 ASCII/UTF-8；
+    已加载 pair；A→B 不同 pin 配置下同端/交换/未知/space/tab/NBSP padded
+    两端任一 pin × 存在/缺失路径 409 + hint；本地非法含错 pair 零 GET；
+    4096/4097 ASCII/UTF-8；
     二进制/unsupported add-delete-rename；disabled 409 file_diff_unavailable；
     恢复、repo/.git/HEAD 不变）；
+    `mcp_stdio_file_diff_configured_same_pin_pair_passes_through_same_blob_200`
+    （真实 `--snapshot B --file-diff-old-snapshot B` 配置 B/B pair：raw MCP
+    `openxref_file_diff` 成功、`same_blob=true`、`hunks=[]`、old/new pin 与
+    commit/blob 均为 B、完整 20 字段保真、恰一次 GET；A/B 不同 pair 上的
+    同端重复 409 仍由上一项保持覆盖）；
     `mcp_stdio_file_diff_real_partial_missing_input_and_provenance_errors`
     （真实 max_lines/max_output_bytes partial 且无完整 hunk 时 `hunks=[]`、
     `same_blob=false`、`complete=false`；真实 >4 MiB input_too_large、shallow
@@ -4768,10 +4782,15 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     repo/root/commit/revision/context_lines/预算/timeout/cursor/offset/
     page_token）与错 pair + 非法参数组合均本地 typed `400 bad_request` 且
     **零后端 GET**；仅结构合法且在上限内才发一次固定 GET（三个值各编码一次），
-    保留后端 pin 精确比较优先：非空 padded/同/交换/未知/未来 C pin 对存在/缺失
-    路径均为 typed `409 snapshot_mismatch`（swapped 方向提示或固定 pair 提示 +
-    re-pin hint；不 trim 成正确 pin、不 404），未启用路由为 typed `409
-    file_diff_unavailable`（绝不空 diff）。200 响应全部 20 字段逐字段保真：
+    保留后端 pin 精确比较优先：在 A→B 不同 pin 配置下，非空 padded/同端重复/
+    交换/未知/未来 C pin 对存在/缺失路径均为 typed `409 snapshot_mismatch`
+    （swapped 方向提示或固定 pair 提示 + re-pin hint；不 trim 成正确 pin、
+    不 404）；若运维配置本身两端同 pin（B/B，例如 `--snapshot B
+    --file-diff-old-snapshot B`），B/B 请求按实际 HTTP 原样透传正常 `200`
+    同快照 diff（两端 pin/commit 均为 B、`same_blob=true`、`hunks=[]`、
+    完整 20 字段保真、恰一次 GET），不新增能力也不改写响应；未启用路由为
+    typed `409 file_diff_unavailable`（绝不空 diff）。200 响应全部 20 字段
+    逐字段保真：
     两端 snapshot pin、`old_commit/new_commit/old_blob/new_blob/same_blob/path`、
     固定预算字段、`hunks[]`（原顺序、`old_start/old_lines/new_start/new_lines/
     header` 与有序 `lines[]` 的 `kind=context|deletion|addition|no_newline`、
@@ -4786,7 +4805,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     response}`（无 `snapshot_id`/`limits` 字段），`text` JSON ==
     `structuredContent`。真实临时 Git A→B（多 hunk、无末尾换行、同 blob、
     中文/空格/`+`/`%`/NFC/NFD/colon literal 路径、C/dirty/CURRENT 推进、
-    同/交换/未知/space/tab/NBSP padded 两端 pin × 存在/缺失路径、disabled、
+    A→B 不同 pin 配置下同端/交换/未知/space/tab/NBSP padded 两端 pin × 存在/
+    缺失路径 409、配置 B/B 的 200 same_blob 正控、disabled、
     4096/4097 ASCII/UTF-8、binary/unsupported add-delete-rename/missing
     object、真实 line/output budget partial 与无完整 hunk partial、shallow、
     input_too_large、dirty/legacy/非 Git/partial clone、`GIT_TRACE` 错 pin

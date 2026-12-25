@@ -409,8 +409,12 @@ cargo test -p xref-index --lib history
   rename/move/copy 检测、二进制 diff、非 UTF-8 编码转换、symlink/submodule
   内容、写操作或自动 fetch/checkout；#81 的最小 HTTP 入口固定 pair 契约见
   `docs/api-v1.md` §4.4，#170 的只读 MCP 薄适配（仅映射该固定 pair HTTP，
-  显式双 pin，不 trim/不 auto-swap/fill，保留 partial）见 §12；两者均不改变
-  本库 diff 语义或预算。
+  显式双 pin，不 trim/不 auto-swap/fill，保留 partial）见 §12；#81 HTTP
+  将请求双 pin 与运维配置的 old/new 逐端精确比较，配置两端不同时交换/未知/
+  同端重复/padded pin 均为 `409 snapshot_mismatch`，配置本身为同一 pin
+  （如 `--snapshot B --file-diff-old-snapshot B`）时 B/B 请求按本库同提交/
+  同 blob 语义返回 `200`、`same_blob=true` 并原样透传，不新增特殊能力；
+  两者均不改变本库 diff 语义或预算。
 - 静态 3 行上下文和 myers 仅是固定契约，不是性能或延迟 SLO；`timeout_ms`
   是有界子进程预算而非大仓延迟保证。
 - 不证明 Git 对象签名或可信历史，也不读取 live HEAD/工作树替代固定提交。

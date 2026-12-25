@@ -2036,6 +2036,61 @@ fn mcp_stdio_file_diff_real_git_ab_c_tcp_oracle_boundaries_and_trace() {
     let _ = proxy.take_requests();
 }
 
+#[test]
+fn mcp_stdio_file_diff_configured_same_pin_pair_passes_through_same_blob_200() {
+    let (_tmp, repo, index, gen_a, _commit_a, gen_b, commit_b) = build_diff_main_fixture();
+    assert_ne!(gen_a, gen_b);
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    // Operator explicitly configures the same retained generation for both ends.
+    // This is a real configured B/B pair, not an A/B pair with an equal-pin request.
+    let _serve = start_server(
+        binary,
+        &index,
+        &repo,
+        port,
+        &["--snapshot", &gen_b, "--file-diff-old-snapshot", &gen_b],
+    );
+    let (status, caps) = http_get(port, "/api/v1/capabilities").unwrap();
+    assert_eq!(status, 200, "{caps}");
+    assert_eq!(caps["features"]["file_diff"], true);
+    assert_eq!(
+        caps["file_diff_pair"],
+        json!({ "old_snapshot_id": gen_b, "new_snapshot_id": gen_b })
+    );
+    let proxy = DiffRecordingProxy::start(port);
+    let mut client = McpClient::start(binary, &proxy.url());
+    let _ = client.init();
+    let same = diff_mcp_success(
+        &mut client,
+        &proxy,
+        Some(port),
+        &gen_b,
+        &gen_b,
+        DIFF_PATH,
+        "configured B/B same-pin pair",
+    );
+    assert_eq!(same.as_object().unwrap().len(), 20, "{same}");
+    assert_eq!(same["old_snapshot_id"], gen_b);
+    assert_eq!(same["new_snapshot_id"], gen_b);
+    assert_eq!(same["old_commit"], commit_b);
+    assert_eq!(same["new_commit"], commit_b);
+    let blob_b = git(&repo, &["rev-parse", &format!("{commit_b}:{DIFF_PATH}")]);
+    assert_eq!(same["old_blob"], blob_b);
+    assert_eq!(same["new_blob"], blob_b);
+    assert_eq!(same["same_blob"], true);
+    assert_eq!(same["path"], DIFF_PATH);
+    assert_eq!(same["hunks"], json!([]));
+    assert_eq!(same["output_bytes"], 0);
+    assert_eq!(same["line_count"], 0);
+    assert_eq!(same["complete"], true);
+    assert_eq!(same["truncated"], false);
+    assert_eq!(same["shallow"], false);
+    assert_eq!(same["incomplete_reasons"], json!([]));
+    let _ = client.finish();
+    let _ = proxy.take_requests();
+}
+
 fn start_mcp_for_server(binary: &str, port: u16) -> (DiffRecordingProxy, McpClient) {
     let proxy = DiffRecordingProxy::start(port);
     let mut client = McpClient::start(binary, &proxy.url());

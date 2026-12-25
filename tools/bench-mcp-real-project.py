@@ -292,6 +292,17 @@ class RecordingProxy:
             def log_message(self, fmt: str, *args: Any) -> None:
                 pass
 
+            def _send_committed(self, status: int, content_type: str, payload: bytes) -> None:
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                finally:
+                    self.close_connection = True
+
             def _handle(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 body = self.rfile.read(length) if length else b""
@@ -313,29 +324,25 @@ class RecordingProxy:
                     response = conn.getresponse()
                     data = response.read()
                     conn.close()
-                    record["status"] = response.status
-                    record["response_body_bytes"] = len(data)
-                    record["content_type"] = response.getheader("Content-Type") or "application/json"
-                    self.send_response(response.status)
-                    self.send_header("Content-Type", record["content_type"])
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(data)
                 except Exception as exc:
                     record["status"] = 502
                     payload = json.dumps({"error": f"proxy forwarding failed: {exc}", "code": "internal", "retryable": False}).encode("utf-8")
                     record["response_body_bytes"] = len(payload)
-                    self.send_response(502)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(payload)
-                finally:
-                    with proxy._lock:
-                        proxy.requests.append(record)
-                self.close_connection = True
+                    record["content_type"] = "application/json"
+                    # Commit finalized metadata before sending any response bytes so a
+                    # client that has received the full typed 502 body and immediately
+                    # calls snapshot() always observes this request exactly once.
+                    proxy._commit(record)
+                    self._send_committed(502, record["content_type"], payload)
+                    return
+                record["status"] = response.status
+                record["response_body_bytes"] = len(data)
+                record["content_type"] = response.getheader("Content-Type") or "application/json"
+                # Commit finalized metadata before sending any response bytes so a
+                # client that has received the full backend response and immediately
+                # calls snapshot() always observes this request exactly once.
+                proxy._commit(record)
+                self._send_committed(response.status, record["content_type"], data)
 
             def do_GET(self) -> None:  # noqa: N802
                 self._handle()
@@ -349,6 +356,10 @@ class RecordingProxy:
         self.url = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+
+    def _commit(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            self.requests.append(record)
 
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
