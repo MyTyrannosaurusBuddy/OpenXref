@@ -157,12 +157,12 @@ ratio），明确**不作通过阈值**。
 
 ## 实际 10k/100k 公开实跑（2026-12-25）
 
-构建与运行命令（本地工作树未提交，因此 binary build-info 如实为
-`commit=0e14e974611ca764e0117c06cfda7f1e44197323`、`dirty=true`、
+构建与运行命令（clean release binary，binary build-info 为
+`commit=85401c079bacf82361c4d5d51829add8220a500b`、`dirty=false`、
 `version=0.1.0`、`index_format=22`；`xref.exe` SHA-256
-`128b00b001588720de542fa0453f5ecaf9b3057012d6e9fc504fe73d44643c5f`，
+`29fe47f0c1b5474587146343e1dad501a379db7b131fde07582dc2d21ecb7d2f`，
 `search_phase_probe.exe` SHA-256
-`5cde077a070f5895...` 完整值见报告）：
+`dc55118acd2bbb1b78a3469ef8fb153ca664dda4a5b651fc7bd62722f8a3166f`）：
 
 ```bash
 cargo build --release --locked -p xref-cli
@@ -176,10 +176,10 @@ python3 tools/bench-search-latency.py \
 ```
 
 - 本次命令在本机 Windows 11 AMD64（16 logical CPU、约 31.4 GiB RAM、
-  运行末尾可用内存约 4.6 GiB、磁盘可用约 94.7 GiB）实际耗时约 **446 s**，
-  rc=0；资源预检通过。主机/环境为诊断记录，不是性能承诺。
-- 规模：10,000 files（2,132,799 B，2,500 non-ASCII；index 27,587,266 B）
-  与 100,000 files（21,287,799 B，25,000 non-ASCII；index 272,219,488 B），
+  可用内存约 5.3 GiB、磁盘可用约 94.7 GiB）rc=0；资源预检通过。
+  主机/环境为诊断记录，不是性能承诺。
+- 规模：10,000 files（2,132,799 B，2,500 non-ASCII；index 27,587,267 B）
+  与 100,000 files（21,287,799 B，25,000 non-ASCII；index 272,219,489 B），
   seed `166166`、ratio `0.25`、3 measured repeats + 1 warmup，全部 oracle/
   no-double-count/counters/identity 检查通过，attribution =
   `counters_support_environment_diagnostic_attribution`，
@@ -189,47 +189,49 @@ python3 tools/bench-search-latency.py \
 
 | query | wall p50 | normal p50 | hits/state | cand / scan / read_files / read_bytes | 主要 phase |
 |---|---:|---:|---|---|---|
-| `short_full_scan` | 80.111 ms | 74.108 ms | 20, partial | 100000 / 101 / 101 / 25,401 | `candidate_order_ns` 79.951 ms |
-| `high_frequency_limit` | 112.141 ms | 109.543 ms | 20, partial | 100000 / 21 / 21 / 5,301 | `candidate_order_ns` 108.767 ms |
-| `path_filter` | 106.035 ms | 98.554 ms | 7, partial | 100000 / 8 / 8 / 2,046 | `candidate_order_ns` 103.222 ms |
-| `per_file_cap` | 23.424 ms | 23.309 ms | 200, partial/cap | 25001 / 8335 / 8335 / 2,146,045 | `candidate_order_ns` 17.557 ms, `content_read_ns` 2.590 ms, `hit_collect_ns` 0.176 ms |
-| `unique_case_insensitive` | 32.130 ms | 30.251 ms | 1, complete | 25000 / 25000 / 25000 / 6,367,399 | `candidate_order_ns` 16.674 ms, `content_read_ns` 7.386 ms, `candidate_filter_ns` 3.555 ms, `verify_match_ns` 1.336 ms |
-| `absent_no_hit` | 31.687 ms | 27.266 ms | 0, complete | 25000 / 25000 / 25000 / 6,367,399 | `candidate_order_ns` 17.410 ms, `content_read_ns` 7.162 ms, `candidate_filter_ns` 3.184 ms |
-| `unicode_kelvin_positive` | 32.495 ms | 27.661 ms | 1, complete | 25000 / 25000 / 25000 / 6,367,399 | `candidate_order_ns` 17.208 ms, `content_read_ns` 7.107 ms |
-| `case_sensitive_no_hit` | 0.361 ms | 0.409 ms | 0, complete | 1 / 1 / 1 / 319 | `candidate_trigram_eval_ns` 0.343 ms, `non_ascii_superset_ns` 0 |
-| `unicode_kelvin_case_sensitive_no_hit` | 0.369 ms | 0.384 ms | 0, complete | 1 / 1 / 1 / 298 | `candidate_trigram_eval_ns` 0.362 ms, `non_ascii_superset_ns` 0 |
+| `short_full_scan` | 70.301 ms | 60.964 ms | 20, partial | 100000 / 101 / 101 / 25,401 | `candidate_order_ns` 70.154 ms |
+| `high_frequency_limit` | 80.468 ms | 83.828 ms | 20, partial | 100000 / 21 / 21 / 5,301 | `candidate_order_ns` 77.743 ms |
+| `path_filter` | 86.656 ms | 83.774 ms | 7, partial | 100000 / 8 / 8 / 2,046 | `candidate_order_ns` 82.448 ms |
+| `per_file_cap` | 18.933 ms | 17.250 ms | 200, partial/cap | 25001 / 8335 / 8335 / 2,146,045 | `candidate_order_ns` 14.025 ms, `content_read_ns` 2.448 ms, `hit_collect_ns` 0.159 ms |
+| `unique_case_insensitive` | 27.962 ms | 25.196 ms | 1, complete | 25000 / 25000 / 25000 / 6,367,399 | `candidate_order_ns` 13.804 ms, `content_read_ns` 6.989 ms, `candidate_filter_ns` 3.126 ms, `verify_match_ns` 1.255 ms |
+| `absent_no_hit` | 30.391 ms | 27.037 ms | 0, complete | 25000 / 25000 / 25000 / 6,367,399 | `candidate_order_ns` 15.754 ms, `content_read_ns` 7.380 ms, `candidate_filter_ns` 3.307 ms |
+| `unicode_kelvin_positive` | 31.476 ms | 26.839 ms | 1, complete | 25000 / 25000 / 25000 / 6,367,399 | `candidate_order_ns` 16.371 ms, `content_read_ns` 7.011 ms |
+| `case_sensitive_no_hit` | 0.299 ms | 0.300 ms | 0, complete | 1 / 1 / 1 / 319 | `candidate_trigram_eval_ns` 0.293 ms, `non_ascii_superset_ns` 0 |
+| `unicode_kelvin_case_sensitive_no_hit` | 0.360 ms | 0.366 ms | 0, complete | 1 / 1 / 1 / 298 | `candidate_trigram_eval_ns` 0.349 ms, `non_ascii_superset_ns` 0 |
 
 10k 实跑同趋势但更小：full-scan/high-frequency/path_filter wall p50
-3.486/3.997/3.775 ms 其中 `candidate_order_ns` 3.501/3.422/3.522 ms；
+4.214/3.991/4.306 ms 其中 `candidate_order_ns` 4.068/3.518/3.767 ms；
 case-insensitive constrained（2500 non-ASCII candidates）wall p50 约
-1.95–2.21 ms，`content_read_ns` 0.609–0.716 ms，`non_ascii_superset_ns`
-仅 0.021–0.034 ms；case-sensitive constrained p50 约 0.038–0.044 ms 且
+1.99–2.135 ms，`content_read_ns` 0.619–0.627 ms，`non_ascii_superset_ns`
+仅 0.021–0.035 ms；case-sensitive constrained p50 约 0.037–0.043 ms 且
 `non_ascii_superset_ns=0`。
 
 **基于计数器的具体结论（仅该公开合成环境）**：100k 时，
 (1) 全扫描/高频/path-filter 查询的主要耗时不是内容读取而是既有确定性
 候选 id 排序 `candidate_order_ns`（占 phase sum 约 97%–99.8%，约
-80–109 ms；full-scan 仅读 101 个文件因 limit 提前停止，high-freq 仅 21
+70–83 ms；full-scan 仅读 101 个文件因 limit 提前停止，high-freq 仅 21
 个、path-filter 仅 8 个）；
 (2) 大小写不敏感带非 ASCII 文件的 constrained 查询会把 25,000 个非 ASCII
 候选并入（`unique_ci`/`absent`/Kelvin/literal 均为 `candidate_files=25000`,
 `scanned_files=content_read_files=25000`, `content_read_bytes=6,367,399`），
-主要成本是这 25k 候选的排序 ordering ~16–17 ms、逻辑内容读取 ~7.1–7.4 ms、
-路径过滤 ~3.2–3.7 ms；`non_ascii_superset_ns` 本身仅 0.23–0.36 ms；
+主要成本是这 25k 候选的排序 ordering ~13.8–16.4 ms、逻辑内容读取
+~6.99–7.38 ms、路径过滤 ~3.13–3.31 ms；`non_ascii_superset_ns` 本身仅
+0.22–0.31 ms；
 (3) case-sensitive 查询 `candidate_files=1`，`non_ascii_superset_ns=0`，
-总 wall 0.32–0.37 ms，由 trigram 求值/编译主导；
-(4) `per_file_cap` 中 `hit_collect_ns` 仅 0.176 ms，cap/partial 主要仍是
+总 wall 0.299–0.360 ms，由 trigram 求值/编译主导；
+(4) `per_file_cap` 中 `hit_collect_ns` 仅 0.159 ms，cap/partial 主要仍是
 候选 ordering 与内容读取。
-配对 normal-vs-instrumented wall ratio 在 10k/100k 多处于约 0.88–1.32
+配对 normal-vs-instrumented wall ratio 在 10k/100k 多处于约 0.95–1.30
 （受 warm 小查询计时噪声影响，且 phase sum 均 <= wall；例如 100k
-`short_full_scan` phase_sum 80.079 ms <= wall 80.111 ms），只作 observer
+`short_full_scan` phase_sum 70.286 ms <= wall 70.301 ms），只作 observer
 overhead 证据，不作为通过阈值或延迟乘法修正。
 
 ## 限制与与 #164 的关系
 
 - **环境诊断，不是 SLO**：单机 warm 缓存、无并发、单进程观察；不同主机/
-  负载/冷缓存/大索引/文件大小分布不可直接比较；本次 release 构建带未提交
-  工作树（`dirty=true`），build identity 已如实记录在报告。
+  负载/冷缓存/大索引/文件大小分布不可直接比较；本次报告基于 clean release
+  build（`commit=85401c0...`、`dirty=false`），binary 与 probe identity
+  已如实记录在报告并独立校验。
 - **fixture 性质**：公开合成小文件（10k 约 2.13 MB、100k 约 21.29 MB）、
   单文件高密度 cap 文件与固定 11 查询；不是真实代码库文件大小/语言/磁盘
   I/O 分布，也不覆盖冷页缓存/并发/HTTP/MCP/写路径。
