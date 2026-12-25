@@ -1,0 +1,573 @@
+{
+  "schema": "openxref-web-reading-tasks-v1",
+  "corpus": {
+    "id": "linux-v6.12-kernel-sched-slice",
+    "repository": "torvalds/linux",
+    "upstream_url": "https://github.com/torvalds/linux",
+    "tag": "v6.12",
+    "commit": "adc218676eef25575469234709c2d87185ca223a",
+    "slice_paths": [
+      "kernel/sched/core.c",
+      "kernel/sched/cpufreq_schedutil.c",
+      "kernel/sched/fair.c",
+      "kernel/sched/pelt.c",
+      "kernel/sched/pelt.h",
+      "kernel/sched/sched-pelt.h",
+      "kernel/sched/sched.h"
+    ],
+    "file_count": 7,
+    "total_bytes": 801013,
+    "digest_sha256": "fdcaa89fe26e298babbce094a596b5930b7d0e2f63c63848bfab6e87cc974d06",
+    "source_manifest": "docs/data/linux-v6.12-sched.manifest.json",
+    "source_url_template": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/{path}",
+    "boundary": "Only seven files from kernel/sched are included. This is not a buildable kernel tree: headers outside the slice are absent, so include/type information is partial. No AOSP, full-corpus, or 10k/100k benchmark is claimed; index resolved/unresolved counts are diagnostics, not accuracy.",
+    "truth_method": "Independent truth is recomputed from raw git-show blob bytes of the pinned upstream files (verified by git blob SHA-1 and SHA-256 against the public manifest); no UI/API output is used to derive expected values."
+  },
+  "tasks": [
+    {
+      "id": "search_definition_read",
+      "title": "Full-text search sugov_update_single_freq, open its definition file/line, read source and L1 xref",
+      "expected_status": "success",
+      "expected_classification": "success",
+      "evidence_class": "mixed_l0_l1",
+      "truth": {
+        "search_query": "sugov_update_single_freq",
+        "hit_path": "kernel/sched/cpufreq_schedutil.c",
+        "hit_line1": 391,
+        "hit_line0": 390,
+        "symbol": "sugov_update_single_freq",
+        "start_character": 12,
+        "end_character": 36,
+        "start_byte": 11439,
+        "end_byte": 11463,
+        "line_text": "static void sugov_update_single_freq(struct update_util_data *hook, u64 time,",
+        "line_sha256": "04f28c6b6fef114009510677a7a1956842ae06f08806c23d847664e143819dc4",
+        "context": [
+          {
+            "line0": 388,
+            "line1": 389,
+            "text": "}",
+            "sha256": "d10b36aa74a59bcf4a88185837f658afaf3646eff2bb16c3928d0e9335e945d2"
+          },
+          {
+            "line0": 389,
+            "line1": 390,
+            "text": "",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "line0": 390,
+            "line1": 391,
+            "text": "static void sugov_update_single_freq(struct update_util_data *hook, u64 time,",
+            "sha256": "04f28c6b6fef114009510677a7a1956842ae06f08806c23d847664e143819dc4"
+          },
+          {
+            "line0": 391,
+            "line1": 392,
+            "text": "\t\t\t\t     unsigned int flags)",
+            "sha256": "8d1db0971b3dfde972a859098af568fc6acffb2073dc0b27c77fcaf96017e33b"
+          },
+          {
+            "line0": 392,
+            "line1": 393,
+            "text": "{",
+            "sha256": "021fb596db81e6d02bf3d2586ee3981fe519f275c0ac9ca76bbcf2ebb4097d96"
+          }
+        ],
+        "xref_status": "resolved",
+        "xref_role": "definition",
+        "xref_definition_path": "kernel/sched/cpufreq_schedutil.c",
+        "xref_definition_line1": 391,
+        "xref_origins": [
+          "l1"
+        ]
+      }
+    },
+    {
+      "id": "long_file_outline_find",
+      "title": "Open 13684-line real fair.c, expand dense Outline, run whole-file literal find truncated 20 and jump to line 6085 target window",
+      "expected_status": "success",
+      "expected_classification": "success",
+      "evidence_class": "l0_literal_find_with_l1_outline",
+      "truth": {
+        "open_search_query": "detach_task",
+        "open_hit_path": "kernel/sched/fair.c",
+        "open_hit_line1": 9456,
+        "open_hit_line0": 9455,
+        "open_hit_line_text": "static void detach_task(struct task_struct *p, struct lb_env *env)",
+        "open_hit_line_sha256": "699d5b57c30cb32160b16f9a4aedaa071a2d4934c8cd79c15067067e82e25028",
+        "file_total_lines": 13684,
+        "outline_min_rows": 500,
+        "outline_contains": [
+          {
+            "name": "detach_task",
+            "line1": 9456,
+            "kind": "function"
+          },
+          {
+            "name": "detach_tasks",
+            "line1": 9501,
+            "kind": "function"
+          },
+          {
+            "name": "attach_task",
+            "line1": 9636,
+            "kind": "function"
+          }
+        ],
+        "find_needle": "update_load_avg",
+        "find_limit": 20,
+        "find_outcome": "truncated",
+        "find_entries_returned": 20,
+        "find_matches_seen": 21,
+        "find_entries": [
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4287,
+            "line1": 4288,
+            "start_character": 3,
+            "end_character": 18,
+            "start_byte": 117324,
+            "end_byte": 117339
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4370,
+            "line1": 4371,
+            "start_character": 11,
+            "end_character": 26,
+            "start_byte": 120415,
+            "end_byte": 120430
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4402,
+            "line1": 4403,
+            "start_character": 11,
+            "end_character": 26,
+            "start_byte": 121341,
+            "end_byte": 121356
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4436,
+            "line1": 4437,
+            "start_character": 11,
+            "end_character": 26,
+            "start_byte": 122356,
+            "end_byte": 122371
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4644,
+            "line1": 4645,
+            "start_character": 3,
+            "end_character": 18,
+            "start_byte": 127989,
+            "end_byte": 128004
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4722,
+            "line1": 4723,
+            "start_character": 14,
+            "end_character": 29,
+            "start_byte": 130701,
+            "end_byte": 130716
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4741,
+            "line1": 4742,
+            "start_character": 11,
+            "end_character": 26,
+            "start_byte": 131292,
+            "end_byte": 131307
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4823,
+            "line1": 4824,
+            "start_character": 19,
+            "end_character": 34,
+            "start_byte": 133789,
+            "end_byte": 133804
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4833,
+            "line1": 4834,
+            "start_character": 4,
+            "end_character": 19,
+            "start_byte": 134149,
+            "end_byte": 134164
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4875,
+            "line1": 4876,
+            "start_character": 3,
+            "end_character": 18,
+            "start_byte": 135232,
+            "end_byte": 135247
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5234,
+            "line1": 5235,
+            "start_character": 19,
+            "end_character": 34,
+            "start_byte": 146138,
+            "end_byte": 146153
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5403,
+            "line1": 5404,
+            "start_character": 1,
+            "end_character": 16,
+            "start_byte": 150951,
+            "end_byte": 150966
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5406,
+            "line1": 5407,
+            "start_character": 8,
+            "end_character": 23,
+            "start_byte": 151040,
+            "end_byte": 151055
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5498,
+            "line1": 5499,
+            "start_character": 3,
+            "end_character": 18,
+            "start_byte": 153292,
+            "end_byte": 153307
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5517,
+            "line1": 5518,
+            "start_character": 1,
+            "end_character": 16,
+            "start_byte": 153884,
+            "end_byte": 153899
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5572,
+            "line1": 5573,
+            "start_character": 2,
+            "end_character": 17,
+            "start_byte": 155296,
+            "end_byte": 155311
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5654,
+            "line1": 5655,
+            "start_character": 2,
+            "end_character": 17,
+            "start_byte": 157652,
+            "end_byte": 157667
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5671,
+            "line1": 5672,
+            "start_character": 1,
+            "end_character": 16,
+            "start_byte": 157989,
+            "end_byte": 158004
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5989,
+            "line1": 5990,
+            "start_character": 2,
+            "end_character": 17,
+            "start_byte": 165982,
+            "end_byte": 165997
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 6084,
+            "line1": 6085,
+            "start_character": 2,
+            "end_character": 17,
+            "start_byte": 168478,
+            "end_byte": 168493
+          }
+        ],
+        "find_entries_sha256": "46e5e7f9ae2adbfcd4d001ecd846921d09563d1df7e7fbe43ef3b6d17094deac",
+        "selected_find_index": 19,
+        "selected_entry": {
+          "path": "kernel/sched/fair.c",
+          "line0": 6084,
+          "line1": 6085,
+          "start_character": 2,
+          "end_character": 17,
+          "start_byte": 168478,
+          "end_byte": 168493,
+          "line_text": "\t\tupdate_load_avg(qcfs_rq, se, UPDATE_TG);",
+          "line_sha256": "94e8c7ea383b42494238ee8a3d48cb9d728c6fe37debb1922d0519f78f2ecee9"
+        },
+        "target_window": {
+          "start_line": 5884,
+          "end_line": 6884,
+          "filebar_lines_text": "lines 5885–6884 of 13684",
+          "document_line1": 201,
+          "line_text": "\t\tupdate_load_avg(qcfs_rq, se, UPDATE_TG);",
+          "line_sha256": "94e8c7ea383b42494238ee8a3d48cb9d728c6fe37debb1922d0519f78f2ecee9",
+          "highlight_text": "update_load_avg"
+        }
+      }
+    },
+    {
+      "id": "ambiguous_candidate_selection",
+      "title": "Search update_load_avg call point, observe L1 ambiguous 2 conditional definitions, explicitly select fair.c:4824:20",
+      "expected_status": "partial",
+      "expected_classification": "partial_ambiguous_l1",
+      "evidence_class": "l1_heuristic",
+      "truth": {
+        "search_query": "update_load_avg",
+        "hit_path": "kernel/sched/fair.c",
+        "hit_line1": 5404,
+        "hit_line0": 5403,
+        "hit_line_text": "\tupdate_load_avg(cfs_rq, se, UPDATE_TG | DO_ATTACH);",
+        "hit_line_sha256": "6c43ff24c79bfb7ed7d775cf49cc1a3f0e64eb33be02ef2a1c25e11a507c05e1",
+        "candidate_count": 2,
+        "candidate_loc_labels": [
+          "kernel/sched/fair.c:5235:20 · definition",
+          "kernel/sched/fair.c:4824:20 · definition"
+        ],
+        "candidate_definitions": [
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 5234,
+            "line1": 5235,
+            "start_character": 19,
+            "role": "definition",
+            "origins": [
+              "l1"
+            ]
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 4823,
+            "line1": 4824,
+            "start_character": 19,
+            "role": "definition",
+            "origins": [
+              "l1"
+            ]
+          }
+        ],
+        "auto_selected": false,
+        "selected_candidate_loc_label": "kernel/sched/fair.c:4824:20 · definition",
+        "selected_definition": {
+          "path": "kernel/sched/fair.c",
+          "line0": 4823,
+          "line1": 4824,
+          "start_character": 19,
+          "start_character1": 20,
+          "line_text": "static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)",
+          "line_sha256": "e59589b42bf9024137ebdccedad91868e80e982ea67b79ae8eb34bfc637468fe"
+        },
+        "post_selection_url": {
+          "path": "kernel/sched/fair.c",
+          "line": "4824",
+          "char": "20"
+        }
+      }
+    },
+    {
+      "id": "refs_preview_and_return",
+      "title": "Open detach_task definition, inspect L1 refs, open fixed-pin reference preview without editor/URL change, close, click ref and return with Back",
+      "expected_status": "success",
+      "expected_classification": "success",
+      "evidence_class": "l1_heuristic_refs",
+      "truth": {
+        "search_query": "detach_task",
+        "definition": {
+          "path": "kernel/sched/fair.c",
+          "line0": 9455,
+          "line1": 9456,
+          "start_character": 12,
+          "end_character": 23,
+          "line_text": "static void detach_task(struct task_struct *p, struct lb_env *env)",
+          "line_sha256": "699d5b57c30cb32160b16f9a4aedaa071a2d4934c8cd79c15067067e82e25028"
+        },
+        "xref_status": "resolved",
+        "xref_definition_role": "definition",
+        "ref_loc_labels": [
+          "kernel/sched/fair.c:9481:3",
+          "kernel/sched/fair.c:9596:3"
+        ],
+        "refs": [
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 9480,
+            "line1": 9481,
+            "start_character": 2,
+            "end_character": 13,
+            "start_byte": 261912,
+            "end_byte": 261923,
+            "kind": "call",
+            "origins": [
+              "l1"
+            ],
+            "line_text": "\t\tdetach_task(p, env);"
+          },
+          {
+            "path": "kernel/sched/fair.c",
+            "line0": 9595,
+            "line1": 9596,
+            "start_character": 2,
+            "end_character": 13,
+            "start_byte": 264688,
+            "end_byte": 264699,
+            "kind": "call",
+            "origins": [
+              "l1"
+            ],
+            "line_text": "\t\tdetach_task(p, env);"
+          }
+        ],
+        "preview": {
+          "reference_index": 0,
+          "reference_line0": 9480,
+          "reference_line1": 9481,
+          "reference_character": 2,
+          "window_start_line": 9478,
+          "window_end_line": 9483,
+          "lines": [
+            {
+              "line0": 9478,
+              "line1": 9479,
+              "text": "\t\t\tcontinue;",
+              "sha256": "fb12c7fa9159156df82f51632afffde428f86dc6579505d7e8c9b262b497bf9a"
+            },
+            {
+              "line0": 9479,
+              "line1": 9480,
+              "text": "",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            {
+              "line0": 9480,
+              "line1": 9481,
+              "text": "\t\tdetach_task(p, env);",
+              "sha256": "0503b7220989d4b1e70a663fe99f8ee9c77cc70812505e7bd1ca3514c7993b2c"
+            },
+            {
+              "line0": 9481,
+              "line1": 9482,
+              "text": "",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            {
+              "line0": 9482,
+              "line1": 9483,
+              "text": "\t\t/*",
+              "sha256": "07b8ea92607737e76e57fc2e5bf54700f382e46d896484f2581e6e0c4d12eb13"
+            }
+          ],
+          "start_marker_line1": 9481,
+          "preview_keeps_editor_url_unchanged": true
+        },
+        "after_ref_click_url": {
+          "path": "kernel/sched/fair.c",
+          "line": "9481",
+          "char": "3"
+        },
+        "after_ref_click_line1": 9481,
+        "after_ref_click_line_text": "\t\tdetach_task(p, env);",
+        "after_back_url": {
+          "path": "kernel/sched/fair.c",
+          "line": "9456",
+          "char": "13"
+        },
+        "after_back_line1": 9456,
+        "after_back_line_text": "static void detach_task(struct task_struct *p, struct lb_env *env)"
+      }
+    },
+    {
+      "id": "permalink_new_page",
+      "title": "Copy pinned permalink at fair.c line 9456 and reproduce the same pinned file/line in a new page",
+      "expected_status": "success",
+      "expected_classification": "success",
+      "evidence_class": "fixed_pin_permalink",
+      "truth": {
+        "search_query": "detach_task",
+        "definition_path": "kernel/sched/fair.c",
+        "definition_line0": 9455,
+        "definition_line1": 9456,
+        "definition_line_text": "static void detach_task(struct task_struct *p, struct lb_env *env)",
+        "definition_line_sha256": "699d5b57c30cb32160b16f9a4aedaa071a2d4934c8cd79c15067067e82e25028",
+        "expected_permalink_params": {
+          "path": "kernel/sched/fair.c",
+          "line": "9456",
+          "char": "13"
+        },
+        "expected_filebar_lines_text": "lines 9256–10255 of 13684",
+        "reproduced_line1": 9456,
+        "reproduced_line_text": "static void detach_task(struct task_struct *p, struct lb_env *env)"
+      }
+    },
+    {
+      "id": "negative_controls",
+      "title": "L1-only coverage, no-hit literal, wrong pin, dirty worktree exclusion, and declaration-only L1 gap controls",
+      "expected_status": "success",
+      "expected_classification": "negative_controls_verified",
+      "evidence_class": "l0_l1_negative_controls",
+      "truth": {
+        "coverage": {
+          "l2_covered": 0,
+          "uncovered_snapshot_files": 7,
+          "active_origin": null,
+          "by_origin": [],
+          "stats_text_contains": "L2 0 covered, 7 uncovered"
+        },
+        "no_hit_literal": "NO_SUCH_LITERAL_LINUX_SCHED_BENCH_7f3a",
+        "dirty_literal": "DIRTY_LIVE_ONLY_WEB_BENCH_61c2",
+        "dirty_untracked_path": "kernel/sched/dirty_live_only_web_bench.c",
+        "wrong_pin": "gen-wrong-pin-web-reading-negative-control",
+        "wrong_pin_expected_forbidden_api_paths": [
+          "/api/v1/file",
+          "/api/v1/file/find",
+          "/api/v1/xref",
+          "/api/v1/refs",
+          "/api/v1/xref/spans",
+          "/api/v1/file/symbols"
+        ],
+        "partial_declaration_only": {
+          "classification": "partial_declaration_only_l1",
+          "search_query": "__update_load_avg_se",
+          "hit_path": "kernel/sched/fair.c",
+          "hit_line1": 4834,
+          "hit_line0": 4833,
+          "hit_line_text": "\t\t__update_load_avg_se(now, cfs_rq, se);",
+          "hit_line_sha256": "5369b73e6d0ce79e9d2e1e114e203e6d39022a3b94e1f40095da36e4293818f6",
+          "xref_status": "resolved",
+          "target_name": "__update_load_avg_se",
+          "target_role": "declaration",
+          "definition_is_null": true,
+          "declaration_path": "kernel/sched/pelt.h",
+          "declaration_line1": 5,
+          "declaration_line0": 4,
+          "declaration_start_character1": 5,
+          "declaration_loc_label": "kernel/sched/pelt.h:5:5",
+          "panel_text": "No definition in this snapshot; declaration available:",
+          "declaration_line_text": "int __update_load_avg_se(u64 now, struct cfs_rq *cfs_rq, struct sched_entity *se);",
+          "origins": [
+            "l1"
+          ]
+        }
+      }
+    }
+  ]
+}
