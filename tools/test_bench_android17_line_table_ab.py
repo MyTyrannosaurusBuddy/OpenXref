@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -1512,6 +1513,7 @@ class SyntheticReportTests(unittest.TestCase):
 
     def test_authorized_validator_reference_identity_scale_and_ratio_controls(self) -> None:
         refs = B.load_reference_169_counts(str(B.FROZEN_REFERENCE_169_PATH))
+        probe_refs = B.load_reference_171_counts(B.FROZEN_REFERENCE_171_PATH)
         report = copy.deepcopy(self.report)
         report["fixture_kind"] = "authorized_existing_fixed_snapshot"
         report.pop("fixture")
@@ -1558,6 +1560,7 @@ class SyntheticReportTests(unittest.TestCase):
             e["complete"] = True
             e["truncated"] = False
             e["result_count"] = ref["result_count"]
+            e["body_bytes"] = ref["body_bytes"]
             e["counts"] = {
                 "candidate_files": ref["candidate_files"],
                 "scanned_files": ref["scanned_files"],
@@ -1565,29 +1568,12 @@ class SyntheticReportTests(unittest.TestCase):
             }
             e["oracle_ok"] = True
             e["parity_ok"] = True
-        expected_non_ascii = min(int(ref["candidate_files"]) for ref in refs.values())
         for e in report["probe"]["events"]:
             ref = refs[(e["side"], e["class"], e["slot"])]
+            probe_ref = probe_refs[(e["class"], e["slot"])]
             matched = 1 if e["class"] == "search_unique" else 0
-            e["counts"] = {
-                "candidate_files": ref["candidate_files"],
-                "scanned_files": ref["scanned_files"],
-                "content_read_files": ref["scanned_files"],
-                "content_read_bytes": int(ref["scanned_files"]) * 1234,
-                "files_matched": matched,
-                "hits_returned": ref["result_count"],
-                "non_ascii_files": expected_non_ascii,
-                "non_ascii_superset_applied": True,
-                "full_scan": False,
-                "truncated": False,
-            }
-            e["outcome"] = {
-                "complete": True,
-                "truncated": False,
-                "degraded": False,
-                "full_scan": False,
-                "hits_returned": ref["result_count"],
-            }
+            e["counts"] = copy.deepcopy(probe_ref["counts"])
+            e["outcome"] = copy.deepcopy(probe_ref["outcome"])
             if e["side"] == "baseline":
                 e["line_table_work"] = {
                     "line_table_builds": ref["scanned_files"],
@@ -1668,6 +1654,7 @@ class SyntheticReportTests(unittest.TestCase):
         http_first = next(i for i, e in enumerate(report["http"]["events"]) if e["side"] == "candidate" and e["class"] == "search_unique" and e["slot"] == 0)
         add("http ref candidate_files", lambda r, i=http_first: r["http"]["events"][i]["counts"].update({"candidate_files": 8186}))
         add("http ref result_count", lambda r, i=http_first: r["http"]["events"][i].update({"result_count": 2}))
+        add("http ref body_bytes", lambda r, i=http_first: r["http"]["events"][i].update({"body_bytes": 472}))
         add("http complete false", lambda r, i=http_first: r["http"]["events"][i].update({"outcome": "partial", "complete": False}))
         add("http truncated true", lambda r, i=http_first: r["http"]["events"][i].update({"truncated": True}))
         add("http full_scan true", lambda r, i=http_first: r["http"]["events"][i]["counts"].update({"full_scan": True}))
@@ -1675,6 +1662,7 @@ class SyntheticReportTests(unittest.TestCase):
         add("probe read files mismatch", lambda r, i=probe_first: r["probe"]["events"][i]["counts"].update({"content_read_files": 8186}))
         add("probe non_ascii", lambda r, i=probe_first: r["probe"]["events"][i]["counts"].update({"non_ascii_files": 8183}))
         add("probe bytes zero", lambda r, i=probe_first: r["probe"]["events"][i]["counts"].update({"content_read_bytes": 0}))
+        add("probe ref bytes mismatch", lambda r, i=probe_first: r["probe"]["events"][i]["counts"].update({"content_read_bytes": 1}))
         add("probe files matched", lambda r, i=probe_first: r["probe"]["events"][i]["counts"].update({"files_matched": 2}))
         add("probe legacy builds", lambda r, i=probe_first: r["probe"]["events"][i]["line_table_work"].update({"line_table_builds": 8186}))
         cand_probe = next(i for i, e in enumerate(report["probe"]["events"]) if e["side"] == "candidate" and e["class"] == "search_unique" and e["slot"] == 0)
@@ -1715,7 +1703,71 @@ class SyntheticReportTests(unittest.TestCase):
         sym["status"] = "passed" if sym["verdict"]["measurement_valid"] else "failed"
         expect_reject(sym, "authorized symmetric reference counts forgery")
 
-        # Frozen #169 reference archive binding: wrong bytes / missing path.
+        # Symmetric no-hit probe content_read_bytes=1 forgery with recomputed
+        # summary + verdict must still be rejected by the frozen #171 binding.
+        sym_probe_bytes = copy.deepcopy(report)
+        no_hit_probe = [
+            e for e in sym_probe_bytes["probe"]["events"] if e["class"] == "search_no_hit"
+        ]
+        self.assertEqual(len(no_hit_probe), 18)
+        for e in no_hit_probe:
+            e["counts"]["content_read_bytes"] = 1
+        sym_probe_bytes["probe"]["summary"] = B.build_probe_summary(
+            sym_probe_bytes["probe"]["events"]
+        )
+        sym_probe_bytes["verdict"] = B.build_verdict(
+            fixture_kind="authorized_existing_fixed_snapshot",
+            baseline=sym_probe_bytes["baseline"],
+            candidate=sym_probe_bytes["candidate"],
+            http_summary=sym_probe_bytes["http"]["summary"],
+            probe_summary=sym_probe_bytes["probe"]["summary"],
+            http_events=sym_probe_bytes["http"]["events"],
+            probe_events=sym_probe_bytes["probe"]["events"],
+            controls=sym_probe_bytes["controls"],
+            redaction_ok=True,
+        )
+        sym_probe_bytes["status"] = "passed"
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(sym_probe_bytes, require_passed=True)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # Symmetric all-54-success HTTP body_bytes=0 forgery with recomputed
+        # summary + verdict must still be rejected (positive JSON body bytes +
+        # frozen #169 per-slot 473/440/160 binding).
+        sym_http_body = copy.deepcopy(report)
+        self.assertEqual(len(sym_http_body["http"]["events"]), 54)
+        for e in sym_http_body["http"]["events"]:
+            e["body_bytes"] = 0
+        sym_http_body["http"]["summary"] = B.build_http_summary(
+            sym_http_body["http"]["events"]
+        )
+        sym_http_body["verdict"] = B.build_verdict(
+            fixture_kind="authorized_existing_fixed_snapshot",
+            baseline=sym_http_body["baseline"],
+            candidate=sym_http_body["candidate"],
+            http_summary=sym_http_body["http"]["summary"],
+            probe_summary=sym_http_body["probe"]["summary"],
+            http_events=sym_http_body["http"]["events"],
+            probe_events=sym_http_body["probe"]["events"],
+            controls=sym_http_body["controls"],
+            redaction_ok=True,
+        )
+        sym_http_body["status"] = "passed"
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(sym_http_body, require_passed=True)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # Synthetic success events require positive body_bytes too.
+        sym_synthetic_body = copy.deepcopy(self.report)
+        for e in sym_synthetic_body["http"]["events"]:
+            if e["outcome"] in ("success", "partial"):
+                e["body_bytes"] = 0
+        rederive_synthetic(sym_synthetic_body)
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(sym_synthetic_body, require_passed=True)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # Frozen #169/#171 reference archive binding: wrong bytes / missing path.
         with tempfile.TemporaryDirectory(prefix="openxref-177-ref-") as tmp:
             tmp_ref = Path(tmp) / "ref-169.json"
             data = bytearray(B.FROZEN_REFERENCE_169_PATH.read_bytes())
@@ -1750,10 +1802,80 @@ class SyntheticReportTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "reference_report_missing")
             self.assertEqual(B.FROZEN_REFERENCE_169_PATH, original_fallback)
 
+            tmp_ref_171 = Path(tmp) / "ref-171.json"
+            data171 = bytearray(B.FROZEN_REFERENCE_171_PATH.read_bytes())
+            data171.append(0x0A)
+            tmp_ref_171.write_bytes(bytes(data171))
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(
+                    report,
+                    require_passed=True,
+                    probe_reference_report_path=tmp_ref_171,
+                )
+            self.assertEqual(ctx.exception.code, "reference_report_invalid")
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(
+                    report,
+                    require_passed=True,
+                    probe_reference_report_path=Path(tmp) / "missing-171.json",
+                )
+            self.assertEqual(ctx.exception.code, "reference_report_missing")
+
         # Synthetic must not masquerade as authorized.
         fake_auth = copy.deepcopy(self.report)
         fake_auth["fixture_kind"] = "authorized_existing_fixed_snapshot"
         expect_reject(fake_auth, "synthetic with authorized fixture kind")
+
+    def test_archived_report_legacy_digest_binding_and_cli(self) -> None:
+        archive_path = B.HERE.parent / "docs" / "data" / "android17-line-table-ab-177.results.json"
+        raw = archive_path.read_bytes()
+        raw_sha = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(raw_sha, B.LEGACY_ARCHIVED_REPORT_SHA256)
+        report = json.loads(raw.decode("utf-8"))
+        self.assertEqual(report["tool_sha256"], B.LEGACY_ARCHIVED_TOOL_SHA256)
+        self.assertNotEqual(B.current_tool_sha256(), B.LEGACY_ARCHIVED_TOOL_SHA256)
+        # Exact archived bytes + exact legacy digest are the only legacy path.
+        B.validate_public_report(report, require_passed=True, raw_bytes=raw)
+
+        # Same report object without raw_bytes cannot use the legacy digest.
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(report, require_passed=True)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # Any byte change (even a trailing newline) invalidates legacy digest.
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(report, require_passed=True, raw_bytes=raw + b"\n")
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # Arbitrary / unknown tool digest is never accepted, even with raw bytes.
+        for bogus in ("0" * 64, "f" * 64):
+            bad = copy.deepcopy(report)
+            bad["tool_sha256"] = bogus
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(bad, require_passed=True, raw_bytes=raw)
+            self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # CLI verifier accepts the immutable archive with explicit expected SHAs.
+        completed = run_cli(
+            "--verify-report",
+            str(archive_path),
+            "--expect-baseline-sha256",
+            "06c404cc381881e0b59794551ca6d0865a072956e9e9bf8036f76e8f3672a7f3",
+            "--expect-candidate-sha256",
+            "7c21df94759a021d8c096ee032f3783f1c8cd13aa067d545a0b655ba78f25e67",
+            "--expect-baseline-probe-sha256",
+            "cc08e88d4799b22ab3dbda9d165f133a18c2bbc4c60b4349818e223b7b46c5f9",
+            "--expect-candidate-probe-sha256",
+            "db135e3a95abb7416aefdd9016ec2eec6b6cf0267546331a6f8aea87e58239f2",
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["status"], "passed")
+        self.assertEqual(payload["http_events"], 54)
+        self.assertEqual(payload["probe_events"], 54)
+        self.assertEqual(payload["tool_sha256"], B.LEGACY_ARCHIVED_TOOL_SHA256)
+        self.assertIs(payload["identity_digests_bound"], True)
 
 
 if __name__ == "__main__":

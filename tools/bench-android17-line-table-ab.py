@@ -157,6 +157,32 @@ EXPECTED_LABELS = {
 REFERENCE_169_RELATIVE = "docs/data/android17-search-ab-169.results.json"
 REFERENCE_169_SHA256 = "feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b"
 FROZEN_REFERENCE_169_PATH = HERE.parent / "docs" / "data" / "android17-search-ab-169.results.json"
+REFERENCE_171_RELATIVE = "docs/data/android17-search-phase-attribution-171.results.json"
+REFERENCE_171_SHA256 = "39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c"
+FROZEN_REFERENCE_171_PATH = HERE.parent / "docs" / "data" / "android17-search-phase-attribution-171.results.json"
+# Historical verifier identity is accepted ONLY for the exact original
+# archived #177 report bytes; any other report must bind the current script.
+LEGACY_ARCHIVED_TOOL_SHA256 = "9c7830e1e5b4032c651b57691c4b50aad361ec8dae80ec609a047076ff5579c7"
+LEGACY_ARCHIVED_REPORT_SHA256 = "64cc58aa11cfff178d47ebc9677e6c2fb783e7d4d2d783ac8cb9ce58e57cef75"
+PROBE_REFERENCE_COUNTER_FIELDS = (
+    "candidate_files",
+    "scanned_files",
+    "content_read_files",
+    "content_read_bytes",
+    "files_matched",
+    "hits_returned",
+    "non_ascii_files",
+    "non_ascii_superset_applied",
+    "full_scan",
+    "truncated",
+)
+PROBE_REFERENCE_OUTCOME_FIELDS = (
+    "complete",
+    "truncated",
+    "degraded",
+    "full_scan",
+    "hits_returned",
+)
 
 BASELINE_PROBE_SCHEMA = "openxref-search-phase-probe-v2"
 BASELINE_PROBE_SCHEMA_VERSION = 2
@@ -1077,7 +1103,151 @@ def parse_authorized_queries(config: Any, snapshot: str) -> tuple[list[dict[str,
 def load_reference_169_counts(reference_path: str) -> dict[tuple[str, str, int], dict[str, Any]]:
     if not reference_path:
         fail("reference_report_missing", "authorized mode requires --reference-report")
-    return B171.load_reference_counts(str(reference_path))
+    expected = B171.load_reference_counts(str(reference_path))
+    path = Path(reference_path)
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        fail("reference_report_missing", "#169 reference report file missing")
+    if hashlib.sha256(raw).hexdigest() != REFERENCE_169_SHA256:
+        fail("reference_report_invalid", "#169 reference report SHA-256 does not match frozen archive hash")
+    try:
+        report = json.loads(raw.decode("utf-8"))
+    except Exception:
+        fail("reference_report_invalid", "#169 reference report is not valid JSON")
+    events = report.get("events", [])
+    for cls in SELECTED_CLASSES:
+        for side in ("baseline", "candidate"):
+            for slot in range(CLASS_COUNTS[cls]):
+                rows = [
+                    e
+                    for e in events
+                    if e.get("side") == side
+                    and e.get("class") == cls
+                    and e.get("slot") == slot
+                ]
+                body_values = {row.get("body_bytes") for row in rows}
+                if (
+                    len(body_values) != 1
+                    or not _is_int(next(iter(body_values)))
+                    or int(next(iter(body_values))) <= 0
+                ):
+                    fail(
+                        "reference_report_invalid",
+                        "#169 reference report success body_bytes missing, non-positive or non-deterministic",
+                    )
+                expected[(side, cls, slot)]["body_bytes"] = int(next(iter(body_values)))
+    return expected
+
+
+def load_reference_171_counts(
+    probe_reference_path: str | Path | None = None,
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """Load per-slot immutable search counts/outcome from the exact frozen
+    #171 archive bytes (SHA-256 39bb1921...).
+
+    Only common, invariant per-slot evidence (10 counters + 5 outcome fields)
+    is bound. Optimizable line_table_builds, line_table_work.source and all
+    wall/phase timings stay separate and are recomputed from raw events; they
+    are deliberately not constrained by #171.
+    """
+    path = (
+        Path(probe_reference_path)
+        if probe_reference_path is not None
+        else FROZEN_REFERENCE_171_PATH
+    )
+    if not path.is_file():
+        fail("reference_report_missing", "#171 probe reference report file missing")
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        fail("reference_report_missing", "#171 probe reference report file missing")
+    if hashlib.sha256(raw).hexdigest() != REFERENCE_171_SHA256:
+        fail(
+            "reference_report_invalid",
+            "#171 probe reference report SHA-256 does not match frozen archive hash",
+        )
+    try:
+        reference = json.loads(raw.decode("utf-8"))
+    except Exception:
+        fail("reference_report_invalid", "#171 probe reference report is not valid JSON")
+    if (
+        reference.get("schema") != "openxref-android17-search-phase-attribution-v1"
+        or reference.get("fixture_kind") != "authorized_existing_fixed_snapshot"
+        or reference.get("status") != "passed"
+    ):
+        fail("reference_report_invalid", "#171 probe reference report identity mismatch")
+    events = reference.get("events")
+    if not isinstance(events, list):
+        fail("reference_report_invalid", "#171 probe reference report events invalid")
+    expected: dict[tuple[str, int], dict[str, Any]] = {}
+    for cls in SELECTED_CLASSES:
+        for slot in range(CLASS_COUNTS[cls]):
+            slot_evidence: list[dict[str, Any]] = []
+            for side in ("baseline", "candidate"):
+                rows = [
+                    e
+                    for e in events
+                    if e.get("side") == side
+                    and e.get("class") == cls
+                    and e.get("slot") == slot
+                ]
+                if not rows:
+                    fail(
+                        "reference_report_invalid",
+                        "#171 probe reference report missing frozen search events",
+                    )
+                counts = {}
+                outcome = {}
+                for row in rows:
+                    row_counts = row.get("counts")
+                    row_outcome = row.get("outcome")
+                    if not isinstance(row_counts, dict) or not isinstance(row_outcome, dict):
+                        fail(
+                            "reference_report_invalid",
+                            "#171 probe reference report counts/outcome invalid",
+                        )
+                    norm_counts = {
+                        field: row_counts.get(field) for field in PROBE_REFERENCE_COUNTER_FIELDS
+                    }
+                    norm_outcome = {
+                        field: row_outcome.get(field) for field in PROBE_REFERENCE_OUTCOME_FIELDS
+                    }
+                    if (
+                        set(row_counts) != set(PROBE_REFERENCE_COUNTER_FIELDS)
+                        or set(row_outcome) != set(PROBE_REFERENCE_OUTCOME_FIELDS)
+                        or any(not _is_int(norm_counts[f]) or int(norm_counts[f]) < 0 for f in PROBE_REFERENCE_COUNTER_FIELDS if f not in ("non_ascii_superset_applied", "full_scan", "truncated"))
+                        or not all(isinstance(norm_counts[f], bool) for f in ("non_ascii_superset_applied", "full_scan", "truncated"))
+                        or not isinstance(norm_outcome["hits_returned"], int)
+                        or isinstance(norm_outcome["hits_returned"], bool)
+                        or not all(isinstance(norm_outcome[f], bool) for f in ("complete", "truncated", "degraded", "full_scan"))
+                    ):
+                        fail(
+                            "reference_report_invalid",
+                            "#171 probe reference report counts/outcome field shape invalid",
+                        )
+                    if counts and (norm_counts != counts or norm_outcome != outcome):
+                        fail(
+                            "reference_report_invalid",
+                            "#171 probe reference report per-slot evidence not deterministic",
+                        )
+                    counts = norm_counts
+                    outcome = norm_outcome
+                slot_evidence.append({"side": side, "counts": counts, "outcome": outcome})
+            first = slot_evidence[0]
+            if any(
+                item["counts"] != first["counts"] or item["outcome"] != first["outcome"]
+                for item in slot_evidence[1:]
+            ):
+                fail(
+                    "reference_report_invalid",
+                    "#171 probe reference report baseline/candidate per-slot evidence differs",
+                )
+            expected[(cls, slot)] = {
+                "counts": copy.deepcopy(first["counts"]),
+                "outcome": copy.deepcopy(first["outcome"]),
+            }
+    return expected
 
 
 # ---------------------------------------------------------------------------
@@ -3835,6 +4005,9 @@ def _run_authorized(args: argparse.Namespace, tool_sha: str) -> tuple[dict[str, 
     snapshot = str(args.snapshot)
     queries, config = parse_authorized_queries(config, snapshot)
     reference_counts = load_reference_169_counts(args.reference_report)
+    probe_reference_counts = load_reference_171_counts(
+        args.probe_reference_report or None
+    )
 
     source = Path(args.identity_index)
     base_copy = Path(args.baseline_index)
@@ -4069,13 +4242,19 @@ def _run_authorized(args: argparse.Namespace, tool_sha: str) -> tuple[dict[str, 
 
         def probe_judge_factory(side: str):
             def judge(q: dict[str, Any], observation: dict[str, Any], payload: dict[str, Any]) -> bool:
-                return B171._authorized_oracle_check(
+                if not B171._authorized_oracle_check(
                     q,
                     observation,
                     payload,
                     side=side,
                     reference_counts=reference_counts,
                     snapshot_aggregate=snapshot_aggregate,
+                ):
+                    return False
+                probe_ref = probe_reference_counts[(q["class"], int(q["slot"]))]
+                return (
+                    payload.get("counts") == probe_ref["counts"]
+                    and payload.get("outcome") == probe_ref["outcome"]
                 )
 
             return judge
@@ -4289,7 +4468,11 @@ def _run_authorized(args: argparse.Namespace, tool_sha: str) -> tuple[dict[str, 
             redaction_ok=True,
         )
         report["status"] = "passed" if report["verdict"]["measurement_valid"] else "failed"
-        validate_authorized_public_report(report, args.reference_report)
+        validate_authorized_public_report(
+            report,
+            args.reference_report,
+            args.probe_reference_report or None,
+        )
         private_evidence = {
             "schema": PRIVATE_SCHEMA,
             "fixture_kind": "authorized_existing_fixed_snapshot",
@@ -4643,6 +4826,7 @@ def _check_http_event(
         _req(isinstance(event["complete"], bool) and isinstance(event["truncated"], bool), "report_consistency_violation", f"http.events[{index}] success/partial missing complete/truncated")
         _req(_is_int(event["result_count"]) and event["result_count"] >= 0, "report_consistency_violation", f"http.events[{index}] success/partial missing result_count")
         _req(_is_int(counts["candidate_files"]) and _is_int(counts["scanned_files"]) and isinstance(counts["full_scan"], bool), "report_consistency_violation", f"http.events[{index}] success/partial missing counts")
+        _req(event["body_bytes"] > 0, "report_consistency_violation", f"http.events[{index}] success/partial JSON body_bytes must be positive")
         partial = (event["complete"] is False) or (event["truncated"] is True)
         _req(event["outcome"] == ("partial" if partial else "success"), "report_consistency_violation", f"http.events[{index}] outcome/complete/truncated mismatch")
     elif event["outcome"] == "busy":
@@ -4657,6 +4841,7 @@ def _check_http_event(
         _req(event["outcome"] == "success", "report_consistency_violation", "authorized frozen HTTP event must be complete success")
         _req(event["complete"] is True and event["truncated"] is False, "report_consistency_violation", "authorized frozen HTTP event must be complete and not truncated")
         _req(event["complete"] is ref["response_complete"] and event["truncated"] is ref["response_truncated"], "report_consistency_violation", "authorized HTTP completeness differs from frozen #169 reference")
+        _req(event["body_bytes"] == ref["body_bytes"], "report_consistency_violation", "authorized HTTP body_bytes differs from frozen #169 per-slot reference")
         _req(event["result_count"] == ref["result_count"], "report_consistency_violation", "authorized HTTP result count differs from frozen #169 reference")
         _req(counts["candidate_files"] == ref["candidate_files"], "report_consistency_violation", "authorized HTTP candidate_files differs from frozen #169 reference")
         _req(counts["scanned_files"] == ref["scanned_files"], "report_consistency_violation", "authorized HTTP scanned_files differs from frozen #169 reference")
@@ -4684,7 +4869,7 @@ def _check_probe_event(
     *,
     snapshot_aggregate: dict[str, Any] | None,
     reference_counts: dict[tuple[str, str, int], dict[str, Any]] | None,
-    expected_non_ascii_files: int | None,
+    probe_reference_counts: dict[tuple[str, int], dict[str, Any]] | None,
     synthetic_probe_map: dict[tuple[str, int], dict[str, Any]] | None,
 ) -> None:
     _exact_keys(event, PROBE_EVENT_KEYS, f"probe.events[{index}]")
@@ -4744,9 +4929,24 @@ def _check_probe_event(
         assert (
             reference_counts is not None
             and snapshot_aggregate is not None
-            and expected_non_ascii_files is not None
+            and probe_reference_counts is not None
         )
         ref = reference_counts[(event["side"], cls, slot)]
+        probe_ref = probe_reference_counts[(cls, slot)]
+        # Immutable per-slot search evidence is bound absolutely to the frozen
+        # #171 archive bytes (not merely symmetric between baseline/candidate).
+        # Optimizable line_table_work builds and wall/phase timings are kept
+        # separate and recomputed/validated by their own rules below.
+        _req(
+            counts == probe_ref["counts"],
+            "report_consistency_violation",
+            "authorized probe counts differ from frozen #171 per-slot evidence",
+        )
+        _req(
+            outcome == probe_ref["outcome"],
+            "report_consistency_violation",
+            "authorized probe outcome differs from frozen #171 per-slot evidence",
+        )
         _req(outcome["complete"] is True and outcome["truncated"] is False and outcome["full_scan"] is False, "report_consistency_violation", "authorized frozen probe event must be complete success not truncated/full_scan")
         _req(counts["full_scan"] is ref["full_scan"] is False and counts["truncated"] is ref["response_truncated"] is False, "report_consistency_violation", "authorized probe full_scan/truncated differs from frozen #169 reference")
         _req(counts["candidate_files"] == ref["candidate_files"], "report_consistency_violation", "authorized probe candidate_files differs from frozen #169 reference")
@@ -4756,7 +4956,7 @@ def _check_probe_event(
         _req(counts["candidate_files"] <= snapshot_aggregate["files"], "report_consistency_violation", "authorized probe candidate_files exceeds snapshot files")
         _req(counts["content_read_files"] == counts["scanned_files"] == ref["scanned_files"], "report_consistency_violation", "authorized probe content_read_files must equal scanned/candidate counts")
         _req(counts["content_read_files"] > 0 and counts["content_read_bytes"] > 0, "report_consistency_violation", "authorized probe content_read_files/bytes must be positive")
-        _req(counts["non_ascii_files"] == expected_non_ascii_files, "report_consistency_violation", "authorized probe non_ascii_files differs from frozen #169 observed count")
+        _req(counts["non_ascii_files"] == probe_ref["counts"]["non_ascii_files"], "report_consistency_violation", "authorized probe non_ascii_files differs from frozen #171 per-slot evidence")
         _req(counts["non_ascii_files"] <= snapshot_aggregate["files"], "report_consistency_violation", "authorized probe non_ascii_files exceeds snapshot files")
         _req(counts["non_ascii_superset_applied"] is True, "report_consistency_violation", "authorized frozen probe must apply non-ASCII superset")
         expected_files_matched = 1 if cls == "search_unique" else 0
@@ -4791,19 +4991,23 @@ def _check_probe_event(
 def validate_authorized_public_report(
     report: Any,
     reference_report_path: str | Path,
+    probe_reference_report_path: str | Path | None = None,
 ) -> None:
     """Validate a freshly produced authorized report against the supplied
-    frozen #169 reference file (never a script-relative fallback path).
+    frozen #169 and #171 reference files (never a script-relative fallback
+    path when explicitly supplied).
 
     The benchmark tool may live outside the repository (e.g. a private
-    authorized work directory), while the reference archive is supplied via
-    ``--reference-report``. Offline verification keeps the repo-relative
-    fallback only when the caller does not supply a path.
+    authorized work directory), while the reference archives are supplied via
+    ``--reference-report`` / ``--probe-reference-report``. Offline
+    verification keeps the repo-relative fallback only when the caller does
+    not supply a path.
     """
     validate_public_report(
         report,
         require_passed=True,
         reference_report_path=reference_report_path,
+        probe_reference_report_path=probe_reference_report_path,
     )
 
 
@@ -4813,6 +5017,7 @@ def validate_public_report(
     require_passed: bool = True,
     raw_bytes: bytes | None = None,
     reference_report_path: str | Path | None = None,
+    probe_reference_report_path: str | Path | None = None,
     expected_baseline_binary_sha256: str | None = None,
     expected_candidate_binary_sha256: str | None = None,
     expected_baseline_probe_sha256: str | None = None,
@@ -4837,10 +5042,17 @@ def validate_public_report(
     )
     _req(report["tool"] == TOOL, "report_schema_invalid", "tool mismatch")
     _hex64_verify(report["tool_sha256"], "report.tool_sha256")
+    current_sha256 = current_tool_sha256()
+    legacy_archived_digest_ok = bool(
+        fixture_kind == "authorized_existing_fixed_snapshot"
+        and report["tool_sha256"] == LEGACY_ARCHIVED_TOOL_SHA256
+        and raw_bytes is not None
+        and hashlib.sha256(raw_bytes).hexdigest() == LEGACY_ARCHIVED_REPORT_SHA256
+    )
     _req(
-        report["tool_sha256"] == current_tool_sha256(),
+        report["tool_sha256"] == current_sha256 or legacy_archived_digest_ok,
         "report_consistency_violation",
-        "tool_sha256 does not match current script digest",
+        "tool_sha256 does not match current script digest or exact archived report digest binding",
     )
     _req(report["kind"] == KIND, "report_schema_invalid", "kind mismatch")
     _req(report["status"] in ("passed", "failed"), "report_schema_invalid", "status invalid")
@@ -4929,8 +5141,8 @@ def validate_public_report(
         )
 
     reference_counts: dict[tuple[str, str, int], dict[str, Any]] | None = None
+    probe_reference_counts: dict[tuple[str, int], dict[str, Any]] | None = None
     snapshot_aggregate: dict[str, Any] | None = None
-    expected_non_ascii_files: int | None = None
     synthetic_http_map: dict[tuple[str, int], dict[str, Any]] | None = None
     synthetic_probe_map: dict[tuple[str, int], dict[str, Any]] | None = None
     if fixture_kind == "authorized_existing_fixed_snapshot":
@@ -5007,10 +5219,33 @@ def validate_public_report(
                 "reference_report_invalid",
                 "#169 reference report workload labels mismatch",
             )
-        reference_counts = B171.load_reference_counts(str(ref_path))
-        expected_non_ascii_files = min(
-            int(ref["candidate_files"]) for ref in reference_counts.values()
+        reference_counts = load_reference_169_counts(str(ref_path))
+        probe_ref_path = (
+            Path(probe_reference_report_path)
+            if probe_reference_report_path is not None
+            else FROZEN_REFERENCE_171_PATH
         )
+        probe_reference_counts = load_reference_171_counts(probe_ref_path)
+        for cls in SELECTED_CLASSES:
+            for slot in range(CLASS_COUNTS[cls]):
+                probe_ref = probe_reference_counts[(cls, slot)]
+                for side in ("baseline", "candidate"):
+                    ref = reference_counts[(side, cls, slot)]
+                    _req(
+                        probe_ref["counts"]["candidate_files"] == ref["candidate_files"]
+                        and probe_ref["counts"]["scanned_files"] == ref["scanned_files"]
+                        and probe_ref["counts"]["files_matched"] == ref["result_count"]
+                        and probe_ref["counts"]["hits_returned"] == ref["result_count"]
+                        and probe_ref["counts"]["full_scan"] is ref["full_scan"]
+                        and probe_ref["counts"]["truncated"] is ref["response_truncated"]
+                        and probe_ref["outcome"]["complete"] is ref["response_complete"]
+                        and probe_ref["outcome"]["truncated"] is ref["response_truncated"]
+                        and probe_ref["outcome"]["degraded"] is False
+                        and probe_ref["outcome"]["full_scan"] is ref["full_scan"]
+                        and probe_ref["outcome"]["hits_returned"] == ref["result_count"],
+                        "reference_report_invalid",
+                        "frozen #171 and #169 per-slot probe/HTTP counts disagree",
+                    )
     else:
         fixture = report["fixture"]
         _exact_keys(fixture, SYNTHETIC_FIXTURE_KEYS, "fixture")
@@ -5158,7 +5393,7 @@ def validate_public_report(
                         fixture_kind,
                         snapshot_aggregate=snapshot_aggregate,
                         reference_counts=reference_counts,
-                        expected_non_ascii_files=expected_non_ascii_files,
+                        probe_reference_counts=probe_reference_counts,
                         synthetic_probe_map=synthetic_probe_map,
                     )
                     _req(event.get("sequence") == cursor and _is_int(event.get("sequence")), "report_consistency_violation", f"probe.events[{cursor}].sequence mismatch")
@@ -5314,6 +5549,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--snapshot", default="")
     parser.add_argument("--config", default="")
     parser.add_argument("--reference-report", default="")
+    parser.add_argument("--probe-reference-report", default="")
     parser.add_argument("--work-dir", default="")
     parser.add_argument("--out", default="")
     parser.add_argument("--private-out", default="")
@@ -5388,6 +5624,7 @@ def main(argv: list[str] | None = None) -> int:
                 require_passed=True,
                 raw_bytes=raw_bytes,
                 reference_report_path=(args.reference_report or None),
+                probe_reference_report_path=(args.probe_reference_report or None),
                 expected_baseline_binary_sha256=args.expect_baseline_sha256,
                 expected_candidate_binary_sha256=args.expect_candidate_sha256,
                 expected_baseline_probe_sha256=args.expect_baseline_probe_sha256,

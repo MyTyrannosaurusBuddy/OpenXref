@@ -92,11 +92,24 @@ artifact 与同一组冻结的三条真实查询（`2 search_unique + 1 search_n
     `feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b`，
     经 #169 既有公开 validator 复核，并派生每 side/class/slot 参考计数
     （`candidate_files/scanned_files/full_scan/result_count/response_complete/
-    response_truncated`）逐事件核对 HTTP 与 probe 实测；任何不一致 typed
-    失败。probe 另要求完整搜索 `content_read_files == scanned_files ==
-    candidate_files == #169 counts`、`content_read_bytes > 0`、
-    `non_ascii_files == 8184`（由冻结参考派生）、
-    `non_ascii_superset_applied=true`。
+    response_truncated` 以及 per-slot `body_bytes` = `473/440/160`）逐事件
+    核对 HTTP 与 probe 实测；任何不一致 typed 失败。HTTP success/partial
+    事件必须 `body_bytes > 0`，authorized 还逐事件精确等于对应 #169 per-slot
+    body bytes（473/440/160，当前 54/54 相符）。
+  - `--probe-reference-report`（默认仓库公开归档
+    `docs/data/android17-search-phase-attribution-171.results.json`；工具在
+    授权环境树外执行时可显式传该冻结归档路径）要求冻结 #171 精确字节
+    SHA-256
+    `39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c`；
+    从中提取每个匿名 `(class, slot)` 的共同不变量（10 个 counts：
+    `candidate_files/scanned_files/content_read_files/content_read_bytes/
+    files_matched/hits_returned/non_ascii_files/non_ascii_superset_applied/
+    full_scan/truncated` 与 5 个 outcome：`complete/truncated/degraded/
+    full_scan/hits_returned`；含 `8187/182478473`、`8194/188662931`、
+    `8184/172897494`），逐 probe event 绝对绑定（不再只验证两侧对称或
+    `content_read_bytes > 0`）；并与冻结 #169 per-slot 计数交叉一致。
+    **可优化的 `line_table_builds`（legacy vs actual）与 wall/phase 时间明确
+    分开，由各自规则/原始 events 重算，不当作公共不变量。**
 - **只读保护、独立性与前后 identity**：
   - 源 artifact/两副本 realpath 互异、非嵌套、拒绝 symlink，immutable
     entries（含已存在 shm）不得共享 `(st_dev, st_ino)` 硬链接；
@@ -228,25 +241,34 @@ artifact 与同一组冻结的三条真实查询（`2 search_unique + 1 search_n
   limitations。写入前做 forbidden-marker 脱敏自检；raw probe stdout/hits、
   私有 query/config/oracle/reference counts/pin/路径、可选 raw HTTP 响应只写
   入可选树外 `0600` 私有 evidence，绝不入公开报告/Git。
-- **离线 verifier**：`--verify-report PATH` 只接受当前脚本 LF-normalized
-  精确 SHA-256（不接受全零/未知/历史摘要），严格校验 schema/allowlist/
-  identity（authorized 精确 27f9d01 / c00a5b5 commits、静态 musl flags、
-  provenance boolean、baseline v2/candidate v1 probe schema；synthetic
-  fixture 由公开 files/seed/ratio 独立重算 manifest/bytes/non_ascii）、
-  frozen scale `103033/2866954/19139032/mounts=3`、artifact/fixture 固定
-  布尔；authorized 还验证冻结 #169 归档文件 SHA-256 精确匹配并从其公开
-  events 派生参考计数，逐 HTTP/probe 事件核对；synthetic 独立从公开 raw
-  Git blob fixture 重建三条 oracle（HTTP 按 server limit+1 page 语义、probe
-  按 direct search 语义）逐事件核对 counts/outcome/行表 builds；从原始
-  events 统一重算全部 summary/p50/p95/pair delta/comparison/observer
-  overhead/phase sum/residual/line-table comparison/verdict，任何总结或
-  夸大比率（如把 ratio 改成 0.00001）即使保持原 events 也会被
-  `report_consistency_violation` 拒绝；对称伪造 events + 重算 summary/
-  verdict 也会被 frozen reference/raw Git oracle/事件约束拒绝。
-  `--verify-report` 可同时传 `--expect-baseline-sha256` /
-  `--expect-candidate-sha256` / `--expect-baseline-probe-sha256` /
-  `--expect-candidate-probe-sha256` 离线再绑定实际二进制/probe 摘要；不匹配
-  typed 失败。fail closed，非零退出且不写任何文件。
+- **离线 verifier**：`--verify-report PATH` 接受当前脚本 LF-normalized 精确
+  SHA-256（新生成报告；修复后脚本 SHA-256
+  `2392b4b5cc1e9941c7fc3aae37984f292be537b61b86aa3fc739b204ee9b7dff`），
+  并且**仅**对原始归档精确字节 SHA-256
+  `64cc58aa11cfff178d47ebc9677e6c2fb783e7d4d2d783ac8cb9ce58e57cef75`
+  + 其历史 `tool_sha256=9c7830e1...` 接受该旧 digest（`raw_bytes` 精确绑定，
+  任何字节改动/无 raw bytes/全零或任意 hex 均拒绝；原始归档字节未改）。
+  严格校验 schema/allowlist/identity（authorized 精确 27f9d01 / c00a5b5
+  commits、静态 musl flags、provenance boolean、baseline v2/candidate v1
+  probe schema；synthetic fixture 由公开 files/seed/ratio 独立重算
+  manifest/bytes/non_ascii）、frozen scale `103033/2866954/19139032/mounts=3`、
+  artifact/fixture 固定布尔；authorized 验证冻结 #169 归档文件 SHA-256 精确
+  匹配、从公开 events 派生 per-slot 参考计数（含 `body_bytes`），并验证冻结
+  #171 精确字节 SHA-256、派生 per-slot 10 counters + 5 outcome 绝对绑定到
+  每条 HTTP/probe event（symmetric 篡改 + 重算 summary + 正确 expected SHA
+  仍须 typed `report_consistency_violation`），probe 的 `line_table_builds`
+  与 wall/phase 时间独立校验/重算；synthetic 独立从公开 raw Git blob fixture
+  重建三条 oracle（HTTP 按 server limit+1 page 语义、probe 按 direct search
+  语义）逐事件核对 counts/outcome/行表 builds；从原始 events 统一重算全部
+  summary/p50/p95/pair delta/comparison/observer overhead/phase sum/residual/
+  line-table comparison/verdict，任何总结或夸大比率（如把 ratio 改成
+  0.00001）即使保持原 events 也会被 `report_consistency_violation` 拒绝；
+  对称伪造 events + 重算 summary/verdict 也会被 frozen reference/raw Git
+  oracle/事件约束拒绝。`--verify-report` 可同时传
+  `--expect-baseline-sha256` / `--expect-candidate-sha256` /
+  `--expect-baseline-probe-sha256` / `--expect-candidate-probe-sha256`
+  离线再绑定实际二进制/probe 摘要；不匹配 typed 失败。fail closed，非零
+  退出且不写任何文件。
 
 ## 公开 Git A/B 小 fixture 控制模式（synthetic）
 
@@ -285,10 +307,15 @@ fixture 实跑真实本地 clean exact binaries/probes：
   counts/outcome/phase tolerance/line_table_work 篡改拒绝；
 - validator 允许列表/隐私/controls/verdict/比率/delta/p50/p95/observer
   overhead/pair delta/phase sum/residual 篡改拒绝，对称 events+summary 伪造
-  拒绝，以及授权模式参考归档/身份/规模/行表/比率篡改拒绝、冻结 #169
-  归档字节严格绑定；授权 fresh 报告自检必须绑定显式 `--reference-report`
-  路径（不依赖脚本相对的仓库 `docs/data` 回退路径；回归测试在模拟回退路径
-  缺失时仍要求显式正确路径通过、缺失显式路径 typed `reference_report_missing`）；
+  拒绝，以及授权模式参考归档/身份/规模/行表/比率篡改拒绝、冻结 #169/#171
+  归档字节严格绑定；对称把 18 条 no-hit probe `content_read_bytes=1`、或把
+  54 条 success HTTP `body_bytes=0` 并重算 summary/verdict 必须 typed
+  `report_consistency_violation`；旧归档 `tool_sha256=9c7830...` 仅对精确
+  归档 bytes SHA `64cc58aa...` 接受，归档字节任何改动/任意 hex/无 raw bytes
+  拒绝；授权 fresh 报告自检必须绑定显式 `--reference-report`（及可选
+  `--probe-reference-report`）路径（不依赖脚本相对的仓库 `docs/data` 回退
+  路径；回归测试在模拟回退路径缺失时仍要求显式正确路径通过、缺失显式路径
+  typed `reference_report_missing`）；
 - 授权 workload config 解析（2 unique + 1 no_hit、probe 不支持参数 typed
   limitation、oracle 校验）、provenance/ELF 标记校验、缺失输入/资源
   blocker/typed 错误零输出。
@@ -300,7 +327,7 @@ fixture 实跑真实本地 clean exact binaries/probes：
 XREF_BIN=<clean-xref> XREF_BASELINE_PROBE_BIN=<clean-search_phase_probe> \
 XREF_CANDIDATE_PROBE_BIN=<clean-line_table_probe> \
 python3 tools/test_bench_android17_line_table_ab.py -v
-# 12 tests OK（约 27s，Windows release 二进制）
+# 13 tests OK（约 26s，Windows release 二进制）
 ```
 
 CI 的 `package` job 在构建 release `xref` 与两个 probe example 后，
@@ -334,6 +361,7 @@ python3 tools/bench-android17-line-table-ab.py --fixture authorized \
   --snapshot <fixed-pin> \
   --config <existing-frozen-164-private-config.json> \
   --reference-report docs/data/android17-search-ab-169.results.json \
+  --probe-reference-report docs/data/android17-search-phase-attribution-171.results.json \
   --work-dir <existing-private-tree-external-work-dir> \
   --out <new-tree-external-public-report.json> \
   --private-out <new-tree-external-private-evidence.json> \
@@ -371,8 +399,12 @@ log/私有 digest。
 
 ### 实跑身份与复核
 
-- 工具：`tools/bench-android17-line-table-ab.py`，SHA-256
-  `9c7830e1e5b4032c651b57691c4b50aad361ec8dae80ec609a047076ff5579c7`。
+- 归档报告内历史 `tool_sha256`：
+  `9c7830e1e5b4032c651b57691c4b50aad361ec8dae80ec609a047076ff5579c7`
+  （原始采集脚本版本；仅与归档报告精确字节 SHA `64cc58aa...` 绑定）。
+- 修复后 verifier 脚本 `tools/bench-android17-line-table-ab.py` SHA-256：
+  `2392b4b5cc1e9941c7fc3aae37984f292be537b61b86aa3fc739b204ee9b7dff`
+  （新生成报告绑定当前脚本 digest；旧归档通过上述精确 raw bytes binding 复核）。
 - 授权环境按上文占位符命令执行（四个 exact SHA 绑定 + 四个
   provenance 文件；只读复用既有 artifact/两副本/root 与冻结 workload/config/
   #169 参考归档，未重建 index/capture、未部署、未触碰现有服务/端口/配置）。
@@ -414,9 +446,11 @@ python3 tools/bench-android17-line-table-ab.py \
 
 返回 `ok=true`、`schema=openxref-android17-line-table-ab-v1`、
 `fixture_kind=authorized_existing_fixed_snapshot`、`status=passed`、
-`http_events=54`、`probe_events=54`、`tool_sha256=9c7830e1...`、
+`http_events=54`、`probe_events=54`、`tool_sha256=9c7830e1...`（归档原历史
+digest；精确 raw bytes SHA `64cc58aa...` 绑定）、
 `baseline_commit=27f9d019...`、`candidate_commit=c00a5b51...`、
-`identity_digests_bound=true`。
+`identity_digests_bound=true`。修复后 verifier 已对同一原始归档字节复核
+通过，并拒绝对称篡改 no-hit `content_read_bytes=1` 与 HTTP `body_bytes=0`。
 
 ### Loopback HTTP warm 单读 A/B 实际结果
 
