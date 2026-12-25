@@ -150,12 +150,15 @@ them and runs this command against the release binary.
 routes sharing `history-pages-response.schema.json` (closed 18-field response)
 and `history-pages-entry.schema.json` (closed 7-field entry:
 `commit`, `parents`, `author_name`, `author_email`, `author_time`,
-`committer_time`, `subject`). `recorded_commit` and entry times are signed
-Unix-second integers (not constrained non-negative); `commits_scanned` and
-`output_bytes` are non-negative session-cumulative counters; `page_size` is
-strictly 1..100 and budgets are positive up to the server limits
-(`max_commits_scanned` <=256, `max_output_bytes` <=262144; production defaults
-are exactly 256/262144 and controlled router options may be lower). Both
+`committer_time`, `subject`). `recorded_commit`, entry `commit` and every
+`parents` item are constrained to full lowercase 40- or 64-hex Git OIDs
+(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`, covering SHA-1/SHA-256); entry times are
+signed Unix-second integers (not constrained non-negative); `commits_scanned`
+and `output_bytes` are non-negative session-cumulative counters with static
+server ceilings 256/262144; `page_size` is strictly 1..100 and budgets are
+positive up to the server limits (`max_commits_scanned` <=256,
+`max_output_bytes` <=262144; production defaults are exactly 256/262144 and
+controlled router options may be lower). Both
 routes keep their existing semantics rather than being flattened: file history
 is for one literal repo-relative blob path (renames not followed);
 directory history is first-parent for one literal non-root repo-relative
@@ -167,7 +170,9 @@ schemas pin the exact `rename_boundary_note`; `renames_followed` is always
 **Legal completeness/token combinations.** The schema encodes only
 implementation invariants expressible in Draft 2020-12 JSON Schema:
 `complete=true` iff `range_exhausted=true` and `incomplete_reasons=[]`;
-complete/truncated require `has_next=false`; `truncated=true` iff
+complete/truncated require `has_next=false`; `has_next=true` requires
+`range_exhausted=false`; `commit_scan_limit_reached` in `incomplete_reasons`
+requires `range_exhausted=false`; `truncated=true` iff
 `incomplete_reasons` contains `commit_scan_limit_reached` or
 `output_byte_limit_reached`; `shallow=true` iff `incomplete_reasons` contains
 `shallow_repository`; `incomplete_reasons` is a unique subset of those three
@@ -304,10 +309,18 @@ Directory errors use the directory-prefixed codes; `429`/`410`/`409` never
 implicitly retry or re-pin. `HEAD` returns bare `405` + `Allow: GET` with empty
 body (not JSON).
 
-**Executable validation and controlled-vs-production distinction.** New
-`tools/test_api_v1_schema.py` coverage starts real `xref serve` processes over
-independent real temporary Git fixtures (real A/B/merge commits and dirty
-snapshot, Unicode/space/literal `%` path) with production defaults:
+**Executable validation and controlled-vs-production distinction.** `tools/test_api_v1_schema.py` includes independent
+262-commit real Git pagination (`100+100+56` ordered commits, terminal
+`commit_scan_limit_reached` with `range_exhausted=false`/`has_next=false`/
+`truncated=true` for both routes, plus single-field mutations for
+`range_exhausted`, `commits_scanned=257`, `output_bytes=262145` and malformed
+OIDs), real shallow-middle `page_size=1` responses (`has_next=true`,
+`range_exhausted=false`, `complete=false`, `shallow_repository`) for both
+routes with `range_exhausted` mutation rejection, and real production-default
+32-session capacity 429 `*_history_pages_capacity_reached` on both routes with
+continuation still usable. The same suite starts real `xref serve` processes
+over independent real temporary Git fixtures (real A/B/merge commits and
+dirty snapshot, Unicode/space/literal `%` path) with production defaults:
 file/directory single-page (`page_size` 100 and omitted/default 20),
 multi-page (`page_size` 1 and 2; existing controlled Rust directory tests also
 cover page_size 20 multi-page), leading-zero/percent-encoded `page_size`,
@@ -323,15 +336,12 @@ illegal encoding/unknown/budget query `400`s, path byte-limit `400`
 UTF-8 bytes), cross-type token `409` without consumption, consumed token
 conflict, unknown/altered/terminal-replay `410`, HEAD `405`/Allow GET/empty
 non-JSON body/no side effects on initial, token and malformed positions, and
-schema mutation negative controls in both directions. Controlled low-cap
-scan-cap, 429 capacity, short TTL/fake-clock/max-lifetime, completion-time
-idle refresh and concurrent duplicate-token authority remain covered by the
-existing Rust real router/TCP tests in
-`crates/xref-server/tests/file_history_pages.rs` and
-`directory_history_pages.rs` (not run as production-default CLI processes in
-Python); the Python suite validates the exact scan-cap/shallow/output-cap
-response shapes against the closed schema and the route `429`/error envelope
-code/retryable contract from OpenAPI.
+schema mutation negative controls in both directions. Programmatically tightened
+low-cap/short-TTL/fake-clock/max-lifetime, completion-time idle refresh and
+concurrent duplicate-token authority remain covered by the existing Rust real
+router/TCP tests in `crates/xref-server/tests/file_history_pages.rs` and
+`directory_history_pages.rs` (distinct from the production-default CLI
+262-commit scan-cap/shallow-middle/32-session capacity controls above).
 
 ## Covered and intentionally uncovered
 

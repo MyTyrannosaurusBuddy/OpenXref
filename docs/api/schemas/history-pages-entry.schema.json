@@ -17,16 +17,16 @@
   "properties": {
     "commit": {
       "type": "string",
-      "minLength": 1,
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
       "description": "Full lowercase 40- or 64-hex Git commit id."
     },
     "parents": {
       "type": "array",
       "items": {
         "type": "string",
-        "minLength": 1
+        "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
       },
-      "description": "Parent commit ids in commit-header order; empty for a root commit and two or more entries for a merge commit."
+      "description": "Parent full lowercase 40- or 64-hex commit ids in commit-header order; empty for a root commit and two or more entries for a merge commit."
     },
     "author_name": { "type": "string" },
     "author_email": { "type": "string" },

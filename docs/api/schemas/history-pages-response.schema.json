@@ -33,7 +33,7 @@
     },
     "recorded_commit": {
       "type": "string",
-      "minLength": 1,
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
       "description": "Full lowercase 40- or 64-hex commit recorded in the loaded manifest's clean source_revision."
     },
     "path": {
@@ -68,20 +68,22 @@
     "commits_scanned": {
       "type": "integer",
       "minimum": 0,
-      "description": "Session-cumulative commits inspected so far; on success equals delivered cumulative work and never exceeds max_commits_scanned (cross-field comparison cannot be expressed in JSON Schema)."
+      "maximum": 256,
+      "description": "Session-cumulative commits inspected so far; static server ceiling 256, and on success never exceeds max_commits_scanned (cross-field comparison cannot be expressed in JSON Schema)."
     },
     "output_bytes": {
       "type": "integer",
       "minimum": 0,
-      "description": "Session-cumulative serialized entry JSON bytes accepted toward max_output_bytes; a rejected over-cap entry is not counted (cross-field comparison cannot be expressed in JSON Schema)."
+      "maximum": 262144,
+      "description": "Session-cumulative serialized entry JSON bytes accepted toward max_output_bytes; static server ceiling 262144; a rejected over-cap entry is not counted (cross-field comparison cannot be expressed in JSON Schema)."
     },
     "has_next": {
       "type": "boolean",
-      "description": "True only when uninspected commits remain in the fixed bounded session and no cumulative scan/output cap terminated it. Coupled with next_page_token."
+      "description": "True only when uninspected commits remain in the fixed bounded session and no cumulative scan/output cap terminated it. Coupled with next_page_token; has_next=true requires range_exhausted=false."
     },
     "range_exhausted": {
       "type": "boolean",
-      "description": "True only when every commit in the bounded session sequence was inspected and no older ancestry was cut by max_commits_scanned. Does not by itself imply complete=true (output-cap or shallow partial pages may have range_exhausted=true)."
+      "description": "True only when every commit in the bounded session sequence was inspected and no older ancestry was cut by max_commits_scanned. Does not by itself imply complete=true (output-cap or shallow partial pages may have range_exhausted=true), but must be false when has_next=true or commit_scan_limit_reached is present."
     },
     "complete": {
       "type": "boolean",
@@ -133,7 +135,8 @@
       },
       "then": {
         "properties": {
-          "next_page_token": { "type": "string", "minLength": 1 }
+          "next_page_token": { "type": "string", "minLength": 1 },
+          "range_exhausted": { "const": false }
         }
       },
       "else": {
@@ -169,6 +172,21 @@
       "then": {
         "properties": {
           "complete": { "const": true }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "commit_scan_limit_reached" }
+          }
+        },
+        "required": ["incomplete_reasons"]
+      },
+      "then": {
+        "properties": {
+          "range_exhausted": { "const": false }
         }
       }
     },

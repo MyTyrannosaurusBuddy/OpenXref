@@ -264,8 +264,10 @@ def history_token_uri(route: str, token: str) -> str:
     return f"/api/v1/{route}/history/pages?page_token={query_encode(token)}"
 
 
-def http_raw(port: int, method: str, target: str) -> tuple[int, dict[str, str], bytes]:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+def http_raw(
+    port: int, method: str, target: str, timeout: float = 20.0
+) -> tuple[int, dict[str, str], bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request(method, target)
         response = connection.getresponse()
@@ -325,11 +327,15 @@ class XrefServe:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def raw(self, method: str, target: str) -> tuple[int, dict[str, str], bytes]:
-        return http_raw(self.port, method, target)
+    def raw(
+        self, method: str, target: str, timeout: float = 20.0
+    ) -> tuple[int, dict[str, str], bytes]:
+        return http_raw(self.port, method, target, timeout=timeout)
 
-    def get(self, target: str) -> tuple[int, dict[str, str], object]:
-        status, headers, body = http_raw(self.port, "GET", target)
+    def get(
+        self, target: str, timeout: float = 20.0
+    ) -> tuple[int, dict[str, str], object]:
+        status, headers, body = http_raw(self.port, "GET", target, timeout=timeout)
         return status, headers, json.loads(body) if body else None
 
     def snapshot_id(self) -> str:
@@ -1778,8 +1784,12 @@ class HistoryPagesContractTest(unittest.TestCase):
         self.assertFalse(response_schema["additionalProperties"])
         self.assertEqual(response_schema["properties"]["page_size"]["minimum"], 1)
         self.assertEqual(response_schema["properties"]["page_size"]["maximum"], 100)
+        oid_pattern = "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        self.assertEqual(response_schema["properties"]["recorded_commit"]["pattern"], oid_pattern)
         self.assertEqual(response_schema["properties"]["max_commits_scanned"]["maximum"], 256)
         self.assertEqual(response_schema["properties"]["max_output_bytes"]["maximum"], 262144)
+        self.assertEqual(response_schema["properties"]["commits_scanned"]["maximum"], 256)
+        self.assertEqual(response_schema["properties"]["output_bytes"]["maximum"], 262144)
         self.assertEqual(response_schema["properties"]["max_commits_scanned"]["minimum"], 1)
         self.assertEqual(response_schema["properties"]["max_output_bytes"]["minimum"], 1)
         self.assertEqual(response_schema["properties"]["renames_followed"]["const"], False)
@@ -1799,6 +1809,10 @@ class HistoryPagesContractTest(unittest.TestCase):
         self.assertEqual(set(entry_schema["properties"]), expected_entry_fields)
         self.assertEqual(set(entry_schema["required"]), expected_entry_fields)
         self.assertFalse(entry_schema["additionalProperties"])
+        self.assertEqual(entry_schema["properties"]["commit"]["pattern"], oid_pattern)
+        self.assertEqual(
+            entry_schema["properties"]["parents"]["items"]["pattern"], oid_pattern
+        )
         self.assertEqual(entry_schema["properties"]["author_time"]["type"], "integer")
         self.assertEqual(entry_schema["properties"]["committer_time"]["type"], "integer")
         self.assertNotIn("minimum", entry_schema["properties"]["author_time"])
@@ -2167,6 +2181,7 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
         snapshot: str,
         path: str,
         page_size: int | None = None,
+        timeout: float = 20.0,
     ) -> list[dict]:
         pages: list[dict] = []
         token: str | None = None
@@ -2177,7 +2192,7 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
                 if token is None
                 else history_token_uri(route, token)
             )
-            status, _headers, payload = server.get(uri)
+            status, _headers, payload = server.get(uri, timeout=timeout)
             self.assertEqual(status, 200, payload)
             self.assert_history_page(route, payload, snapshot, path, page_size)
             pages.append(payload)
@@ -2721,6 +2736,7 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
                 marks[2] + "\n", encoding="utf-8", newline="\n"
             )
             snapshot = build_xref_index(repo, index)
+            validator = VALIDATORS["history_pages"]
             with XrefServe(index, repo, flags) as server:
                 for route, path in (("file", area_file), ("directory", area_dir)):
                     status, _headers, page = server.get(
@@ -2736,6 +2752,142 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
                     self.assertEqual(
                         page["incomplete_reasons"], ["shallow_repository"]
                     )
+                    # Real shallow middle page (page_size=1): uninspected
+                    # commits remain, so has_next=true requires
+                    # range_exhausted=false and complete=false while shallow.
+                    shallow_pages = self.fetch_history_pages(
+                        server, route, snapshot, path, 1
+                    )
+                    self.assertGreater(len(shallow_pages), 1)
+                    middle = shallow_pages[0]
+                    self.assertTrue(middle["shallow"])
+                    self.assertTrue(middle["has_next"])
+                    self.assertIsNotNone(middle["next_page_token"])
+                    self.assertFalse(middle["range_exhausted"])
+                    self.assertFalse(middle["complete"])
+                    self.assertFalse(middle["truncated"])
+                    self.assertEqual(
+                        middle["incomplete_reasons"], ["shallow_repository"]
+                    )
+                    self.assertFalse(shallow_pages[-1]["has_next"])
+                    self.assertIsNone(shallow_pages[-1]["next_page_token"])
+                    for item in shallow_pages:
+                        self.assertTrue(item["shallow"])
+                        self.assertFalse(item["complete"])
+                        self.assertEqual(
+                            item["incomplete_reasons"], ["shallow_repository"]
+                        )
+                    # Single-field mutation of the real shallow middle response.
+                    bad_middle = copy.deepcopy(middle)
+                    bad_middle["range_exhausted"] = True
+                    with self.assertRaises(ValidationError):
+                        validator.validate(bad_middle)
+
+    def test_history_pages_real_scan_cap_262_commits_both_routes(self) -> None:
+        flags = ("--file-history-pages", "--directory-history-pages")
+        scan_file = "src/scan/file.c"
+        scan_dir = "src/scan"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            index = root / "index"
+            branch = init_git_repo(repo)
+            commits = []
+            for index_no in range(262):
+                commit: dict = {
+                    "message": f"scan {index_no}",
+                    "files": [(scan_file, f"v{index_no}\n")],
+                }
+                if index_no:
+                    commit["parent"] = index_no
+                commits.append(commit)
+            fast_import_commits(repo, branch, commits)
+            expected_newest = git_run(
+                repo, "rev-list", "--max-count=256", "HEAD"
+            ).splitlines()
+            self.assertEqual(len(expected_newest), 256)
+            snapshot = build_xref_index(repo, index)
+            validator = VALIDATORS["history_pages"]
+            with XrefServe(index, repo, flags) as server:
+                for route, path in (("file", scan_file), ("directory", scan_dir)):
+                    pages = self.fetch_history_pages(
+                        server, route, snapshot, path, 100, timeout=120.0
+                    )
+                    self.assertEqual(
+                        [len(page["entries"]) for page in pages],
+                        [100, 100, 56],
+                        f"{route}: expected 100+100+56 scan-cap pages",
+                    )
+                    ordered = [
+                        entry["commit"] for page in pages for entry in page["entries"]
+                    ]
+                    self.assertEqual(ordered, expected_newest)
+                    last = pages[-1]
+                    self.assertTrue(last["truncated"])
+                    self.assertFalse(last["complete"])
+                    self.assertFalse(last["range_exhausted"])
+                    self.assertFalse(last["has_next"])
+                    self.assertIsNone(last["next_page_token"])
+                    self.assertEqual(
+                        last["incomplete_reasons"], ["commit_scan_limit_reached"]
+                    )
+                    self.assertEqual(last["commits_scanned"], 256)
+                    validator.validate(last)
+                    for label, updates in (
+                        ("scan cap range_exhausted true", {"range_exhausted": True}),
+                        ("scan cap commits_scanned 257", {"commits_scanned": 257}),
+                        ("scan cap output_bytes 262145", {"output_bytes": 262145}),
+                        ("scan cap recorded_commit invalid", {"recorded_commit": "not-a-commit"}),
+                    ):
+                        bad = copy.deepcopy(last)
+                        bad.update(updates)
+                        with self.assertRaises(ValidationError, msg=label):
+                            validator.validate(bad)
+                    for label, key, value in (
+                        ("scan cap entry commit x", "commit", "x"),
+                        ("scan cap entry parent ?", "parents", ["?"]),
+                    ):
+                        bad = copy.deepcopy(last)
+                        bad["entries"][0][key] = value
+                        with self.assertRaises(ValidationError, msg=label):
+                            validator.validate(bad)
+
+    def test_history_pages_real_capacity_32_sessions_both_routes(self) -> None:
+        flags = ("--file-history-pages", "--directory-history-pages")
+        with XrefServe(self.index, self.repo, flags) as server:
+            snapshot = server.snapshot_id()
+            for route, path in (("file", HISTORY_FILE), ("directory", HISTORY_DIR)):
+                tokens: list[str] = []
+                for index_no in range(32):
+                    status, _headers, payload = server.get(
+                        history_initial_uri(route, snapshot, path, 1)
+                    )
+                    self.assertEqual(
+                        status, 200, f"{route} session {index_no}: {payload}"
+                    )
+                    self.assert_history_page(route, payload, snapshot, path, 1)
+                    self.assertTrue(payload["has_next"])
+                    token = payload["next_page_token"]
+                    self.assertIsInstance(token, str)
+                    self.assertGreater(len(token), 0)
+                    tokens.append(token)
+                status, _headers, payload = server.get(
+                    history_initial_uri(route, snapshot, path, 1)
+                )
+                self.assertEqual(status, 429, payload)
+                self.assert_history_error(
+                    route,
+                    429,
+                    payload,
+                    f"{route}_history_pages_capacity_reached",
+                )
+                # Existing session continuation remains usable while capacity
+                # rejects only a new initial session.
+                status, _headers, cont = server.get(
+                    history_token_uri(route, tokens[0])
+                )
+                self.assertEqual(status, 200, cont)
+                self.assert_history_page(route, cont, snapshot, path, 1)
 
     def test_history_pages_dirty_non_git_and_partial_errors(self) -> None:
         flags = ("--file-history-pages", "--directory-history-pages")
@@ -2896,6 +3048,11 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
         signed["entries"][0]["committer_time"] = -456
         signed["entries"][0]["parents"] = []
         validator.validate(signed)
+        sha256 = copy.deepcopy(real)
+        sha256["recorded_commit"] = "a" * 64
+        sha256["entries"][0]["commit"] = "b" * 64
+        sha256["entries"][0]["parents"] = ["c" * 64, "d" * 64]
+        validator.validate(sha256)
 
         def expect_invalid(label: str, payload: dict) -> None:
             with self.assertRaises(ValidationError, msg=label):
@@ -2911,6 +3068,12 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
             ("snapshot_id", ""),
             ("snapshot_id", 1),
             ("recorded_commit", 1),
+            ("recorded_commit", "not-a-commit"),
+            ("recorded_commit", "A" * 40),
+            ("recorded_commit", "a" * 39),
+            ("recorded_commit", "a" * 41),
+            ("recorded_commit", "a" * 63),
+            ("recorded_commit", "a" * 65),
             ("path", ""),
             ("page_size", 0),
             ("page_size", 101),
@@ -2924,7 +3087,9 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
             ("max_output_bytes", 262145),
             ("max_output_bytes", 1.5),
             ("commits_scanned", -1),
+            ("commits_scanned", 257),
             ("output_bytes", -1),
+            ("output_bytes", 262145),
             ("has_next", "false"),
             ("range_exhausted", 0),
             ("complete", 1),
@@ -2940,8 +3105,12 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
 
         for label, bad_entry_updates in (
             ("entry commit type", {"commit": 1}),
+            ("entry commit malformed", {"commit": "x"}),
+            ("entry commit uppercase", {"commit": "A" * 40}),
+            ("entry commit bad length", {"commit": "a" * 39}),
             ("entry parents type", {"parents": "abc"}),
             ("entry parents item type", {"parents": [1]}),
+            ("entry parents item malformed", {"parents": ["?"]}),
             ("entry author_time float", {"author_time": 1.5}),
             ("entry author_time string", {"author_time": "1"}),
             ("entry author_time bool", {"author_time": True}),
@@ -2988,6 +3157,30 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
         expect_invalid(
             "complete with nonempty reasons",
             mutated(incomplete_reasons=["shallow_repository"]),
+        )
+        expect_invalid(
+            "has_next true with range_exhausted true even on shallow middle",
+            mutated(
+                has_next=True,
+                next_page_token="example-token-not-live",
+                range_exhausted=True,
+                complete=False,
+                truncated=False,
+                shallow=True,
+                incomplete_reasons=["shallow_repository"],
+            ),
+        )
+        expect_invalid(
+            "commit_scan_limit_reached with range_exhausted true",
+            mutated(
+                has_next=False,
+                next_page_token=None,
+                range_exhausted=True,
+                complete=False,
+                truncated=True,
+                shallow=False,
+                incomplete_reasons=["commit_scan_limit_reached"],
+            ),
         )
         expect_invalid(
             "complete false range exhausted empty reasons",
