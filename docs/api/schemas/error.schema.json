@@ -41,6 +41,7 @@
         "symbol_name_qualified_unavailable",
         "tree_descendant_unavailable",
         "refs_exact_path_unavailable",
+        "file_content_unavailable",
         "response_too_large",
         "request_too_large",
         "unsupported_media_type",

@@ -109,6 +109,82 @@ paths:
           $ref: "#/components/responses/SnapshotMismatch"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/file/find:
+    get:
+      operationId: fileFind
+      summary: Fixed-snapshot whole-file single-line literal find
+      description: >-
+        Read-only thin adapter over Searcher::file_literal_find. Four strict
+        query parameters (snapshot_id, path, needle, optional strict decimal
+        limit 1..200 default 20, never clamped); each value decodes once and
+        literal path/needle are never trimmed, case-folded, Unicode-normalized
+        or split and are not glob/regex. The fixed 8 MiB logical source budget
+        cannot be raised by request parameters. Outcomes complete/truncated/
+        budget_exhausted are not flattened and empty entries with
+        budget_exhausted are not a no-match. No total/cursor/pagination/snippet
+        or full-search fallback. HEAD returns 405 Allow: GET.
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+        - name: path
+          in: query
+          required: true
+          description: >-
+            Decoded once; literal normalized index-relative path <=4096 UTF-8
+            bytes; no trim/case folding/NFC/NFD normalization/second decode.
+          schema:
+            type: string
+            minLength: 1
+        - name: needle
+          in: query
+          required: true
+          description: >-
+            Decoded once; literal non-empty single-line UTF-8 needle <=4096
+            bytes without NUL/CR/LF; case-sensitive, no glob/regex.
+          schema:
+            type: string
+            minLength: 1
+        - name: limit
+          in: query
+          required: false
+          description: Strict decimal integer 1..=200, default 20, never clamped.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 20
+      responses:
+        "200":
+          description: Literal find page with three explicit outcomes.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/file-find-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: >-
+            Typed conflict: snapshot_mismatch for a wrong pin (checked before
+            invalid path/needle/limit) or file_content_unavailable for binary,
+            non-UTF-8 or unavailable content (distinct from no-hit).
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/error.schema.json"
+        "500":
+          description: Sanitized internal error (no SQL/source/local paths).
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/error.schema.json"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/xref/spans:
     get:
       operationId: listXrefSpans

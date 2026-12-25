@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/file-find-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot whole-file literal find response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["snapshot_id", "path", "needle", "limit", "entries", "outcome", "work"],
+  "properties": {
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "path": { "type": "string", "minLength": 1 },
+    "needle": { "type": "string", "minLength": 1 },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+    "entries": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["line", "character", "end_line", "end_character", "byte_start", "byte_end"],
+        "properties": {
+          "line": { "type": "integer", "minimum": 0 },
+          "character": { "type": "integer", "minimum": 0 },
+          "end_line": { "type": "integer", "minimum": 0 },
+          "end_character": { "type": "integer", "minimum": 0 },
+          "byte_start": { "type": "integer", "minimum": 0 },
+          "byte_end": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["complete", "truncated", "budget_exhausted"]
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "scan_budget_bytes",
+        "bytes_read",
+        "bytes_scanned",
+        "files_read",
+        "files_scanned",
+        "matches_seen",
+        "entries_returned"
+      ],
+      "properties": {
+        "algorithm": { "type": "string", "minLength": 1 },
+        "scan_budget_bytes": { "type": "integer", "const": 8388608 },
+        "bytes_read": { "type": "integer", "minimum": 0 },
+        "bytes_scanned": { "type": "integer", "minimum": 0 },
+        "files_read": { "type": "integer", "minimum": 0, "maximum": 1 },
+        "files_scanned": { "type": "integer", "minimum": 0, "maximum": 1 },
+        "matches_seen": { "type": "integer", "minimum": 0 },
+        "entries_returned": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

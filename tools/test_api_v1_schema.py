@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate actual HTTP v1 search/file/spans responses against the contract."""
 
+import http.client
 import json
 import os
 import socket
@@ -34,6 +35,7 @@ SCHEMAS = {
     "error": load_schema("error.schema.json"),
     "search": load_schema("search-response.schema.json"),
     "file": load_schema("file-response.schema.json"),
+    "file_find": load_schema("file-find-response.schema.json"),
     "spans": load_schema("spans-response.schema.json"),
     "health": load_schema("health-response.schema.json"),
     "context_item_error": load_schema("context-item-error.schema.json"),
@@ -89,6 +91,18 @@ class ApiSchemaTest(unittest.TestCase):
             "".join("z" * 100 + "\n" for _ in range(5000)),
             encoding="utf-8",
         )
+        # #156 literal find fixtures: literal %/+ space and NFC/NFD content,
+        # plus two files whose pack bytes are corrupted below into binary NUL
+        # and invalid UTF-8 content for typed file_content_unavailable tests.
+        (cls.corpus / "find_literal.txt").write_text(
+            "lit %+ caf\u00e9\nCafe\u0301 lit %+\n", encoding="utf-8"
+        )
+        (cls.corpus / "find_probe_binary.txt").write_text(
+            "find probe text\n", encoding="utf-8"
+        )
+        (cls.corpus / "find_probe_encoding.txt").write_text(
+            "find probe text\n", encoding="utf-8"
+        )
         cls.request_count = 0
         cls.index = root / "index"
         subprocess.run(
@@ -97,6 +111,33 @@ class ApiSchemaTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+        # Corrupt only the dedicated probe files inside their immutable pack
+        # ranges (lengths unchanged so the snapshot still loads).
+        current_generation = (cls.index / "CURRENT").read_text(encoding="utf-8").strip()
+        gen_dir = cls.index / "generations" / current_generation
+        manifest = json.loads((gen_dir / "manifest.json").read_text(encoding="utf-8"))
+        pack_paths = {
+            pack["id"]: gen_dir.parent
+            / pack.get("generation", current_generation)
+            / pack["file"]
+            for pack in manifest["content"]["packs"]
+        }
+        con = sqlite3.connect(gen_dir / "index.sqlite")
+        try:
+            for rel, bad_byte in (
+                ("find_probe_binary.txt", 0x00),
+                ("find_probe_encoding.txt", 0xFF),
+            ):
+                row = con.execute(
+                    "SELECT content_pack, content_offset FROM files WHERE path=?",
+                    (rel,),
+                ).fetchone()
+                assert row is not None, rel
+                with open(pack_paths[row[0]], "r+b") as handle:
+                    handle.seek(row[1])
+                    handle.write(bytes([bad_byte]))
+        finally:
+            con.close()
         cls.port = free_port()
         cls.server = subprocess.Popen(
             [
@@ -186,8 +227,21 @@ class ApiSchemaTest(unittest.TestCase):
         spec = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
         self.assertTrue(str(spec.get("openapi", "")).startswith("3.1"))
         self.assertEqual(
-            set(spec["paths"]), {"/api/v1/search", "/api/v1/file", "/api/v1/xref/spans"}
+            set(spec["paths"]),
+            {
+                "/api/v1/search",
+                "/api/v1/file",
+                "/api/v1/file/find",
+                "/api/v1/xref/spans",
+            },
         )
+        find_op = spec["paths"]["/api/v1/file/find"]["get"]
+        find_params = {p["name"]: p for p in find_op["parameters"]}
+        for required_param in ("snapshot_id", "path", "needle"):
+            self.assertTrue(find_params[required_param].get("required"))
+        self.assertEqual(find_params["limit"]["schema"]["minimum"], 1)
+        self.assertEqual(find_params["limit"]["schema"]["maximum"], 200)
+        self.assertEqual(find_params["limit"]["schema"]["default"], 20)
 
         def walk(value):
             if isinstance(value, dict):
@@ -756,6 +810,195 @@ class ApiSchemaTest(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait(timeout=5)
+
+    def test_file_find_real_http_schema_states_literal_and_errors(self) -> None:
+        def request_find(path: str, needle: str, limit: str | None = None, snapshot: str | None = None):
+            params = {
+                "snapshot_id": self.snapshot if snapshot is None else snapshot,
+                "path": path,
+                "needle": needle,
+            }
+            if limit is not None:
+                params["limit"] = limit
+            return self.get("/api/v1/file/find?" + urllib.parse.urlencode(params))
+
+        def raw_request(method: str, target: str):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                connection.request(method, target)
+                response = connection.getresponse()
+                headers = {key.lower(): value for key, value in response.getheaders()}
+                body = response.read()
+                return response.status, headers, body
+            finally:
+                connection.close()
+
+        # Truncated (K+1) and complete/no-hit literal responses validate.
+        status, _headers, truncated = request_find("many.c", "needle", "1")
+        self.assertEqual(status, 200, truncated)
+        validate("file_find", truncated)
+        self.assertEqual(truncated["snapshot_id"], self.snapshot)
+        self.assertEqual(truncated["path"], "many.c")
+        self.assertEqual(truncated["needle"], "needle")
+        self.assertEqual(truncated["limit"], 1)
+        self.assertEqual(truncated["outcome"], "truncated")
+        self.assertEqual(len(truncated["entries"]), 1)
+        self.assertEqual(truncated["work"]["entries_returned"], 1)
+        self.assertEqual(truncated["work"]["matches_seen"], 2)
+        self.assertEqual(truncated["work"]["scan_budget_bytes"], 8388608)
+        self.assertEqual(truncated["work"]["files_read"], 1)
+        self.assertEqual(truncated["work"]["files_scanned"], 1)
+        self.assertLessEqual(truncated["work"]["bytes_scanned"], truncated["work"]["bytes_read"])
+        first = truncated["entries"][0]
+        self.assertEqual(first["byte_end"] - first["byte_start"], len("needle"))
+        self.assertGreaterEqual(first["character"], 0)
+
+        status, _headers, complete = request_find("a.c", "helper")
+        self.assertEqual(status, 200, complete)
+        validate("file_find", complete)
+        self.assertEqual(complete["outcome"], "complete")
+        self.assertGreaterEqual(len(complete["entries"]), 1)
+        self.assertEqual(complete["work"]["entries_returned"], len(complete["entries"]))
+        self.assertEqual(complete["work"]["matches_seen"], len(complete["entries"]))
+        self.assertEqual(complete["work"]["bytes_scanned"], complete["work"]["bytes_read"])
+
+        status, _headers, no_hit = request_find("a.c", "absent_token_xyz_123")
+        self.assertEqual(status, 200, no_hit)
+        validate("file_find", no_hit)
+        self.assertEqual(no_hit["outcome"], "complete")
+        self.assertEqual(no_hit["entries"], [])
+        self.assertEqual(no_hit["work"]["matches_seen"], 0)
+
+        # Default limit 20 and strict decimal rejection (never clamped).
+        status, _headers, default_limit = request_find("many.c", "needle")
+        self.assertEqual(status, 200, default_limit)
+        validate("file_find", default_limit)
+        self.assertEqual(default_limit["limit"], 20)
+        self.assertEqual(default_limit["outcome"], "truncated")
+        self.assertEqual(len(default_limit["entries"]), 20)
+        for bad_limit in ("0", "201", "-1", "abc", "1.0", ""):
+            status, _headers, error = request_find("a.c", "helper", bad_limit)
+            self.assertEqual(status, 400, (bad_limit, error))
+            validate("error", error)
+            self.assertEqual(error["code"], "bad_request")
+            self.assertFalse(error["retryable"])
+
+        # Literal %/+/space and NFC/NFD needles, case-sensitive no conversion.
+        status, _headers, literal_nfc = request_find("find_literal.txt", "lit %+ caf\u00e9")
+        self.assertEqual(status, 200, literal_nfc)
+        validate("file_find", literal_nfc)
+        self.assertEqual(literal_nfc["needle"], "lit %+ caf\u00e9")
+        self.assertEqual(len(literal_nfc["entries"]), 1)
+        self.assertEqual(literal_nfc["entries"][0]["line"], 0)
+        status, _headers, literal_nfd = request_find("find_literal.txt", "Cafe\u0301 lit %+")
+        self.assertEqual(status, 200, literal_nfd)
+        validate("file_find", literal_nfd)
+        self.assertEqual(len(literal_nfd["entries"]), 1)
+        self.assertEqual(literal_nfd["entries"][0]["line"], 1)
+        status, _headers, literal_both = request_find("find_literal.txt", "lit %+")
+        self.assertEqual(status, 200, literal_both)
+        validate("file_find", literal_both)
+        self.assertEqual(len(literal_both["entries"]), 2)
+
+        # Strict query whitelist, duplicate/unknown/malformed/UTF-8 errors.
+        base = urllib.parse.urlencode(
+            {"snapshot_id": self.snapshot, "path": "a.c", "needle": "helper"}
+        )
+        for target in (
+            "/api/v1/file/find?path=a.c&needle=helper",
+            f"/api/v1/file/find?snapshot_id={urllib.parse.quote(self.snapshot)}&needle=helper",
+            f"/api/v1/file/find?{base}&offset=1",
+            f"/api/v1/file/find?{urllib.parse.urlencode({'snapshot_id': self.snapshot, 'path': 'a.c', 'needle': 'helper'})}&path=a.c",
+            f"/api/v1/file/find?snapshot_id={urllib.parse.quote(self.snapshot)}&path=%ZZ&needle=x",
+            f"/api/v1/file/find?snapshot_id={urllib.parse.quote(self.snapshot)}&path=%FF&needle=x",
+        ):
+            status, _headers, raw = raw_request("GET", target)
+            self.assertEqual(status, 400, (target, raw))
+            error = json.loads(raw)
+            validate("error", error)
+            self.assertEqual(error["code"], "bad_request")
+            self.assertFalse(error["retryable"])
+
+        # Missing/uncaught file 404; wrong pin priority 409.
+        status, _headers, missing = request_find("missing.c", "x")
+        self.assertEqual(status, 404, missing)
+        validate("error", missing)
+        self.assertEqual(missing["code"], "not_found")
+        self.assertFalse(missing["retryable"])
+        status, _headers, wrong_pin = request_find("missing.c", "x", "0", snapshot="wrong-pin")
+        self.assertEqual(status, 409, wrong_pin)
+        validate("error", wrong_pin)
+        self.assertEqual(wrong_pin["code"], "snapshot_mismatch")
+        self.assertFalse(wrong_pin["retryable"])
+        status, _headers, raw = raw_request(
+            "GET", "/api/v1/file/find?snapshot_id=wrong-pin"
+        )
+        self.assertEqual(status, 409, raw)
+        raw_error = json.loads(raw)
+        validate("error", raw_error)
+        self.assertEqual(raw_error["code"], "snapshot_mismatch")
+
+        # Corrupted pack content -> fixed sanitized 409 file_content_unavailable.
+        for probe, expected_reason in (
+            ("find_probe_binary.txt", "binary"),
+            ("find_probe_encoding.txt", "UTF-8"),
+        ):
+            status, _headers, unavailable = request_find(probe, "probe")
+            self.assertEqual(status, 409, unavailable)
+            validate("error", unavailable)
+            self.assertEqual(unavailable["code"], "file_content_unavailable")
+            self.assertFalse(unavailable["retryable"])
+            self.assertIn(expected_reason, unavailable["error"])
+            message = unavailable["error"]
+            self.assertNotIn("find_probe", message)
+            self.assertNotIn("SELECT", message)
+            self.assertNotIn(str(self.tmp.name), message)
+            self.assertNotIn("entries", unavailable)
+            self.assertNotIn("outcome", unavailable)
+            self.assertNotIn("work", unavailable)
+
+        # HEAD 405 + Allow: GET empty body with zero side effects; GET works.
+        status, headers, body = raw_request(
+            "HEAD",
+            "/api/v1/file/find?" + urllib.parse.urlencode(
+                {"snapshot_id": self.snapshot, "path": "a.c", "needle": "helper"}
+            ),
+        )
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("allow"), "GET")
+        self.assertEqual(body, b"")
+        status, _headers, after_head = request_find("a.c", "helper")
+        self.assertEqual(status, 200, after_head)
+        validate("file_find", after_head)
+
+        # Synthetic budget_exhausted empty partial validates against the closed
+        # schema; unknown outcome/extra total/wrong budget are rejected.
+        synthetic = {
+            "snapshot_id": self.snapshot,
+            "path": "over.txt",
+            "needle": "absent",
+            "limit": 20,
+            "entries": [],
+            "outcome": "budget_exhausted",
+            "work": {
+                "algorithm": "content_pack_bytes_kmp_utf16_lines",
+                "scan_budget_bytes": 8388608,
+                "bytes_read": 8388608,
+                "bytes_scanned": 8388608,
+                "files_read": 1,
+                "files_scanned": 1,
+                "matches_seen": 0,
+                "entries_returned": 0,
+            },
+        }
+        validate("file_find", synthetic)
+        for bad in (
+            {**synthetic, "outcome": "partial"},
+            {**synthetic, "total": 0},
+            {**synthetic, "work": {**synthetic["work"], "scan_budget_bytes": 999}},
+        ):
+            with self.assertRaises(AssertionError):
+                validate("file_find", bad)
 
     def test_deliberately_mismatched_payload_fails_validation(self) -> None:
         status, _headers, payload = self.get("/api/v1/search?q=helper")

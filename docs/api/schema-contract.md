@@ -1,4 +1,4 @@
-# API v1 contract slice: search + file/spans
+# API v1 contract slice: search + file/spans + fixed-snapshot file find
 
 `docs/api/openapi-v1.yaml` and `docs/api/schemas/*.schema.json` are a
 **validation slice of the existing HTTP v1 implementation**, not a new API or
@@ -6,8 +6,32 @@ a change to any response:
 
 - `GET /api/v1/search` → `search-response.schema.json`
 - `GET /api/v1/file` → `file-response.schema.json`
+- `GET /api/v1/file/find` → `file-find-response.schema.json` (#156)
 - `GET /api/v1/xref/spans` → `spans-response.schema.json`
 - shared typed error envelope → `error.schema.json`
+
+`/api/v1/file/find` (#156) is a thin read-only adapter over #154
+`Searcher::file_literal_find`: strict four-parameter query whitelist
+(`snapshot_id`/`path`/`needle`/`limit`) with each value decoded once (no
+writeback/second decode), literal path/needle never trimmed, case-folded,
+Unicode-normalized, split or interpreted as glob/regex. `limit` is strict
+decimal 1..=200 with default 20 and is never clamped. Errors stay typed:
+`400 bad_request` for invalid path/needle/limit/query encoding, `404
+not_found` for a missing or capture-skipped file, `409 snapshot_mismatch` with
+pin priority for a wrong snapshot, and a fixed sanitized `409
+file_content_unavailable` (or sanitized `500 internal`) for binary,
+non-UTF-8, unavailable or storage failures — never flattened to a 200
+no-match and never echoing source bytes, SQL or local paths. Responses map the
+#154 page field-for-field (`snapshot_id`, `path`, `needle`, `limit`,
+`entries[]` with 0-based half-open UTF-16 `line/character/end_line/end_character`
+plus raw `byte_start/byte_end`, `outcome` in `complete`/`truncated`/
+`budget_exhausted`, and `work` counters); empty `entries` with
+`budget_exhausted` is partial/unknown, not no-match, and no total/cursor/
+snippet/full-search fallback is returned. `work.scan_budget_bytes` is the
+fixed 8 MiB logical source budget; `work.bytes_read` is the logical byte
+length of the validated complete-UTF-8 content prefix (not OS physical I/O or
+CPU repeated-access count). `HEAD` returns `405` with `Allow: GET` and zero
+query/read side effects.
 
 Coordinates are 0-based UTF-16 line/character pairs and 0-based byte offsets;
 response objects are closed (`additionalProperties: false`) to the current
@@ -93,7 +117,17 @@ only independent booleans:
   `status`) must raise `ValidationError`;
 - spans contradictory flags (e.g. `complete=true, partial_reason=null` while
   `truncated=true, spans_truncated=true`) and search contradictory flags are
-  rejected; legal `next_offset=null` + incomplete search responses validate.
+  rejected; legal `next_offset=null` + incomplete search responses validate;
+- `/api/v1/file/find`: real HTTP complete/truncated/no-hit and literal
+  `%`/`+`/space/NFC/NFD responses validate against the closed
+  `file-find-response.schema.json`; strict limit/duplicate/unknown/malformed
+  query 400s, `404 not_found`, wrong-pin priority `409 snapshot_mismatch`, and
+  injected binary/invalid-UTF-8 pack content `409 file_content_unavailable`
+  (fixed sanitized message, no source/SQL/local path) validate against the
+  shared error schema; `budget_exhausted` empty-partial is validated as a
+  distinct outcome (and synthetic `budget_exhausted` payload validates while
+  unknown outcome/extra `total` is rejected); `HEAD` returns 405 with
+  `Allow: GET` and empty body.
 
 Run with a built binary:
 
@@ -106,13 +140,17 @@ them and runs this command against the release binary.
 
 ## Covered and intentionally uncovered
 
-Covered: only the three paths and schemas above, their query constraints and
-clamp semantics documented in the OpenAPI parameters, the shared typed error
-envelope, snapshot pin semantics, and the spans/search completeness flags.
+Covered: only the four paths and schemas above (`search`, `file`,
+`file/find`, `xref/spans`), their query constraints and clamp semantics
+documented in the OpenAPI parameters, the shared typed error envelope,
+snapshot pin semantics, the spans/search completeness flags and the #156
+literal find three-outcome/typed-error contract (including
+`file_content_unavailable` and fixed 8 MiB `scan_budget_bytes`).
 
 Uncovered in this slice: `/api/v1/xref`, `/refs`, `/symbols`, `/files`,
 `/file/symbols`, `/include`, `/tree`, `/stats`, `/workspace`,
 `/snapshots`, `/capabilities`; response headers other than `Retry-After`
 documentation; CLI JSON, the Agent Context response-envelope schema, MCP and
 full-schema generation. No compatible v1 response or handler was changed to
-fit a schema and no endpoint was added.
+fit a schema; the only added route/schema is the #156 `/api/v1/file/find`
+adapter over the already-accepted #154 library query.

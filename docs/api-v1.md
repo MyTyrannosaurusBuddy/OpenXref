@@ -51,11 +51,11 @@
   区分；这是服务端主动中止本次 worker 执行，不是上游网关故障。错误码已加入
   `error.schema.json`。
 - 未知的额外 query 参数为向前兼容而忽略（`GET /api/v1/file/blame`、
-  `GET /api/v1/file/diff`、`GET /api/v1/files/basename`、
-  `GET /api/v1/files/basename-prefix`、`GET /api/v1/symbols/name-prefix`、
-  `GET /api/v1/symbols/location` 与 `GET /api/v1/symbols/name-substring`
-  例外：这些路由拒绝任何未知/预算参数，见 §4.3、§4.4、§8.2、§8.3、§8.4、
-  §8.5、§8.8）；
+  `GET /api/v1/file/diff`、`GET /api/v1/file/find`、
+  `GET /api/v1/files/basename`、`GET /api/v1/files/basename-prefix`、
+  `GET /api/v1/symbols/name-prefix`、`GET /api/v1/symbols/location` 与
+  `GET /api/v1/symbols/name-substring` 例外：这些路由拒绝任何未知/预算参数，
+  见 §4.3、§4.4、§8.14、§8.2、§8.3、§8.4、§8.5、§8.8）；
   改变检索/身份语义的已知 filter 仍严格校验。`/api/v1/health`、`/api/v1/snapshots`、`/api/v1/capabilities`
   是当前 loaded process state 接口，不要求 snapshot pin；其余快照数据接口
   支持并用 `snapshot_id` 校验，`stats` 是前端 bootstrap 的未 pin 入口。
@@ -321,6 +321,15 @@ basename 前缀查询 #90 的 `/api/v1/files/basename-prefix` 也列入 `endpoin
 查询为一次有界下界二分 + 至多 K+1 次路径检查，二分探测可能触及无关路径、
 顺扫可能多检查一次不匹配边界，预处理（`dir_paths_sorted`）只在快照构建时
 做一次、不在每次 HTTP 请求重复。既有字段保持不变。详见 §8.12。
+固定快照整文件单行字面查找 #156 的 `/api/v1/file/find` 也列入 `endpoints`，
+`features.file_literal_find=true`，`limits` 增加
+`file_find_limit_default=20`、`file_find_limit_max=200`、
+`file_find_needle_max_bytes=4096`、`file_find_path_max_bytes=4096`、
+`file_find_scan_budget_bytes=8388608`（固定 8 MiB 逻辑源字节预算，请求参数
+不能提高）；顶层 `file_literal_find` 对象给出 `enabled`、`endpoint`、限额
+与 `outcomes=["complete","truncated","budget_exhausted"]`、`bytes_read_note`
+（`bytes_read` 是已验证完整 UTF-8 前缀的逻辑字节数，不是 OS 物理 I/O 或
+CPU 重复访问计数）与 `limitation`。既有字段保持不变。详见 §8.14。
 固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
 独立 `features.directory_history=true`，`limits` 增加
 `directory_history_commit_scan_default=256`、
@@ -5082,3 +5091,97 @@ HTTP 层另建目录索引、重新扫描、collect 子树或排序。不改旧 
   `playwright.real.config.ts` 中，`npm run build` 后以
   `XREF_BIN=../target/debug/xref.exe npx playwright test -c playwright.real.config.ts tree-descendant-real.e2e.ts`
   复现。
+
+## 8.14 `GET /api/v1/file/find`（#156 固定快照整文件单行字面查找 HTTP 适配）
+
+独立只读路由（始终注册，无额外 opt-in flag），薄转发一次 #154
+`Searcher::file_literal_find`，不实现 UI/MCP/cursor/全量计数、不修改库/索引/
+schema/`INDEX_FORMAT`/生产 capture，也不改旧 `/api/v1/file`、`/api/v1/search`
+行为。
+
+- **严格四参数与单次 decode**：仅接受 `snapshot_id`、`path`、`needle` 与可选
+  `limit`；未知 key、重复参数（decoded 后同名）、malformed percent、非法
+  UTF-8 及类型错误均为 typed `400 bad_request`。查询 key/value 由既有共享
+  extractor 按 form/percent 规则只解码一次且校验不写回，因此不存在第二次
+  decode：raw `+` 解码为空格（字面 `+` 须由调用方编码为 `%2B`，字面 `%`
+  为 `%25`）；二次编码路径被解码一次后是另一个字面路径（不会二次解码到
+  真实文件）。
+- **参数语义与错 pin 优先**：`snapshot_id` 必填非空；错 pin（任何非空不匹配
+  值）在 `limit`/`path`/`needle` 校验前 typed `409 snapshot_mismatch`（即错
+  pin + 缺 path/非法 limit 仍 409），不回退 CURRENT/worktree/HEAD/其它代。
+  `path` 为原始一次 decode 后的精确 literal normalized index-relative 路径
+  （非空、`<=4096` UTF-8 bytes、`/` 分隔、无 NUL/control/`\`/`:`、非绝对、
+  无 `.`/`..`/空组件；Unicode、空格、字面 `%`/`+`、NFC/NFD 是普通字符；不
+  trim、不大小写折叠、不 Unicode 归一化、不拆 `::`/`.`、不当 glob/regex）。
+  `needle` 为非空单行 UTF-8 literal `<=4096` bytes、无 NUL/CR/LF、大小写敏感。
+  `limit` 为严格十进制整数 `1..=200`、默认 20、不 clamp（空、`+1`、负数、
+  小数、非数字、`0`、`>=201` 均 `400 bad_request`）。合法结构仅调用一次
+  #154 查询并保留既有 shared admission/worker 约束；固定 8 MiB 逻辑源字节
+  预算不可由任何请求参数提高（`budget`/`cursor` 等未知参数直接 400）。
+- **成功响应（JSON 精确字段）**：`{"snapshot_id","path","needle","limit",
+  "entries":[{"line","character","end_line","end_character","byte_start",
+  "byte_end"}],"outcome","work"}`，无 `total`/`cursor`/`next_cursor`/
+  snippet/额外字段。`entries` 保持 #154 同文件排序（`byte_start` 升序、
+  同列/重叠匹配全部保留）；`line`/`character`/`end_line`/`end_character` 为
+  0-based half-open UTF-16 坐标（沿用仅 `\n` 换行、CRLF 的 `\r` 留在前一行、
+  裸 `\r` 是普通字符的既有 EOL 契约），`byte_start`/`byte_end` 为 0-based
+  half-open 原始 UTF-8 byte offset；单行 needle 保证 `end_line==line`。三态
+  不压平：`complete`（扫描到 EOF 且至多 K 个命中；空 entries 为已证无匹配）、
+  `truncated`（观察到第 K+1 个命中，entries 为前 K 个，不返回总数）、
+  `budget_exhausted`（8 MiB 逻辑源字节预算内未到 EOF/未证 K+1；其空 entries
+  是部分/未知，绝非 no-match/404）。`work` 全字段直接映射自 #154，不重算/
+  不重复全文件读取/不重排：`algorithm`、`scan_budget_bytes`（恒 8388608）、
+  `bytes_read`、`bytes_scanned`、`files_read`（恒 1）、`files_scanned`（恒 1）、
+  `matches_seen`（含 K+1 lookahead）、`entries_returned`。口径澄清：
+  `bytes_read` 是已验证为完整 UTF-8 的源内容前缀的逻辑字节长度（预算切在
+  多字节字符中间时回退到最后一个完整字符），**不是** OS 物理 I/O 或 CPU
+  重复访问数；`bytes_scanned` 是匹配器实际走过的字节前缀（至多
+  `bytes_read`）。
+- **错误语义（脱敏且区别于 no-hit）**：`InvalidPath`/`InvalidNeedle`/
+  `InvalidLimit` → `400 bad_request`；文件不存在或捕获时被跳过（`max_file_size`/
+  前 8 KiB NUL/非 UTF-8）→ `404 not_found`；错 pin → `409 snapshot_mismatch`；
+  `BinaryContent`（前 8 KiB NUL）/`UnsupportedEncoding`（非合法 UTF-8，含预算
+  前缀非法）/`ContentMissing`（pack range 不可用）→ 固定 `409
+  file_content_unavailable`，按原因给固定脱敏消息（不含源文本、SQL、内部
+  错误或本机/索引路径），绝不作为 200 空结果；`Storage` → 脱敏 `500
+  internal`。错误 envelope 仍为 shared `{error,code,retryable:false}`，不带
+  `entries`/`outcome`/`work`。`HEAD /api/v1/file/find` 显式 `405` +
+  `Allow: GET` + 空 body（含 malformed query 亦零解析/读取副作用）；其他
+  method 返回 405 且无写入。
+- **Capabilities**：`endpoints` 包含 `/api/v1/file/find`；
+  `features.file_literal_find=true`；`limits` 增加 `file_find_limit_default=20`、
+  `file_find_limit_max=200`、`file_find_needle_max_bytes=4096`、
+  `file_find_path_max_bytes=4096`、`file_find_scan_budget_bytes=8388608`；顶层
+  `file_literal_find` 对象含 `enabled`、`endpoint`、相同限额、
+  `outcomes=["complete","truncated","budget_exhausted"]`、`bytes_read_note`
+  与 `limitation`（见 §2.4）。
+- **共享 schema/contract**：`docs/api/schemas/file-find-response.schema.json`
+  为 closed schema；`docs/api/schemas/error.schema.json` 增加
+  `file_content_unavailable`；`docs/api/openapi-v1.yaml` 增加该路径 200/400/
+  404/409/500/503 与严格参数；`docs/api/schema-contract.md` 更新覆盖清单；
+  `tools/test_api_v1_schema.py` 对真实 `xref serve` 响应/错误与 synthetic
+  `budget_exhausted` 执行 Draft202012 校验。
+- **真实测试**：
+  - `crates/xref-server/tests/file_find.rs` 2 passed：in-process router 与
+    #154 库逐字段对拍（long >5000 行、重叠、CRLF/裸 CR、emoji/CJK、NFC/NFD、
+    字面 `%+`/空格、4096 needle 边界、K/K+1/limit 200、no-hit/空文件、缺失与
+    capture-skipped 404）、严格 query 负控（未知/重复/malformed/UTF-8/limit
+    边界/pin 优先 409）、注入 pack 二进制/非法 UTF-8 的固定 409
+    `file_content_unavailable` 脱敏、HEAD 405+`Allow: GET`、POST/PUT/DELETE/
+    PATCH 405、capabilities、旧 `/file` 与 `/search` 回归、无 CURRENT/generation
+    副作用；另一项 8 MiB 边界/超限测试覆盖 8 MiB 精确文件 tail `complete`、
+    >8 MiB 截断多字节字符前缀 `budget_exhausted`（空 entries 与 prefix partial
+    均非 complete）、预算外 tail 不可见、预算内 K+1 `truncated` 与拒绝
+    `budget` 提额参数。
+  - `crates/xref-cli/tests/file_find_serve.rs` 1 passed：真实 Git A/B 两代 +
+    两份固定 `--snapshot` 真实 TCP `xref serve`，对同 pin #154 库 oracle 与
+    独立 `git show` blob byte/UTF-16 oracle 逐项对拍（>5000 行两端、重叠、
+    CRLF/emoji、裸 CR、字面 `%+`/空格/NFC/NFD path/query、4096/4097 负控、
+    8 MiB 边界与 >8 MiB 空 partial/字符跨界/K+1、未捕获/不存在 404、错 pin
+    优先 409、raw URL 重复/未知/malformed/非法 UTF-8 400、HEAD/其他 method、
+    注入 pack 内容不可用脱敏 409、A/B 隔离与 dirty 工作树不可见、B 增加 64
+    个无关文件时共享文件 entries/work 不变、capabilities、旧 `/file`/`/search`
+    回归、无 CURRENT/generation 副作用）。
+  - `cargo test -p xref-server --lib file_literal_error_mapping_splits_typed_errors_and_sanitizes_content_storage`
+    1 passed：四种错误类映射 400/404/409/500、`file_content_unavailable` 与
+    `internal` 脱敏消息断言（不含源/SQL/本机路径/token）。

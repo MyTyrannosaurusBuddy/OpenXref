@@ -48,13 +48,15 @@ use xref_index::history::{
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
-    DirectoryDescendantQueryError, QueryError, SearchDeadlineExceeded, Searcher, SearcherPool,
-    SymbolLocationQueryError, SymbolLocationResolution, SymbolPrefixQueryError,
-    SymbolQualifiedOutcome, SymbolQualifiedQueryError, SymbolSubstringOutcome,
-    SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
-    DEFAULT_BASENAME_LIMIT, DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    DirectoryDescendantQueryError, FileLiteralOutcome, FileLiteralQueryError, QueryError,
+    SearchDeadlineExceeded, Searcher, SearcherPool, SymbolLocationQueryError,
+    SymbolLocationResolution, SymbolPrefixQueryError, SymbolQualifiedOutcome,
+    SymbolQualifiedQueryError, SymbolSubstringOutcome, SymbolSubstringQueryError, TreeEntry,
+    TreePageCursor, DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT,
+    DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_FILE_LITERAL_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
     DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
     MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT, MAX_DIRECTORY_DESCENDANT_PATH_BYTES,
+    MAX_FILE_LITERAL_LIMIT, MAX_FILE_LITERAL_NEEDLE_BYTES, MAX_FILE_LITERAL_SCAN_BYTES,
     MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_QUALIFIED_BYTES,
     MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS, MAX_SYMBOL_SUBSTRING_BYTES,
     MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
@@ -106,6 +108,9 @@ pub const SYMBOL_NAME_QUALIFIED_ENDPOINT: &str = "/api/v1/symbols/name-qualified
 /// directory Top-K (#123). Registered always; disabled by default with typed
 /// `tree_descendant_unavailable` and `features.tree_descendant_top_k=false`.
 pub const TREE_DESCENDANT_ENDPOINT: &str = "/api/v1/tree/descendants";
+/// Read-only fixed-snapshot whole-file single-line literal find route (#156),
+/// thin adapter over the #154 library query.
+pub const FILE_FIND_ENDPOINT: &str = "/api/v1/file/find";
 /// Cooperative full-text search execution deadline (from worker start, not
 /// admission queue wait). Queue waiting remains governed by queue_timeout.
 const DEFAULT_SEARCH_EXECUTION_DEADLINE_MS: u64 = 5_000;
@@ -1294,6 +1299,10 @@ fn router_with_workers_settings(
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/search/ast", get(v1_search_ast))
         .route("/api/v1/file", get(v1_file))
+        .route(
+            FILE_FIND_ENDPOINT,
+            get(v1_file_find).head(v1_file_find_head_not_allowed),
+        )
         .route("/api/v1/file/history", get(v1_file_history))
         .route(
             "/api/v1/directory/history",
@@ -6601,6 +6610,199 @@ fn v1_symbols_location_in(
     }
 }
 
+/// `HEAD /api/v1/file/find` is explicitly rejected with `405` and
+/// `Allow: GET`, with zero query extraction, read work or side effects.
+async fn v1_file_find_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1FileFind {
+    snapshot_id: Option<String>,
+    path: Option<String>,
+    needle: Option<String>,
+    limit: Option<String>,
+}
+
+/// Strict query whitelist and single-decode validation for
+/// `GET /api/v1/file/find`: only `snapshot_id`, `path`, `needle` and `limit`
+/// are accepted; keys and values must decode once as valid UTF-8 with valid
+/// percent escapes. Validation never writes decoded values back, so the
+/// extractor's single form decoding remains authoritative and there is no
+/// second decode. Unknown, duplicate and malformed parameters are typed 400.
+fn validate_file_find_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "path" | "needle" | "limit") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by /api/v1/file/find; only snapshot_id, path, needle and limit are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by /api/v1/file/find"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal `limit` for `/api/v1/file/find`: default 20, accepted range
+/// 1..=200, never clamped. Empty, signed (`+1`), fractional, non-digit and
+/// out-of-range values are typed 400.
+fn parse_file_find_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_FILE_LITERAL_LIMIT);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_FILE_LITERAL_LIMIT}"
+        )));
+    }
+    let limit: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_FILE_LITERAL_LIMIT}"
+        ))
+    })?;
+    if !(1..=MAX_FILE_LITERAL_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {MAX_FILE_LITERAL_LIMIT}; values are not clamped"
+        )));
+    }
+    Ok(limit)
+}
+
+fn file_find_outcome_str(outcome: FileLiteralOutcome) -> &'static str {
+    match outcome {
+        FileLiteralOutcome::Complete => "complete",
+        FileLiteralOutcome::Truncated => "truncated",
+        FileLiteralOutcome::BudgetExhausted => "budget_exhausted",
+    }
+}
+
+/// Split #154 typed library errors for HTTP: invalid inputs stay typed 400,
+/// snapshot pin mismatch is typed 409 snapshot_mismatch, unknown/unavailable
+/// file is typed 404 not_found, binary/non-UTF-8/missing pack content is a
+/// distinct fixed typed 409 `file_content_unavailable` (never emitted with
+/// source text, SQL or local paths), and storage failures are a sanitized 500
+/// internal. None of the non-success errors is flattened to a 200 no-match.
+fn file_literal_api_error(error: FileLiteralQueryError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        FileLiteralQueryError::InvalidLimit { .. }
+        | FileLiteralQueryError::InvalidPath { .. }
+        | FileLiteralQueryError::InvalidNeedle { .. } => ApiError::bad_request(message),
+        FileLiteralQueryError::SnapshotMismatch { .. } => ApiError::conflict(message),
+        FileLiteralQueryError::FileNotFound { .. } => ApiError::not_found(message),
+        FileLiteralQueryError::BinaryContent { .. } => ApiError::file_content_unavailable(
+            "file content is binary (NUL in the first 8 KiB); exact literal find coordinates cannot be produced",
+        ),
+        FileLiteralQueryError::UnsupportedEncoding { .. } => ApiError::file_content_unavailable(
+            "file content is not valid UTF-8; exact literal find coordinates cannot be produced",
+        ),
+        FileLiteralQueryError::ContentMissing { .. } => ApiError::file_content_unavailable(
+            "file content is unavailable in the loaded snapshot; exact literal find coordinates cannot be produced",
+        ),
+        FileLiteralQueryError::Storage { .. } => {
+            ApiError::internal("file literal find query failed".to_string())
+        }
+    }
+}
+
+async fn v1_file_find(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FileFind>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_file_find_query_parameters(raw.as_deref())?;
+    run(&st, move |s| v1_file_find_in(s, p)).await
+}
+
+/// Read-only fixed-snapshot whole-file single-line literal search over the
+/// pinned #154 library query. Thin adapter: no full-search/other-file/current-
+/// generation fallback, no second full-file read, no coordinate recomputation/
+/// re-sort/snippet, no client budget override, no total/cursor and no implicit
+/// retries; the fixed 8 MiB logical source budget is the library budget.
+fn v1_file_find_in(searcher: &Searcher, p: V1FileFind) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/file/find and must be non-empty".to_string(),
+        ));
+    }
+    // Pin priority: wrong pin is typed 409 before limit/path/needle handling.
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_file_find_limit(p.limit.as_deref())?;
+    let Some(path) = p.path.as_deref() else {
+        return Err(ApiError::bad_request(
+            "path is required for /api/v1/file/find".to_string(),
+        ));
+    };
+    let Some(needle) = p.needle.as_deref() else {
+        return Err(ApiError::bad_request(
+            "needle is required for /api/v1/file/find".to_string(),
+        ));
+    };
+    let page = searcher
+        .file_literal_find(snapshot_id, path, needle, Some(limit))
+        .map_err(file_literal_api_error)?;
+    let entries: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "line": entry.line,
+                "character": entry.character,
+                "end_line": entry.end_line,
+                "end_character": entry.end_character,
+                "byte_start": entry.byte_start,
+                "byte_end": entry.byte_end,
+            })
+        })
+        .collect();
+    let work = &page.work;
+    Ok(Json(json!({
+        "snapshot_id": page.snapshot_id,
+        "path": page.path,
+        "needle": page.needle,
+        "limit": page.limit,
+        "entries": entries,
+        "outcome": file_find_outcome_str(page.outcome),
+        "work": {
+            "algorithm": work.algorithm,
+            "scan_budget_bytes": work.scan_budget_bytes,
+            "bytes_read": work.bytes_read,
+            "bytes_scanned": work.bytes_scanned,
+            "files_read": work.files_read,
+            "files_scanned": work.files_scanned,
+            "matches_seen": work.matches_seen,
+            "entries_returned": work.entries_returned,
+        },
+    })))
+}
+
 #[derive(Deserialize)]
 struct V1Refs {
     symbol_id: i64,
@@ -7575,6 +7777,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/search",
             "/api/v1/search/ast",
             "/api/v1/file",
+            FILE_FIND_ENDPOINT,
             "/api/v1/file/history",
             "/api/v1/directory/history",
             FILE_HISTORY_PAGES_ENDPOINT,
@@ -7607,6 +7810,11 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "offset_max": MAX_OFFSET,
             "search_execution_deadline_ms": DEFAULT_SEARCH_EXECUTION_DEADLINE_MS,
             "file_lines_max": MAX_FILE_LINES,
+            "file_find_limit_default": DEFAULT_FILE_LITERAL_LIMIT,
+            "file_find_limit_max": MAX_FILE_LITERAL_LIMIT,
+            "file_find_needle_max_bytes": MAX_FILE_LITERAL_NEEDLE_BYTES,
+            "file_find_path_max_bytes": 4096,
+            "file_find_scan_budget_bytes": MAX_FILE_LITERAL_SCAN_BYTES,
             "file_symbols_max": 2_000,
             "refs_limit_max": 1_000,
             "relationship_limit_default": xref_index::store::DEFAULT_RELATIONSHIP_LIMIT,
@@ -7680,6 +7888,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "symbol_name_substring_top_k": st.symbol_name_substring,
             "symbol_name_qualified_top_k": st.symbol_name_qualified,
             "file_path_search": true,
+            "file_literal_find": true,
             "file_path_prefix_cursor": true,
             "file_basename_top_k": true,
             "file_basename_prefix_top_k": true,
@@ -7709,6 +7918,18 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "scan_row_budget": MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
             "covers_large_index_full_scan": false,
             "limitation": "Bounded single-cursor literal substring scan of at most 4096 symbol rows per query; outcome budget_exhausted is partial and does not prove a symbol is absent, and this is not a full-index substring search for large indexes.",
+        },
+        "file_literal_find": {
+            "enabled": true,
+            "endpoint": FILE_FIND_ENDPOINT,
+            "limit_default": DEFAULT_FILE_LITERAL_LIMIT,
+            "limit_max": MAX_FILE_LITERAL_LIMIT,
+            "needle_max_bytes": MAX_FILE_LITERAL_NEEDLE_BYTES,
+            "path_max_bytes": 4096,
+            "scan_budget_bytes": MAX_FILE_LITERAL_SCAN_BYTES,
+            "outcomes": ["complete", "truncated", "budget_exhausted"],
+            "bytes_read_note": "bytes_read is the logical byte length of the validated complete-UTF-8 content prefix (bounded by scan_budget_bytes); it is not OS physical I/O or CPU repeated-access count.",
+            "limitation": "Fixed-snapshot whole-file single-line literal search over one exact normalized index-relative path; path and needle are decoded once and never trimmed, case-folded, Unicode-normalized, split or interpreted as glob/regex; overlaps are preserved and entries are ordered by raw byte_start. complete proves EOF, truncated proves a K+1th match (no total), budget_exhausted means the fixed 8 MiB logical source budget was reached before EOF/K+1 and empty entries are not a no-match; no total/cursor/pagination/snippet/full-search fallback. Missing files return 404 not_found; binary/non-UTF-8/unavailable content returns typed 409 file_content_unavailable (never a no-hit success).",
         },
         "refs_exact_path": {
             "enabled": true,
@@ -8318,6 +8539,13 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code: "refs_exact_path_unavailable",
             message,
+        }
+    }
+    fn file_content_unavailable(message: &'static str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "file_content_unavailable",
+            message: message.to_string(),
         }
     }
     fn relationship_origin_index_missing(index: &'static str) -> Self {
@@ -10904,6 +11132,95 @@ mod tests {
         assert!(!error.contains("SELECT"), "{body}");
         assert!(!error.contains("private"), "{body}");
         assert!(!error.contains("token-xyz"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn file_literal_error_mapping_splits_typed_errors_and_sanitizes_content_storage() {
+        let invalid_limit = file_literal_api_error(FileLiteralQueryError::InvalidLimit {
+            limit: 0,
+            max: MAX_FILE_LITERAL_LIMIT,
+        });
+        assert_eq!(invalid_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit.code, "bad_request");
+        let invalid_path = file_literal_api_error(FileLiteralQueryError::InvalidPath {
+            message: "bad path".to_string(),
+        });
+        assert_eq!(invalid_path.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_path.code, "bad_request");
+        let invalid_needle = file_literal_api_error(FileLiteralQueryError::InvalidNeedle {
+            message: "bad needle".to_string(),
+        });
+        assert_eq!(invalid_needle.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_needle.code, "bad_request");
+        let mismatch = file_literal_api_error(FileLiteralQueryError::SnapshotMismatch {
+            requested: "pin-A".to_string(),
+            loaded: "pin-B".to_string(),
+        });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
+        let missing = file_literal_api_error(FileLiteralQueryError::FileNotFound {
+            path: "src/missing.txt".to_string(),
+        });
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(missing.code, "not_found");
+        // Content errors stay distinct from no-hit, share one fixed code/status
+        // and never echo source bytes, SQL, local paths or internal tokens.
+        for (error, needle) in [
+            (
+                FileLiteralQueryError::BinaryContent {
+                    path: "src/secret-source.bin".to_string(),
+                },
+                "binary",
+            ),
+            (
+                FileLiteralQueryError::UnsupportedEncoding {
+                    path: "src/secret-source.txt".to_string(),
+                },
+                "UTF-8",
+            ),
+            (
+                FileLiteralQueryError::ContentMissing {
+                    path: "src/secret-source.txt".to_string(),
+                },
+                "unavailable",
+            ),
+        ] {
+            let mapped = file_literal_api_error(error);
+            assert_eq!(mapped.status, StatusCode::CONFLICT);
+            assert_eq!(mapped.code, "file_content_unavailable");
+            assert!(mapped.message.contains(needle), "{}", mapped.message);
+            assert!(!mapped.message.contains("secret-source"));
+            assert!(!mapped.message.contains("SELECT"));
+            assert!(!mapped.message.contains("/private"));
+            let response = mapped.into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "file_content_unavailable");
+            assert_eq!(body["retryable"], false);
+            assert!(body.get("entries").is_none());
+            assert!(body.get("work").is_none());
+            assert!(body.get("outcome").is_none());
+        }
+        let storage = file_literal_api_error(FileLiteralQueryError::Storage {
+            message: "SELECT path FROM /private/secret/index.sqlite token-xyz".to_string(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.code, "internal");
+        assert!(!storage.message.contains("SELECT"));
+        assert!(!storage.message.contains("private"));
+        assert!(!storage.message.contains("token-xyz"));
+        let response = storage.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("entries").is_none());
+        assert!(body.get("work").is_none());
+        assert!(body.get("outcome").is_none());
     }
 
     #[tokio::test]
