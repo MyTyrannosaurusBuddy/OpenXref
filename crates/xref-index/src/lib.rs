@@ -30,8 +30,9 @@ pub use pipeline::{
 };
 pub use search::{
     byte_to_utf16_position, utf16_to_byte_col, AstCandidatePlan, AstPlanBudgetKind,
-    AstPlanDegradedReason, AstPlannerBudget, QueryError, SearchDeadlineExceeded, SearchHit,
-    SearchOutcome, SearchPhaseMetrics, Searcher, SearcherBindingError, DEFAULT_AST_PLANNER_BUDGET,
+    AstPlanDegradedReason, AstPlannerBudget, CandidateOrderStats, QueryError,
+    SearchDeadlineExceeded, SearchHit, SearchOutcome, SearchPhaseMetrics, Searcher,
+    SearcherBindingError, DEFAULT_AST_PLANNER_BUDGET,
 };
 pub use store::{
     RefPathCursor, RefPathPage, RefPathQueryError, RelationshipDirection, RelationshipEdge,

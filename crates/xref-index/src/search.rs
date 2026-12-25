@@ -104,11 +104,23 @@ pub struct SnapshotData {
     files: HashMap<i64, FileMeta>,
     /// All file ids in deterministic `(path, id)` order, built once at load
     /// so full-scan callers can page metadata without re-sorting or running a
-    /// full-table SQL query per request.
+    /// full-table SQL query per request. Full-text full scans iterate this
+    /// slice directly; finite candidate sets sort by `doc_order_rank` instead
+    /// of looking up/re-comparing paths per query (#168).
     file_scan_order: Vec<i64>,
     /// Shared immutable directory index built once from `files`.
     tree_index: PathDirectoryIndex,
-    doc_to_file: HashMap<u32, i64>,
+    /// `doc_id` -> index in `file_scan_order` (the fixed `(path, id)` rank),
+    /// built once from the same sorted snapshot metadata. Storing the rank
+    /// (rather than a separate file id) also replaces the old doc->file map:
+    /// `file_scan_order[rank]` is the file id. Finite candidate queries sort
+    /// only these precomputed `u32` ranks in O(C log C) integer comparisons
+    /// with zero path lookups or comparisons; sparse/empty candidates never
+    /// scan all files.
+    doc_order_rank: HashMap<u32, u32>,
+    /// One-time precompute diagnostics for the fixed candidate order (#168):
+    /// entry counts, estimated heap bytes and load-time sort/rank-map costs.
+    candidate_order_stats: CandidateOrderStats,
     /// Precomputed non-ASCII file doc ids, built once at snapshot load.
     /// Used by the case-insensitive superset (and its opt-in metrics) without
     /// an O(F) per-query sweep of all snapshot files.
@@ -123,6 +135,62 @@ pub struct SnapshotData {
     source_revision: Option<serde_json::Value>,
     /// Immutable per-mount repository provenance from `.repo` mappings.
     workspace_repositories: Option<serde_json::Value>,
+}
+
+/// Precompute diagnostics for the fixed-snapshot candidate order reuse (#168).
+/// Counts/bytes describe the immutable snapshot-shared structures built once
+/// at load; `estimated_*` are in-memory capacity estimates, not RSS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CandidateOrderStats {
+    pub files: usize,
+    pub file_scan_order_entries: usize,
+    pub file_scan_order_estimated_heap_bytes: usize,
+    pub doc_order_rank_entries: usize,
+    pub doc_order_rank_estimated_heap_bytes: usize,
+    pub estimated_heap_bytes: usize,
+    /// One-time load cost of sorting snapshot metadata into fixed `(path, id)`
+    /// order (the reused `file_scan_order`).
+    pub order_sort_ns: u64,
+    /// One-time load cost of building the new `doc_id -> order rank` map.
+    pub rank_map_build_ns: u64,
+    pub precompute_ns: u64,
+}
+
+impl SnapshotData {
+    /// Map a doc id to its immutable file id via the precomputed fixed-order
+    /// rank (`file_scan_order[rank]`). Used by the AST candidate planner.
+    fn file_id_for_doc(&self, doc_id: u32) -> Option<i64> {
+        let rank = *self.doc_order_rank.get(&doc_id)?;
+        self.file_scan_order.get(rank as usize).copied()
+    }
+}
+
+/// Candidate file id source in deterministic `(path, id)` order: either the
+/// snapshot's immutable ordered slice (full scan, zero allocation/sort) or
+/// finite candidate ranks sorted by the precomputed fixed-order rank.
+enum CandidateFileOrder<'a> {
+    FullScan(std::slice::Iter<'a, i64>),
+    Ranked {
+        ranks: std::vec::IntoIter<u32>,
+        file_scan_order: &'a [i64],
+    },
+}
+
+impl Iterator for CandidateFileOrder<'_> {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        match self {
+            Self::FullScan(iter) => iter.next().copied(),
+            Self::Ranked {
+                ranks,
+                file_scan_order,
+            } => {
+                let rank = ranks.next()?;
+                file_scan_order.get(rank as usize).copied()
+            }
+        }
+    }
 }
 
 pub struct Searcher {
@@ -545,6 +613,19 @@ pub struct SearchPhaseMetrics {
     pub candidate_trigram_eval_ns: u64,
     pub non_ascii_superset_ns: u64,
     pub candidate_order_ns: u64,
+    /// True when this query was an unconstrained full scan and iterated the
+    /// fixed snapshot `file_scan_order` directly (no id collection/sort).
+    pub candidate_order_full_scan_direct: bool,
+    /// Number of finite-candidate `doc_id -> fixed order rank` lookups done
+    /// during candidate ordering. Zero for full scans and empty candidates;
+    /// equals `candidate_files` for finite candidate sets (one O(1) lookup
+    /// per candidate, never an O(F) snapshot scan).
+    pub candidate_order_rank_lookups: usize,
+    /// Number of finite candidate file ids sorted by precomputed fixed-order
+    /// rank. Zero for full scans (direct ordered iteration) and empty sets;
+    /// sparse candidates sort only their own count, dense candidates sort C
+    /// keys with O(C log C) integer comparisons and no path hashing.
+    pub candidate_order_sorted_files: usize,
     pub candidate_filter_ns: u64,
     pub content_read_ns: u64,
     pub verify_match_ns: u64,
@@ -747,8 +828,40 @@ fn load_generation_with_store(
         );
     }
     crate::store::verify_relationship_schema(store.conn())?;
-    let metas = store.all_files()?;
-    let doc_to_file: HashMap<u32, i64> = metas.iter().map(|f| (f.doc_id, f.id)).collect();
+    let mut metas = store.all_files()?;
+    // Deterministic fixed snapshot order independent of `limit`: file path,
+    // then immutable file id. Built once here; full scans iterate it directly
+    // and finite candidates reuse its ranks (#168).
+    let order_sort_started = Instant::now();
+    metas.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
+    let file_scan_order: Vec<i64> = metas.iter().map(|meta| meta.id).collect();
+    let order_sort_ns = order_sort_started
+        .elapsed()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64;
+    let rank_map_started = Instant::now();
+    let mut doc_order_rank: HashMap<u32, u32> = HashMap::with_capacity(metas.len());
+    for (rank, meta) in metas.iter().enumerate() {
+        let rank = u32::try_from(rank)
+            .context("snapshot has more files than fit the candidate order rank")?;
+        doc_order_rank.insert(meta.doc_id, rank);
+    }
+    let rank_map_build_ns = rank_map_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let candidate_order_stats = CandidateOrderStats {
+        files: metas.len(),
+        file_scan_order_entries: file_scan_order.len(),
+        file_scan_order_estimated_heap_bytes: file_scan_order.capacity()
+            * std::mem::size_of::<i64>(),
+        doc_order_rank_entries: doc_order_rank.len(),
+        doc_order_rank_estimated_heap_bytes: doc_order_rank.capacity()
+            * (std::mem::size_of::<u32>() + std::mem::size_of::<u32>() + 1),
+        estimated_heap_bytes: file_scan_order.capacity() * std::mem::size_of::<i64>()
+            + doc_order_rank.capacity()
+                * (std::mem::size_of::<u32>() + std::mem::size_of::<u32>() + 1),
+        order_sort_ns,
+        rank_map_build_ns,
+        precompute_ns: order_sort_ns.saturating_add(rank_map_build_ns),
+    };
     let files: HashMap<i64, FileMeta> = metas.into_iter().map(|f| (f.id, f)).collect();
     for meta in files.values() {
         if meta.content_length == 0 {
@@ -789,14 +902,6 @@ fn load_generation_with_store(
             );
         }
     }
-    let mut file_scan_order: Vec<i64> = files.keys().copied().collect();
-    file_scan_order.sort_by(|a, b| {
-        files
-            .get(a)
-            .map(|meta| meta.path.as_str())
-            .cmp(&files.get(b).map(|meta| meta.path.as_str()))
-            .then_with(|| a.cmp(b))
-    });
     let tree_index = PathDirectoryIndex::from_files(&files);
     let mut non_ascii_doc_ids: Vec<u32> = files
         .values()
@@ -811,7 +916,8 @@ fn load_generation_with_store(
         files,
         file_scan_order,
         tree_index,
-        doc_to_file,
+        doc_order_rank,
+        candidate_order_stats,
         non_ascii_doc_ids,
         generation: generation.to_string(),
         sqlite_path: sqlite_path.clone(),
@@ -855,6 +961,13 @@ impl Searcher {
     /// precomputed once at snapshot load (never a per-query sweep).
     pub fn non_ascii_file_count(&self) -> usize {
         self.snapshot.non_ascii_doc_ids.len()
+    }
+
+    /// Fixed candidate-order precompute stats (#168): entry counts, estimated
+    /// heap bytes and one-time snapshot load sort/rank-map costs. Diagnostic
+    /// accessor only; it performs no per-query scan.
+    pub fn candidate_order_stats(&self) -> CandidateOrderStats {
+        self.snapshot.candidate_order_stats
     }
 
     /// Bounded one-hop SCIP relationship query over an already-loaded
@@ -1136,31 +1249,45 @@ impl Searcher {
         let neg_res: Vec<Regex> = q.neg_paths().map(compile_filter).collect::<Result<_>>()?;
         let langs: Vec<String> = q.langs().map(|s| s.to_lowercase()).collect();
 
-        let mut ids: Vec<i64> = match candidate {
-            Some(set) => set
-                .into_iter()
-                .filter_map(|d| self.snapshot.doc_to_file.get(&d).copied())
-                .collect(),
-            None => self.snapshot.files.keys().copied().collect(),
-        };
         // Deterministic order independent of `limit`: file path, then id.
-        ids.sort_by(|a, b| {
-            let pa = self
-                .snapshot
-                .files
-                .get(a)
-                .map(|f| f.path.as_str())
-                .unwrap_or("");
-            let pb = self
-                .snapshot
-                .files
-                .get(b)
-                .map(|f| f.path.as_str())
-                .unwrap_or("");
-            pa.cmp(pb).then(a.cmp(b))
-        });
+        // Full scans iterate the already-sorted fixed snapshot slice directly
+        // (no allocation/sort), while finite candidate sets map doc ids to
+        // precomputed fixed-order ranks and sort only those u32 keys. This is
+        // exact parity with the former per-comparison path lookup sort without
+        // any per-query O(F) metadata sweep.
+        let (ordered, rank_lookups, sorted_files) = match candidate {
+            Some(set) => {
+                let rank_lookups = set.len();
+                let mut ranks: Vec<u32> = Vec::with_capacity(rank_lookups);
+                for doc_id in set {
+                    if let Some(rank) = self.snapshot.doc_order_rank.get(&doc_id) {
+                        ranks.push(*rank);
+                    }
+                }
+                ranks.sort_unstable();
+                let sorted_files = ranks.len();
+                (
+                    CandidateFileOrder::Ranked {
+                        ranks: ranks.into_iter(),
+                        file_scan_order: &self.snapshot.file_scan_order,
+                    },
+                    rank_lookups,
+                    sorted_files,
+                )
+            }
+            None => (
+                CandidateFileOrder::FullScan(self.snapshot.file_scan_order.iter()),
+                0,
+                0,
+            ),
+        };
 
         add_phase_ns!(candidate_order_ns, order_start);
+        if let Some(m) = metrics.as_deref_mut() {
+            m.candidate_order_full_scan_direct = full_scan;
+            m.candidate_order_rank_lookups = rank_lookups;
+            m.candidate_order_sorted_files = sorted_files;
+        }
         // 4. Exact evaluation: a file must match the complete query (every
         //    pattern) before any hit is collected.
         let mut hits: Vec<SearchHit> = Vec::new();
@@ -1169,7 +1296,7 @@ impl Searcher {
         let mut truncated = false;
         let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
 
-        'files: for id in ids {
+        'files: for id in ordered {
             if check_deadline() {
                 return Err(SearchDeadlineExceeded {
                     scanned_files: scanned,
@@ -1441,8 +1568,7 @@ impl Searcher {
                                 Some(docs) => {
                                     let mut file_ids = HashSet::new();
                                     for doc_id in docs {
-                                        if let Some(file_id) =
-                                            self.snapshot.doc_to_file.get(&doc_id).copied()
+                                        if let Some(file_id) = self.snapshot.file_id_for_doc(doc_id)
                                         {
                                             if file_ids.insert(file_id) {
                                                 state.note_set_entry()?;
@@ -2558,6 +2684,22 @@ mod tests {
             .expect("typed SearchDeadlineExceeded");
         assert_eq!(stopped.scanned_files, 0);
         assert_eq!(stopped.candidate_files, 0);
+    }
+
+    #[test]
+    fn candidate_file_order_iterates_fixed_slice_or_sorted_ranks() {
+        let full: Vec<i64> = CandidateFileOrder::FullScan([5i64, 7, 9].iter()).collect();
+        assert_eq!(full, vec![5, 7, 9]);
+
+        let file_scan_order = [10i64, 20, 30, 40];
+        let mut ranks = vec![3u32, 0, 2];
+        ranks.sort_unstable();
+        let ranked: Vec<i64> = CandidateFileOrder::Ranked {
+            ranks: ranks.into_iter(),
+            file_scan_order: &file_scan_order,
+        }
+        .collect();
+        assert_eq!(ranked, vec![10, 30, 40]);
     }
 
     #[test]
