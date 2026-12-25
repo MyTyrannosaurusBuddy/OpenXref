@@ -51,6 +51,8 @@ fn init_repo(root: &Path) {
     fs::create_dir_all(root).unwrap();
     git(root, &["init", "-q"]);
     git(root, &["config", "core.autocrlf", "false"]);
+    // Keep NFC/NFD literal path fixtures byte-faithful on macOS runners too.
+    git(root, &["config", "core.precomposeunicode", "false"]);
     git(root, &["config", "commit.gpgsign", "false"]);
 }
 

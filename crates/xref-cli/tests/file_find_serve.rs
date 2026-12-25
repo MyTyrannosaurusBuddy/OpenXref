@@ -70,6 +70,8 @@ fn init_repo(root: &Path) {
     );
     git(root, &["config", "user.name", "File Find Serve Test"]);
     git(root, &["config", "core.autocrlf", "false"]);
+    // Keep NFC/NFD literal path fixtures byte-faithful on macOS runners too.
+    git(root, &["config", "core.precomposeunicode", "false"]);
     git(root, &["config", "commit.gpgsign", "false"]);
 }
 
