@@ -13064,11 +13064,15 @@ mod tests {
         // was collected. Gate at #4 (skip=3), drop the handler future, then
         // release: the worker stops at this next checkpoint with a running
         // cancellation, not at a nonexistent-marker first hook.
-        let query = "order_needle";
-        let (entered_rx, release_tx) = search_disconnect_test_hook::install_after(query, 3);
+        // Unique gate key (same literal query semantics via trailing whitespace)
+        // so concurrent tests using the plain "order_needle" production/recovery
+        // queries can never consume this test-only gate.
+        let query = format!("order_needle{}", " ".repeat(150));
+        let encoded_query = query.replace(' ', "%20");
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install_after(&query, 3);
         let request = axum::http::Request::builder()
             .uri(format!(
-                "/api/v1/test/search-cancel?q={query}&snapshot_id={}",
+                "/api/v1/test/search-cancel?q={encoded_query}&snapshot_id={}",
                 fx.gen_b
             ))
             .body(axum::body::Body::empty())
