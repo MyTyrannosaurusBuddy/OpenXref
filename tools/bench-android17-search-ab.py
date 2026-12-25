@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import importlib.util
 import json
 import math
@@ -58,10 +59,26 @@ BenchError = B164.BenchError
 fail = B164.fail
 
 TOOL = "tools/bench-android17-search-ab.py"
-SCHEMA = "openxref-android17-search-ab-v1"
-SCHEMA_VERSION = 1
+LEGACY_SCHEMA = "openxref-android17-search-ab-v1"
+LEGACY_SCHEMA_VERSION = 1
+LEGACY_TOOL_SHA256 = "07f63ca30df7cb61c30c1ee06ef7f055d8f916b9bba9c7ef325573c4a3f4a0b4"
+SCHEMA = "openxref-android17-search-ab-v2"
+SCHEMA_VERSION = 2
 KIND = "public-environment-diagnostic"
-PRIVATE_SCHEMA = "openxref-android17-search-ab-private-evidence-v1"
+PRIVATE_SCHEMA = "openxref-android17-search-ab-private-evidence-v2"
+PROVENANCE_SCHEMA = "openxref-build-provenance-v1"
+PROVENANCE_KEYS = {
+    "schema",
+    "code_commit",
+    "version",
+    "index_format",
+    "dirty",
+    "target",
+    "profile",
+    "cargo_locked",
+    "binary_sha256",
+    "rustc_version",
+}
 
 BASELINE_COMMIT = "85401c079bacf82361c4d5d51829add8220a500b"
 CANDIDATE_COMMIT = "976ccb62ac535b090de52fb745c73feb6146327c"
@@ -73,6 +90,13 @@ AUTHORIZED_SNAPSHOT_AGGREGATE = {
     "refs": 19139032,
     "mounts": 3,
 }
+AUTHORIZED_SNAPSHOT_FIXED_SCALE = {
+    "files": 103033,
+    "symbols": 2866954,
+    "refs": 19139032,
+}
+AUTHORIZED_MUSL_TARGET = "x86_64-unknown-linux-musl"
+AUTHORIZED_PROFILE = "release"
 FIXTURE_KINDS = ("authorized_existing_fixed_snapshot", "public_synthetic_git_ab")
 EXPECTED_LABELS = {
     "authorized_existing_fixed_snapshot": {
@@ -151,13 +175,22 @@ TOP_KEYS = {
 }
 AUTHORIZED_EXTRA_KEYS = {"artifact", "snapshot_aggregate"}
 SYNTHETIC_EXTRA_KEYS = {"fixture"}
-BINARY_KEYS = {
+LEGACY_BINARY_KEYS = {
     "code_commit",
     "version",
     "index_format",
     "dirty",
     "binary_sha256",
     "static_musl",
+}
+BINARY_KEYS = {
+    "code_commit",
+    "version",
+    "index_format",
+    "dirty",
+    "binary_sha256",
+    "static_elf",
+    "musl_release",
 }
 ENVIRONMENT_KEYS = {"os_family", "os_arch", "python", "cpu_logical"}
 WORKLOAD_KEYS = {
@@ -223,7 +256,8 @@ RESOURCE_KEYS = {"sampled", "rss_start_kb", "rss_peak_kb", "rss_end_kb", "cpu_ti
 RESOURCES_KEYS = {"baseline", "candidate"}
 VERDICT_KEYS = {"measurement_valid", "parity_ok", "controls_ok", "search_unique_p50_improved", "search_no_hit_p50_improved", "file_window_p50_improved", "improvement_established", "conclusion"}
 REDACTION_KEYS = {"self_check_ok", "private_markers_checked"}
-AUTHORIZED_ARTIFACT_KEYS = {
+SNAPSHOT_KEYS = {"files", "symbols", "refs", "mounts"}
+LEGACY_AUTHORIZED_ARTIFACT_KEYS = {
     "reused_existing_immutable_artifact",
     "index_rebuilt",
     "capture_performed",
@@ -232,6 +266,20 @@ AUTHORIZED_ARTIFACT_KEYS = {
     "reader_copies_independent",
     "reader_matches_source_artifact",
     "artifact_identity_unchanged",
+}
+AUTHORIZED_ARTIFACT_KEYS = {
+    "reused_existing_immutable_artifact",
+    "index_rebuilt",
+    "capture_performed",
+    "read_only_reader_started",
+    "reader_used_temporary_copy",
+    "reader_copies_independent",
+    "reader_copies_realpath_distinct",
+    "reader_no_shared_hardlinks",
+    "reader_matches_source_artifact",
+    "artifact_identity_unchanged",
+    "stats_identity_bound",
+    "manifest_mounts_verified",
 }
 FIXTURE_KEYS = {
     "synthetic_public",
@@ -254,7 +302,20 @@ def is_windows_reserved_name(name: str) -> bool:
     return re.fullmatch(r"(COM|LPT)[1-9]", base) is not None
 
 
-def output_guard(path_text: str) -> Path:
+def _path_is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def current_tool_sha256() -> str:
+    data = Path(__file__).resolve().read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def output_guard(path_text: str, forbidden_roots: list[Path] | tuple[Path, ...] = ()) -> Path:
     if not isinstance(path_text, str) or not path_text or path_text == "-":
         fail("bad_arguments", "output path must be a new tree-external file path")
     raw = Path(path_text)
@@ -285,13 +346,18 @@ def output_guard(path_text: str) -> Path:
             fail("output_path_unsafe", "unable to inspect output path")
     if not raw.parent.is_dir():
         fail("output_parent_missing", "output parent directory does not exist")
+    resolved = raw.absolute().resolve()
+    for root in forbidden_roots:
+        if root is not None and _path_is_within(resolved, Path(root)):
+            fail("output_inside_protected_tree", "refusing output path inside protected artifact/source/repo tree")
     return raw
 
 
-def write_json_new(path: Path, obj: Any) -> None:
+def write_json_new(path: Path, obj: Any, *, private: bool = False) -> None:
     data = json.dumps(obj, ensure_ascii=True, indent=2) + "\n"
+    mode = 0o600 if private else 0o644
     try:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     except FileExistsError:
         fail("output_exists", "refusing to overwrite an existing output path")
     except FileNotFoundError:
@@ -727,33 +793,108 @@ def pair_parity(base_event: dict[str, Any], cand_event: dict[str, Any], base_pri
     return True
 
 
-def is_static_musl_binary(path: Path) -> bool:
+def inspect_elf_binary(path: Path) -> dict[str, Any]:
     try:
         data = path.read_bytes()
     except OSError:
-        return False
+        return {
+            "elf64_x86_64": False,
+            "static_elf": False,
+            "glibc_markers": False,
+            "musl_marker": False,
+        }
+    lowered = data.lower()
+    glibc_markers = (
+        b"glibc" in lowered
+        or b"gnu c library" in lowered
+        or b"libc.so.6" in lowered
+    )
+    musl_marker = b"musl" in lowered
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-        return False
+        return {
+            "elf64_x86_64": False,
+            "static_elf": False,
+            "glibc_markers": bool(glibc_markers),
+            "musl_marker": bool(musl_marker),
+        }
     e_type = int.from_bytes(data[16:18], "little")
     e_machine = int.from_bytes(data[18:20], "little")
     if e_type not in (2, 3) or e_machine != 62:
-        return False
+        return {
+            "elf64_x86_64": False,
+            "static_elf": False,
+            "glibc_markers": bool(glibc_markers),
+            "musl_marker": bool(musl_marker),
+        }
     e_phoff = int.from_bytes(data[32:40], "little")
     e_phentsize = int.from_bytes(data[54:56], "little")
     e_phnum = int.from_bytes(data[56:58], "little")
-    if e_phoff <= 0 or e_phentsize < 56 or e_phnum <= 0:
-        return False
-    for index in range(e_phnum):
-        off = e_phoff + index * e_phentsize
-        if off + 4 > len(data):
-            return False
-        p_type = int.from_bytes(data[off : off + 4], "little")
-        if p_type == 3:  # PT_INTERP
-            return False
-    return True
+    static_elf = False
+    if e_phoff > 0 and e_phentsize >= 56 and e_phnum > 0:
+        no_interp = True
+        valid_headers = True
+        for index in range(e_phnum):
+            off = e_phoff + index * e_phentsize
+            if off + 4 > len(data):
+                valid_headers = False
+                break
+            p_type = int.from_bytes(data[off : off + 4], "little")
+            if p_type == 3:  # PT_INTERP
+                no_interp = False
+                break
+        static_elf = bool(valid_headers and no_interp)
+    return {
+        "elf64_x86_64": True,
+        "static_elf": static_elf,
+        "glibc_markers": bool(glibc_markers),
+        "musl_marker": bool(musl_marker),
+    }
 
 
-def read_binary_identity(binary_text: str, side: str, fixture_kind: str, expected_sha: str | None = None) -> dict[str, Any]:
+def elf_musl_release_ok(elf: dict[str, Any]) -> bool:
+    return bool(elf.get("static_elf") and not elf.get("glibc_markers") and elf.get("musl_marker"))
+
+
+def validate_provenance_data(data: Any, binary_info: dict[str, Any], side: str) -> dict[str, Any]:
+    if not isinstance(data, dict) or set(data.keys()) != PROVENANCE_KEYS:
+        fail("build_provenance_invalid", f"{side} build provenance schema/keys invalid")
+    if (
+        data["schema"] != PROVENANCE_SCHEMA
+        or data["code_commit"] != binary_info["code_commit"]
+        or data["version"] != binary_info["version"]
+        or data["index_format"] != AUTHORIZED_INDEX_FORMAT
+        or data["dirty"] != "false"
+        or data["target"] != AUTHORIZED_MUSL_TARGET
+        or data["profile"] != AUTHORIZED_PROFILE
+        or data["cargo_locked"] is not True
+        or data["binary_sha256"] != binary_info["binary_sha256"]
+        or not isinstance(data["rustc_version"], str)
+        or not data["rustc_version"]
+    ):
+        fail("build_provenance_invalid", f"{side} build provenance does not match exact clean musl release binary identity")
+    return data
+
+
+def load_provenance(provenance_text: str, binary_info: dict[str, Any], side: str) -> dict[str, Any]:
+    if not provenance_text:
+        fail("build_provenance_missing", f"authorized mode requires --{side}-provenance")
+    path = Path(provenance_text)
+    if not path.is_file():
+        fail("build_provenance_missing", f"{side} build provenance file missing")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        fail("build_provenance_invalid", f"{side} build provenance is not valid JSON")
+    return validate_provenance_data(data, binary_info, side)
+
+
+def read_binary_identity(
+    binary_text: str,
+    side: str,
+    fixture_kind: str,
+    expected_sha: str | None = None,
+    provenance_text: str | None = None,
+) -> dict[str, Any]:
     binary = Path(binary_text)
     if not binary.is_file():
         fail("binary_not_found", f"{side} binary not found")
@@ -765,25 +906,35 @@ def read_binary_identity(binary_text: str, side: str, fixture_kind: str, expecte
         fail("binary_identity_mismatch", f"{side} binary index_format must be 22")
     if not re.fullmatch(r"[0-9a-f]{40}", str(info.get("commit", ""))):
         fail("binary_identity_mismatch", f"{side} binary commit invalid")
-    static = is_static_musl_binary(binary)
-    if fixture_kind == "authorized_existing_fixed_snapshot":
-        expected_commit = BASELINE_COMMIT if side == "baseline" else CANDIDATE_COMMIT
-        if (
-            info.get("commit") != expected_commit
-            or info.get("version") != AUTHORIZED_VERSION
-            or not static
-        ):
-            fail("binary_identity_mismatch", f"authorized {side} binary must be clean exact public commit with static musl x86_64 build")
-    if expected_sha is not None and sha256 != expected_sha:
-        fail("binary_identity_mismatch", f"{side} binary sha256 does not match explicit expected digest")
-    return {
+    elf = inspect_elf_binary(binary)
+    static_elf = bool(elf["static_elf"])
+    musl_release = elf_musl_release_ok(elf)
+    identity = {
         "code_commit": info["commit"],
         "version": info["version"],
         "index_format": int(info["index_format"]),
         "dirty": info["dirty"],
         "binary_sha256": sha256,
-        "static_musl": bool(static),
+        "static_elf": static_elf,
+        "musl_release": musl_release,
     }
+    if fixture_kind == "authorized_existing_fixed_snapshot":
+        expected_commit = BASELINE_COMMIT if side == "baseline" else CANDIDATE_COMMIT
+        if (
+            info.get("commit") != expected_commit
+            or info.get("version") != AUTHORIZED_VERSION
+            or not static_elf
+            or not musl_release
+        ):
+            fail(
+                "binary_identity_mismatch",
+                f"authorized {side} binary must be clean exact public commit with static ELF x86_64 musl release identity",
+            )
+        load_provenance(provenance_text or "", identity, side)
+        identity["musl_release"] = True
+    if expected_sha is not None and sha256 != expected_sha:
+        fail("binary_identity_mismatch", f"{side} binary sha256 does not match explicit expected digest")
+    return identity
 
 
 def validate_workload(config: Any, fixture_kind: str) -> list[dict[str, Any]]:
@@ -1130,20 +1281,163 @@ def _wrong_pin_control(port: int, query: dict[str, Any], wrong_pin: str, timeout
     }
 
 
-def _authorized_snapshot_aggregate(stats_payload: Any) -> dict[str, int] | None:
-    if not isinstance(stats_payload, dict):
-        return None
-    files = stats_payload.get("files", stats_payload.get("indexed_files"))
-    symbols = stats_payload.get("symbols")
-    refs = stats_payload.get("refs")
+def _immutable_file_entries(index_dir: Path) -> list[tuple[Path, str]]:
+    entries: list[tuple[Path, str]] = []
+    current = index_dir / "CURRENT"
+    if not current.is_file() or current.is_symlink():
+        fail("artifact_invalid", "index CURRENT missing or is a symlink")
+    entries.append((current, "CURRENT"))
+    generations = index_dir / "generations"
+    if not generations.is_dir() or generations.is_symlink():
+        fail("artifact_invalid", "index generations directory missing or is a symlink")
+    for dirpath, dirnames, filenames in os.walk(generations, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(dirpath)
+        for dirname in dirnames:
+            if (base / dirname).is_symlink():
+                fail("reader_not_independent", "index tree contains a symlinked directory")
+        for filename in filenames:
+            if filename == "index.sqlite-shm":
+                continue
+            path = base / filename
+            if path.is_symlink():
+                fail("reader_not_independent", "index tree contains a symlinked file")
+            rel = str(path.relative_to(generations))
+            entries.append((path, rel))
+    return entries
+
+
+def _validate_reader_layout(source: Path, copies: dict[str, Path]) -> dict[str, bool]:
+    paths = {"source": source, **copies}
+    for name, path in paths.items():
+        if path.is_symlink() or not path.is_dir():
+            fail("reader_not_independent", f"{name} path must be a real directory (not symlink)")
+    resolved = {name: path.resolve() for name, path in paths.items()}
+    distinct = len(set(resolved.values())) == len(paths)
+    nested = any(
+        _path_is_within(resolved[a], resolved[b])
+        for a in resolved
+        for b in resolved
+        if a != b
+    )
+    if not distinct or nested:
+        fail("reader_not_independent", "source and reader copies must be realpath-distinct and non-nested")
+    inode_owners: dict[tuple[int, int], str] = {}
+    for name, path in paths.items():
+        for file_path, rel in _immutable_file_entries(path):
+            st = file_path.stat()
+            key = (int(st.st_dev), int(st.st_ino))
+            previous = inode_owners.get(key)
+            if previous is not None and previous != name:
+                fail("reader_shared_hardlink", "source/reader copies must not share underlying immutable files (hardlink)")
+            inode_owners[key] = name
+    return {
+        "reader_copies_realpath_distinct": True,
+        "reader_no_shared_hardlinks": True,
+        "reader_copies_independent": True,
+    }
+
+
+def _manifest_identity(index_dir: Path, pin: str) -> dict[str, int]:
+    manifest_path = index_dir / "generations" / pin / "manifest.json"
+    if not manifest_path.is_file():
+        fail("artifact_invalid", "fixed generation manifest missing")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        fail("artifact_invalid", "fixed generation manifest is not valid JSON")
+    if not isinstance(manifest, dict) or manifest.get("generation") != pin or manifest.get("format") != AUTHORIZED_INDEX_FORMAT:
+        fail("artifact_aggregate_mismatch", "fixed generation manifest identity/format mismatch")
+    workspace = manifest.get("workspace_repositories")
+    repos = workspace.get("repositories") if isinstance(workspace, dict) else None
+    selection = workspace.get("selection") if isinstance(workspace, dict) else None
+    selected_mounts = selection.get("selected_mounts") if isinstance(selection, dict) else None
+    if not isinstance(repos, list) or not repos or not isinstance(selected_mounts, list) or not selected_mounts:
+        fail("artifact_aggregate_mismatch", "fixed generation manifest repositories/selected_mounts missing")
+    if len(repos) != len(selected_mounts):
+        fail("artifact_aggregate_mismatch", "fixed generation manifest repository/mount count mismatch")
+    mounts = len(repos)
+    files = manifest.get("files")
+    symbols = manifest.get("symbols")
+    refs = manifest.get("refs")
     if not all(_is_int_payload(v) for v in (files, symbols, refs)):
-        return None
+        fail("artifact_aggregate_mismatch", "fixed generation manifest scale counts missing")
     return {
         "files": int(files),
         "symbols": int(symbols),
         "refs": int(refs),
-        "mounts": AUTHORIZED_SNAPSHOT_AGGREGATE["mounts"],
+        "mounts": int(mounts),
     }
+
+
+def _stats_identity_aggregate(
+    stats_payload: Any,
+    pin: str,
+    binary_info: dict[str, Any],
+    side: str,
+    manifest_identity: dict[str, int],
+) -> dict[str, int]:
+    if not isinstance(stats_payload, dict):
+        fail("stats_identity_mismatch", f"{side} stats payload is not an object")
+    if stats_payload.get("snapshot_id") != pin:
+        fail("stats_identity_mismatch", f"{side} stats snapshot_id differs from fixed pin")
+    build = stats_payload.get("build")
+    if not isinstance(build, dict):
+        fail("stats_identity_mismatch", f"{side} stats build identity missing")
+    if (
+        build.get("commit") != binary_info["code_commit"]
+        or build.get("version") != binary_info["version"]
+        or build.get("index_format") != AUTHORIZED_INDEX_FORMAT
+        or build.get("dirty") != "false"
+    ):
+        fail("stats_identity_mismatch", f"{side} stats build identity differs from clean exact binary identity")
+    files = stats_payload.get("files", stats_payload.get("indexed_files"))
+    symbols = stats_payload.get("symbols")
+    refs = stats_payload.get("refs")
+    if not all(_is_int_payload(v) for v in (files, symbols, refs)):
+        fail("artifact_aggregate_mismatch", f"{side} stats scale counts missing")
+    aggregate = {
+        "files": int(files),
+        "symbols": int(symbols),
+        "refs": int(refs),
+        "mounts": int(manifest_identity["mounts"]),
+    }
+    fixed_scale = {k: aggregate[k] for k in AUTHORIZED_SNAPSHOT_FIXED_SCALE}
+    if fixed_scale != AUTHORIZED_SNAPSHOT_FIXED_SCALE:
+        fail("artifact_aggregate_mismatch", f"{side} stats scale differs from fixed #146 public scale")
+    if {k: aggregate[k] for k in ("files", "symbols", "refs")} != {
+        k: manifest_identity[k] for k in ("files", "symbols", "refs")
+    }:
+        fail("artifact_aggregate_mismatch", f"{side} stats scale differs from fixed generation manifest")
+    return aggregate
+
+
+def _repo_root_if_present() -> Path | None:
+    root = HERE.parent
+    return root if (root / ".git").exists() else None
+
+
+def _restricted_roots_from_args(args: argparse.Namespace) -> list[Path]:
+    roots: list[Path] = []
+    if args.fixture == "authorized":
+        for attr in ("identity_index", "baseline_index", "candidate_index", "root"):
+            value = getattr(args, attr, "")
+            if value:
+                roots.append(Path(value))
+    repo_root = _repo_root_if_present()
+    if repo_root is not None:
+        roots.append(repo_root)
+    return roots
+
+
+def _reject_path_inside_roots(path_text: str | None, roots: list[Path], context: str) -> None:
+    if not path_text:
+        return
+    resolved = Path(path_text).absolute().resolve()
+    for root in roots:
+        if _path_is_within(resolved, root):
+            fail("output_inside_protected_tree", f"refusing {context} path inside protected artifact/source/repo tree")
 
 
 def _collect_extra_forbidden(config: dict[str, Any], extras: list[str]) -> set[str]:
@@ -1198,12 +1492,16 @@ def _validate_artifact_after(source: Path, copies: dict[str, Path], before: dict
     return {"artifact_identity_unchanged": bool(identity_unchanged), "reader_matches_source_artifact": bool(reader_matches)}
 
 
-def _ensure_private_work_dir(path_text: str | None) -> Path:
+def _ensure_private_work_dir(path_text: str | None, forbidden_roots: list[Path] | tuple[Path, ...] = ()) -> Path:
     if path_text is None:
         return Path(tempfile.mkdtemp(prefix="openxref-169-work-"))
     path = Path(path_text)
-    if not path.is_dir():
-        fail("workdir_missing", "private work directory missing")
+    if not path.is_dir() or path.is_symlink():
+        fail("workdir_missing", "private work directory missing or symlink")
+    resolved = path.resolve()
+    for root in forbidden_roots:
+        if _path_is_within(resolved, Path(root)):
+            fail("output_inside_protected_tree", "refusing private work directory inside protected artifact/source/repo tree")
     return path
 
 
@@ -1214,8 +1512,36 @@ def _server_log_path(work_dir: Path, side: str) -> Path:
     return path
 
 
+def _start_server_private(
+    binary: str,
+    index_dir: Path,
+    root: Path,
+    pin: str,
+    *,
+    timeout: float,
+    log_path: Path,
+):
+    # Create the private log with 0600 before B164.start_server opens it for
+    # truncation, so there is no 0644 creation window.
+    try:
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        fail("output_exists", "refusing existing private server log path")
+    except OSError:
+        fail("output_path_unsafe", "unable to create private server log")
+    proc, port, health = B164.start_server(binary, index_dir, root, pin, timeout=timeout, log_path=log_path)
+    try:
+        os.chmod(log_path, 0o600)
+    except OSError:
+        pass
+    return proc, port, health
+
+
 def _run_synthetic(args: argparse.Namespace, baseline_info: dict[str, Any], candidate_info: dict[str, Any], tool_sha: str) -> tuple[dict[str, Any], dict[str, Any]]:
     work = Path(tempfile.mkdtemp(prefix="openxref-169-synth-"))
+    _reject_path_inside_roots(args.out, [work], "public output")
+    _reject_path_inside_roots(args.private_out, [work], "private evidence")
     baseline_proc = candidate_proc = fixture_proc = None
     baseline_sampler = candidate_sampler = None
     try:
@@ -1237,7 +1563,7 @@ def _run_synthetic(args: argparse.Namespace, baseline_info: dict[str, Any], cand
         # fingerprinting/copying so the strict immutable-content check (which
         # includes WAL and excludes only SQLite shm/reader leases, matching
         # #164) is stable across later reader starts.
-        boot_proc, _boot_port, _boot_health = B164.start_server(
+        boot_proc, _boot_port, _boot_health = _start_server_private(
             args.candidate_binary,
             index_a,
             repo,
@@ -1250,11 +1576,12 @@ def _run_synthetic(args: argparse.Namespace, baseline_info: dict[str, Any], cand
         copy_cand = work / "reader-candidate"
         shutil.copytree(index_a, copy_base)
         shutil.copytree(index_a, copy_cand)
+        _validate_reader_layout(index_a, {"baseline": copy_base, "candidate": copy_cand})
         source_before = _validate_artifact_before(index_a, {"baseline": copy_base, "candidate": copy_cand})
         log_base = _server_log_path(work, "baseline")
         log_cand = _server_log_path(work, "candidate")
-        baseline_proc, port_base, _ = B164.start_server(args.baseline_binary, copy_base, repo, pin_a, timeout=30, log_path=log_base)
-        candidate_proc, port_cand, _ = B164.start_server(args.candidate_binary, copy_cand, repo, pin_a, timeout=30, log_path=log_cand)
+        baseline_proc, port_base, _ = _start_server_private(args.baseline_binary, copy_base, repo, pin_a, timeout=30, log_path=log_base)
+        candidate_proc, port_cand, _ = _start_server_private(args.candidate_binary, copy_cand, repo, pin_a, timeout=30, log_path=log_cand)
         config = _build_synthetic_config(port_base, pin_a, repo, 30.0)
         config["expected_version"] = candidate_info["version"]
         config["expected_index_format"] = candidate_info["index_format"]
@@ -1281,7 +1608,7 @@ def _run_synthetic(args: argparse.Namespace, baseline_info: dict[str, Any], cand
         if pin_a == pin_b:
             fail("fixture_pin_collision", "synthetic A/B pins must differ")
         log_b = _server_log_path(work, "fixture-b")
-        fixture_proc, port_b, _ = B164.start_server(args.candidate_binary, index_b, repo, pin_b, timeout=30, log_path=log_b)
+        fixture_proc, port_b, _ = _start_server_private(args.candidate_binary, index_b, repo, pin_b, timeout=30, log_path=log_b)
         direct_a = http_json_request(port_base, first_file["endpoint"], {**first_file["params"], "snapshot_id": pin_a}, timeout=30.0)
         direct_b = http_json_request(port_b, first_file["endpoint"], {**first_file["params"], "snapshot_id": pin_b}, timeout=30.0)
         wrong_on_b = http_json_request(port_b, first_file["endpoint"], {**first_file["params"], "snapshot_id": pin_a}, timeout=30.0)
@@ -1414,6 +1741,7 @@ def _run_synthetic(args: argparse.Namespace, baseline_info: dict[str, Any], cand
             },
             "warmup_discarded_events": warmup_count,
             "block_totals_ms": {f"{k[0]}:{k[1]}": round(v, 3) for k, v in private["block_totals_ms"].items()},
+            "reader_layout": _validate_reader_layout(index_a, {"baseline": copy_base, "candidate": copy_cand}),
             "events": private["private_events"],
         }
         return report, private_evidence
@@ -1450,6 +1778,17 @@ def _run_authorized(args: argparse.Namespace, baseline_info: dict[str, Any], can
     root = Path(args.root)
     if not source.is_dir() or not base_copy.is_dir() or not cand_copy.is_dir() or not root.is_dir():
         fail("artifact_invalid", "authorized index/root path missing")
+    repo_root = _repo_root_if_present()
+    protected_roots = [source, base_copy, cand_copy, root]
+    if repo_root is not None:
+        protected_roots.append(repo_root)
+    _reject_path_inside_roots(args.out, protected_roots, "public output")
+    _reject_path_inside_roots(args.private_out, protected_roots, "private evidence")
+    work_dir = _ensure_private_work_dir(args.work_dir, protected_roots)
+    if args.out and _path_is_within(Path(args.out), work_dir):
+        fail("output_inside_protected_tree", "refusing public output inside private work directory")
+    if args.private_out and _path_is_within(Path(args.private_out), work_dir):
+        fail("output_inside_protected_tree", "refusing private evidence inside private work directory")
     try:
         current_pin = (source / "CURRENT").read_text(encoding="utf-8").strip()
     except OSError:
@@ -1463,25 +1802,37 @@ def _run_authorized(args: argparse.Namespace, baseline_info: dict[str, Any], can
             fail("artifact_invalid", f"{side} reader CURRENT missing")
         if reader_pin != pin:
             fail("artifact_pin_mismatch", f"{side} reader CURRENT differs from explicit fixed pin")
-        if path.resolve() == source.resolve():
-            fail("artifact_invalid", "authorized mode requires independent read-only reader copies")
+    reader_layout = _validate_reader_layout(source, {"baseline": base_copy, "candidate": cand_copy})
+    manifest_identity = _manifest_identity(source, pin)
+    if manifest_identity["mounts"] != len(config["mount_aliases"]):
+        fail("artifact_aggregate_mismatch", "fixed generation manifest mount count differs from frozen workload mount aliases")
     _check_resources_preflight(base_copy, config)
     source_before = _validate_artifact_before(source, {"baseline": base_copy, "candidate": cand_copy})
-    work_dir = _ensure_private_work_dir(args.work_dir)
     log_base = _server_log_path(work_dir, "baseline")
     log_cand = _server_log_path(work_dir, "candidate")
     baseline_proc = candidate_proc = None
     sampler_base = sampler_cand = None
     try:
-        baseline_proc, port_base, _ = B164.start_server(args.baseline_binary, base_copy, root, pin, timeout=30, log_path=log_base)
-        candidate_proc, port_cand, _ = B164.start_server(args.candidate_binary, cand_copy, root, pin, timeout=30, log_path=log_cand)
-        stats_by_side = {}
-        for side, port in (("baseline", port_base), ("candidate", port_cand)):
+        baseline_proc, port_base, _ = _start_server_private(
+            args.baseline_binary, base_copy, root, pin, timeout=30, log_path=log_base
+        )
+        candidate_proc, port_cand, _ = _start_server_private(
+            args.candidate_binary, cand_copy, root, pin, timeout=30, log_path=log_cand
+        )
+        stats_by_side: dict[str, dict[str, int]] = {}
+        for side, port, binfo in (
+            ("baseline", port_base, baseline_info),
+            ("candidate", port_cand, candidate_info),
+        ):
             stats = http_json_request(port, "/api/v1/stats", {}, timeout=30.0)
-            aggregate = _authorized_snapshot_aggregate(stats["payload"]) if stats["status"] == 200 else None
-            if aggregate != AUTHORIZED_SNAPSHOT_AGGREGATE:
-                fail("artifact_aggregate_mismatch", f"{side} reader snapshot aggregate does not match fixed #146 public scale")
-            stats_by_side[side] = aggregate
+            if stats["status"] != 200:
+                fail("stats_identity_mismatch", f"{side} reader stats request failed")
+            stats_by_side[side] = _stats_identity_aggregate(
+                stats["payload"], pin, binfo, side, manifest_identity
+            )
+        snapshot_aggregate = dict(stats_by_side["baseline"])
+        if snapshot_aggregate != stats_by_side["candidate"]:
+            fail("artifact_aggregate_mismatch", "baseline/candidate reader scale aggregates differ")
         first_file = next(q for q in selected if q["opcode"] == "file_window")
         controls_wrong = {
             "baseline": _wrong_pin_control(port_base, first_file, config["wrong_pin"], float(config["http_timeout_s"])),
@@ -1532,18 +1883,23 @@ def _run_authorized(args: argparse.Namespace, baseline_info: dict[str, Any], can
         "cross_generation_isolation_ok": None,
         "redaction_self_check_ok": True,
     }
+    artifact_public = {
+        "reused_existing_immutable_artifact": True,
+        "index_rebuilt": False,
+        "capture_performed": False,
+        "read_only_reader_started": True,
+        "reader_used_temporary_copy": bool(reader_layout["reader_copies_realpath_distinct"]),
+        "reader_copies_independent": bool(reader_layout["reader_copies_independent"]),
+        "reader_copies_realpath_distinct": bool(reader_layout["reader_copies_realpath_distinct"]),
+        "reader_no_shared_hardlinks": bool(reader_layout["reader_no_shared_hardlinks"]),
+        "reader_matches_source_artifact": bool(after["reader_matches_source_artifact"]),
+        "artifact_identity_unchanged": bool(after["artifact_identity_unchanged"]),
+        "stats_identity_bound": True,
+        "manifest_mounts_verified": True,
+    }
     extra_public = {
-        "artifact": {
-            "reused_existing_immutable_artifact": True,
-            "index_rebuilt": False,
-            "capture_performed": False,
-            "read_only_reader_started": True,
-            "reader_used_temporary_copy": True,
-            "reader_copies_independent": True,
-            "reader_matches_source_artifact": True,
-            "artifact_identity_unchanged": True,
-        },
-        "snapshot_aggregate": dict(AUTHORIZED_SNAPSHOT_AGGREGATE),
+        "artifact": artifact_public,
+        "snapshot_aggregate": snapshot_aggregate,
     }
     report = _build_report(
         fixture_kind="authorized_existing_fixed_snapshot",
@@ -1569,6 +1925,8 @@ def _run_authorized(args: argparse.Namespace, baseline_info: dict[str, Any], can
             str(config_path),
             str(Path(args.baseline_binary).resolve()),
             str(Path(args.candidate_binary).resolve()),
+            str(Path(args.baseline_provenance).resolve()) if getattr(args, "baseline_provenance", None) else "",
+            str(Path(args.candidate_provenance).resolve()) if getattr(args, "candidate_provenance", None) else "",
             str(work_dir),
             str(log_base),
             str(log_cand),
@@ -1602,6 +1960,9 @@ def _run_authorized(args: argparse.Namespace, baseline_info: dict[str, Any], can
         "wrong_pin_controls": controls_wrong,
         "block_totals_ms": {f"{k[0]}:{k[1]}": round(v, 3) for k, v in private["block_totals_ms"].items()},
         "frozen_workload_config": config,
+        "reader_layout": reader_layout,
+        "manifest_identity": manifest_identity,
+        "stats_identity_aggregates": stats_by_side,
         "source_fingerprint_digest": B164.canonical_digest(source_before["source"]),
         "baseline_copy_fingerprint_digest": B164.canonical_digest(source_before["copies"]["baseline"]),
         "candidate_copy_fingerprint_digest": B164.canonical_digest(source_before["copies"]["candidate"]),
@@ -1628,6 +1989,17 @@ def _requests_bounded(events: list[dict[str, Any]], config: dict[str, Any]) -> b
 def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
     if not isinstance(report, dict):
         _verify_fail("report_schema_invalid", "report must be an object")
+    schema = report.get("schema")
+    if schema == LEGACY_SCHEMA:
+        legacy = True
+        expected_version = LEGACY_SCHEMA_VERSION
+        expected_tool_sha = LEGACY_TOOL_SHA256
+    elif schema == SCHEMA:
+        legacy = False
+        expected_version = SCHEMA_VERSION
+        expected_tool_sha = current_tool_sha256()
+    else:
+        _verify_fail("report_schema_invalid", "schema mismatch")
     fixture_kind = report.get("fixture_kind")
     if fixture_kind not in FIXTURE_KINDS:
         _verify_fail("report_schema_invalid", "fixture_kind invalid")
@@ -1637,28 +2009,33 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
     else:
         top_keys |= SYNTHETIC_EXTRA_KEYS
     _exact_keys(report, top_keys, "report")
-    _req(report["schema"] == SCHEMA, "report_schema_invalid", "schema mismatch")
-    _req(report["schema_version"] == SCHEMA_VERSION and _is_int(report["schema_version"]), "report_schema_invalid", "schema_version mismatch")
+    _req(report["schema_version"] == expected_version and _is_int(report["schema_version"]), "report_schema_invalid", "schema_version mismatch")
     _req(report["tool"] == TOOL, "report_schema_invalid", "tool mismatch")
     _hex64(report["tool_sha256"], "report.tool_sha256")
+    _req(report["tool_sha256"] == expected_tool_sha, "report_consistency_violation", "tool_sha256 does not match the archived/current tool version")
     _req(report["kind"] == KIND, "report_schema_invalid", "kind mismatch")
     _req(report["status"] in ("passed", "failed"), "report_schema_invalid", "status invalid")
     if require_passed:
         _req(report["status"] == "passed", "report_not_passed", "report status is not passed")
     for side in ("baseline", "candidate"):
         binary = report[side]
-        _exact_keys(binary, BINARY_KEYS, side)
+        _exact_keys(binary, LEGACY_BINARY_KEYS if legacy else BINARY_KEYS, side)
         _hex40(binary["code_commit"], f"{side}.code_commit")
         _hex64(binary["binary_sha256"], f"{side}.binary_sha256")
         _req(binary["dirty"] == "false", "report_consistency_violation", f"{side}.dirty must be 'false'")
         _req(_is_int(binary["index_format"]) and binary["index_format"] == AUTHORIZED_INDEX_FORMAT, "report_consistency_violation", f"{side}.index_format must be 22")
         _req(isinstance(binary["version"], str) and bool(binary["version"]), "report_schema_invalid", f"{side}.version invalid")
-        _req(isinstance(binary["static_musl"], bool), "report_schema_invalid", f"{side}.static_musl invalid")
+        if legacy:
+            _req(isinstance(binary["static_musl"], bool), "report_schema_invalid", f"{side}.static_musl invalid")
+            binary_identity_ok = bool(binary["static_musl"] is True)
+        else:
+            _req(isinstance(binary["static_elf"], bool) and isinstance(binary["musl_release"], bool), "report_schema_invalid", f"{side} ELF/musl identity booleans invalid")
+            binary_identity_ok = bool(binary["static_elf"] is True and binary["musl_release"] is True)
         if fixture_kind == "authorized_existing_fixed_snapshot":
             expected = BASELINE_COMMIT if side == "baseline" else CANDIDATE_COMMIT
             _req(binary["code_commit"] == expected, "report_consistency_violation", f"authorized {side} commit mismatch")
             _req(binary["version"] == AUTHORIZED_VERSION, "report_consistency_violation", f"authorized {side} version mismatch")
-            _req(binary["static_musl"] is True, "report_consistency_violation", f"authorized {side} must be static musl")
+            _req(binary_identity_ok, "report_consistency_violation", f"authorized {side} must be verified static ELF musl release identity")
     env = report["environment"]
     _exact_keys(env, ENVIRONMENT_KEYS, "environment")
     _req(env["os_family"] in ("Linux", "Windows", "Darwin"), "report_schema_invalid", "environment.os_family invalid")
@@ -1728,10 +2105,20 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
             _req(_is_int(event["candidate_files"]) and event["candidate_files"] >= 0, "report_schema_invalid", "search candidate_files invalid")
             _req(_is_int(event["scanned_files"]) and event["scanned_files"] >= 0, "report_schema_invalid", "search scanned_files invalid")
             _req(isinstance(event["full_scan"], bool), "report_schema_invalid", "search full_scan invalid")
+            _req(event["scanned_files"] <= event["candidate_files"], "report_consistency_violation", "search scanned_files must not exceed candidate_files")
+            if fixture_kind == "authorized_existing_fixed_snapshot":
+                _req(event["outcome"] == "success" and event["response_complete"] is True and event["response_truncated"] is False, "report_consistency_violation", "frozen search class event must be complete success")
+                _req(event["full_scan"] is False, "report_consistency_violation", "frozen finite-candidate search event must not be full_scan")
+                _req(event["candidate_files"] > 0, "report_consistency_violation", "frozen search candidate_files must be positive")
+                _req(event["scanned_files"] == event["candidate_files"], "report_consistency_violation", "frozen complete search scanned_files must equal candidate_files")
+                if event["class"] == "search_unique":
+                    _req(event["result_count"] == 1, "report_consistency_violation", "frozen search_unique result_count must be 1")
+                else:
+                    _req(event["result_count"] == 0, "report_consistency_violation", "frozen search_no_hit result_count must be 0")
         else:
             _req(event["response_complete"] is None and event["response_truncated"] is None, "report_consistency_violation", "file_window complete/truncated must be null")
             _req(event["outcome"] == "success", "report_consistency_violation", "file_window event must be success in passed report")
-            _req(_is_int(event["result_count"]) and event["result_count"] >= 0, "report_schema_invalid", "file_window result_count invalid")
+            _req(_is_int(event["result_count"]) and event["result_count"] >= 1, "report_consistency_violation", "file_window result_count must be positive")
             _req(event["candidate_files"] is None and event["scanned_files"] is None and event["full_scan"] is None, "report_consistency_violation", "file_window work counters must be null")
         by_repeat_side.setdefault((event["repeat"], event["side"]), []).append(event)
     # Execution order must follow the fixed AB/BA/AB schedule in complete blocks.
@@ -1802,19 +2189,43 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
     expected_file_positive = all(e["oracle_ok"] is True and e["outcome"] == "success" for e in events if e["class"] == "file_window")
     _req(controls["file_window_positive_pin_ok"] == expected_file_positive, "report_consistency_violation", "controls.file_window_positive_pin_ok mismatch")
     if fixture_kind == "authorized_existing_fixed_snapshot":
-        _req(report["snapshot_aggregate"] == AUTHORIZED_SNAPSHOT_AGGREGATE, "report_consistency_violation", "snapshot_aggregate mismatch")
+        aggregate = report["snapshot_aggregate"]
+        _exact_keys(aggregate, SNAPSHOT_KEYS, "snapshot_aggregate")
+        for key in ("files", "symbols", "refs", "mounts"):
+            _req(_is_int(aggregate[key]) and aggregate[key] > 0, "report_schema_invalid", f"snapshot_aggregate.{key} invalid")
+        if legacy:
+            _req(aggregate == AUTHORIZED_SNAPSHOT_AGGREGATE, "report_consistency_violation", "snapshot_aggregate mismatch")
+        else:
+            _req({k: aggregate[k] for k in AUTHORIZED_SNAPSHOT_FIXED_SCALE} == AUTHORIZED_SNAPSHOT_FIXED_SCALE, "report_consistency_violation", "snapshot_aggregate scale mismatch")
+            _req(aggregate["mounts"] == len(workload["mount_aliases"]), "report_consistency_violation", "snapshot_aggregate.mounts must match observed frozen mount aliases")
         artifact = report["artifact"]
-        _exact_keys(artifact, AUTHORIZED_ARTIFACT_KEYS, "artifact")
-        expected_artifact = {
-            "reused_existing_immutable_artifact": True,
-            "index_rebuilt": False,
-            "capture_performed": False,
-            "read_only_reader_started": True,
-            "reader_used_temporary_copy": True,
-            "reader_copies_independent": True,
-            "reader_matches_source_artifact": True,
-            "artifact_identity_unchanged": True,
-        }
+        _exact_keys(artifact, LEGACY_AUTHORIZED_ARTIFACT_KEYS if legacy else AUTHORIZED_ARTIFACT_KEYS, "artifact")
+        if legacy:
+            expected_artifact = {
+                "reused_existing_immutable_artifact": True,
+                "index_rebuilt": False,
+                "capture_performed": False,
+                "read_only_reader_started": True,
+                "reader_used_temporary_copy": True,
+                "reader_copies_independent": True,
+                "reader_matches_source_artifact": True,
+                "artifact_identity_unchanged": True,
+            }
+        else:
+            expected_artifact = {
+                "reused_existing_immutable_artifact": True,
+                "index_rebuilt": False,
+                "capture_performed": False,
+                "read_only_reader_started": True,
+                "reader_used_temporary_copy": True,
+                "reader_copies_independent": True,
+                "reader_copies_realpath_distinct": True,
+                "reader_no_shared_hardlinks": True,
+                "reader_matches_source_artifact": True,
+                "artifact_identity_unchanged": True,
+                "stats_identity_bound": True,
+                "manifest_mounts_verified": True,
+            }
         _req(artifact == expected_artifact, "report_consistency_violation", "artifact flags mismatch")
     else:
         fixture = report["fixture"]
@@ -1834,7 +2245,12 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
         if res["sampled"] is False:
             _req(all(res[key] is None for key in ("rss_start_kb", "rss_peak_kb", "rss_end_kb", "cpu_ticks_delta")), "report_consistency_violation", f"resources.{side} unsampled entries must be null")
         else:
-            _req(any(res[key] is not None for key in ("rss_start_kb", "rss_peak_kb", "rss_end_kb", "cpu_ticks_delta")), "report_consistency_violation", f"resources.{side} sampled but all null")
+            _req(_is_int(res["rss_peak_kb"]), "report_consistency_violation", f"resources.{side} sampled peak RSS must be present")
+            for key in ("rss_start_kb", "rss_end_kb"):
+                if res[key] is not None:
+                    _req(res[key] <= res["rss_peak_kb"], "report_consistency_violation", f"resources.{side}.{key} exceeds peak RSS")
+            if res["cpu_ticks_delta"] is not None:
+                _req(_is_int(res["cpu_ticks_delta"]), "report_schema_invalid", f"resources.{side}.cpu_ticks_delta invalid")
     verdict = report["verdict"]
     _exact_keys(verdict, VERDICT_KEYS, "verdict")
     unique_imp = comparisons["search_unique"]["candidate_p50_ms"] < comparisons["search_unique"]["baseline_p50_ms"]
@@ -1867,14 +2283,27 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
 
 
 def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
-    out_path = output_guard(args.out)
-    private_path = output_guard(args.private_out) if args.private_out else None
+    restricted_roots = _restricted_roots_from_args(args)
+    out_path = output_guard(args.out, restricted_roots)
+    private_path = output_guard(args.private_out, restricted_roots) if args.private_out else None
     if private_path is not None and private_path.resolve() == out_path.resolve():
         fail("output_exists", "public and private output paths must differ")
-    tool_sha = B164.sha256_file(Path(__file__).resolve())
+    tool_sha = current_tool_sha256()
     fixture_kind = "authorized_existing_fixed_snapshot" if args.fixture == "authorized" else "public_synthetic_git_ab"
-    baseline_info = read_binary_identity(args.baseline_binary, "baseline", fixture_kind, args.expect_baseline_sha256)
-    candidate_info = read_binary_identity(args.candidate_binary, "candidate", fixture_kind, args.expect_candidate_sha256)
+    baseline_info = read_binary_identity(
+        args.baseline_binary,
+        "baseline",
+        fixture_kind,
+        args.expect_baseline_sha256,
+        getattr(args, "baseline_provenance", "") or None,
+    )
+    candidate_info = read_binary_identity(
+        args.candidate_binary,
+        "candidate",
+        fixture_kind,
+        args.expect_candidate_sha256,
+        getattr(args, "candidate_provenance", "") or None,
+    )
     if args.fixture == "authorized":
         report, private = _run_authorized(args, baseline_info, candidate_info, tool_sha)
     else:
@@ -1882,7 +2311,7 @@ def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, A
     validate_public_report(report, require_passed=True)
     write_json_new(out_path, report)
     if private_path is not None:
-        write_json_new(private_path, private)
+        write_json_new(private_path, private, private=True)
     return report, private
 
 
@@ -1907,6 +2336,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--work-dir", default="")
     parser.add_argument("--expect-baseline-sha256", default=None)
     parser.add_argument("--expect-candidate-sha256", default=None)
+    parser.add_argument("--baseline-provenance", default="")
+    parser.add_argument("--candidate-provenance", default="")
     parser.add_argument("--verify-report", default="")
     return parser.parse_args(argv)
 
@@ -1955,12 +2386,18 @@ def main(argv: list[str] | None = None) -> int:
             "bad_arguments",
             "binary_not_found",
             "binary_identity_mismatch",
+            "build_provenance_missing",
+            "build_provenance_invalid",
             "config_invalid",
             "pin_mismatch",
             "artifact_invalid",
             "artifact_pin_mismatch",
             "artifact_aggregate_mismatch",
             "reader_artifact_mismatch",
+            "reader_not_independent",
+            "reader_shared_hardlink",
+            "stats_identity_mismatch",
+            "output_inside_protected_tree",
             "resource_blocker",
             "workdir_missing",
             "report_not_passed",

@@ -10,6 +10,7 @@ import io
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 BENCH = HERE / "bench-android17-search-ab.py"
@@ -114,6 +116,83 @@ def serve_once(response: bytes, *, delay_before_send: float = 0.0, delay_after_s
     return port, thread, done
 
 
+def fake_index(root: Path, pin: str = "gen-test", *, mounts: int = 3, scale=(103033, 2866954, 19139032)) -> Path:
+    gens = root / "generations" / pin
+    gens.mkdir(parents=True)
+    (root / "CURRENT").write_text(pin + "\n", encoding="utf-8")
+    manifest = {
+        "generation": pin,
+        "format": 22,
+        "files": scale[0],
+        "symbols": scale[1],
+        "refs": scale[2],
+        "workspace_repositories": {
+            "kind": "openxref-workspace-repositories",
+            "mode": "repo_manifest_mounts",
+            "schema_version": 1,
+            "repositories": [{"mount": f"m{i}"} for i in range(mounts)],
+            "selection": {"selected_mounts": [f"m{i}" for i in range(mounts)]},
+        },
+    }
+    (gens / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (gens / "content.bin").write_bytes(b"immutable")
+    return root
+
+
+def fake_elf(markers: bytes, *, interp: bool = False) -> bytes:
+    header = bytearray(64 + 56)
+    header[0:4] = b"\x7fELF"
+    header[4] = 2
+    header[5] = 1
+    header[16:18] = (3).to_bytes(2, "little")
+    header[18:20] = (62).to_bytes(2, "little")
+    header[32:40] = (64).to_bytes(8, "little")
+    header[54:56] = (56).to_bytes(2, "little")
+    header[56:58] = (1).to_bytes(2, "little")
+    header[64 : 64 + 4] = (3 if interp else 1).to_bytes(4, "little")
+    return bytes(header) + markers
+
+
+def rederive_report(report: dict) -> None:
+    events = report["events"]
+    for side in ("baseline", "candidate"):
+        for cls in ("file_window", "search_no_hit", "search_unique"):
+            report["summary"][side][cls] = B._summary_side_class(
+                [e for e in events if e["side"] == side and e["class"] == cls]
+            )
+    comparisons = {
+        cls: B._comparison(report["summary"]["baseline"][cls], report["summary"]["candidate"][cls])
+        for cls in ("file_window", "search_no_hit", "search_unique")
+    }
+    report["summary"]["comparison"] = comparisons
+    by_class = {
+        cls: all(e["parity_ok"] is True for e in events if e["class"] == cls)
+        for cls in ("file_window", "search_no_hit", "search_unique")
+    }
+    report["summary"]["parity"] = {
+        "all_classes_parity_ok": all(by_class.values()),
+        "by_class": by_class,
+    }
+    unique_imp = comparisons["search_unique"]["candidate_p50_ms"] < comparisons["search_unique"]["baseline_p50_ms"]
+    nohit_imp = comparisons["search_no_hit"]["candidate_p50_ms"] < comparisons["search_no_hit"]["baseline_p50_ms"]
+    file_imp = comparisons["file_window"]["candidate_p50_ms"] < comparisons["file_window"]["baseline_p50_ms"]
+    if unique_imp and nohit_imp:
+        conclusion = "both_search_classes_p50_improved"
+    elif unique_imp or nohit_imp:
+        conclusion = "one_search_class_p50_improved"
+    else:
+        conclusion = "no_search_class_p50_improved_measured"
+    report["verdict"].update(
+        {
+            "search_unique_p50_improved": unique_imp,
+            "search_no_hit_p50_improved": nohit_imp,
+            "file_window_p50_improved": file_imp,
+            "improvement_established": bool(unique_imp and nohit_imp),
+            "conclusion": conclusion,
+        }
+    )
+
+
 class HarnessTests(unittest.TestCase):
     report: dict
     private: dict
@@ -158,6 +237,11 @@ class HarnessTests(unittest.TestCase):
     def test_synthetic_fixture_end_to_end_schedule_parity_and_privacy(self) -> None:
         report = self.report
         B.validate_public_report(report, require_passed=True)
+        self.assertEqual(report["schema"], "openxref-android17-search-ab-v2")
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(report["tool_sha256"], B.current_tool_sha256())
+        self.assertIn("static_elf", report["baseline"])
+        self.assertIn("musl_release", report["baseline"])
         self.assertEqual(report["fixture_kind"], "public_synthetic_git_ab")
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["workload"]["selected_classes"], ["file_window", "search_no_hit", "search_unique"])
@@ -356,7 +440,10 @@ class HarnessTests(unittest.TestCase):
             lambda r: r["verdict"].update({"conclusion": "no_search_class_p50_improved_measured" if r["verdict"]["conclusion"] != "no_search_class_p50_improved_measured" else "one_search_class_p50_improved"}),
             lambda r: r["controls"].update({"result_parity_ok": False}),
             lambda r: r["controls"].update({"all_requests_bounded": False}),
-            lambda r: r["resources"]["baseline"].update({"rss_start_kb": 1}) if r["resources"]["baseline"]["sampled"] is False else r["resources"]["baseline"].update({"rss_start_kb": (r["resources"]["baseline"]["rss_start_kb"] or 0) + 1}),
+            lambda r: r["resources"]["baseline"].update({"sampled": False, "rss_start_kb": 1}),
+            lambda r: r["resources"]["baseline"].update({"sampled": True, "rss_start_kb": 10, "rss_peak_kb": 5, "rss_end_kb": 5, "cpu_ticks_delta": 0}),
+            lambda r: r.update({"tool_sha256": "0" * 64}),
+            lambda r: r["candidate"].update({"musl_release": "yes"}),
             lambda r: r["redaction"].update({"self_check_ok": False}),
             lambda r: r.update({"limitations": ["changed limitation"]}),
             lambda r: r.update({"extra_field": True}),
@@ -520,25 +607,307 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(res["error_class"], "timeout")
         self.assertEqual(res["status"], 200)
         self.assertEqual(res["body_bytes"], 4)
-        # Static musl ELF check: no PT_INTERP accepted, PT_INTERP rejected.
+        # ELF static/musl vs static-gnu distinction is tested deterministically below.
+
+
+    def test_legacy_archived_report_and_frozen_class_work_constraints(self) -> None:
+        archived = HERE.parent / "docs" / "data" / "android17-search-ab-169.results.json"
+        report = json.loads(archived.read_text(encoding="utf-8"))
+        self.assertEqual(report["schema"], "openxref-android17-search-ab-v1")
+        self.assertEqual(report["tool_sha256"], B.LEGACY_TOOL_SHA256)
+        B.validate_public_report(report, require_passed=True)
+        # Tool digest is bound to the archived script version, never all-zero/arbitrary.
+        bad = copy.deepcopy(report)
+        bad["tool_sha256"] = "0" * 64
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(bad)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+        # Mutate BOTH sides and recompute summaries/comparisons/verdict: direct frozen
+        # class result/work constraints must still reject.
+        for label, mutate, expected_text in (
+            (
+                "search_unique result_count=0",
+                lambda e: e.update({"result_count": 0}),
+                "result_count must be 1",
+            ),
+            (
+                "search_no_hit result_count=1",
+                lambda e: e.update({"result_count": 1}),
+                "result_count must be 0",
+            ),
+            (
+                "scanned_files=candidate_files+1",
+                lambda e: e.update({"scanned_files": e["candidate_files"] + 1}),
+                "scanned_files must not exceed candidate_files",
+            ),
+        ):
+            bad = copy.deepcopy(report)
+            cls = "search_unique" if "unique" in label else ("search_no_hit" if "no_hit" in label else "search_unique")
+            for event in bad["events"]:
+                if event["class"] == cls:
+                    mutate(event)
+            # Recompute the report-level derived fields so only the new direct
+            # event-level frozen-work constraint can catch the tamper.
+            for side in ("baseline", "candidate"):
+                for c in ("file_window", "search_no_hit", "search_unique"):
+                    bad["summary"][side][c] = B._summary_side_class(
+                        [e for e in bad["events"] if e["side"] == side and e["class"] == c]
+                    )
+            bad["summary"]["comparison"] = {
+                c: B._comparison(bad["summary"]["baseline"][c], bad["summary"]["candidate"][c])
+                for c in ("file_window", "search_no_hit", "search_unique")
+            }
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(bad)
+            self.assertEqual(ctx.exception.code, "report_consistency_violation", label)
+            self.assertIn(expected_text, ctx.exception.message, label)
+        # v2 synthetic report also validates, but with the current tool digest only.
+        self.assertEqual(B.validate_public_report(self.report, require_passed=True), None)
+        bad = copy.deepcopy(self.report)
+        bad["tool_sha256"] = B.LEGACY_TOOL_SHA256
+        with self.assertRaises(B.BenchError):
+            B.validate_public_report(bad)
+
+    def test_reader_independence_manifest_mounts_stats_identity_and_protected_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            header = bytearray(64 + 56)
-            header[0:4] = b"\x7fELF"
-            header[4] = 2
-            header[5] = 1
-            header[16:18] = (3).to_bytes(2, "little")
-            header[18:20] = (62).to_bytes(2, "little")
-            header[32:40] = (64).to_bytes(8, "little")
-            header[54:56] = (56).to_bytes(2, "little")
-            header[56:58] = (1).to_bytes(2, "little")
-            header[64 + 0 : 64 + 4] = (1).to_bytes(4, "little")
-            static_path = Path(tmp) / "static.elf"
-            static_path.write_bytes(bytes(header))
-            self.assertTrue(B.is_static_musl_binary(static_path))
-            header[64 + 0 : 64 + 4] = (3).to_bytes(4, "little")
-            interp_path = Path(tmp) / "interp.elf"
-            interp_path.write_bytes(bytes(header))
-            self.assertFalse(B.is_static_musl_binary(interp_path))
+            root = Path(tmp)
+            source = fake_index(root / "source", "gen-t", mounts=3)
+            base = fake_index(root / "base", "gen-t", mounts=3)
+            cand = fake_index(root / "cand", "gen-t", mounts=3)
+            layout = B._validate_reader_layout(source, {"baseline": base, "candidate": cand})
+            self.assertTrue(layout["reader_copies_realpath_distinct"])
+            self.assertTrue(layout["reader_no_shared_hardlinks"])
+            self.assertTrue(layout["reader_copies_independent"])
+            # Same path / same reader pair / nested copy rejected.
+            with self.assertRaises(B.BenchError) as ctx:
+                B._validate_reader_layout(source, {"baseline": source, "candidate": cand})
+            self.assertEqual(ctx.exception.code, "reader_not_independent")
+            with self.assertRaises(B.BenchError) as ctx:
+                B._validate_reader_layout(source, {"baseline": base, "candidate": base})
+            self.assertEqual(ctx.exception.code, "reader_not_independent")
+            nested = fake_index(source / "nested", "gen-t", mounts=3)
+            with self.assertRaises(B.BenchError) as ctx:
+                B._validate_reader_layout(source, {"baseline": base, "candidate": nested})
+            self.assertEqual(ctx.exception.code, "reader_not_independent")
+            # Symlinked reader path rejected when platform permits symlink creation.
+            link = root / "link-reader"
+            try:
+                link.symlink_to(base, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                link = None
+            if link is not None:
+                with self.assertRaises(B.BenchError) as ctx:
+                    B._validate_reader_layout(source, {"baseline": link, "candidate": cand})
+                self.assertEqual(ctx.exception.code, "reader_not_independent")
+            # Shared underlying hardlinked immutable file rejected.
+            hard = fake_index(root / "hard", "gen-t", mounts=3)
+            src_file = next((base / "generations" / "gen-t").glob("content.bin"))
+            dst_file = hard / "generations" / "gen-t" / "content.bin"
+            if dst_file.exists():
+                dst_file.unlink()
+            try:
+                os.link(src_file, dst_file)
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(B.BenchError) as ctx:
+                    B._validate_reader_layout(source, {"baseline": base, "candidate": hard})
+                self.assertEqual(ctx.exception.code, "reader_shared_hardlink")
+            # Manifest mount count is observed, not a constant.
+            self.assertEqual(B._manifest_identity(source, "gen-t")["mounts"], 3)
+            other = fake_index(root / "othermounts", "gen-t", mounts=2)
+            self.assertEqual(B._manifest_identity(other, "gen-t")["mounts"], 2)
+            bad_manifest = fake_index(root / "badmounts", "gen-t", mounts=3)
+            mp = bad_manifest / "generations" / "gen-t" / "manifest.json"
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            data["workspace_repositories"]["selection"]["selected_mounts"] = ["m0"]
+            mp.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(B.BenchError) as ctx:
+                B._manifest_identity(bad_manifest, "gen-t")
+            self.assertEqual(ctx.exception.code, "artifact_aggregate_mismatch")
+            # Stats must bind pin + exact build identity + fixed scale + manifest counts.
+            binfo = {
+                "code_commit": B.CANDIDATE_COMMIT,
+                "version": "0.1.0",
+                "index_format": 22,
+                "dirty": "false",
+                "binary_sha256": "0" * 64,
+            }
+            manifest_identity = B._manifest_identity(source, "gen-t")
+            stats = {
+                "snapshot_id": "gen-t",
+                "build": {
+                    "commit": B.CANDIDATE_COMMIT,
+                    "version": "0.1.0",
+                    "index_format": 22,
+                    "dirty": "false",
+                },
+                "files": 103033,
+                "symbols": 2866954,
+                "refs": 19139032,
+            }
+            agg = B._stats_identity_aggregate(stats, "gen-t", binfo, "candidate", manifest_identity)
+            self.assertEqual(agg, {"files": 103033, "symbols": 2866954, "refs": 19139032, "mounts": 3})
+            for mutate, code in (
+                (lambda s: s.update({"snapshot_id": "gen-other"}), "stats_identity_mismatch"),
+                (lambda s: s["build"].update({"commit": B.BASELINE_COMMIT}), "stats_identity_mismatch"),
+                (lambda s: s["build"].update({"dirty": "true"}), "stats_identity_mismatch"),
+                (lambda s: s.update({"files": 1}), "artifact_aggregate_mismatch"),
+            ):
+                bad_stats = copy.deepcopy(stats)
+                mutate(bad_stats)
+                with self.assertRaises(B.BenchError) as ctx:
+                    B._stats_identity_aggregate(bad_stats, "gen-t", binfo, "candidate", manifest_identity)
+                self.assertEqual(ctx.exception.code, code)
+            # Output/workdir/log path protection + private mode 0600.
+            protected = root / "protected-index"
+            protected.mkdir()
+            with self.assertRaises(B.BenchError) as ctx:
+                B.output_guard(str(protected / "report.json"), [protected])
+            self.assertEqual(ctx.exception.code, "output_inside_protected_tree")
+            with self.assertRaises(B.BenchError) as ctx:
+                B._ensure_private_work_dir(str(protected), [protected])
+            self.assertEqual(ctx.exception.code, "output_inside_protected_tree")
+            source_root = fake_index(root / "source-root", "gen-t", mounts=3)
+            with self.assertRaises(B.BenchError) as ctx:
+                B.output_guard(str(source_root / "generations" / "gen-t" / "leak.json"), [source_root])
+            self.assertEqual(ctx.exception.code, "output_inside_protected_tree")
+            # Private evidence uses 0600; public report uses 0644.
+            modes = []
+            real_open = os.open
+
+            def spy_open(path, flags, mode=0o777):
+                modes.append(mode)
+                return real_open(path, flags, mode)
+
+            out_dir = root / "outputs"
+            out_dir.mkdir()
+            with mock.patch("os.open", side_effect=spy_open):
+                B.write_json_new(out_dir / "private.json", {"p": 1}, private=True)
+                B.write_json_new(out_dir / "public.json", {"p": 1}, private=False)
+            self.assertEqual(modes, [0o600, 0o644])
+            log_modes = []
+            with mock.patch("os.open", side_effect=lambda path, flags, mode=0o777: (log_modes.append(mode), real_open(path, flags, mode))[1]), mock.patch.object(
+                B.B164, "start_server", return_value=(None, 1, {"ready": True})
+            ):
+                B._start_server_private("bin", root, root, "pin", timeout=1, log_path=out_dir / "serve.log")
+            self.assertEqual(log_modes, [0o600])
+            self.assertTrue((out_dir / "serve.log").exists())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((out_dir / "private.json").stat().st_mode), 0o600)
+
+    def test_musl_identity_provenance_and_static_gnu_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            musl_bin = root / "musl.elf"
+            musl_bin.write_bytes(fake_elf(b"rustc version 1 stats_ab 4musl libc marker"))
+            elf = B.inspect_elf_binary(musl_bin)
+            self.assertTrue(elf["static_elf"])
+            self.assertFalse(elf["glibc_markers"])
+            self.assertTrue(elf["musl_marker"])
+            self.assertTrue(B.elf_musl_release_ok(elf))
+            gnu_bin = root / "gnu-static.elf"
+            gnu_bin.write_bytes(fake_elf(b"GNU C Library glibc-2.41 GLIBC_TUNABLES"))
+            gnu_elf = B.inspect_elf_binary(gnu_bin)
+            self.assertTrue(gnu_elf["static_elf"])
+            self.assertTrue(gnu_elf["glibc_markers"])
+            self.assertFalse(gnu_elf["musl_marker"])
+            self.assertFalse(B.elf_musl_release_ok(gnu_elf))
+            interp_bin = root / "dynamic-musl.elf"
+            interp_bin.write_bytes(fake_elf(b"musl libc marker", interp=True))
+            interp_elf = B.inspect_elf_binary(interp_bin)
+            self.assertFalse(interp_elf["static_elf"])
+            self.assertFalse(B.elf_musl_release_ok(interp_elf))
+            binfo = {
+                "code_commit": B.BASELINE_COMMIT,
+                "version": "0.1.0",
+                "index_format": 22,
+                "dirty": "false",
+                "binary_sha256": "a" * 64,
+            }
+            provenance = {
+                "schema": B.PROVENANCE_SCHEMA,
+                "code_commit": B.BASELINE_COMMIT,
+                "version": "0.1.0",
+                "index_format": 22,
+                "dirty": "false",
+                "target": "x86_64-unknown-linux-musl",
+                "profile": "release",
+                "cargo_locked": True,
+                "binary_sha256": "a" * 64,
+                "rustc_version": "rustc 1.99.1",
+            }
+            self.assertEqual(B.validate_provenance_data(provenance, binfo, "baseline"), provenance)
+            for key, value in (
+                ("target", "x86_64-unknown-linux-gnu"),
+                ("profile", "dev"),
+                ("cargo_locked", False),
+                ("dirty", "true"),
+                ("binary_sha256", "b" * 64),
+                ("code_commit", B.CANDIDATE_COMMIT),
+                ("rustc_version", ""),
+            ):
+                bad = dict(provenance)
+                bad[key] = value
+                with self.assertRaises(B.BenchError) as ctx:
+                    B.validate_provenance_data(bad, binfo, "baseline")
+                self.assertEqual(ctx.exception.code, "build_provenance_invalid", key)
+            bad = dict(provenance)
+            bad["extra"] = 1
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_provenance_data(bad, binfo, "baseline")
+            self.assertEqual(ctx.exception.code, "build_provenance_invalid")
+            with self.assertRaises(B.BenchError) as ctx:
+                B.load_provenance("", binfo, "baseline")
+            self.assertEqual(ctx.exception.code, "build_provenance_missing")
+            # Real gcc -static glibc binary (when available) is rejected by the same marker rule.
+            gcc_out = root / "real-gnu-static"
+            try:
+                completed = subprocess.run(
+                    ["gcc", "-static", "-x", "c", "-", "-o", str(gcc_out)],
+                    input="int main(void){return 0;}\n",
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                completed = None
+            if completed is not None and completed.returncode == 0 and gcc_out.is_file():
+                real_elf = B.inspect_elf_binary(gcc_out)
+                self.assertTrue(real_elf["static_elf"])
+                self.assertTrue(real_elf["glibc_markers"])
+                self.assertFalse(B.elf_musl_release_ok(real_elf))
+
+
+    def test_identity_failure_writes_no_public_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "no-report.json"
+            priv = Path(tmp) / "no-private.json"
+            stdout = io.StringIO()
+            with mock.patch.object(
+                B,
+                "_validate_artifact_after",
+                return_value={"artifact_identity_unchanged": False, "reader_matches_source_artifact": True},
+            ), contextlib.redirect_stdout(stdout):
+                rc = B.main(
+                    [
+                        "--fixture",
+                        "synthetic",
+                        "--baseline-binary",
+                        str(self.binary),
+                        "--candidate-binary",
+                        str(self.binary),
+                        "--out",
+                        str(out),
+                        "--private-out",
+                        str(priv),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["error"]["code"], "artifact_identity_changed")
+            self.assertFalse(out.exists())
+            self.assertFalse(priv.exists())
 
 
 if __name__ == "__main__":

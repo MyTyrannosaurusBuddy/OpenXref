@@ -25,8 +25,11 @@ format22 artifact 与 #164 冻结单读 workload，比较公开 clean 基线
     `cargo build --release --locked --target x86_64-unknown-linux-musl -p xref-cli`
     构建的 static-pie ELF x86-64（无 `PT_INTERP`；未用历史 #164 reader
     或浮动 main 顶替）；
-  - 运行工具 `tools/bench-android17-search-ab.py` SHA-256
-    `07f63ca30df7cb61c30c1ee06ef7f055d8f916b9bba9c7ef325573c4a3f4a0b4`。
+  - 原始 v1 报告由 `tools/bench-android17-search-ab.py` 旧版本生成，归档
+    `tool_sha256=07f63ca30df7cb61c30c1ee06ef7f055d8f916b9bba9c7ef325573c4a3f4a0b4`；
+    验收工具加固后当前 v2 脚本 SHA-256 为
+    `d3e2baf5ac5bd62f171c0845f090b321245926a9fed8254e39912735a1bfc3cc`（`--verify-report` 强制 v1 报告匹配已归档旧摘要、v2 报告匹配当前脚本
+    摘要，全零/任意摘要均拒绝）。原报告事件与结论未改写。
 - **只读 artifact 与预检**：仅复用 #146 已授权既有 immutable artifact
   （公开聚合规模 `files=103,033 / symbols=2,866,954 / refs=19,139,032 /
   mounts=3`，format 22）及其冻结 workload；源 artifact 与两个独立
@@ -151,8 +154,85 @@ python3 tools/bench-android17-search-ab.py --fixture authorized \
   --private-out <new-private-evidence.json> \
   --work-dir <private-work-dir> \
   --expect-baseline-sha256 <baseline-binary-sha256> \
-  --expect-candidate-sha256 <candidate-binary-sha256>
+  --expect-candidate-sha256 <candidate-binary-sha256> \
+  --baseline-provenance <baseline-build-provenance.json> \
+  --candidate-provenance <candidate-build-provenance.json>
 ```
+
+授权模式要求每个 side 的本地 build provenance JSON（不公开、留授权环境）：
+schema `openxref-build-provenance-v1`，字段严格为 `schema/code_commit/version/
+index_format/dirty/target/profile/cargo_locked/binary_sha256/rustc_version`；
+`target` 必须为 `x86_64-unknown-linux-musl`、`profile=release`、
+`cargo_locked=true`、clean exact commit/version/format/dirty 与 binary digest
+匹配实际二进制；结合 ELF 检查（x86-64 static-pie、无 `PT_INTERP`、含 musl
+marker、无 glibc markers）才置 `static_elf=true` / `musl_release=true`，
+静态 glibc 二进制（即使无解释器）被拒绝。
+
+## 验收工具加固（v2，follow-up）
+
+按 #169 复核仅修验收漏洞，未调优、未重跑 capture、未改写原报告事件/结论，
+公开结果文件 `docs/data/android17-search-ab-169.results.json` 保持 v1 原样，
+并保留其原版本验证路径（legacy schema/tool digest + 新增 frozen class
+约束）：
+
+- **reader 独立性与三仓观测**：启动前规范化路径互异且非嵌套、拒绝 symlink
+  目录/文件；对 source/baseline/candidate 三棵 immutable 树收集
+  `(st_dev, st_ino)`，任一对共享底层硬链接即 typed
+  `reader_shared_hardlink`；`reader_copies_independent` /
+  `reader_copies_realpath_distinct` / `reader_no_shared_hardlinks` 为观测布尔
+  而非常量。`mounts` 不再硬编码：读取固定 generation 的真实
+  `manifest.json` 的 `workspace_repositories.repositories` 与
+  `selection.selected_mounts`（长度必须一致且非空），并与冻结 workload 的
+  `mount_aliases` 数量核对；`/api/v1/health` 校验固定 pin，
+  `/api/v1/stats` 校验 `snapshot_id==pin`、`build.commit/version/
+  index_format/dirty` 等于 clean exact reader 二进制身份、scale 与 manifest
+  和 #146 公开 scale 一致；任何不一致 typed blocker 不输出报告。
+- **static ELF vs musl release**：`inspect_elf_binary` 区分
+  `static_elf`（x86-64 ELF 无 PT_INTERP）与 `musl_release`（另有 musl
+  marker、无 glibc markers，并且 exact clean commit + `x86_64-unknown-
+  linux-musl`/`release`/`cargo_locked` provenance + 实际 binary SHA-256
+  全部匹配）。v2 authorized 报告要求两侧 `static_elf=true` 且
+  `musl_release=true`；确定性测试用 static-gnu ELF（`GLIBC_*`/glibc markers）
+  拒绝，且本地 WSL 实测 `gcc -static` glibc 程序 `static_elf=true` 但
+  `glibc_markers=true, musl_marker=false` → `musl_release=false` 拒绝。
+- **公开 verifier 假通过修复**：`tool_sha256` 绑定到已归档/当前脚本实际
+  digest（v1=`07f63...` legacy，v2=当前脚本 LF-normalized sha256；全零/任意
+  值拒绝）；并对冻结 workload 的事件直接校验：`search_unique` 必须
+  `complete=true/truncated=false/outcome=success/result_count=1`、
+  `search_no_hit` 同前且 `result_count=0`、两者
+  `full_scan=false`、`candidate_files>0`、`scanned_files==candidate_files`、
+  `file_window` `result_count>=1`；即使攻击者两侧同步篡改并重算
+  summaries/comparisons/verdict，也会被事件级约束拒绝。公开摘要不独立重建
+  私有响应 digest/真值，仅校验公开布尔/counts 与结构/聚合一致性，此边界如实
+  记录。
+- **输出/私有文件安全**：`output_guard` 在启动任何 reader 前拒绝公共/私有
+  output 落在原 artifact/reader/source/授权 root/当前公开仓树（规范化路径
+  检查），也拒绝 work-dir 落入这些树内，拒绝公共/私有 output 落入私有 work
+  dir；私有 evidence 与 server log 用 `O_EXCL` + `0600` 创建（日志无 0644
+  创建窗口）；`run_benchmark` 在最终 artifact identity 检查并通过后才写公共
+  报告与私有 evidence，identity 失败零输出（单测覆盖）。
+- **现有授权 artifact/二进制的只读复核（不重跑 benchmark）**：对既有
+  source artifact、既有两 reader 副本和 clean exact musl 二进制执行新
+  preflight：两阶段 immutable 指纹一致；三棵树 realpath 互异/非嵌套、
+  `(dev, ino)` 交集为 0（无硬链接共享）；manifest
+  `workspace_repositories.repositories=3`、`selected_mounts=3` 与冻结
+  workload `mount_aliases=3` 一致（观测值而非常量）；两 reader
+  `/api/v1/health` pin 匹配、`/api/v1/stats` 的 `snapshot_id`、build
+  commit/version/format/dirty 与 exact clean 二进制一致，scale
+  103,033/2,866,954/19,139,032 且 mounts 来自 manifest=3；两二进制
+  `static_elf=true, musl_release=true` 且 binary SHA-256/commit/provenance
+  匹配。此复核不写原 artifact、不重写 v1 公开报告。
+- **负控/复跑**：`tools/test_bench_android17_search_ab.py` 增至 **10 tests**，
+  覆盖 v1 归档通过 + tool digest 绑定 + 两侧同步篡改 result_count/
+  scanned_files 后重算 summaries/comparisons 仍拒绝、reader 同目录/嵌套/
+  symlink/硬链接拒绝、manifest mounts 观测/错配、stats pin/build/scale
+  错配拒绝、protected output/workdir 拒绝、私有 0600、static-gnu 拒绝、
+  provenance 篡改/缺失拒绝、identity 失败零输出、确定性 RSS 约束负控（不依赖
+  平台随机采样）及公开 synthetic fixture 全流程。本机 Windows
+  `XREF_BIN=<clean 976ccb6 xref> python tools/test_bench_android17_search_ab.py -v`
+  → **10 tests OK**；WSL Linux 同二进制 → **10 tests OK**；旧归档
+  `--verify-report docs/data/android17-search-ab-169.results.json` 仍
+  `ok=true`（legacy v1 path）。
 
 ## 限制
 
