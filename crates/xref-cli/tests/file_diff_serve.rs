@@ -1478,7 +1478,7 @@ fn mcp_stdio_file_diff_real_git_ab_c_tcp_oracle_boundaries_and_trace() {
     }
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_file_diff")

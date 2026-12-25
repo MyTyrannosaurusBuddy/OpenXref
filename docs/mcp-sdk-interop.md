@@ -44,7 +44,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   occurrence 触发既有 refs evidence budget partial（不修改 fixture 以外的任何
   行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十四工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十五工具精确
   列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界、`openxref_file_find`
   required path/needle 与 limit 1..=200 边界、`openxref_file_blame` required
@@ -52,7 +52,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   边界、`openxref_file_history` required snapshot_id/path 与 limit 1..=100
   default 20 边界、`openxref_file_diff` required
   `old_snapshot_id`/`new_snapshot_id`/`path`、path maxLength 4096 且无单
-  `snapshot_id`/预算字段边界），并计算 schema digest。
+  `snapshot_id`/预算字段边界、`openxref_directory_history` required `snapshot_id`/`path`（均 minLength 1，path maxLength 4096；无 repo/root/commit/revision/limit/cursor/page_token/预算属性），并计算 schema digest。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
@@ -123,15 +123,30 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   原始字面一次 GET 返回 typed 409 `snapshot_mismatch` + re-pin hint 且与
   直连 HTTP 一致；未启用 diff 的 A server 返回 typed 409
   `file_diff_unavailable`（绝不空 diff）；错误后恢复与初始 A/B diff 响应
-  相等）。
+  相等）→ `openxref_directory_history` 固定快照单目录首父历史（#174：A/B
+  固定 pin，`src` 与中文/空格/`+`/`%[1]`/NFC/NFD literal 目录共 5 个正例，
+  每例单 GET `/api/v1/directory/history`、完整 16 字段 response 与直接 HTTP
+  及独立 raw Git `rev-list --first-parent` + 每 commit 目标 tree OID/commit
+  元数据 oracle 逐字段对拍，固定 `max_commits_scanned=256`/
+  `max_output_bytes=262144` 保真、无 cursor/budget 字段；54 类本地结构/边界
+  非法（缺/空/空白/null/数字/bool/数组/对象 pin、缺/null/错类型/空/点/根/
+  绝对/反斜杠/绝对穿越/双斜杠/尾斜杠/控制/NUL/4097 字节 ASCII/CJK/UTF-8
+  path、未知 repo/root/commit/revision/limit/cursor/next_cursor/page_token/
+  max_commits_scanned/max_output_bytes/budget/offset/since/git 与错 pin +
+  非法组合）全部本地 typed 400 零请求；A/B 各自 padded（space/tab/NBSP）
+  loaded pin 对存在/缺失目录共 20 例与跨 pin 2 例均恰一次 GET 原样字面转发，
+  409 snapshot_mismatch + re-pin hint 与直连 HTTP 一致；4096 字节 ASCII/CJK
+  path、缺失目录与普通文件非 tree 404 各恰一次 GET 并与直接 HTTP 一致；错误
+  后恢复与初始响应相等）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=88、B=62 次请求。
+  当前官方 SDK 会话 proxy 精确计数 A=104、B=78 次请求。
 - 负控：
-  - 缺 pin：13 个读工具（非 workspace discover，含
+  - 缺 pin：14 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、
     `openxref_symbols_prefix`、`openxref_file_find`、`openxref_file_blame`、
-    `openxref_file_history` 与双 pin 的 `openxref_file_diff` 缺任一 pin）
+    `openxref_file_history`、`openxref_directory_history` 与双 pin 的
+    `openxref_file_diff` 缺任一 pin）
     本地 `isError=true` typed `400 bad_request`、`retryable=false`、零后端
     请求；
   - `openxref_file_diff` 负例/状态控制（#170）：51 类本地结构/边界错误全部
@@ -157,6 +172,14 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
     loaded pin 的前/后空格、两端空格及 tab 包裹（共 16 个存在/缺失路径例）都按
     原始字面视为错 pin，先于 Git 访问返回 409 + re-pin hint（绝不会 trim 成
     正确 pin 或落到 404）；
+  - `openxref_directory_history` 负例/状态控制（#174）：54 类本地结构/边界
+    错误全部 typed `400 bad_request` 零请求，含错 pin + 非法 path/4097/未知
+    字段；5 个 A/B 正例与直接 HTTP 及独立 raw Git first-parent tree OID 和全条
+    目元数据 oracle 对拍完整 16 字段与固定预算，无 cursor；A/B 各自
+    space/tab/NBSP padded loaded pin 对存在/缺失目录（20 例）与跨 pin（2 例）
+    均按原始字面恰一次 GET 返回 409 snapshot_mismatch + re-pin hint，不 trim、
+    不 404、不 retry/repin；4096 字节 ASCII/CJK path、缺失目录与普通文件非 tree
+    404 各恰一次 GET 并与直连 HTTP 一致；错误后恢复成功；
   - `openxref_file_blame` 负例/状态控制（#165）：45 类本地结构/边界错误
     （缺/空/空白/null/数字 snapshot_id、缺/null/数字/空/NUL/control/反斜杠/
     绝对/穿越/空段/4097 字节 ASCII 与 UTF-8 path、缺/null/bool/浮点/字符串/
@@ -222,12 +245,13 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
     http 外发文本），搜索与文件读取原值返回、仅两次请求、标记文件未创建、无
     额外命令/请求。
 - 所有成功调用的 `structuredContent` 与其 `content` text JSON 解码逐字段相等。
-- 工具发现自 #170 起为十四个（新增只读 `openxref_file_diff`，其 schema 明确
-  要求两个 pin 例外、无单 `snapshot_id`）；#160/#161 冻结归档保持十工具、
-  #163 基线 `73e9e06...` 保持十一工具、#165 基线 `2ebdf92...` 保持十二工具、
-  #167 基线 `904bed80...`（及同档实现提交 `c52a390...`）保持十三工具、其它
-  当前 clean binary 为十四工具，A/B 混合、旧档冒充/错档或伪装均
-  由 `tools/verify_mcp_real_project_report.py` 拒绝。
+- 工具发现自 #174 起为十五个（新增只读 `openxref_directory_history`，schema
+  明确要求原始 `snapshot_id` + 非根 literal `path`，无预算/cursor/repo 字段）；
+  #160/#161 冻结归档保持十工具、#163 基线 `73e9e06...` 保持十一工具、#165
+  基线 `2ebdf92...` 保持十二工具、#167 基线 `904bed80...`（及同档实现提交
+  `c52a390...`）保持十三工具、#170 基线 `d9ad404...`（及同档实现提交
+  `cf28c0f...`）保持十四工具、其它当前 clean binary 为十五工具，A/B 混合、
+  旧档冒充/错档或伪装均由 `tools/verify_mcp_real_project_report.py` 拒绝。
 - 真实与 mock 明确区分：SDK 互操作脚本全程连接真实 `xref serve` 与真实
   `xref mcp`（仅使用临时合成 Git A/B fixture）；`openxref_file_history` 的
   401/404/409/500、空 partial/shallow、固定预算 `commit_scan_limit_reached`
@@ -245,4 +269,9 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   负控零增长与正控增长、repo/.git 不变）由 `crates/xref-cli/tests/
   file_diff_serve.rs` 覆盖；同文件明确标注的受控 mock backend 仅覆盖真实路由
   难以按需触发的 401/404/409/500、空 hunk partial 与响应 identity/budget/
-  shape/type 校验，不伪称真实 Git。
+  shape/type 校验，不伪称真实 Git。`openxref_directory_history` 的完整真实
+  Git A/B/C + 后续 D/CURRENT/dirty、首父 merge/目录删重建/literal Unicode 目录、
+  独立 raw Git tree OID oracle、真实 256 scan/262144 output cap、shallow、缺
+  对象与 typed provenance 错误、`GIT_TRACE` 负控/正控由
+  `crates/xref-cli/tests/mcp_directory_history_serve.rs` 覆盖，官方 SDK 对拍
+  由本脚本覆盖。

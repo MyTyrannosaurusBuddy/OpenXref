@@ -43,7 +43,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "openxref-mcp-sdk-interop-v1"
+SCHEMA = "openxref-mcp-sdk-interop-v1"  # #174: fifteen-tool inventory
 EXPECTED_MCP_VERSION = "1.27.0"
 REQUIRED_TOOLS = (
     "openxref_workspace",
@@ -60,6 +60,7 @@ REQUIRED_TOOLS = (
     "openxref_file_blame",
     "openxref_file_history",
     "openxref_file_diff",
+    "openxref_directory_history",
 )
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
@@ -593,6 +594,93 @@ def git_history_oracle(repo: Path, commit: str, path: str, timeout: float) -> li
     return entries
 
 
+def git_directory_history_oracle(
+    repo: Path, commit: str, path: str, timeout: float
+) -> list[dict[str, Any]]:
+    """Independent raw-Git first-parent tree-OID directory history oracle (#92/#174)."""
+    sequence = [
+        line
+        for line in git(repo, ["rev-list", "--first-parent", commit], timeout).splitlines()
+        if line
+    ]
+
+    def tree_oid(selected: str) -> str | None:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                selected,
+                "--",
+                path,
+            ],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        check(
+            result.returncode == 0,
+            "fixture_error",
+            f"oracle git ls-tree failed for {selected}:{path!r}",
+            {"stderr": _as_text(result.stderr)[-1000:]},
+        )
+        for record in result.stdout.split(b"\x00"):
+            if not record:
+                continue
+            tab = record.find(b"\t")
+            if tab < 0 or record[tab + 1 :] != path.encode("utf-8"):
+                continue
+            meta = record[:tab].decode("utf-8", errors="replace").split()
+            check(len(meta) >= 3, "fixture_error", "malformed oracle ls-tree record")
+            return meta[2] if meta[1] == "tree" else None
+        return None
+
+    entries: list[dict[str, Any]] = []
+    for index, selected in enumerate(sequence):
+        current = tree_oid(selected)
+        parent = tree_oid(sequence[index + 1]) if index + 1 < len(sequence) else None
+        if current == parent:
+            continue
+        raw_commit = git(repo, ["cat-file", "commit", selected], timeout)
+        parents = [
+            line[len("parent ") :]
+            for line in raw_commit.splitlines()
+            if line.startswith("parent ")
+        ]
+        raw = git(
+            repo,
+            [
+                "show",
+                "-s",
+                "--format=%H%x00%an%x00%ae%x00%at%x00%ct%x00%s",
+                selected,
+            ],
+            timeout,
+        )
+        fields = raw.split("\x00")
+        check(
+            len(fields) == 6,
+            "fixture_error",
+            f"unexpected git directory history oracle output for {selected}",
+            {"raw": raw},
+        )
+        entries.append(
+            {
+                "commit": fields[0],
+                "parents": parents,
+                "author_name": fields[1],
+                "author_email": fields[2],
+                "author_time": int(fields[3]),
+                "committer_time": int(fields[4]),
+                "subject": fields[5],
+            }
+        )
+    return entries
+
+
 def build_fixture_files(which: str, marker_posix: str) -> dict[str, bytes]:
     check(which in ("A", "B"), "fixture_error", f"unknown generation {which}")
     base = 4 if which == "A" else 14
@@ -642,6 +730,14 @@ def build_fixture_files(which: str, marker_posix: str) -> dict[str, bytes]:
     ).encode("utf-8")
     files["src/nfc/caf\u00e9+%_ name.txt"] = b"nfc path needle\n"
     files["src/nfd/cafe\u0301+%_ name.txt"] = b"nfd path needle\n"
+    # Literal directory history fixture paths (#174): Chinese/space/+/%/glob-
+    # like [1] and byte-distinct NFC/NFD directory names. Content changes with
+    # base so B records both directory add (A) and change (B).
+    files["src/\u4e2d\u6587 \u7a7a\u683c+%[1] \u76ee\u5f55/note.txt"] = (
+        f"literal dir {base}\n".encode("utf-8")
+    )
+    files["src/caf\u00e9+%[1] nfc/note.txt"] = f"nfc dir {base}\n".encode("utf-8")
+    files["src/cafe\u0301+%[1] nfd/note.txt"] = f"nfd dir {base}\n".encode("utf-8")
     return files
 
 
@@ -669,6 +765,7 @@ def init_git(root: Path, timeout: float) -> None:
     git(root, ["config", "user.email", "mcp-sdk-interop@example.test"], timeout)
     git(root, ["config", "user.name", "MCP SDK Interop Fixture"], timeout)
     git(root, ["config", "core.autocrlf", "false"], timeout)
+    git(root, ["config", "core.precomposeunicode", "false"], timeout)
     git(root, ["config", "commit.gpgsign", "false"], timeout)
 
 
@@ -1906,7 +2003,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact fourteen tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact fifteen tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -2226,6 +2323,32 @@ async def verify_interop(
             "schema_failed",
             "openxref_file_diff schema mismatch",
             {"schema": file_diff_schema},
+        )
+        directory_schema = by_name["openxref_directory_history"].inputSchema
+        directory_desc = by_name["openxref_directory_history"].description
+        directory_props = directory_schema.get("properties", {})
+        check(
+            directory_schema.get("required") == ["snapshot_id", "path"]
+            and directory_schema.get("additionalProperties") is False
+            and set(directory_props) == {"snapshot_id", "path"}
+            and directory_props.get("snapshot_id", {}).get("type") == "string"
+            and directory_props.get("snapshot_id", {}).get("minLength") == 1
+            and directory_props.get("path", {}).get("type") == "string"
+            and directory_props.get("path", {}).get("minLength") == 1
+            and directory_props.get("path", {}).get("maxLength") == 4096
+            and "GET /api/v1/directory/history" in directory_desc
+            and "max_commits_scanned=256" in directory_desc
+            and "max_output_bytes=262144" in directory_desc
+            and "zero backend request" in directory_desc
+            and "409 snapshot_mismatch" in directory_desc
+            and "has_next" in directory_desc
+            and "range_exhausted" in directory_desc
+            and "incomplete_reasons" in directory_desc
+            and "No capability preflight GET" in directory_desc
+            and "no cursor" in directory_desc,
+            "schema_failed",
+            "openxref_directory_history schema mismatch",
+            {"schema": directory_schema, "description": directory_desc},
         )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
@@ -5977,6 +6100,486 @@ async def verify_interop(
             never_empty_diff=True,
         )
 
+        # 9e. openxref_directory_history (#174): local hard boundaries, real Git
+        # A/B fixed-snapshot first-parent directory history oracle, literal
+        # Unicode/space/+/%/NFC/NFD directory paths, 4096/4097 boundaries,
+        # wrapped wrong pins before Git and recovery. No cursor/budget override.
+        before_directory_structural = len(proxy_a.snapshot())
+        directory_local_cases = [
+            {"path": "src"},
+            {"snapshot_id": "", "path": "src"},
+            {"snapshot_id": " ", "path": "src"},
+            {"snapshot_id": "\t", "path": "src"},
+            {"snapshot_id": "\u00a0", "path": "src"},
+            {"snapshot_id": " \t ", "path": "src"},
+            {"snapshot_id": None, "path": "src"},
+            {"snapshot_id": 7, "path": "src"},
+            {"snapshot_id": True, "path": "src"},
+            {"snapshot_id": [], "path": "src"},
+            {"snapshot_id": {}, "path": "src"},
+            {"snapshot_id": pin_a},
+            {"snapshot_id": pin_a, "path": None},
+            {"snapshot_id": pin_a, "path": 7},
+            {"snapshot_id": pin_a, "path": True},
+            {"snapshot_id": pin_a, "path": []},
+            {"snapshot_id": pin_a, "path": {}},
+            {"snapshot_id": pin_a, "path": ""},
+            {"snapshot_id": pin_a, "path": "."},
+            {"snapshot_id": pin_a, "path": ".."},
+            {"snapshot_id": pin_a, "path": "/"},
+            {"snapshot_id": pin_a, "path": "/abs"},
+            {"snapshot_id": pin_a, "path": "src//target.c"},
+            {"snapshot_id": pin_a, "path": "src/target.c/"},
+            {"snapshot_id": pin_a, "path": "./src"},
+            {"snapshot_id": pin_a, "path": "src/./target.c"},
+            {"snapshot_id": pin_a, "path": "../escape"},
+            {"snapshot_id": pin_a, "path": "src/../escape"},
+            {"snapshot_id": pin_a, "path": "src\\target.c"},
+            {"snapshot_id": pin_a, "path": "src/a\x00b.c"},
+            {"snapshot_id": pin_a, "path": "src/a\tb.c"},
+            {"snapshot_id": pin_a, "path": "src/a\nb.c"},
+            {"snapshot_id": pin_a, "path": "src/a\rb.c"},
+            {"snapshot_id": pin_a, "path": "a" * 4097},
+            {"snapshot_id": pin_a, "path": "\u4e2d" * 1365 + "ab"},
+            {"snapshot_id": pin_a, "path": "\u00e9" * 2048 + "x"},
+            {"snapshot_id": pin_a, "path": "src", "repo": "x"},
+            {"snapshot_id": pin_a, "path": "src", "root": "/tmp"},
+            {"snapshot_id": pin_a, "path": "src", "commit": "HEAD"},
+            {"snapshot_id": pin_a, "path": "src", "revision": "main"},
+            {"snapshot_id": pin_a, "path": "src", "limit": 1},
+            {"snapshot_id": pin_a, "path": "src", "cursor": "x"},
+            {"snapshot_id": pin_a, "path": "src", "next_cursor": "x"},
+            {"snapshot_id": pin_a, "path": "src", "page_token": "p"},
+            {"snapshot_id": pin_a, "path": "src", "max_commits_scanned": 1},
+            {"snapshot_id": pin_a, "path": "src", "max_output_bytes": 1},
+            {"snapshot_id": pin_a, "path": "src", "budget": 1},
+            {"snapshot_id": pin_a, "path": "src", "offset": 1},
+            {"snapshot_id": pin_a, "path": "src", "since": "HEAD~1"},
+            {"snapshot_id": pin_a, "path": "src", "git": ["log"]},
+            {"snapshot_id": "wrong-pin", "path": "../escape"},
+            {"snapshot_id": "wrong-pin", "path": "a" * 4097},
+            {"snapshot_id": "wrong-pin", "path": "src", "repo": "x"},
+            {"snapshot_id": "wrong-pin", "path": "src", "limit": 1},
+        ]
+        for bad_args in directory_local_cases:
+            call = await client_a.call_raw("openxref_directory_history", bad_args)
+            expect_one_request(
+                call, "GET", "/api/v1/directory/history?", allow_empty=True
+            )
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "directory_history local structural/boundary error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_directory_structural,
+            "request_count_mismatch",
+            "directory_history local structural/boundary errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_directory_structural:]},
+        )
+        record(
+            "directory_history_local_structural_400",
+            case_count=len(directory_local_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        directory_response_keys = {
+            "snapshot_id",
+            "recorded_commit",
+            "path",
+            "max_commits_scanned",
+            "max_output_bytes",
+            "entries",
+            "commits_scanned",
+            "output_bytes",
+            "has_next",
+            "range_exhausted",
+            "complete",
+            "truncated",
+            "shallow",
+            "renames_followed",
+            "rename_boundary_note",
+            "incomplete_reasons",
+        }
+        directory_entry_keys = {
+            "commit",
+            "parents",
+            "author_name",
+            "author_email",
+            "author_time",
+            "committer_time",
+            "subject",
+        }
+        dir_literal_cn = "src/\u4e2d\u6587 \u7a7a\u683c+%[1] \u76ee\u5f55"
+        dir_literal_nfc = "src/caf\u00e9+%[1] nfc"
+        dir_literal_nfd = "src/cafe\u0301+%[1] nfd"
+
+        async def directory_success_async(
+            client: Any,
+            server: RealServer,
+            proxy: Any,
+            pin: str,
+            path: str,
+            expected_commit: str,
+            expected_commits: list[str],
+        ) -> dict[str, Any]:
+            directory_args = {"snapshot_id": pin, "path": path}
+            call = await client.call_raw("openxref_directory_history", directory_args)
+            request = expect_one_request(call, "GET", "/api/v1/directory/history?")
+            expected_target = "/api/v1/directory/history?" + encode_query(directory_args)
+            check(
+                request["target"] == expected_target,
+                "request_mismatch",
+                "directory_history must forward pin and literal path encoded exactly once",
+                {"target": request["target"], "expected": expected_target},
+            )
+            raw_query = urllib.parse.urlsplit(request["target"]).query
+            check(
+                "+" not in raw_query and " " not in raw_query,
+                "request_mismatch",
+                "directory_history query must be percent/form-encoded once",
+                {"target": request["target"]},
+            )
+            if "+" in path and "%" in path:
+                check(
+                    "%2B%25" in request["target"]
+                    and "%2525" not in request["target"],
+                    "request_mismatch",
+                    "directory_history literal +/% must be encoded exactly once",
+                    {"target": request["target"]},
+                )
+            direct_history = direct_get(
+                server,
+                "/api/v1/directory/history",
+                directory_args,
+                args.timeout,
+            )
+            structured = parity_with_direct(
+                call, pin, "/api/v1/directory/history", direct_history
+            )
+            response = structured["response"]
+            check(
+                set(response.keys()) == directory_response_keys
+                and response["snapshot_id"] == pin
+                and response["path"] == path
+                and response["recorded_commit"] == expected_commit
+                and response["max_commits_scanned"] == 256
+                and response["max_output_bytes"] == 262144
+                and isinstance(response["commits_scanned"], int)
+                and isinstance(response["output_bytes"], int)
+                and isinstance(response["has_next"], bool)
+                and isinstance(response["range_exhausted"], bool)
+                and isinstance(response["complete"], bool)
+                and isinstance(response["truncated"], bool)
+                and isinstance(response["shallow"], bool)
+                and response["renames_followed"] is False
+                and isinstance(response["rename_boundary_note"], str)
+                and response["rename_boundary_note"] != ""
+                and response["incomplete_reasons"] == []
+                and response["has_next"] is False
+                and response["range_exhausted"] is True
+                and response["complete"] is True
+                and response["truncated"] is False
+                and response["shallow"] is False
+                and structured["requested"] == {"path": path}
+                and call["text_json"] == structured,
+                "parity_failed",
+                f"directory_history response shape/budget mismatch for {path!r}",
+                {"structured": structured, "direct": direct_history},
+            )
+            oracle = git_directory_history_oracle(
+                repo, response["recorded_commit"], path, args.timeout
+            )
+            check(
+                response["entries"] == oracle
+                and all(
+                    set(entry.keys()) == directory_entry_keys
+                    for entry in response["entries"]
+                )
+                and [entry["commit"] for entry in response["entries"]]
+                == expected_commits,
+                "parity_failed",
+                f"directory_history raw Git tree-OID oracle mismatch for {path!r}",
+                {"response": response, "oracle": oracle},
+            )
+            expected_output_bytes = sum(
+                len(
+                    json.dumps(
+                        entry, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                )
+                for entry in response["entries"]
+            )
+            check(
+                response["output_bytes"] == expected_output_bytes,
+                "parity_failed",
+                f"directory_history output_bytes mismatch for {path!r}",
+                {"response": response, "expected_output_bytes": expected_output_bytes},
+            )
+            return response
+
+        directory_a = await directory_success_async(
+            client_a, server_a, proxy_a, pin_a, "src", commit_a, [commit_a]
+        )
+        directory_b = await directory_success_async(
+            client_b,
+            server_b,
+            proxy_b,
+            pin_b,
+            "src",
+            commit_b,
+            [commit_b, commit_a],
+        )
+        for literal_dir in (dir_literal_cn, dir_literal_nfc, dir_literal_nfd):
+            literal_response = await directory_success_async(
+                client_b,
+                server_b,
+                proxy_b,
+                pin_b,
+                literal_dir,
+                commit_b,
+                [commit_b, commit_a],
+            )
+            check(
+                literal_response["path"] == literal_dir,
+                "parity_failed",
+                f"directory_history literal path echo mismatch: {literal_dir!r}",
+                {"response": literal_response},
+            )
+        check(
+            directory_a["entries"][0]["commit"] == commit_a
+            and directory_b["entries"][0]["commit"] == commit_b
+            and directory_b["entries"][1]["commit"] == commit_a,
+            "parity_failed",
+            "directory_history A/B commit order mismatch",
+        )
+        record(
+            "directory_history_oracle_and_literal_paths",
+            cases=5,
+            full_16_fields=True,
+            fixed_max_commits_scanned=256,
+            fixed_max_output_bytes=262144,
+            has_next_range_exhausted_preserved=True,
+            no_cursor=True,
+            nfc_nfd_paths=True,
+            chinese_space_plus_percent_glob_literal=True,
+            literal_plus_percent_space_once=True,
+            raw_git_oracle=True,
+        )
+
+        # Wrong non-empty pin is pin-priority 409 existing and missing dir.
+        directory_wrong_cases = 0
+        for path in ("src", "src/no_such_directory"):
+            wrong_args = {"snapshot_id": pin_a, "path": path}
+            call = await client_b.call_raw("openxref_directory_history", wrong_args)
+            request = expect_one_request(call, "GET", "/api/v1/directory/history?")
+            check(
+                request["target"]
+                == "/api/v1/directory/history?" + encode_query(wrong_args),
+                "request_mismatch",
+                "directory_history wrong pin must forward raw pin unchanged",
+                {"target": request["target"]},
+            )
+            direct_wrong = direct_get(
+                server_b,
+                "/api/v1/directory/history",
+                wrong_args,
+                args.timeout,
+                expected_status=409,
+            )
+            error_wrong = parity_with_direct(
+                call,
+                pin_b,
+                "/api/v1/directory/history",
+                direct_wrong,
+                expected_status=409,
+            )
+            check(
+                error_wrong["code"] == "snapshot_mismatch"
+                and error_wrong["retryable"] is False
+                and isinstance(call["meta"].get("hint"), str)
+                and "re-pin" in call["meta"]["hint"],
+                "parity_failed",
+                "directory_history wrong pin must stay 409 with re-pin hint",
+                {"error": error_wrong, "meta": call["meta"]},
+            )
+            directory_wrong_cases += 1
+        record(
+            "directory_history_wrong_pin_409",
+            case_count=directory_wrong_cases,
+            code="snapshot_mismatch",
+            http_status=409,
+            http_requests=directory_wrong_cases,
+            pin_priority_with_valid_args=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+
+        # Wrapped exact loaded pins are byte-literal wrong pins on A/B,
+        # existing and missing directory paths (20 cases).
+        wrapped_directory_cases = 0
+        for server_pin, client, server, proxy in (
+            (pin_a, client_a, server_a, proxy_a),
+            (pin_b, client_b, server_b, proxy_b),
+        ):
+            for wrapped in (
+                f" {server_pin}",
+                f"{server_pin} ",
+                f" {server_pin} ",
+                f"\t{server_pin}\t",
+                f"\u00a0{server_pin}\u00a0",
+            ):
+                for path in ("src", "src/no_such_directory"):
+                    wrapped_args = {"snapshot_id": wrapped, "path": path}
+                    call_wrapped = await client.call_raw(
+                        "openxref_directory_history", wrapped_args
+                    )
+                    request_wrapped = expect_one_request(
+                        call_wrapped, "GET", "/api/v1/directory/history?"
+                    )
+                    check(
+                        request_wrapped["target"]
+                        == "/api/v1/directory/history?" + encode_query(wrapped_args),
+                        "request_mismatch",
+                        "wrapped directory_history pin must be forwarded byte-literally",
+                        {"target": request_wrapped["target"]},
+                    )
+                    direct_wrapped = direct_get(
+                        server,
+                        "/api/v1/directory/history",
+                        wrapped_args,
+                        args.timeout,
+                        expected_status=409,
+                    )
+                    error_wrapped = parity_with_direct(
+                        call_wrapped,
+                        server_pin,
+                        "/api/v1/directory/history",
+                        direct_wrapped,
+                        expected_status=409,
+                    )
+                    check(
+                        error_wrapped["code"] == "snapshot_mismatch"
+                        and error_wrapped["retryable"] is False
+                        and isinstance(call_wrapped["meta"].get("hint"), str)
+                        and "re-pin" in call_wrapped["meta"]["hint"],
+                        "parity_failed",
+                        "wrapped directory_history pin must be 409 snapshot_mismatch",
+                        {"error": error_wrapped, "meta": call_wrapped["meta"]},
+                    )
+                    wrapped_directory_cases += 1
+        record(
+            "directory_history_wrong_pin_wrapped_existing_missing_409",
+            case_count=wrapped_directory_cases,
+            http_status=409,
+            hint_mentions_repin=True,
+            pin_priority_before_git=True,
+            automatic_retry_or_repin=False,
+        )
+
+        # Wrong pin + locally invalid argument makes zero backend requests.
+        call_bad_directory_local = await client_b.call_raw(
+            "openxref_directory_history",
+            {"snapshot_id": pin_a, "path": "../escape"},
+        )
+        expect_one_request(
+            call_bad_directory_local,
+            "GET",
+            "/api/v1/directory/history?",
+            allow_empty=True,
+        )
+        error_bad_directory_local = check_error_envelope(
+            call_bad_directory_local, 400, "bad_request"
+        )
+        check(
+            error_bad_directory_local["retryable"] is False,
+            "parity_failed",
+            "directory_history wrong-pin local boundary error must be typed non-retryable 400",
+            {"error": error_bad_directory_local},
+        )
+        record(
+            "directory_history_wrong_pin_invalid_local_400",
+            code=error_bad_directory_local["code"],
+            http_status=400,
+            http_requests=0,
+            retryable=False,
+        )
+
+        # 4096-byte literal ASCII/CJK directory paths are locally valid and
+        # forwarded once; missing/non-tree regular file are typed 404.
+        directory_path_4096 = "a" * 4096
+        directory_path_4096_utf8 = "\u4e2d" * 1365 + "a"
+        check(
+            len(directory_path_4096_utf8.encode("utf-8")) == 4096,
+            "fixture_error",
+            "directory 4096 UTF-8 fixture byte length mismatch",
+        )
+        directory_boundary_cases = [
+            (directory_path_4096, 404, "not_found"),
+            (directory_path_4096_utf8, 404, "not_found"),
+            ("src/no_such_directory", 404, "not_found"),
+            (TARGET_PATH, 404, "not_found"),
+        ]
+        for path, expected_status, expected_code in directory_boundary_cases:
+            boundary_args = {"snapshot_id": pin_a, "path": path}
+            call = await client_a.call_raw(
+                "openxref_directory_history", boundary_args
+            )
+            request = expect_one_request(call, "GET", "/api/v1/directory/history?")
+            check(
+                request["target"]
+                == "/api/v1/directory/history?" + encode_query(boundary_args),
+                "request_mismatch",
+                f"directory_history boundary request mismatch for {path[:16]!r}",
+                {"target": request["target"]},
+            )
+            direct_boundary = direct_get(
+                server_a,
+                "/api/v1/directory/history",
+                boundary_args,
+                args.timeout,
+                expected_status=expected_status,
+            )
+            error = parity_with_direct(
+                call,
+                pin_a,
+                "/api/v1/directory/history",
+                direct_boundary,
+                expected_status=expected_status,
+            )
+            check(
+                error["code"] == expected_code
+                and error["retryable"] is False
+                and (
+                    path != TARGET_PATH
+                    or "not a tree" in (error.get("error") or "")
+                ),
+                "parity_failed",
+                f"directory_history boundary/missing error mismatch for {path[:16]!r}",
+                {"error": error},
+            )
+        recovered_directory = await directory_success_async(
+            client_a, server_a, proxy_a, pin_a, "src", commit_a, [commit_a]
+        )
+        check(
+            recovered_directory == directory_a,
+            "parity_failed",
+            "directory_history recovery after errors must match initial A response",
+            {"recovery": recovered_directory, "initial": directory_a},
+        )
+        record(
+            "directory_history_boundary_positive_and_recovery",
+            boundary_cases=len(directory_boundary_cases),
+            exact_4096_ascii=True,
+            exact_4096_utf8=True,
+            missing_404=True,
+            non_tree_regular_file_404=True,
+            recovery_after_errors=True,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -6055,6 +6658,7 @@ async def verify_interop(
                 {"path": TARGET_PATH, "start_line": 1, "end_line": 1},
             ),
             ("openxref_file_history", {"path": TARGET_PATH}),
+            ("openxref_directory_history", {"path": "src"}),
             (
                 "openxref_file_diff",
                 {"new_snapshot_id": pin_b, "path": TARGET_PATH},
@@ -6304,6 +6908,10 @@ async def verify_interop(
             + 1  # file_history colon literal path 404
             + 1  # file_history recovery after errors
             + 8  # file_history wrapped-pin A existing/missing 409
+            + 1  # directory_history A default src
+            + 4  # directory_history 4096 ascii/utf8 + missing + non-tree 404
+            + 1  # directory_history recovery after errors
+            + 10  # directory_history wrapped-pin A existing/missing 409
             + 1  # file_diff disabled route 409 file_diff_unavailable
             + 2  # prompt search + file
             + 1  # typed error 404
@@ -6331,6 +6939,10 @@ async def verify_interop(
             + 1  # file_history wrong-pin 409 (pin priority)
             + 1  # file_history wrong-pin missing path 409
             + 8  # file_history wrapped-pin B existing/missing 409
+            + 1  # directory_history B src
+            + 3  # directory_history B literal Chinese/NFC/NFD directories
+            + 2  # directory_history wrong-pin cross existing/missing 409
+            + 10  # directory_history wrapped-pin B existing/missing 409
             + 1  # file_diff A/B TARGET oracle
             + 1  # file_diff same-blob unicode
             + 2  # file_diff NFC/NFD literal paths

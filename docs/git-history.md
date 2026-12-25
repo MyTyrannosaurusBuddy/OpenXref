@@ -619,6 +619,38 @@ shallow/dirty/legacy/非 Git/partial/missing object/limit/output cap）与明确
 路由/参数/默认值保持不变，MCP 适配器只在本地更严格拒绝未知字段并只发送
 `snapshot_id`/`path`/可选 `limit`。
 
+## MCP 只读适配（#174）
+
+`openxref_directory_history` 是既有 `GET /api/v1/directory/history`（#93）的
+薄只读 MCP adapter：必填显式原始非空 `snapshot_id` 与 literal normalized 非根
+repo-relative 目录 `path`（≤4096 UTF-8 字节；NFC/NFD/中文/空格/`+`/`%`/glob-like
+字面段普通处理，一次 percent/form 编码）；固定沿用 HTTP 默认预算
+`max_commits_scanned=256`、`max_output_bytes=262144`，不暴露/发送 budget
+override、`repo`/`root`/`commit`/`revision`/`limit`/`cursor`/`page_token` 或任意
+Git 参数，无 cursor/capability 预检/隐式补 pin/trim/归一化/自动 repin/retry/
+分页/fetch/checkout/fallback。结构与边界错误（含错 pin + 非法结构）本地 typed
+400 零 backend；合法请求恰一次 GET；非空 padded/wrong pin（含缺失目录）在
+root/Git 前返回 typed 409 `snapshot_mismatch` + re-pin hint，不 trim、不 404。
+完整 16 字段响应原样透传（`snapshot_id`/`recorded_commit`/`path`/
+`max_commits_scanned`/`max_output_bytes`/`entries` 的 `commit`/`parents`/
+`author_name`/`author_email`/`author_time`/`committer_time`/`subject`/
+`commits_scanned`/`output_bytes`/`has_next`/`range_exhausted`/`complete`/
+`truncated`/`shallow`/`renames_followed`/`rename_boundary_note`/
+`incomplete_reasons`）；缺目录/非 tree 404，dirty/legacy/缺 root/partial clone/
+缺对象等 typed 409 原样，partial/shallow/空 partial 绝不压平成 complete 或 404。
+服务端 `GET /api/v1/directory/history` 同步窄修非空 pin 精确逐字节比较（仅空/
+纯空白判 400，原始非空 pin 不 trim 送 `check_snapshot`，先于 root/Git），其余
+#93 语义/响应/分页/Web 不变。测试：`crates/xref-server/tests/directory_history.rs`
+新增 raw pin 字节比较用例；`crates/xref-cli/tests/mcp_directory_history_serve.rs`
+5 项真实临时 Git/HTTP/raw MCP 测试（A/B/C + 后续 D/CURRENT/dirty、首父 merge、
+目录删重建、中文/空格/`+`/`%`/glob-like/NFC/NFD literal 目录、独立 raw Git
+first-parent tree OID 与条目元数据 oracle、256 scan cap 空 partial、262144
+output cap、shallow、缺对象、dirty/legacy/非 Git/partial clone/无 root、
+4096/4097 ASCII/CJK、本地非法零 GET、单 GET 恢复、padded/wrong pin + 缺目录
+`GIT_TRACE` 零增长与正确 pin 缺目录/正控增长）；官方 SDK 1.27.0 真 stdio/proxy
+与直接 HTTP/独立 raw Git oracle 对拍在 `tools/verify_mcp_sdk_interop.py`
+（15 工具，A/B proxy 精确 104/78 请求）。
+
 ## 测试与复现
 
 ```bash

@@ -1021,7 +1021,7 @@ fn cli_serve_file_history_real_git_ab_merge_c_tcp_mcp_oracle_and_boundaries() {
     let _init_m = client_m.init();
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_file_history")

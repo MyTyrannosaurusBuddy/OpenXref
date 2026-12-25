@@ -3362,14 +3362,16 @@ fn v1_directory_history_in(
     p: V1DirectoryHistory,
     configured_root: Option<PathBuf>,
 ) -> Result<Json<Value>, ApiError> {
-    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
-    if snapshot_id.is_empty() {
+    let raw_snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if raw_snapshot_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "snapshot_id is required for /api/v1/directory/history and must be non-empty"
                 .to_string(),
         ));
     }
-    check_snapshot(searcher, Some(snapshot_id))?;
+    // Keep the supplied non-blank pin byte-literal for exact snapshot identity:
+    // trimming must never turn a wrong whitespace-wrapped pin into a match.
+    check_snapshot(searcher, Some(raw_snapshot_id))?;
     let path = p.path.as_deref().ok_or_else(|| {
         ApiError::bad_request(
             "path is required for /api/v1/directory/history and must be a repo-relative directory path"

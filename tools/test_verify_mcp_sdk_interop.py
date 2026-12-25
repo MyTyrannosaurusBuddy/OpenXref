@@ -449,7 +449,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 14)
+        self.assertEqual(report["tools"]["count"], 15)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -504,6 +504,12 @@ class RealBinarySmokeTest(unittest.TestCase):
             "file_diff_wrong_pin_invalid_local_400",
             "file_diff_boundary_positive_and_recovery",
             "file_diff_disabled_409",
+            "directory_history_local_structural_400",
+            "directory_history_oracle_and_literal_paths",
+            "directory_history_wrong_pin_409",
+            "directory_history_wrong_pin_wrapped_existing_missing_409",
+            "directory_history_wrong_pin_invalid_local_400",
+            "directory_history_boundary_positive_and_recovery",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -677,6 +683,47 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(checks["file_diff_disabled_409"]["http_requests"], 1)
         self.assertIs(checks["file_diff_disabled_409"]["distinct_from_snapshot_mismatch"], True)
         self.assertIs(checks["file_diff_disabled_409"]["never_empty_diff"], True)
+        self.assertEqual(checks["directory_history_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["directory_history_local_structural_400"]["case_count"], 54)
+        self.assertIs(checks["directory_history_local_structural_400"]["retryable"], False)
+        self.assertEqual(checks["directory_history_oracle_and_literal_paths"]["cases"], 5)
+        self.assertIs(checks["directory_history_oracle_and_literal_paths"]["full_16_fields"], True)
+        self.assertEqual(checks["directory_history_oracle_and_literal_paths"]["fixed_max_commits_scanned"], 256)
+        self.assertEqual(checks["directory_history_oracle_and_literal_paths"]["fixed_max_output_bytes"], 262144)
+        self.assertIs(checks["directory_history_oracle_and_literal_paths"]["has_next_range_exhausted_preserved"], True)
+        self.assertIs(checks["directory_history_oracle_and_literal_paths"]["no_cursor"], True)
+        self.assertIs(checks["directory_history_oracle_and_literal_paths"]["nfc_nfd_paths"], True)
+        self.assertIs(checks["directory_history_oracle_and_literal_paths"]["chinese_space_plus_percent_glob_literal"], True)
+        self.assertIs(checks["directory_history_oracle_and_literal_paths"]["literal_plus_percent_space_once"], True)
+        self.assertIs(checks["directory_history_oracle_and_literal_paths"]["raw_git_oracle"], True)
+        self.assertEqual(checks["directory_history_wrong_pin_409"]["code"], "snapshot_mismatch")
+        self.assertEqual(checks["directory_history_wrong_pin_409"]["http_status"], 409)
+        self.assertEqual(checks["directory_history_wrong_pin_409"]["case_count"], 2)
+        self.assertIs(checks["directory_history_wrong_pin_409"]["pin_priority_with_valid_args"], True)
+        self.assertIs(checks["directory_history_wrong_pin_409"]["hint_mentions_repin"], True)
+        self.assertIs(checks["directory_history_wrong_pin_409"]["automatic_retry_or_repin"], False)
+        self.assertEqual(
+            checks["directory_history_wrong_pin_wrapped_existing_missing_409"]["case_count"],
+            20,
+        )
+        self.assertEqual(
+            checks["directory_history_wrong_pin_wrapped_existing_missing_409"]["http_status"],
+            409,
+        )
+        self.assertIs(
+            checks["directory_history_wrong_pin_wrapped_existing_missing_409"]["pin_priority_before_git"],
+            True,
+        )
+        self.assertEqual(checks["directory_history_wrong_pin_invalid_local_400"]["code"], "bad_request")
+        self.assertEqual(checks["directory_history_wrong_pin_invalid_local_400"]["http_status"], 400)
+        self.assertEqual(checks["directory_history_wrong_pin_invalid_local_400"]["http_requests"], 0)
+        self.assertIs(checks["directory_history_wrong_pin_invalid_local_400"]["retryable"], False)
+        self.assertEqual(checks["directory_history_boundary_positive_and_recovery"]["boundary_cases"], 4)
+        self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["exact_4096_ascii"], True)
+        self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["exact_4096_utf8"], True)
+        self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["missing_404"], True)
+        self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["non_tree_regular_file_404"], True)
+        self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["recovery_after_errors"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -684,8 +731,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 88)
-        self.assertEqual(report["proxy_requests"]["b_count"], 62)
+        self.assertEqual(report["proxy_requests"]["a_count"], 104)
+        self.assertEqual(report["proxy_requests"]["b_count"], 78)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())

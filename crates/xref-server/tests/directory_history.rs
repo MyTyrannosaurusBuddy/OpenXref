@@ -822,6 +822,57 @@ async fn directory_history_http_query_encoding_types_head_and_capabilities() {
     assert!(!repo.join(".git").join("index.lock").exists());
 }
 
+#[tokio::test]
+async fn directory_history_http_pin_compare_keeps_raw_pin_byte_literal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let index = tmp.path().join("index");
+    init_repo(&repo);
+    write(&repo, "src/readable/file.txt", "v1\n");
+    let _ = commit_all(&repo, "add readable dir");
+    let (_gen, _manifest) = build_generation(&repo, &index);
+    let (app, snap) = app_for_generation(&index, None, Some(repo.clone()));
+
+    let (status, ok) = get(&app, &directory_uri(&snap, "src/readable", "")).await;
+    assert_eq!(status, StatusCode::OK, "{ok}");
+    let (status, error) = get(&app, &directory_uri(&snap, "src/readable/file.txt", "")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error["code"], "not_found");
+
+    // Non-empty padded pins never trim into a match, for both existing and
+    // missing directories; blank-only pins remain 400.
+    for wrapped in [
+        format!(" {snap}"),
+        format!("{snap} "),
+        format!(" {snap} "),
+        format!("\t{snap}\t"),
+        format!("\u{00a0}{snap}\u{00a0}"),
+    ] {
+        for path in ["src/readable", "src/missing-dir"] {
+            let uri = format!(
+                "/api/v1/directory/history?snapshot_id={}&path={}",
+                query_encode(&wrapped),
+                query_encode(path)
+            );
+            let (status, error) = get(&app, &uri).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{wrapped:?} {path}: {error}");
+            assert_eq!(error["code"], "snapshot_mismatch");
+            assert_eq!(error["retryable"], false);
+            assert!(error.get("entries").is_none());
+        }
+    }
+    for blank in ["", " ", "\t", "\u{00a0}"] {
+        let uri = format!(
+            "/api/v1/directory/history?snapshot_id={}&path={}",
+            query_encode(blank),
+            query_encode("src/readable")
+        );
+        let (status, error) = get(&app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {error}");
+        assert_eq!(error["code"], "bad_request");
+    }
+}
+
 fn oracle_single_path(repo: &Path, manifest: &Value) -> DirectoryHistory {
     directory_first_parent_history_for_snapshot(
         repo,
