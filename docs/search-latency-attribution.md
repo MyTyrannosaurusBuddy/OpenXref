@@ -161,7 +161,10 @@ ratio），明确**不作通过阈值**。
   outcome，再与报告逐字段对比；CLI 无 probe fallback 按 `full_search_json`
   的 `search(limit+1)` 页面语义重算并保留 `line`/`col`=null 口径。负控覆盖
   替换/重复 query 条目、篡改 hit line、同时改 content_read_bytes 与自报
-  oracle expected 值。
+  oracle expected 值。`parameters.sizes` 必须与报告 sizes 的唯一有序列表
+  完全一致；`parse_sizes` 对输入顺序统一归一（如 `120,60` → `[60, 120]`），
+  verifier 与参数入口口径一致；负控覆盖篡改 `parameters.sizes` 与删除
+  size 条目。
 
 ## 实际 10k/100k 公开实跑（2026-12-25）
 
@@ -261,6 +264,8 @@ overhead 证据，不作为通过阈值或延迟乘法修正。
 # 仅快速测试/负控（XREF_BIN 指向已构建 xref；tiny 60/120 文件）
 cargo test --locked -p xref-index --test search_phase_metrics
 XREF_BIN=$PWD/target/release/xref python3 tools/test_bench_search_latency.py -v
+# 无 probe CLI fallback 模式（13 tests；保持 content_read_*/phase 字段 null）
+XREF_DISABLE_PHASE_PROBE=1 XREF_BIN=$PWD/target/release/xref python3 tools/test_bench_search_latency.py -q
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 

@@ -447,6 +447,7 @@ def parse_sizes(text: str) -> list[int]:
         sizes.append(value)
     if not (1 <= len(sizes) <= MAX_SIZES):
         fail("bad_arguments", f"--sizes supports 1..={MAX_SIZES} entries")
+    sizes.sort()
     return sizes
 
 
@@ -2196,6 +2197,13 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
     _consistency(_is_int(params["warmup"]) and params["warmup"] >= MIN_WARMUP, "parameters.warmup invalid")
     expected_ids = [spec["id"] for spec in FROZEN_QUERIES]
     _consistency(params["query_ids"] == expected_ids, "parameters.query_ids mismatch")
+    params_sizes = params.get("sizes")
+    _consistency(
+        isinstance(params_sizes, list)
+        and bool(params_sizes)
+        and all(_is_int(value) and 0 < value <= MAX_FILES for value in params_sizes),
+        "parameters.sizes must be a non-empty list of positive bounded integers",
+    )
     _check_keys(report["attribution"], ATTRIBUTION_KEYS, "attribution")
     _check_keys(report["phase_boundaries"], PHASE_BOUNDARY_KEYS, "phase_boundaries")
     _check_keys(report["controls"], TOP_CONTROL_KEYS, "controls")
@@ -2218,6 +2226,13 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
         fail("report_allowlist_violation", "phase boundary ordering mismatch")
     if not isinstance(report["sizes"], list) or not report["sizes"]:
         fail("report_allowlist_violation", "sizes must be a non-empty list")
+    report_sizes = [
+        entry.get("files") if isinstance(entry, dict) else None for entry in report["sizes"]
+    ]
+    _consistency(
+        params_sizes == report_sizes,
+        "parameters.sizes must equal the report's unique ordered sizes",
+    )
     spec_by_id = {spec["id"]: spec for spec in FROZEN_QUERIES}
     previous_size: int | None = None
     for size_entry in report["sizes"]:
@@ -2484,6 +2499,8 @@ def resolve_probe(binary: Path, explicit: str | None) -> Path | None:
         if not candidate.is_file():
             fail("probe_failed", "explicit --probe path does not exist")
         return candidate
+    if os.environ.get("XREF_DISABLE_PHASE_PROBE") == "1":
+        return None
     env_probe = os.environ.get("XREF_PHASE_PROBE", "")
     if env_probe:
         candidate = Path(env_probe)
@@ -2525,7 +2542,13 @@ def collect_resources(path: Path) -> dict[str, Any]:
 
 
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
-    sizes = parse_sizes(args.sizes) if isinstance(args.sizes, str) else list(args.sizes)
+    sizes = (
+        parse_sizes(args.sizes)
+        if isinstance(args.sizes, str)
+        else sorted(int(value) for value in args.sizes)
+    )
+    if not sizes or len(set(sizes)) != len(sizes):
+        fail("bad_arguments", "sizes must be non-empty distinct positive integers")
     # Validate parameters before any filesystem work.
     if not isinstance(args.seed, int) or args.seed <= 0:
         fail("bad_arguments", "--seed must be a positive integer")

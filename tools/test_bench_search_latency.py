@@ -838,12 +838,26 @@ class HarnessContractTest(unittest.TestCase):
             run["counts"]["content_read_files"] = 0
             run["counts"]["content_read_bytes"] = 999_999
         consistency_cases.append(bad)
-        for delta in (1, -1):
+        if report["probe"]["used"]:
+            for delta in (1, -1):
+                bad = copy.deepcopy(report)
+                tq = bad["sizes"][0]["queries"][0]
+                tq["counters"]["content_read_bytes"] = max(
+                    0, tq["counters"]["content_read_bytes"] + delta
+                )
+                for run in tq["runs"]:
+                    run["counts"]["content_read_bytes"] = max(
+                        0, run["counts"]["content_read_bytes"] + delta
+                    )
+                consistency_cases.append(bad)
+        else:
+            # CLI fallback keeps content_read_* null; a fabricated non-null
+            # value must still be rejected by the independent oracle.
             bad = copy.deepcopy(report)
             tq = bad["sizes"][0]["queries"][0]
-            tq["counters"]["content_read_bytes"] = max(0, tq["counters"]["content_read_bytes"] + delta)
+            tq["counters"]["content_read_bytes"] = 1
             for run in tq["runs"]:
-                run["counts"]["content_read_bytes"] = max(0, run["counts"]["content_read_bytes"] + delta)
+                run["counts"]["content_read_bytes"] = 1
             consistency_cases.append(bad)
         bad = copy.deepcopy(report)
         tq = bad["sizes"][0]["queries"][0]
@@ -905,6 +919,33 @@ class HarnessContractTest(unittest.TestCase):
             with self.assertRaises(B.BenchError) as ctx:
                 B.validate_public_report(mutated_bytes)
             self.assertEqual(ctx.exception.code, "report_consistency_violation")
+        else:
+            # No-probe fallback has no real phase/content_read counters; still
+            # exercise an existing observed field (scanned_files) with its
+            # self-reported oracle expected value inflated together.
+            mutated_scanned = copy.deepcopy(report)
+            target_query = mutated_scanned["sizes"][0]["queries"][0]
+            target_query["counters"]["scanned_files"] += 1
+            target_query["oracle"]["expected_scanned_files"] += 1
+            for run in target_query["runs"]:
+                run["counts"]["scanned_files"] += 1
+                run["oracle"]["expected_scanned_files"] += 1
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(mutated_scanned)
+            self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # parameters.sizes and report sizes must be one unique ordered list.
+        param_sizes = copy.deepcopy(report)
+        param_sizes["parameters"]["sizes"] = [report["sizes"][0]["files"], 999999]
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(param_sizes)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+        missing_size = copy.deepcopy(report)
+        missing_size["sizes"] = missing_size["sizes"][:1]
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(missing_size)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+        self.assertEqual(B.parse_sizes("120,60"), [60, 120])
 
         # Deterministic in-memory blobs match the recorded manifest digest and
         # query public hits/digest are independently reproducible.
@@ -932,8 +973,12 @@ class HarnessContractTest(unittest.TestCase):
             self.assertEqual(queries["case_sensitive_no_hit"]["oracle"]["hit_count"], 0)
             self.assertEqual(queries["unique_case_insensitive"]["oracle"]["hit_count"], 1)
             self.assertEqual(queries["absent_no_hit"]["oracle"]["hit_count"], 0)
-            self.assertTrue(queries["absent_no_hit"]["counters"]["non_ascii_superset_applied"])
-            self.assertFalse(queries["case_sensitive_no_hit"]["counters"]["non_ascii_superset_applied"])
+            if report["probe"]["used"]:
+                self.assertTrue(queries["absent_no_hit"]["counters"]["non_ascii_superset_applied"])
+                self.assertFalse(queries["case_sensitive_no_hit"]["counters"]["non_ascii_superset_applied"])
+            else:
+                self.assertIsNone(queries["absent_no_hit"]["counters"]["non_ascii_superset_applied"])
+                self.assertIsNone(queries["case_sensitive_no_hit"]["counters"]["non_ascii_superset_applied"])
             literal = queries["literal_dot_negative_control"]
             self.assertEqual(literal["oracle"]["hit_count"], 1)
             self.assertEqual(literal["hits"][0]["path"], "src/beta/file_000001.c")
@@ -945,13 +990,16 @@ class HarnessContractTest(unittest.TestCase):
             self.assertFalse(cap["outcome"]["complete"])
             self.assertTrue(cap["outcome"]["truncated"])
             self.assertEqual(cap["outcome"]["next_offset"], 200)
-            self.assertEqual(cap["counters"]["content_read_files"], cap["counters"]["scanned_files"])
             if report["probe"]["used"]:
+                self.assertEqual(cap["counters"]["content_read_files"], cap["counters"]["scanned_files"])
                 self.assertEqual(cap["counters"]["content_read_files"], size // 4 + 1)
                 self.assertEqual(
                     cap["counters"]["content_read_bytes"],
                     cap["oracle"]["expected_content_read_bytes"],
                 )
+            else:
+                self.assertIsNone(cap["counters"]["content_read_files"])
+                self.assertIsNone(cap["counters"]["content_read_bytes"])
             first_start_line = cap["hits"][0]["start_line"]
             first_line = cap["hits"][0]["line"]
             for index, hit in enumerate(cap["hits"]):

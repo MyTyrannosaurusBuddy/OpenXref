@@ -76,6 +76,8 @@ jobs:
         run: npm ci && npm run build
       - name: Build release CLI
         run: cargo build --release --locked -p xref-cli
+      - name: Build release search phase probe example
+        run: cargo build --release --locked -p xref-index --example search_phase_probe
       - name: Install Playwright Chromium for real-server UI gate
         working-directory: web
         run: npx playwright install --with-deps chromium
@@ -105,6 +107,9 @@ jobs:
       - name: Full-text search latency attribution harness tests
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_search_latency.py -v
+      - name: Full-text search latency attribution harness no-probe CLI fallback tests
+        shell: bash
+        run: XREF_DISABLE_PHASE_PROBE=1 XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_search_latency.py -q
       - name: Incremental mutation semantics harness tests and smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_incremental_semantics.py -v
