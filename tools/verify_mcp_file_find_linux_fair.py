@@ -143,6 +143,7 @@ class RawMcp:
             encoding="utf-8",
         )
         self.next_id = 0
+        self._closed = False
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self.next_id += 1
@@ -170,14 +171,23 @@ class RawMcp:
         self.proc.stdin.flush()
 
     def close(self) -> str:
-        if self.proc.stdin:
-            self.proc.stdin.close()
+        if self._closed:
+            return ""
+        self._closed = True
+        stdin = self.proc.stdin
+        if stdin is not None:
+            try:
+                if not stdin.closed:
+                    stdin.close()
+            finally:
+                # Popen.communicate() must not touch an already-closed stream.
+                self.proc.stdin = None
         try:
             _, stderr = self.proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             _, stderr = self.proc.communicate(timeout=10)
-        return stderr
+        return stderr or ""
 
 
 def http_get_json(port: int, path: str, timeout: float = 20.0) -> tuple[int, Any]:
@@ -187,6 +197,27 @@ def http_get_json(port: int, path: str, timeout: float = 20.0) -> tuple[int, Any
     raw = response.read()
     conn.close()
     return response.status, json.loads(raw.decode("utf-8"))
+
+
+def remove_tree_with_retry(root: Path, attempts: int = 10) -> None:
+    """Remove a temporary work tree, tolerating read-only Git object files."""
+    for _ in range(attempts):
+        if not root.exists():
+            return
+
+        def _onerror(func, failed_path, _exc_info):
+            try:
+                os.chmod(failed_path, 0o700)
+                func(failed_path)
+            except Exception:
+                pass
+
+        shutil.rmtree(root, onerror=_onerror)
+        if not root.exists():
+            return
+        time.sleep(0.05)
+    if root.exists():
+        raise OSError(f"temporary directory still exists: {root}")
 
 
 def load_fair(path: str | None) -> bytes:
@@ -208,12 +239,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fair-c", default="", help="optional local pinned fair.c path (otherwise fetched from pinned raw URL)")
     args = parser.parse_args(argv)
     binary = str(Path(args.binary).resolve())
-    fair = load_fair(args.fair_c or None)
-    work = Path(tempfile.mkdtemp(prefix="openxref-mcp-file-find-fair-"))
+    work: Path | None = None
     server = None
     proxy = None
     mcp = None
+    report: dict[str, Any] | None = None
+    failure: dict[str, str] | None = None
+    cleanup_errors: list[str] = []
     try:
+        fair = load_fair(args.fair_c or None)
+        work = Path(tempfile.mkdtemp(prefix="openxref-mcp-file-find-fair-"))
         repo = work / "repo"
         index = work / "index"
         target = repo / FAIR_PATH
@@ -342,20 +377,51 @@ def main(argv: list[str] | None = None) -> int:
             "source_auto_read_requests": 0,
             "limitation": "Single public fair.c file from the pinned Linux v6.12 sched slice; not a full kernel tree, not a latency/SLO claim, no source content read by the adapter beyond the fixed /api/v1/file/find backend route.",
         }
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
+    except Exception as exc:
+        failure = {"code": "fair_check_failed", "message": type(exc).__name__}
     finally:
+        # Staged cleanup: a failure in one step must not skip the others.
         if mcp is not None:
-            mcp.close()
+            try:
+                mcp.close()
+            except Exception as exc:
+                cleanup_errors.append(f"mcp:{type(exc).__name__}")
         if proxy is not None:
-            proxy.close()
+            try:
+                proxy.close()
+            except Exception as exc:
+                cleanup_errors.append(f"proxy:{type(exc).__name__}")
         if server is not None:
             try:
-                server.kill()
+                if server.poll() is None:
+                    server.kill()
                 server.wait(timeout=10)
-            except Exception:
-                pass
-        shutil.rmtree(work, ignore_errors=True)
+                if server.stderr is not None:
+                    server.stderr.close()
+            except Exception as exc:
+                cleanup_errors.append(f"server:{type(exc).__name__}")
+        if work is not None:
+            try:
+                remove_tree_with_retry(work)
+            except Exception as exc:
+                cleanup_errors.append(f"workdir:{type(exc).__name__}")
+            if work.exists():
+                cleanup_errors.append("workdir:still_exists")
+    if report is not None and failure is None and not cleanup_errors:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    payload = {
+        "ok": False,
+        "status": "failed",
+        "schema": "openxref-mcp-file-find-linux-fair-check-v1",
+        "error": {
+            "code": "cleanup_failed" if cleanup_errors else (failure or {}).get("code", "fair_check_failed"),
+            "message": "cleanup did not complete cleanly" if cleanup_errors else (failure or {}).get("message", "fair check failed"),
+            "cleanup_error_count": len(cleanup_errors),
+        },
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 1
 
 
 if __name__ == "__main__":

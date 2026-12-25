@@ -88,19 +88,22 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   UTF-16/byte oracle 逐项对拍，`text` JSON == `structuredContent`）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=68、B=9 次请求。
+  当前官方 SDK 会话 proxy 精确计数 A=63、B=9 次请求。
 - 负控：
   - 缺 pin：10 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、
     `openxref_symbols_prefix` 与 `openxref_file_find`）本地 `isError=true`
     typed `400 bad_request`、`retryable=false`、零后端请求；
-  - `openxref_file_find` 负例/状态控制（#163）：18 类本地结构错误（缺 pin、
-    空/空白 pin、缺/null/数字 path/needle、limit null/1.5/字符串/bool/数组/
-    对象、未知 extra/budget/cursor 字段）typed `400 bad_request` 零请求；
-    8 类字面/limit 边界（空 path/needle、NUL/CR/LF needle、limit 0/-1/201）
-    各一次 GET 原样转发并与直连 HTTP `400 bad_request` 逐字段一致；缺失文件
-    `404 not_found`；A pin 对 B 且同时携带非法 path/needle/limit 仍保持 pin
-    优先 `409 snapshot_mismatch` + re-pin hint 且无 retry/repin；
+  - `openxref_file_find` 负例/状态控制（#163）：38 类本地结构/边界错误
+    （缺 pin、空/空白 pin、缺/null/数字 path/needle、limit null/1.5/字符串/
+    bool/数组/对象/0/-1/201/超 u64、未知 extra/budget/cursor 字段、空/
+    NUL/control/绝对/穿越/双斜杠/4097+字节 path、空/NUL/CR/LF/4097 字节/
+    100k ASCII/30k CJK/4097 字节 UTF-8 needle）全部 typed `400 bad_request`
+    零请求；精确 4096 字节 ASCII path/needle 与 4096 字节 UTF-8 needle 边界
+    正例各一次 GET 并与直连 pinned HTTP 逐字段对拍；缺失文件 `404 not_found`；
+    结构合法的 A pin 对 B 保持 pin 优先 `409 snapshot_mismatch` + re-pin hint
+    且无 retry/repin；错 pin + 4097 字节 needle 仍本地 `400 bad_request` 零请求
+    （绝不走 transport 414）；
   - `openxref_symbols_prefix` 负例/状态控制（#157）：18 类本地结构错误
     （缺/null/数字/bool/数组/对象 prefix、limit null/1.5/1.0/字符串/bool/
     数组/对象/超 u64 整数、未知 extra/path 字段、空/空白 snapshot_id）typed

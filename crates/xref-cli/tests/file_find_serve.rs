@@ -1589,7 +1589,14 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         1
     );
 
-    // Local structural errors: typed 400 with zero backend requests.
+    // Local structural + boundary hard-validation errors: typed 400 with zero
+    // backend requests (including oversized path/needle, NUL/CR/LF, wrong
+    // normalized path and out-of-range limit).
+    let over_needle_100k = "a".repeat(100_000);
+    let cjk_30k = "汉".repeat(30_000);
+    let needle_4096_utf8 = "é".repeat(2048);
+    let needle_4097_utf8 = format!("{}x", "é".repeat(2048));
+    let over_path_10k = "a".repeat(10_000);
     let structural_cases = vec![
         json!({"path": "src/trim.txt", "needle": "needle"}),
         json!({"snapshot_id": "", "path": "src/trim.txt", "needle": "needle"}),
@@ -1609,6 +1616,26 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "extra": true}),
         json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "budget": 99999}),
         json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "cursor": "x"}),
+        json!({"snapshot_id": gen_a, "path": "", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": ""}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\u{0000}b"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\nb"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\rb"}),
+        json!({"snapshot_id": gen_a, "path": "a\u{0000}b", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "../escape", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "/abs/path", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "src\\trim.txt", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "src//trim.txt", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": over_path, "needle": "x"}),
+        json!({"snapshot_id": gen_a, "path": over_path_10k, "needle": "x"}),
+        json!({"snapshot_id": gen_a, "path": "src/needle_4096.txt", "needle": over_needle.clone()}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": over_needle_100k}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": cjk_30k}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": needle_4097_utf8}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 0}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 201}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": -1}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 18446744073709551615u64}),
     ];
     for args in &structural_cases {
         mcp_file_find_error(
@@ -1619,36 +1646,46 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
             400,
             "bad_request",
             0,
-            "mcp structural local 400",
+            "mcp structural/boundary local 400",
         );
     }
-
-    // Forwarded literal/limit boundary values: exactly one GET each, backend
-    // typed 400 parity (and wrong-pin 409 priority below).
-    let forwarded_cases = vec![
-        json!({"snapshot_id": gen_a, "path": "", "needle": "needle"}),
-        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": ""}),
-        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\u{0000}b"}),
-        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\nb"}),
-        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\rb"}),
-        json!({"snapshot_id": gen_a, "path": over_path, "needle": "x"}),
-        json!({"snapshot_id": gen_a, "path": "src/needle_4096.txt", "needle": over_needle}),
-        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 0}),
-        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 201}),
-        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": -1}),
-    ];
-    for args in &forwarded_cases {
-        mcp_file_find_error(
-            &mut client_a,
-            &proxy_a,
-            port_a,
-            args.clone(),
-            400,
-            "bad_request",
-            1,
-            "mcp forwarded typed 400",
-        );
-    }
+    // Valid within-boundary limits/paths/needles (including exact 4096 UTF-8
+    // ASCII and multibyte byte boundaries) still forward exactly once and
+    // preserve HTTP 200/404 parity.
+    let mcp_needle_4096 = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/needle_4096.txt",
+        &needle_4096,
+        None,
+        "mcp exact 4096-byte ASCII needle",
+    );
+    assert_eq!(
+        mcp_needle_4096["result"]["structuredContent"]["response"]["entries"][0]["byte_end"],
+        4096
+    );
+    mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/trim.txt",
+        &needle_4096_utf8,
+        None,
+        "mcp exact 4096-byte UTF-8 needle",
+    );
+    mcp_file_find_error(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        json!({"snapshot_id": gen_a, "path": boundary_path, "needle": "x"}),
+        404,
+        "not_found",
+        1,
+        "mcp exact 4096-byte path valid forwarded 404",
+    );
 
     // Missing/skipped content -> 404; sanitized content unavailability -> 409.
     for missing in [
@@ -1697,11 +1734,11 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         &mut client_b,
         &proxy_b,
         port_b,
-        json!({"snapshot_id": gen_a, "path": "..", "needle": "", "limit": 0}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 1}),
         409,
         "snapshot_mismatch",
         1,
-        "mcp wrong pin priority 409",
+        "mcp valid-structure wrong pin 409",
     );
     let hint = wrong_pin["result"]["_meta"]["hint"].as_str().unwrap_or("");
     assert!(hint.contains("re-pin"), "{wrong_pin}");
@@ -1716,6 +1753,28 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         "mcp wrong pin repeat 409",
     );
     assert_eq!(wrong_pin_repeat["result"]["_meta"]["http_status"], 409);
+    // Boundary-invalid arguments are rejected locally even when the pin is
+    // wrong (zero backend request, not pin-priority 409).
+    mcp_file_find_error(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": over_needle.clone()}),
+        400,
+        "bad_request",
+        0,
+        "mcp wrong pin + overlong needle local 400",
+    );
+    mcp_file_find_error(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 0}),
+        400,
+        "bad_request",
+        0,
+        "mcp wrong pin + out-of-range limit local 400",
+    );
     let mcp_b = mcp_file_find_success(
         &mut client_b,
         &proxy_b,

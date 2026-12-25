@@ -238,6 +238,7 @@ TOOL_NAMES = {
     "openxref_symbols_location",
     "openxref_symbols_prefix",
 }
+HISTORICAL_BASELINE_COMMIT = "8dfdec541ea0c9253ab2827664d664786cb89afd"
 HISTORICAL_TOOL_NAMES = sorted(TOOL_NAMES)
 CURRENT_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
 EXPECTED_TOOL_NAMES = CURRENT_TOOL_NAMES
@@ -896,22 +897,55 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     require(isinstance(sdk.get("stdio_wrapper"), str) and "stdio-tee" in sdk["stdio_wrapper"], "sdk_mismatch", "stdio protocol byte wrapper missing")
     locked = require_dict(sdk.get("locked_dependencies"), "sdk_mismatch", "sdk.locked_dependencies")
     require(locked.get("mcp") == "1.27.0", "sdk_mismatch", "locked mcp dependency mismatch")
+    # A single fixed binary serves both SDK sessions: A/B must expose the same
+    # exact inventory, and that inventory is bound to the binary build commit:
+    # the known frozen #160/#161 baseline binary 8dfdec5 exposes ten tools;
+    # every current clean binary exposes eleven (adds openxref_file_find).
+    early_binary = require_dict(report.get("binary"), "binary_invalid", "report.binary")
+    early_build = require_dict(early_binary.get("build_info"), "binary_invalid", "binary.build_info")
+    binary_build_commit = early_build.get("commit")
+    require(
+        isinstance(binary_build_commit, str)
+        and re.fullmatch(r"[0-9a-f]{40}", binary_build_commit) is not None,
+        "binary_invalid",
+        "binary build commit must be 40 hex",
+    )
+    expected_inventory = (
+        HISTORICAL_TOOL_NAMES
+        if binary_build_commit == HISTORICAL_BASELINE_COMMIT
+        else CURRENT_TOOL_NAMES
+    )
+    expected_inventory_count = len(expected_inventory)
     setup = require_dict(sdk.get("session_setup"), "sdk_mismatch", "sdk.session_setup")
+    inventories: dict[str, list[str]] = {}
     for side in ("a", "b"):
         ss = require_dict(setup.get(side), "sdk_mismatch", f"sdk.session_setup.{side}")
         listed_tools = ss.get("tools_listed")
         listed_names = ss.get("tool_names")
         require(
-            (listed_tools == 10 and listed_names == HISTORICAL_TOOL_NAMES)
-            or (listed_tools == 11 and listed_names == CURRENT_TOOL_NAMES),
+            listed_tools == expected_inventory_count and listed_names == expected_inventory,
             "sdk_mismatch",
-            f"sdk.session_setup.{side}: expected historical frozen ten (#160/#161 archive) or current eleven OpenXref tools",
-            {"tools_listed": listed_tools, "tool_names": listed_names},
+            f"sdk.session_setup.{side}: fixed binary build commit requires the exact {'historical ten (#160/#161 baseline)' if expected_inventory_count == 10 else 'current eleven'} OpenXref tool inventory",
+            {
+                "binary_build_commit": binary_build_commit,
+                "expected_tools_listed": expected_inventory_count,
+                "tools_listed": listed_tools,
+                "tool_names": listed_names,
+            },
         )
+        require(isinstance(listed_names, list), "sdk_mismatch", f"sdk.session_setup.{side}: tool_names invalid")
+        inventories[side] = list(listed_names)
         require(ss.get("http_requests") == 0 and ss.get("excluded_from_task_metrics") is True, "sdk_mismatch", f"sdk.session_setup.{side}: setup must issue no backend HTTP and be excluded from task metrics")
         for key in ("initialize_protocol_request_bytes", "initialize_protocol_response_bytes", "tools_list_protocol_request_bytes", "tools_list_protocol_response_bytes"):
             require_int(ss.get(key), "sdk_mismatch", f"sdk.session_setup.{side}.{key}", minimum=1)
         require(isinstance(ss.get("note"), str) and "excluded from per-task" in ss["note"], "sdk_mismatch", f"sdk.session_setup.{side}: exclusion note missing")
+    require(
+        inventories["a"] == inventories["b"]
+        and setup["a"].get("tools_listed") == setup["b"].get("tools_listed"),
+        "sdk_mismatch",
+        "same fixed binary SDK sessions A/B must expose the same exact tool inventory",
+        {"a": setup["a"].get("tool_names"), "b": setup["b"].get("tool_names")},
+    )
 
     corpus = require_dict(report.get("corpus"), "corpus_mismatch", "report.corpus")
     for key in ("repository", "upstream_url", "tag", "commit", "digest_sha256", "file_count", "total_bytes"):

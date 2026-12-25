@@ -3989,6 +3989,26 @@ async def verify_interop(
             {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "extra": True},
             {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "budget": 99999},
             {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "cursor": "x"},
+            {"snapshot_id": pin_a, "path": "", "needle": "target_fn"},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": ""},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a\x00b"},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a\nb"},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a\rb"},
+            {"snapshot_id": pin_a, "path": "a\x00b", "needle": "target_fn"},
+            {"snapshot_id": pin_a, "path": "../escape", "needle": "target_fn"},
+            {"snapshot_id": pin_a, "path": "/abs/path", "needle": "target_fn"},
+            {"snapshot_id": pin_a, "path": "src\\target.c", "needle": "target_fn"},
+            {"snapshot_id": pin_a, "path": "src//target.c", "needle": "target_fn"},
+            {"snapshot_id": pin_a, "path": "a" * 4097, "needle": "x"},
+            {"snapshot_id": pin_a, "path": "a" * 10_000, "needle": "x"},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a" * 4097},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a" * 100_000},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "\u6c49" * 30_000},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "\u00e9" * 2048 + "x"},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "limit": 0},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "limit": -1},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "limit": 201},
+            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "limit": 18446744073709551615},
         ]
         for bad_args in find_structural_cases:
             call = await client_a.call_raw("openxref_file_find", bad_args)
@@ -3997,13 +4017,13 @@ async def verify_interop(
             check(
                 error["retryable"] is False,
                 "parity_failed",
-                "file_find structural error must be non-retryable",
+                "file_find structural/boundary error must be non-retryable",
                 {"error": error},
             )
         check(
             len(proxy_a.snapshot()) == before_find_structural,
             "request_count_mismatch",
-            "file_find local structural errors must make zero requests",
+            "file_find local structural/boundary errors must make zero requests",
             {"requests": proxy_a.snapshot()[before_find_structural:]},
         )
         record(
@@ -4013,44 +4033,49 @@ async def verify_interop(
             retryable=False,
         )
 
-        find_forwarded_cases = [
-            {"snapshot_id": pin_a, "path": "", "needle": "target_fn"},
-            {"snapshot_id": pin_a, "path": "src/target.c", "needle": ""},
-            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a\x00b"},
-            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a\nb"},
-            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "a\rb"},
-            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "limit": 0},
-            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "limit": -1},
-            {"snapshot_id": pin_a, "path": "src/target.c", "needle": "target_fn", "limit": 201},
+        # Exact 4096-byte ASCII / multibyte UTF-8 boundaries remain legal and
+        # forward exactly once with direct pinned HTTP parity (no hidden
+        # rejection of valid boundary values); 4097-byte variants are rejected
+        # locally above with zero requests.
+        find_boundary_positive_cases = [
+            {"snapshot_id": pin_a, "path": "a" * 4096, "needle": "x"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "needle": "a" * 4096},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "needle": "\u00e9" * 2048},
         ]
-        for bad_args in find_forwarded_cases:
-            call = await client_a.call_raw("openxref_file_find", bad_args)
-            expect_one_request(call, "GET", "/api/v1/file/find?")
-            direct_bad = direct_get(
+        for positive_args in find_boundary_positive_cases:
+            call = await client_a.call_raw("openxref_file_find", positive_args)
+            request = expect_one_request(call, "GET", "/api/v1/file/find?")
+            direct_positive = direct_get(
                 server_a,
                 "/api/v1/file/find",
-                bad_args,
+                positive_args,
                 args.timeout,
-                expected_status=400,
+                expected_status=200 if positive_args["needle"] != "x" else 404,
             )
-            error = parity_with_direct(
-                call,
-                pin_a,
-                "/api/v1/file/find",
-                direct_bad,
-                expected_status=400,
-            )
-            check(
-                error["code"] == "bad_request" and error["retryable"] is False,
-                "parity_failed",
-                "file_find forwarded boundary typed 400 mismatch",
-                {"error": error},
-            )
+            if positive_args["needle"] == "x":
+                error = check_error_envelope(call, 404, "not_found")
+                check(
+                    error == direct_positive,
+                    "parity_failed",
+                    "file_find 4096-byte path 404 mismatch",
+                    {"sdk": error, "direct": direct_positive},
+                )
+            else:
+                structured = parity_with_direct(
+                    call, pin_a, "/api/v1/file/find", direct_positive
+                )
+                check(
+                    structured["response"]["outcome"] == direct_positive["outcome"]
+                    and structured["response"]["entries"] == direct_positive["entries"],
+                    "parity_failed",
+                    "file_find 4096-byte UTF-8 needle response mismatch",
+                    {"structured": structured, "direct": direct_positive},
+                )
         record(
-            "file_find_forwarded_typed_400",
-            case_count=len(find_forwarded_cases),
-            http_requests=len(find_forwarded_cases),
-            retryable=False,
+            "file_find_boundary_positive",
+            case_count=len(find_boundary_positive_cases),
+            http_requests=len(find_boundary_positive_cases),
+            natural_language="exact 4096-byte path/ASCII needle/UTF-8 needle accepted; 4097 variants local zero-request",
         )
 
         missing_find_args = {"snapshot_id": pin_a, "path": "src/missing.txt", "needle": "x"}
@@ -4086,9 +4111,9 @@ async def verify_interop(
 
         find_wrong_pin_args = {
             "snapshot_id": pin_a,
-            "path": "..",
-            "needle": "",
-            "limit": 0,
+            "path": TARGET_PATH,
+            "needle": "target_fn",
+            "limit": 20,
         }
         call = await client_b.call_raw("openxref_file_find", find_wrong_pin_args)
         request = expect_one_request(call, "GET", "/api/v1/file/find?")
@@ -4099,12 +4124,12 @@ async def verify_interop(
             qs
             == {
                 "snapshot_id": [pin_a],
-                "path": [".."],
-                "needle": [""],
-                "limit": ["0"],
+                "path": [TARGET_PATH],
+                "needle": ["target_fn"],
+                "limit": ["20"],
             },
             "request_mismatch",
-            "file_find wrong-pin request must forward explicit pin/raw values",
+            "file_find valid-structure wrong-pin request must forward explicit pin/args",
             {"query": qs},
         )
         direct_find_wrong_pin = direct_get(
@@ -4131,14 +4156,35 @@ async def verify_interop(
             "file_find wrong pin must be pin-priority 409 with re-pin hint",
             {"error": error, "meta": call["meta"]},
         )
+        # Wrong pin + local boundary-invalid arguments must be rejected locally
+        # with zero backend requests (not transport 414 / not backend 409).
+        call_bad_local = await client_b.call_raw(
+            "openxref_file_find",
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "needle": "a" * 4097},
+        )
+        expect_one_request(call_bad_local, "GET", "/api/v1/file/find?", allow_empty=True)
+        error_bad_local = check_error_envelope(call_bad_local, 400, "bad_request")
+        check(
+            error_bad_local["retryable"] is False,
+            "parity_failed",
+            "file_find wrong-pin local boundary error must be typed non-retryable 400",
+            {"error": error_bad_local},
+        )
         record(
             "file_find_wrong_pin_409",
             code=error["code"],
             http_status=409,
             http_requests=1,
-            pin_priority_with_invalid_path_needle_limit=True,
+            pin_priority_with_valid_args=True,
             hint_mentions_repin=True,
             automatic_retry_or_repin=False,
+        )
+        record(
+            "file_find_wrong_pin_invalid_local_400",
+            code=error_bad_local["code"],
+            http_status=400,
+            http_requests=0,
+            retryable=False,
         )
 
         # 10. Prompt-injection data is inert: search + file return exact data,
@@ -4441,7 +4487,7 @@ async def verify_interop(
             + 3  # prefix forwarded invalid literal 400 (empty/NUL/4097)
             + 2  # prefix wrong-pin 409 (pin priority)
             + 10  # file_find long/overlap/crlf/unicode/nfc/nfd positives
-            + 8  # file_find forwarded boundary typed 400
+            + 3  # file_find exact 4096-byte path/needle boundary positives
             + 1  # file_find missing file 404
             + 2  # prompt search + file
             + 1  # typed error 404

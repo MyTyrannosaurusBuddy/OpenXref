@@ -138,6 +138,9 @@ jobs:
       - name: MCP real-project workflow benchmark verifier and negative controls
         shell: bash
         run: python3 tools/test_bench_mcp_real_project.py -v
+      - name: MCP fair.c file_find verifier cleanup regression tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_verify_mcp_file_find_linux_fair.py -v
       - name: OpenGrok basic comparison benchmark verifier and negative controls
         shell: bash
         run: python3 tools/test_bench_opengrok_basic.py -v

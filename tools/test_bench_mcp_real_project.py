@@ -496,9 +496,11 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         self.mutate_and_expect(sdk_version, "sdk_mismatch")
 
     def test_current_eleven_tool_inventory_accepted_and_historical_ten_kept(self):
-        # Frozen #160 archive remains ten tools and still verifies unchanged.
+        # Frozen #160 archive remains ten tools and its baseline commit still
+        # verifies unchanged.
         self.assertTrue(V.verify_report(self.report, self.tasks, self.corpus_manifest)["ok"])
         current = copy.deepcopy(self.report)
+        current["binary"]["build_info"]["commit"] = "965867907dee132075185b109e048aa58b2f3830"
         for side in ("a", "b"):
             current["sdk"]["session_setup"][side]["tools_listed"] = 11
             current["sdk"]["session_setup"][side]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
@@ -509,16 +511,40 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         result = V.verify_report(current, self.tasks, self.corpus_manifest)
         self.assertTrue(result["ok"])
 
-        bad = copy.deepcopy(current)
-        bad["sdk"]["session_setup"]["a"]["tools_listed"] = 10
+        # Old baseline commit archive relabelled as both-eleven must fail.
+        old_eleven = copy.deepcopy(self.report)
+        for side in ("a", "b"):
+            old_eleven["sdk"]["session_setup"][side]["tools_listed"] = 11
+            old_eleven["sdk"]["session_setup"][side]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
         with self.assertRaises(V.VerifyError) as ctx:
-            V.verify_report(bad, self.tasks, self.corpus_manifest)
+            V.verify_report(old_eleven, self.tasks, self.corpus_manifest)
         self.assertEqual(ctx.exception.code, "sdk_mismatch")
 
-        bad_names = copy.deepcopy(current)
-        bad_names["sdk"]["session_setup"]["b"]["tool_names"] = list(V.HISTORICAL_TOOL_NAMES)
+        # A/B mixed inventory (A eleven, B historical ten) must fail even when
+        # each side individually matched one of the old allowed sets.
+        mixed = copy.deepcopy(self.report)
+        mixed["sdk"]["session_setup"]["a"]["tools_listed"] = 11
+        mixed["sdk"]["session_setup"]["a"]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
         with self.assertRaises(V.VerifyError) as ctx:
-            V.verify_report(bad_names, self.tasks, self.corpus_manifest)
+            V.verify_report(mixed, self.tasks, self.corpus_manifest)
+        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+
+        # Fresh current binary dropping openxref_file_find on only one session
+        # must fail (A ten, B eleven).
+        current_drop_one = copy.deepcopy(current)
+        current_drop_one["sdk"]["session_setup"]["a"]["tools_listed"] = 10
+        current_drop_one["sdk"]["session_setup"]["a"]["tool_names"] = list(V.HISTORICAL_TOOL_NAMES)
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(current_drop_one, self.tasks, self.corpus_manifest)
+        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+
+        # Fresh current binary with both sides historical ten must also fail.
+        current_both_old = copy.deepcopy(current)
+        for side in ("a", "b"):
+            current_both_old["sdk"]["session_setup"][side]["tools_listed"] = 10
+            current_both_old["sdk"]["session_setup"][side]["tool_names"] = list(V.HISTORICAL_TOOL_NAMES)
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(current_both_old, self.tasks, self.corpus_manifest)
         self.assertEqual(ctx.exception.code, "sdk_mismatch")
 
     def test_dirty_binary_or_bad_build_info_rejected(self):

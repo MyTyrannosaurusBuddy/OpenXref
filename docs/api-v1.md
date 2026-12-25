@@ -4579,13 +4579,16 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     不二次 decode、不当 glob/regex，按一次 percent/form 编码原样转发
     （字面 `+` 为 `%2B`、`%` 为 `%25`、空格 `%20`）。无 capability 预检 GET、
     无隐式补 pin/自动 repin/retry/分页/隐式读源文件/total/cursor/budget 覆盖
-    或 fallback 路由。结构错误（缺/空/空白/非字符串 `snapshot_id`、缺/null/
-    错类型 `path`/`needle`、non-integer/null/float/wrong-type `limit`、未知
-    字段含 `budget`/`cursor`）本地 typed `400 bad_request` 零后端请求；字面
-    边界值（空/NUL/CR/LF/超 4096 字节 `path`/`needle`）与精确 64 位整数
-    `limit`（含 0、负数、>200 至 u64::MAX）原样一次转发，由后端 typed 400
-    并保留 pin 优先（错 pin + 上述非法值仍 `409 snapshot_mismatch` + re-pin
-    hint）；超 u64 本地 400。合法结构恰一次固定 loopback GET；200 响应七字段
+    或 fallback 路由。**结构与边界硬校验全部在本地下、零后端请求**：
+    缺/空/空白/非字符串 `snapshot_id`、缺/null/错类型 `path`/`needle`、空/
+    control/NUL/反斜杠/冒号/绝对/越界/空段或 UTF-8 字节 >4096 的 `path`、
+    空/NUL/CR/LF 或 UTF-8 字节 >4096 的 `needle`、non-integer/null/float/
+    wrong-type 或超出 1..=200（含 0、负数、>200 至 u64::MAX）的 `limit`、未知
+    字段含 `budget`/`cursor`，均本地 typed `400 bad_request` 零后端请求（即使
+    同时错 pin 也先本地拒绝，绝不走 transport 414/不泄露内部错误）；仅**结构
+    合法且在上限内**的请求才转发一次并保留后端错 pin 优先 `409
+    snapshot_mismatch` + re-pin hint、404 及 500 等 typed 错误。合法结构恰一次
+    固定 loopback GET；200 响应七字段
     `snapshot_id/path/needle/limit/entries/outcome/work` 逐字段保真：
     `entries` 保留同文件 `byte_start` 升序与重叠匹配，每项精确六字段 `line/
     character/end_line/end_character/byte_start/byte_end`（UTF-16 与 UTF-8
@@ -4606,9 +4609,15 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     find` HTTP 逐字段对拍覆盖 `tools/verify_mcp_sdk_interop.py`；公开 Linux
     v6.12 `kernel/sched/fair.c`（pinned commit/sha256）`update_load_avg` 前 20
     项与 raw `git show` blob oracle 对拍脚本为
-    `tools/verify_mcp_file_find_linux_fair.py`。工具发现当前为十一；
-    #160/#161 冻结任务/取样/历史归档保持十工具记录不改写，verifier 明确区分
-    历史十工具与当前十一工具。
+    `tools/verify_mcp_file_find_linux_fair.py`（分阶段 cleanup：MCP stdin
+    关闭/communicate 顺序修正，mcp/proxy/server/workdir 各自兜底；仅 cleanup
+    确认后输出成功且 exit 0，清理失败输出 typed failure、exit 非零且仍清除
+    临时目录；正负回归 `tools/test_verify_mcp_file_find_linux_fair.py`）。
+    工具发现当前为十一；
+    #160/#161 冻结任务/取样/历史归档保持十工具记录不改写，verifier 强制同一
+    fixed binary 的 A/B session 使用同一 exact inventory 并绑定 build commit
+    （已知历史基线 `8dfdec5...`=十工具、当前 clean binary=十一工具；A/B 混合、
+    旧基线改十一、当前单边丢 `openxref_file_find` 均拒绝）。
   - 除 `openxref_workspace` 的显式 `mode=discover` 外，每次工具调用要求非空
     显式 `snapshot_id`（`openxref_workspace mode=pinned` 同样要求非空），适配器
     将其原样传给对应 GET endpoint 或固定 POST context body；缺 pin/空 pin/

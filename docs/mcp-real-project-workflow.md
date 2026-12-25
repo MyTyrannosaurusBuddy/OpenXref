@@ -298,8 +298,11 @@ python tools/test_bench_mcp_real_project.py -v
   `openxref_symbols_location`、`openxref_file_find`、`openxref_workspace` 等
   不支持工具。
 - 历史 #160/#161 归档与冻结任务/取样保持十工具记录；当前执行器工具发现已更新
-  为十一工具（新增只读 `openxref_file_find`），验证器仅对工具发现同时接受
-  历史十工具归档与当前十一工具报告并显式区分。
+  为十一工具（新增只读 `openxref_file_find`）。验证器强制同一固定 binary 的
+  A/B 两个 session 使用完全相同的 exact inventory，并按 binary build commit
+  绑定：已知历史基线 `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史
+  十工具，其它当前 clean binary 必须为当前十一工具；A/B 混合或旧基线改十一
+  均拒绝，历史归档原样通过。
 - `effective_data_bytes` 是 JSON 字节数而非 token 数，报告不做 token 估算；
   HTTP header bytes、SDK 进程启动/初始化不算入任务 HTTP body bytes，初始化与
   `tools/list` 协议 bytes 单列在 `sdk.session_setup`。源文件内容只作为数据，不
