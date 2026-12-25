@@ -13421,4 +13421,1016 @@ mod tests {
         assert_eq!(mapped.status, StatusCode::from_u16(499).unwrap());
         assert_eq!(mapped.code, "search_cancelled");
     }
+
+    // -----------------------------------------------------------------------
+    // #181 HTTP/1 full-text search disconnect-signal isolated diagnostic matrix
+    // -----------------------------------------------------------------------
+
+    use std::pin::Pin;
+
+    #[derive(Default)]
+    struct DiagIoObservation {
+        read_bytes: AtomicU64,
+        write_bytes: AtomicU64,
+        read_terminal: Mutex<Option<String>>,
+        write_error: Mutex<Option<String>>,
+    }
+
+    impl DiagIoObservation {
+        fn set_read_terminal(&self, value: String) {
+            let mut slot = self.read_terminal.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(value);
+            }
+        }
+
+        fn read_terminal(&self) -> Option<String> {
+            self.read_terminal.lock().unwrap().clone()
+        }
+
+        fn set_write_error(&self, value: String) {
+            let mut slot = self.write_error.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(value);
+            }
+        }
+
+        fn write_error(&self) -> Option<String> {
+            self.write_error.lock().unwrap().clone()
+        }
+    }
+
+    struct DiagObservedIo<S> {
+        inner: S,
+        observation: Arc<DiagIoObservation>,
+    }
+
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DiagObservedIo<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            let this = self.get_mut();
+            let remaining = buf.remaining();
+            let before = buf.filled().len();
+            match Pin::new(&mut this.inner).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) => {
+                    let after = buf.filled().len();
+                    if after > before {
+                        this.observation
+                            .read_bytes
+                            .fetch_add((after - before) as u64, Ordering::Relaxed);
+                    } else if remaining > 0 {
+                        this.observation.set_read_terminal("eof".to_string());
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(error)) => {
+                    this.observation
+                        .set_read_terminal(format!("error:{:?}", error.kind()));
+                    Poll::Ready(Err(error))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DiagObservedIo<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            use std::task::Poll;
+            let this = self.get_mut();
+            match Pin::new(&mut this.inner).poll_write(cx, buf) {
+                Poll::Ready(Ok(written)) => {
+                    this.observation
+                        .write_bytes
+                        .fetch_add(written as u64, Ordering::Relaxed);
+                    Poll::Ready(Ok(written))
+                }
+                Poll::Ready(Err(error)) => {
+                    this.observation
+                        .set_write_error(format!("error:{:?}", error.kind()));
+                    Poll::Ready(Err(error))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            let this = self.get_mut();
+            match Pin::new(&mut this.inner).poll_flush(cx) {
+                Poll::Ready(Err(error)) => {
+                    this.observation
+                        .set_write_error(format!("flush:{:?}", error.kind()));
+                    Poll::Ready(Err(error))
+                }
+                other => other,
+            }
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            let this = self.get_mut();
+            match Pin::new(&mut this.inner).poll_shutdown(cx) {
+                Poll::Ready(Err(error)) => {
+                    this.observation
+                        .set_write_error(format!("shutdown:{:?}", error.kind()));
+                    Poll::Ready(Err(error))
+                }
+                other => other,
+            }
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            use std::task::Poll;
+            let this = self.get_mut();
+            match Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+                Poll::Ready(Ok(written)) => {
+                    this.observation
+                        .write_bytes
+                        .fetch_add(written as u64, Ordering::Relaxed);
+                    Poll::Ready(Ok(written))
+                }
+                Poll::Ready(Err(error)) => {
+                    this.observation
+                        .set_write_error(format!("vectored:{:?}", error.kind()));
+                    Poll::Ready(Err(error))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.inner.is_write_vectored()
+        }
+    }
+
+    struct DiagObservedListener {
+        inner: tokio::net::TcpListener,
+        observations: Arc<Mutex<Vec<Arc<DiagIoObservation>>>>,
+    }
+
+    impl axum::serve::Listener for DiagObservedListener {
+        type Io = DiagObservedIo<tokio::net::TcpStream>;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            let (stream, addr) = self.inner.accept().await.unwrap();
+            let observation = Arc::new(DiagIoObservation::default());
+            self.observations
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&observation));
+            (
+                DiagObservedIo {
+                    inner: stream,
+                    observation,
+                },
+                addr,
+            )
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.inner.local_addr()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DiagTransport {
+        AxumServeDefault,
+        HyperHttp1HalfCloseFalse,
+        HyperHttp1HalfCloseTrue,
+    }
+
+    impl DiagTransport {
+        fn label(self) -> &'static str {
+            match self {
+                Self::AxumServeDefault => "axum_serve_default_http1",
+                Self::HyperHttp1HalfCloseFalse => "hyper_http1_half_close_false",
+                Self::HyperHttp1HalfCloseTrue => "hyper_http1_half_close_true",
+            }
+        }
+    }
+
+    struct DiagServer {
+        transport: DiagTransport,
+        addr: SocketAddr,
+        handle: tokio::task::JoinHandle<()>,
+        observations: Arc<Mutex<Vec<Arc<DiagIoObservation>>>>,
+    }
+
+    impl Drop for DiagServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn start_diag_server(transport: DiagTransport, app: axum::Router) -> DiagServer {
+        use hyper_util::rt::TokioIo;
+        use hyper_util::service::TowerToHyperService;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let handle = match transport {
+            DiagTransport::AxumServeDefault => {
+                let listener = DiagObservedListener {
+                    inner: listener,
+                    observations: Arc::clone(&observations),
+                };
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                })
+            }
+            DiagTransport::HyperHttp1HalfCloseFalse | DiagTransport::HyperHttp1HalfCloseTrue => {
+                let obs_for_accept = Arc::clone(&observations);
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let observation = Arc::new(DiagIoObservation::default());
+                        obs_for_accept
+                            .lock()
+                            .unwrap()
+                            .push(Arc::clone(&observation));
+                        let app = app.clone();
+                        let half_close = transport == DiagTransport::HyperHttp1HalfCloseTrue;
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(DiagObservedIo {
+                                inner: stream,
+                                observation,
+                            });
+                            let service = TowerToHyperService::new(app);
+                            let mut builder = hyper::server::conn::http1::Builder::new();
+                            builder.half_close(half_close);
+                            let _ = builder.serve_connection(io, service).await;
+                        });
+                    }
+                })
+            }
+        };
+        DiagServer {
+            transport,
+            addr,
+            handle,
+            observations,
+        }
+    }
+
+    #[derive(Debug)]
+    enum DiagClientRead {
+        Full { status: u16, body: Vec<u8> },
+        EofZero,
+        Partial(String),
+        IoError(String),
+        Timeout,
+    }
+
+    fn diag_decode_chunked(mut rest: &str) -> Option<String> {
+        let mut out = String::new();
+        loop {
+            let (size_hex, after) = rest.split_once("\r\n")?;
+            let size = usize::from_str_radix(size_hex.trim(), 16).ok()?;
+            if size == 0 {
+                return Some(out);
+            }
+            if after.len() < size + 2 {
+                return None;
+            }
+            out.push_str(&after[..size]);
+            rest = &after[size + 2..];
+        }
+    }
+
+    async fn diag_read_http_response(
+        stream: &mut tokio::net::TcpStream,
+        timeout: Duration,
+    ) -> DiagClientRead {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        match tokio::time::timeout(timeout, stream.read_to_end(&mut raw)).await {
+            Err(_) => DiagClientRead::Timeout,
+            Ok(Err(error)) => DiagClientRead::IoError(format!("{:?}", error.kind())),
+            Ok(Ok(_)) => {
+                if raw.is_empty() {
+                    return DiagClientRead::EofZero;
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    return DiagClientRead::Partial(format!(
+                        "missing_header_separator_bytes_{}",
+                        raw.len()
+                    ));
+                };
+                let Some(status) = head
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|value| value.parse::<u16>().ok())
+                else {
+                    return DiagClientRead::Partial("bad_status_line".to_string());
+                };
+                let decoded = if head
+                    .to_ascii_lowercase()
+                    .contains("transfer-encoding: chunked")
+                {
+                    match diag_decode_chunked(body) {
+                        Some(decoded) => decoded,
+                        None => return DiagClientRead::Partial("bad_chunked_body".to_string()),
+                    }
+                } else {
+                    body.to_string()
+                };
+                DiagClientRead::Full {
+                    status,
+                    body: decoded.into_bytes(),
+                }
+            }
+        }
+    }
+
+    fn diag_summarize_client_read(
+        read: &DiagClientRead,
+    ) -> (String, Option<u16>, Option<Value>, bool) {
+        match read {
+            DiagClientRead::Full { status, body } => match serde_json::from_slice::<Value>(body) {
+                Ok(json) => (
+                    format!("http_{}_json_bytes_{}", status, body.len()),
+                    Some(*status),
+                    Some(json),
+                    true,
+                ),
+                Err(error) => (
+                    format!("http_{}_non_json_{error}", status),
+                    Some(*status),
+                    None,
+                    true,
+                ),
+            },
+            DiagClientRead::EofZero => ("eof_zero_bytes".to_string(), None, None, false),
+            DiagClientRead::Partial(reason) => (format!("partial:{reason}"), None, None, false),
+            DiagClientRead::IoError(kind) => (format!("io_error:{kind}"), None, None, false),
+            DiagClientRead::Timeout => ("timeout".to_string(), None, None, false),
+        }
+    }
+
+    async fn diag_tcp_get_json(addr: SocketAddr, uri: &str) -> Result<(u16, Value), String> {
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr))
+                .await
+                .map_err(|_| "connect_timeout".to_string())?
+                .map_err(|error| format!("connect:{:?}", error.kind()))?;
+        tcp_send_get(&mut stream, addr, uri).await;
+        match diag_read_http_response(&mut stream, Duration::from_secs(5)).await {
+            DiagClientRead::Full { status, body } => {
+                let json = serde_json::from_slice(&body)
+                    .map_err(|error| format!("json_decode:{error}"))?;
+                Ok((status, json))
+            }
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    async fn diag_wait_until<F: FnMut() -> bool>(timeout: Duration, mut condition: F) -> bool {
+        let started = Instant::now();
+        loop {
+            if condition() {
+                return true;
+            }
+            if started.elapsed() >= timeout {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Wait for the server-side transport read terminal signal or handler drop
+    /// (prompt for default/FIN-drop transports), then allow a bounded settle
+    /// window for handler drop after a terminal event. A transport that keeps
+    /// the handler alive (hyper half_close=true) simply times out this bounded
+    /// observation window; the actual response delivery is checked separately.
+    async fn diag_wait_terminal_or_drop(
+        observation: &DiagIoObservation,
+        cancel_flag: &SearchCancelFlag,
+    ) -> bool {
+        let observed = diag_wait_until(Duration::from_secs(1), || {
+            observation.read_terminal().is_some() || cancel_flag.is_cancelled()
+        })
+        .await;
+        if observed && !cancel_flag.is_cancelled() {
+            let _ =
+                diag_wait_until(Duration::from_millis(150), || cancel_flag.is_cancelled()).await;
+        }
+        cancel_flag.is_cancelled()
+    }
+
+    async fn diag_connect_observed(
+        addr: SocketAddr,
+        observations: &Arc<Mutex<Vec<Arc<DiagIoObservation>>>>,
+        before_len: usize,
+    ) -> (tokio::net::TcpStream, Arc<DiagIoObservation>) {
+        let stream =
+            tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr))
+                .await
+                .expect("connect timeout")
+                .unwrap();
+        let observation = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(observation) = observations.lock().unwrap().get(before_len).cloned() {
+                    break observation;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("server must accept connection");
+        (stream, observation)
+    }
+
+    async fn diag_await_gate(
+        rx: std::sync::mpsc::Receiver<(usize, Option<SearchCancelFlag>)>,
+    ) -> (usize, SearchCancelFlag) {
+        let entered = tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5))),
+        )
+        .await
+        .expect("checkpoint gate timeout")
+        .expect("checkpoint gate join")
+        .expect("worker must enter cooperative checkpoint");
+        let (checkpoint, flag) = entered;
+        (
+            checkpoint,
+            flag.expect("armed test route owns cancel ownership flag"),
+        )
+    }
+
+    struct DiagCounters {
+        queue_entries: u64,
+        queue_acquired: u64,
+        started: u64,
+        finished: u64,
+        succeeded: u64,
+        errored: u64,
+        panicked: u64,
+        cancelled: u64,
+        cancelled_before_start: u64,
+        never_started: u64,
+    }
+
+    impl DiagCounters {
+        fn from_health(health: &Value) -> Self {
+            let admission = &health["admission"];
+            let field = |name: &str| admission[name].as_u64().unwrap();
+            Self {
+                queue_entries: field("queue_entries_total"),
+                queue_acquired: field("queue_acquired_total"),
+                started: field("executions_started_total"),
+                finished: field("executions_finished_total"),
+                succeeded: field("executions_succeeded_total"),
+                errored: field("executions_errored_total"),
+                panicked: field("executions_panicked_total"),
+                cancelled: field("search_cancelled_executions_total"),
+                cancelled_before_start: field("search_cancelled_before_start_total"),
+                never_started: field("executions_never_started_total"),
+            }
+        }
+
+        fn delta(&self, health: &Value) -> Value {
+            let admission = &health["admission"];
+            let field = |name: &str| admission[name].as_u64().unwrap();
+            json!({
+                "queue_entries_total": field("queue_entries_total").saturating_sub(self.queue_entries),
+                "queue_acquired_total": field("queue_acquired_total").saturating_sub(self.queue_acquired),
+                "executions_started_total": field("executions_started_total").saturating_sub(self.started),
+                "executions_finished_total": field("executions_finished_total").saturating_sub(self.finished),
+                "executions_succeeded_total": field("executions_succeeded_total").saturating_sub(self.succeeded),
+                "executions_errored_total": field("executions_errored_total").saturating_sub(self.errored),
+                "executions_panicked_total": field("executions_panicked_total").saturating_sub(self.panicked),
+                "search_cancelled_executions_total": field("search_cancelled_executions_total").saturating_sub(self.cancelled),
+                "search_cancelled_before_start_total": field("search_cancelled_before_start_total").saturating_sub(self.cancelled_before_start),
+                "executions_never_started_total": field("executions_never_started_total").saturating_sub(self.never_started),
+            })
+        }
+    }
+
+    fn diag_gauges(health: &Value) -> Value {
+        json!({
+            "executing_now": health["admission"]["executing_now"],
+            "in_flight_now": health["admission"]["in_flight_now"],
+            "available_permits": health["admission"]["available_permits"],
+            "waiting_now": health["admission"]["waiting_now"],
+            "active_jobs": health["active_jobs"],
+        })
+    }
+
+    async fn diag_wait_terminal_health(
+        app: &axum::Router,
+        base: &DiagCounters,
+        expected_requests: usize,
+        workers: usize,
+    ) -> Value {
+        let mut last = Value::Null;
+        for _ in 0..500 {
+            let (status, health) = router_response(app, "/api/v1/health").await;
+            assert_eq!(status, StatusCode::OK, "{health}");
+            last = health;
+            let started = last["admission"]["executions_started_total"]
+                .as_u64()
+                .unwrap()
+                .saturating_sub(base.started);
+            let finished = last["admission"]["executions_finished_total"]
+                .as_u64()
+                .unwrap()
+                .saturating_sub(base.finished);
+            let cancelled = last["admission"]["search_cancelled_executions_total"]
+                .as_u64()
+                .unwrap()
+                .saturating_sub(base.cancelled);
+            let gauges_clean = last["admission"]["executing_now"] == 0
+                && last["admission"]["in_flight_now"] == 0
+                && last["admission"]["available_permits"].as_u64() == Some(workers as u64)
+                && last["admission"]["waiting_now"] == 0;
+            if started == expected_requests as u64
+                && finished + cancelled == expected_requests as u64
+                && gauges_clean
+            {
+                return last;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("worker terminal health timeout; last={last}");
+    }
+
+    fn diag_single_worker_end(delta: &Value) -> &'static str {
+        if delta["search_cancelled_executions_total"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+        {
+            "cancelled"
+        } else if delta["executions_succeeded_total"].as_u64().unwrap_or(0) > 0 {
+            "succeeded"
+        } else if delta["executions_errored_total"].as_u64().unwrap_or(0) > 0 {
+            "errored"
+        } else if delta["executions_panicked_total"].as_u64().unwrap_or(0) > 0 {
+            "panicked"
+        } else {
+            "unknown"
+        }
+    }
+
+    fn diag_search_response_matches_oracle(
+        body: &Value,
+        snapshot: &str,
+        oracle_hits: &[Value],
+        limit: usize,
+    ) -> bool {
+        let body_hits = body["hits"].as_array();
+        let expected_hits = json!(oracle_hits);
+        let expected_complete = oracle_hits.len() <= limit;
+        body["snapshot_id"] == snapshot
+            && body_hits.is_some_and(|hits| json!(hits) == expected_hits)
+            && body["complete"] == expected_complete
+            && body["truncated"] == false
+            && body["next_offset"].is_null()
+    }
+
+    async fn diag_recovery(
+        addr: SocketAddr,
+        app: &axum::Router,
+        fx: &RealGitAbFixture,
+        oracle_b: &[Value],
+    ) -> (bool, bool, Value) {
+        let (status, file_body) = diag_tcp_get_json(
+            addr,
+            &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("recovery file request failed: {error}"));
+        let file_ok = status == 200
+            && file_body["snapshot_id"] == fx.gen_b
+            && file_body["lines"] == json!(raw_blob_lines(&fx.blobs_b, "src/000_a.c"));
+        let (status, search_body) = diag_tcp_get_json(
+            addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("recovery search request failed: {error}"));
+        let search_ok = status == 200
+            && diag_search_response_matches_oracle(&search_body, &fx.gen_b, oracle_b, 100);
+        if !file_ok || !search_ok {
+            println!(
+                "HTTP1_DISCONNECT_RECOVERY_MISMATCH file_ok={file_ok} search_ok={search_ok} file={file_body} search={search_body}"
+            );
+        }
+        let (status, health) = router_response(app, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        (file_ok, search_ok, diag_gauges(&health))
+    }
+
+    fn diag_next_query(seq: &mut usize) -> String {
+        let query = format!("order_needle{}", " ".repeat(*seq));
+        *seq += 1;
+        query
+    }
+
+    fn diag_test_uri(query: &str, snapshot: &str) -> String {
+        format!(
+            "/api/v1/test/search-cancel?q={}&snapshot_id={snapshot}",
+            query.replace(' ', "%20")
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn diag_run_single_scenario(
+        server: &DiagServer,
+        app: &axum::Router,
+        fx: &RealGitAbFixture,
+        oracle_b: &[Value],
+        scenario: &'static str,
+        repeat: usize,
+        seq: &mut usize,
+    ) -> Value {
+        use tokio::io::AsyncWriteExt;
+        const WORKERS: usize = 2;
+        let (status, base_health) = router_response(app, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{base_health}");
+        let base = DiagCounters::from_health(&base_health);
+
+        let query = diag_next_query(seq);
+        let uri = diag_test_uri(&query, &fx.gen_b);
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install_after(&query, 3);
+        let obs_before = server.observations.lock().unwrap().len();
+        let (mut client, observation) =
+            diag_connect_observed(server.addr, &server.observations, obs_before).await;
+        tcp_send_get(&mut client, server.addr, &uri).await;
+        let (checkpoint, cancel_flag) = diag_await_gate(entered_rx).await;
+        assert_eq!(checkpoint, 4);
+        assert!(!cancel_flag.is_cancelled());
+        let (status, gate_health) = router_response(app, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{gate_health}");
+        let gate_gauges = diag_gauges(&gate_health);
+
+        let close_method;
+        let handler_drop_before_release;
+        let client_read_outcome;
+        let mut response_status = None;
+        let mut response_json: Option<Value> = None;
+        let mut response_delivered = false;
+        match scenario {
+            "normal_full_get" => {
+                close_method = "none_client_reads_full_get_response";
+                handler_drop_before_release = cancel_flag.is_cancelled();
+                release_tx.send(()).unwrap();
+                let read = diag_read_http_response(&mut client, Duration::from_secs(5)).await;
+                let (summary, status_code, json, delivered) = diag_summarize_client_read(&read);
+                client_read_outcome = summary;
+                response_status = status_code;
+                response_json = json;
+                response_delivered = delivered;
+                drop(client);
+            }
+            "client_full_fin_close" => {
+                close_method = "client_full_drop_FIN";
+                drop(client);
+                handler_drop_before_release =
+                    diag_wait_terminal_or_drop(&observation, &cancel_flag).await;
+                release_tx.send(()).unwrap();
+                client_read_outcome = "client_socket_dropped_no_read".to_string();
+            }
+            "half_close_shutdown_write_and_read" => {
+                close_method = "client_shutdown_SHUT_WR_read_side_open";
+                client.shutdown().await.unwrap();
+                let read_task = tokio::spawn(async move {
+                    diag_read_http_response(&mut client, Duration::from_secs(5)).await
+                });
+                handler_drop_before_release =
+                    diag_wait_terminal_or_drop(&observation, &cancel_flag).await;
+                release_tx.send(()).unwrap();
+                let read = tokio::time::timeout(Duration::from_secs(6), read_task)
+                    .await
+                    .map(|joined| joined.expect("half-close client read task join"))
+                    .unwrap_or(DiagClientRead::Timeout);
+                let (summary, status_code, json, delivered) = diag_summarize_client_read(&read);
+                client_read_outcome = summary;
+                response_status = status_code;
+                response_json = json;
+                response_delivered = delivered;
+            }
+            "abortive_rst_close" => {
+                close_method = "client_set_zero_linger_drop_RST";
+                client.set_zero_linger().unwrap();
+                drop(client);
+                handler_drop_before_release =
+                    diag_wait_terminal_or_drop(&observation, &cancel_flag).await;
+                release_tx.send(()).unwrap();
+                client_read_outcome = "client_socket_rst_no_read".to_string();
+            }
+            _ => unreachable!("unknown diagnostic scenario"),
+        }
+        let final_health = diag_wait_terminal_health(app, &base, 1, WORKERS).await;
+        let metrics_delta = base.delta(&final_health);
+        let worker_end = diag_single_worker_end(&metrics_delta);
+        let response_oracle_match = response_json
+            .as_ref()
+            .map(|body| diag_search_response_matches_oracle(body, &fx.gen_b, oracle_b, 100));
+        let (recovery_file_ok, recovery_search_ok, recovery_gauges) =
+            diag_recovery(server.addr, app, fx, oracle_b).await;
+        let row = json!({
+            "transport": server.transport.label(),
+            "transport_detail": match server.transport {
+                DiagTransport::AxumServeDefault => {
+                    "axum::serve(listener, router) + hyper-util auto HTTP/1 (transparent ObservedIo wrapper)"
+                }
+                DiagTransport::HyperHttp1HalfCloseFalse => {
+                    "isolated hyper http1::Builder::half_close(false) (transparent ObservedIo wrapper)"
+                }
+                DiagTransport::HyperHttp1HalfCloseTrue => {
+                    "isolated hyper http1::Builder::half_close(true) (transparent ObservedIo wrapper)"
+                }
+            },
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "scenario": scenario,
+            "repeat": repeat,
+            "request_fully_sent_and_parsed": true,
+            "checkpoint": checkpoint,
+            "close_method": close_method,
+            "handler_drop_before_release": handler_drop_before_release,
+            "cancel_flag_after_terminal": cancel_flag.is_cancelled(),
+            "server_read_bytes": observation.read_bytes.load(Ordering::Relaxed),
+            "server_read_terminal": observation.read_terminal(),
+            "server_write_bytes": observation.write_bytes.load(Ordering::Relaxed),
+            "server_write_error": observation.write_error(),
+            "client_read_outcome": client_read_outcome,
+            "response_delivered": response_delivered,
+            "response_status": response_status,
+            "response_oracle_match": response_oracle_match,
+            "worker_end": worker_end,
+            "gate_gauges": gate_gauges,
+            "metrics_delta": metrics_delta,
+            "final_gauges": diag_gauges(&final_health),
+            "recovery_file_ok": recovery_file_ok,
+            "recovery_search_ok": recovery_search_ok,
+            "recovery_gauges": recovery_gauges,
+        });
+        println!("HTTP1_DISCONNECT_CELL {}", row);
+        row
+    }
+
+    async fn diag_run_parallel_scenario(
+        server: &DiagServer,
+        app: &axum::Router,
+        fx: &RealGitAbFixture,
+        oracle_b: &[Value],
+        repeat: usize,
+        seq: &mut usize,
+    ) -> Value {
+        const WORKERS: usize = 2;
+        let (status, base_health) = router_response(app, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{base_health}");
+        let base = DiagCounters::from_health(&base_health);
+
+        let normal_query = diag_next_query(seq);
+        let disconnect_query = diag_next_query(seq);
+        let (normal_rx, normal_release) =
+            search_disconnect_test_hook::install_after(&normal_query, 3);
+        let (disconnect_rx, disconnect_release) =
+            search_disconnect_test_hook::install_after(&disconnect_query, 3);
+        let before_normal = server.observations.lock().unwrap().len();
+        let (mut normal_client, normal_obs) =
+            diag_connect_observed(server.addr, &server.observations, before_normal).await;
+        let before_disconnect = server.observations.lock().unwrap().len();
+        let (mut disconnect_client, disconnect_obs) =
+            diag_connect_observed(server.addr, &server.observations, before_disconnect).await;
+        tcp_send_get(
+            &mut normal_client,
+            server.addr,
+            &diag_test_uri(&normal_query, &fx.gen_b),
+        )
+        .await;
+        tcp_send_get(
+            &mut disconnect_client,
+            server.addr,
+            &diag_test_uri(&disconnect_query, &fx.gen_b),
+        )
+        .await;
+        let (normal_checkpoint, normal_flag) = diag_await_gate(normal_rx).await;
+        let (disconnect_checkpoint, disconnect_flag) = diag_await_gate(disconnect_rx).await;
+        assert_eq!(normal_checkpoint, 4);
+        assert_eq!(disconnect_checkpoint, 4);
+        assert!(!normal_flag.is_cancelled());
+        assert!(!disconnect_flag.is_cancelled());
+        let (status, gate_health) = router_response(app, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{gate_health}");
+        let gate_gauges = diag_gauges(&gate_health);
+
+        drop(disconnect_client);
+        let disconnect_drop_before_release =
+            diag_wait_terminal_or_drop(&disconnect_obs, &disconnect_flag).await;
+        let normal_flag_before_release = normal_flag.is_cancelled();
+        normal_release.send(()).unwrap();
+        disconnect_release.send(()).unwrap();
+
+        let read = diag_read_http_response(&mut normal_client, Duration::from_secs(5)).await;
+        let (summary, status_code, json, delivered) = diag_summarize_client_read(&read);
+        let normal_oracle_match = json
+            .as_ref()
+            .map(|body| diag_search_response_matches_oracle(body, &fx.gen_b, oracle_b, 100));
+        let normal_response_ok =
+            delivered && status_code == Some(200) && normal_oracle_match == Some(true);
+        drop(normal_client);
+        let final_health = diag_wait_terminal_health(app, &base, 2, WORKERS).await;
+        let metrics_delta = base.delta(&final_health);
+        let cancelled_delta = metrics_delta["search_cancelled_executions_total"]
+            .as_u64()
+            .unwrap_or(0);
+        let finished_delta = metrics_delta["executions_finished_total"]
+            .as_u64()
+            .unwrap_or(0);
+        let worker_end_normal = if normal_response_ok {
+            "succeeded"
+        } else {
+            "unknown"
+        };
+        let worker_end_disconnect = if cancelled_delta >= 1 {
+            "cancelled"
+        } else if finished_delta >= 2 {
+            "succeeded"
+        } else {
+            "unknown"
+        };
+        // `normal_flag.is_cancelled()` after terminal is expected because the
+        // normal-completion guard drops after success; only a flag already set
+        // while the normal worker was gated would prove signal cross-talk.
+        let signal_crossed = normal_flag_before_release || !normal_response_ok;
+        let (recovery_file_ok, recovery_search_ok, recovery_gauges) =
+            diag_recovery(server.addr, app, fx, oracle_b).await;
+        let row = json!({
+            "transport": server.transport.label(),
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "scenario": "parallel_normal_get_and_peer_fin_close",
+            "repeat": repeat,
+            "request_fully_sent_and_parsed": true,
+            "normal_checkpoint": normal_checkpoint,
+            "disconnect_checkpoint": disconnect_checkpoint,
+            "close_method": "disconnect_client_full_drop_FIN_normal_client_reads_response",
+            "normal_handler_drop_before_release": normal_flag_before_release,
+            "disconnect_handler_drop_before_release": disconnect_drop_before_release,
+            "normal_cancel_flag_after_terminal": normal_flag.is_cancelled(),
+            "disconnect_cancel_flag_after_terminal": disconnect_flag.is_cancelled(),
+            "normal_server_read_terminal": normal_obs.read_terminal(),
+            "normal_server_write_bytes": normal_obs.write_bytes.load(Ordering::Relaxed),
+            "disconnect_server_read_terminal": disconnect_obs.read_terminal(),
+            "disconnect_server_write_bytes": disconnect_obs.write_bytes.load(Ordering::Relaxed),
+            "disconnect_server_write_error": disconnect_obs.write_error(),
+            "normal_client_read_outcome": summary,
+            "normal_response_delivered": delivered,
+            "normal_response_status": status_code,
+            "normal_response_oracle_match": normal_oracle_match,
+            "worker_end_normal": worker_end_normal,
+            "worker_end_disconnect": worker_end_disconnect,
+            "signal_crossed": signal_crossed,
+            "gate_gauges": gate_gauges,
+            "metrics_delta": metrics_delta,
+            "final_gauges": diag_gauges(&final_health),
+            "recovery_file_ok": recovery_file_ok,
+            "recovery_search_ok": recovery_search_ok,
+            "recovery_gauges": recovery_gauges,
+        });
+        println!("HTTP1_DISCONNECT_CELL {}", row);
+        row
+    }
+
+    #[tokio::test]
+    async fn http1_disconnect_signal_transport_matrix_diagnostic() {
+        let fx = build_real_git_ab_fixture();
+        let oracle_b = raw_blob_needle_hits(&fx.blobs_b, "order_needle");
+        assert!(oracle_b.len() >= 2, "diagnostic search must be non-empty");
+        let mut seq = 1usize;
+        let mut rows = Vec::new();
+        for transport in [
+            DiagTransport::AxumServeDefault,
+            DiagTransport::HyperHttp1HalfCloseFalse,
+            DiagTransport::HyperHttp1HalfCloseTrue,
+        ] {
+            let pool =
+                xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 2)
+                    .unwrap();
+            let app = router_with_workers_and_limits(
+                pool,
+                None,
+                2,
+                Vec::new(),
+                None,
+                Some(Duration::from_secs(30)),
+            );
+            let server = start_diag_server(transport, app.clone()).await;
+            for repeat in 0..3usize {
+                for scenario in [
+                    "normal_full_get",
+                    "client_full_fin_close",
+                    "half_close_shutdown_write_and_read",
+                    "abortive_rst_close",
+                ] {
+                    rows.push(
+                        diag_run_single_scenario(
+                            &server, &app, &fx, &oracle_b, scenario, repeat, &mut seq,
+                        )
+                        .await,
+                    );
+                }
+                rows.push(
+                    diag_run_parallel_scenario(&server, &app, &fx, &oracle_b, repeat, &mut seq)
+                        .await,
+                );
+            }
+        }
+        assert_eq!(rows.len(), 45);
+        for row in &rows {
+            assert_eq!(row["request_fully_sent_and_parsed"], true, "{row}");
+            assert_eq!(row["recovery_file_ok"], true, "{row}");
+            assert_eq!(row["recovery_search_ok"], true, "{row}");
+            assert_eq!(row["final_gauges"]["executing_now"], 0, "{row}");
+            assert_eq!(row["final_gauges"]["in_flight_now"], 0, "{row}");
+            assert_eq!(row["final_gauges"]["available_permits"], 2, "{row}");
+            assert_eq!(row["recovery_gauges"]["executing_now"], 0, "{row}");
+            assert_eq!(row["recovery_gauges"]["in_flight_now"], 0, "{row}");
+            assert_eq!(row["recovery_gauges"]["available_permits"], 2, "{row}");
+            assert_eq!(
+                row["metrics_delta"]["search_cancelled_before_start_total"], 0,
+                "{row}"
+            );
+            let scenario = row["scenario"].as_str().unwrap();
+            if scenario == "normal_full_get" {
+                assert_eq!(row["checkpoint"], 4, "{row}");
+                assert_eq!(row["handler_drop_before_release"], false, "{row}");
+                assert_eq!(row["response_delivered"], true, "{row}");
+                assert_eq!(row["response_status"], 200, "{row}");
+                assert_eq!(row["response_oracle_match"], true, "{row}");
+                assert_eq!(row["worker_end"], "succeeded", "{row}");
+            } else if scenario == "parallel_normal_get_and_peer_fin_close" {
+                assert_eq!(row["normal_checkpoint"], 4, "{row}");
+                assert_eq!(row["disconnect_checkpoint"], 4, "{row}");
+                assert_eq!(row["normal_handler_drop_before_release"], false, "{row}");
+                assert_eq!(row["normal_response_delivered"], true, "{row}");
+                assert_eq!(row["normal_response_status"], 200, "{row}");
+                assert_eq!(row["normal_response_oracle_match"], true, "{row}");
+                assert_eq!(row["worker_end_normal"], "succeeded", "{row}");
+                assert_eq!(row["signal_crossed"], false, "{row}");
+                assert_eq!(row["metrics_delta"]["executions_started_total"], 2, "{row}");
+            } else {
+                assert_eq!(row["checkpoint"], 4, "{row}");
+                if scenario != "half_close_shutdown_write_and_read" {
+                    assert_eq!(row["response_delivered"], false, "{row}");
+                }
+                assert!(matches!(
+                    row["worker_end"].as_str(),
+                    Some("cancelled") | Some("succeeded") | Some("errored")
+                ));
+            }
+        }
+        // Half-close semantics split: half_close(true) preserves the real
+        // response while the current default transport drops the handler on
+        // the same client SHUT_WR (which is why FIN cannot be trusted as cancel).
+        for row in rows
+            .iter()
+            .filter(|row| row["scenario"] == "half_close_shutdown_write_and_read")
+        {
+            match row["transport"].as_str().unwrap() {
+                "hyper_http1_half_close_true" => {
+                    assert_eq!(row["handler_drop_before_release"], false, "{row}");
+                    assert_eq!(row["response_delivered"], true, "{row}");
+                    assert_eq!(row["response_status"], 200, "{row}");
+                    assert_eq!(row["response_oracle_match"], true, "{row}");
+                    assert_eq!(row["worker_end"], "succeeded", "{row}");
+                }
+                "axum_serve_default_http1" | "hyper_http1_half_close_false" => {
+                    assert_eq!(row["handler_drop_before_release"], true, "{row}");
+                    assert_eq!(row["worker_end"], "cancelled", "{row}");
+                }
+                other => panic!("unexpected transport {other}"),
+            }
+        }
+        println!(
+            "HTTP1_DISCONNECT_MATRIX_COMPLETE rows={} os={} deps=axum-0.8.9+hyper-1.13.1+hyper-util-0.1.21+tokio-1.54.1",
+            rows.len(),
+            std::env::consts::OS
+        );
+    }
 }

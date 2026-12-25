@@ -1623,6 +1623,8 @@ dependencies = [
  "futures-util",
  "getrandom",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "protobuf",
  "rusqlite",
  "scip",

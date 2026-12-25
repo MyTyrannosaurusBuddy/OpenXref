@@ -27,3 +27,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 futures-util = "0.3"
 tower = { version = "0.5.3", features = ["util"] }
+# #181 test-only transport diagnostic: exact locked versions already used by
+# axum::serve; isolated hyper HTTP/1 builder half_close(false/true) only.
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["http1", "server", "service", "tokio"] }
