@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use xref_index::pipeline::{build_index, IndexOptions};
 use xref_index::search::{
@@ -51,6 +52,23 @@ fn indexed_fixture() -> (tempfile::TempDir, tempfile::TempDir, Searcher) {
     }
     build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
     let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(searcher.non_ascii_file_count(), 2);
+    (root, idx, searcher)
+}
+
+fn indexed_all_ascii_fixture(count: usize) -> (tempfile::TempDir, tempfile::TempDir, Searcher) {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    for i in 0..count {
+        write(
+            root.path(),
+            &format!("src/file_{i:04}.c"),
+            &format!("const int ascii_value_{i} = {i};\n"),
+        );
+    }
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    assert_eq!(searcher.non_ascii_file_count(), 0);
     (root, idx, searcher)
 }
 
@@ -73,7 +91,7 @@ fn assert_counter_invariants(
     assert_eq!(metrics.hits_returned, outcome.hits.len());
     assert_eq!(metrics.truncated, outcome.truncated);
     assert_eq!(metrics.full_scan, outcome.full_scan);
-    assert_eq!(metrics.non_ascii_files, 2);
+    assert!(metrics.non_ascii_files <= file_count);
 
     assert!(metrics.candidate_files <= file_count);
     assert!(
@@ -88,6 +106,13 @@ fn assert_counter_invariants(
         metrics.content_read_files,
         metrics.scanned_files
     );
+    // The synthetic fixture is fully readable: every scanned file has content.
+    assert_eq!(metrics.content_read_files, metrics.scanned_files);
+    if metrics.content_read_files == 0 {
+        assert_eq!(metrics.content_read_bytes, 0);
+    } else {
+        assert!(metrics.content_read_bytes > 0);
+    }
     assert!(
         metrics.files_matched <= metrics.scanned_files,
         "files_matched {} > scanned {}",
@@ -470,4 +495,147 @@ fn short_query_full_scan_and_order_coordinates_partial_and_cap() {
     assert!(!exact.truncated);
     assert!(!metrics.truncated);
     assert_counter_invariants(&exact, &metrics, file_count, total_bytes);
+}
+
+#[test]
+fn all_ascii_absent_literal_has_no_superset_sweep_for_case_or_case_sensitive() {
+    let (_root, _idx, s) = indexed_all_ascii_fixture(64);
+    let total_bytes: usize = (0..64)
+        .map(|i| format!("const int ascii_value_{i} = {i};\n").len())
+        .sum();
+    for query_text in ["no_such_ascii_token", "case:yes no_such_ascii_token", "zz"] {
+        let query = parse_query(query_text);
+        let (outcome, metrics) = s.search_with_phase_metrics(&query, 100).unwrap();
+        assert!(outcome.hits.is_empty());
+        assert_eq!(metrics.non_ascii_files, 0);
+        assert!(!metrics.non_ascii_superset_applied);
+        assert_eq!(metrics.non_ascii_superset_ns, 0, "{query_text}");
+        if query_text == "zz" {
+            assert!(metrics.full_scan);
+            assert_eq!(metrics.candidate_files, 64);
+            assert_eq!(metrics.scanned_files, 64);
+            assert_eq!(metrics.content_read_files, 64);
+            assert_eq!(metrics.content_read_bytes, total_bytes);
+        } else {
+            assert!(!metrics.full_scan);
+            assert_eq!(metrics.candidate_files, 0);
+            assert_eq!(metrics.scanned_files, 0);
+            assert_eq!(metrics.content_read_files, 0);
+            assert_eq!(metrics.content_read_bytes, 0);
+        }
+        assert_counter_invariants(&outcome, &metrics, 64, total_bytes);
+        // Regex compilation is still its own measured phase even when no
+        // candidate work or non-ASCII superset sweep happens.
+        assert!(metrics.regex_compile_ns > 0, "{query_text}");
+    }
+}
+
+#[test]
+fn mixed_ascii_non_ascii_case_and_filter_controls() {
+    let (_root, _idx, s) = indexed_fixture();
+    let files = fixture_files();
+    let file_count = files.len();
+    let total_bytes = total_fixture_bytes();
+    let unicode_len = files[2].1.len();
+    let kelvin_len = files[4].1.len();
+
+    // Case-insensitive absent literal on a mixed snapshot runs the cached
+    // non-ASCII superset extension; case-sensitive does not.
+    let query = parse_query("no_such_166_token");
+    let (outcome, metrics) = s.search_with_phase_metrics(&query, 100).unwrap();
+    assert!(outcome.hits.is_empty());
+    assert_eq!(metrics.non_ascii_files, 2);
+    assert!(metrics.non_ascii_superset_applied);
+    assert_eq!(metrics.candidate_files, 2);
+    assert_eq!(metrics.scanned_files, 2);
+    assert_eq!(metrics.content_read_files, 2);
+    assert_eq!(metrics.content_read_bytes, unicode_len + kelvin_len);
+    assert_counter_invariants(&outcome, &metrics, file_count, total_bytes);
+
+    let query = parse_query("case:yes no_such_166_token");
+    let (outcome, metrics) = s.search_with_phase_metrics(&query, 100).unwrap();
+    assert!(outcome.hits.is_empty());
+    assert_eq!(metrics.non_ascii_files, 2);
+    assert!(!metrics.non_ascii_superset_applied);
+    assert_eq!(metrics.non_ascii_superset_ns, 0);
+    assert_eq!(metrics.candidate_files, 0);
+    assert_eq!(metrics.scanned_files, 0);
+    assert_eq!(metrics.content_read_files, 0);
+    assert_eq!(metrics.content_read_bytes, 0);
+    assert_counter_invariants(&outcome, &metrics, file_count, total_bytes);
+
+    // Path filter controls: case-insensitive includes non-ASCII candidates,
+    // case-sensitive does not; both filter down to one scanned/read file.
+    for (query_text, superset) in [
+        ("file:^a needle_common", true),
+        ("case:yes file:^a needle_common", false),
+    ] {
+        let query = parse_query(query_text);
+        let (outcome, metrics) = s.search_with_phase_metrics(&query, 100).unwrap();
+        assert_eq!(outcome.hits.len(), 2);
+        assert_eq!(metrics.non_ascii_superset_applied, superset);
+        assert_eq!(metrics.scanned_files, 1);
+        assert_eq!(metrics.content_read_files, 1);
+        assert_eq!(metrics.content_read_bytes, files[0].1.len());
+        assert_eq!(metrics.candidate_files, if superset { 4 } else { 3 });
+        assert_counter_invariants(&outcome, &metrics, file_count, total_bytes);
+    }
+
+    // Kelvin positive control carries both non-ASCII files through the
+    // superset and reports their exact logical content bytes.
+    let query = parse_query("kelvin");
+    let (outcome, metrics) = s.search_with_phase_metrics(&query, 10).unwrap();
+    assert_eq!(outcome.hits.len(), 1);
+    assert_eq!(outcome.hits[0].path, "e_kelvin.c");
+    assert!(metrics.non_ascii_superset_applied);
+    assert_eq!(metrics.candidate_files, 2);
+    assert_eq!(metrics.scanned_files, 2);
+    assert_eq!(metrics.content_read_files, 2);
+    assert_eq!(metrics.content_read_bytes, unicode_len + kelvin_len);
+    assert_counter_invariants(&outcome, &metrics, file_count, total_bytes);
+}
+
+#[test]
+fn phase_split_and_normal_vs_instrumented_measurement_are_evidence_only() {
+    let (_root, _idx, s) = indexed_fixture();
+    let query = parse_query("capdense");
+    let (outcome, metrics) = s.search_with_phase_metrics(&query, 600).unwrap();
+    assert_eq!(outcome.hits.len(), 500);
+    assert!(metrics.regex_compile_ns > 0);
+    assert!(metrics.candidate_trigram_eval_ns > 0);
+    assert!(metrics.non_ascii_superset_ns > 0);
+    assert!(metrics.hit_collect_ns > 0);
+    assert!(metrics.final_sort_ns > 0);
+    let phase_total = metrics.regex_compile_ns
+        + metrics.candidate_trigram_eval_ns
+        + metrics.non_ascii_superset_ns
+        + metrics.candidate_order_ns
+        + metrics.candidate_filter_ns
+        + metrics.content_read_ns
+        + metrics.verify_match_ns
+        + metrics.hit_collect_ns
+        + metrics.final_sort_ns;
+    assert!(phase_total > 0);
+
+    // Paired same-library normal vs instrumented observations are recorded
+    // for observer-overhead evidence only; never a timing pass threshold.
+    let query = parse_query("needle_common");
+    let baseline = s.search(&query, 100).unwrap();
+    let mut normal_ns = 0u64;
+    let mut instrumented_ns = 0u64;
+    for _ in 0..12 {
+        let started = Instant::now();
+        let normal = s.search(&query, 100).unwrap();
+        normal_ns =
+            normal_ns.saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        assert_eq!(normal, baseline);
+        let started = Instant::now();
+        let (instrumented, metrics) = s.search_with_phase_metrics(&query, 100).unwrap();
+        instrumented_ns = instrumented_ns
+            .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        assert_eq!(instrumented, baseline);
+        assert_eq!(metrics.hits_returned, baseline.hits.len());
+    }
+    assert!(normal_ns > 0);
+    assert!(instrumented_ns > 0);
 }

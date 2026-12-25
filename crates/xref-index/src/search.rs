@@ -109,6 +109,10 @@ pub struct SnapshotData {
     /// Shared immutable directory index built once from `files`.
     tree_index: PathDirectoryIndex,
     doc_to_file: HashMap<u32, i64>,
+    /// Precomputed non-ASCII file doc ids, built once at snapshot load.
+    /// Used by the case-insensitive superset (and its opt-in metrics) without
+    /// an O(F) per-query sweep of all snapshot files.
+    non_ascii_doc_ids: Vec<u32>,
     generation: String,
     sqlite_path: std::path::PathBuf,
     /// Source root recorded in the immutable generation manifest.
@@ -515,19 +519,31 @@ pub struct SearchOutcome {
 /// Not emitted by HTTP/CLI and not used by the default search path. Phases are
 /// sequential non-overlapping elapsed-time buckets around existing work; sum
 /// may differ from outer search wall time due to checkpoint/observer overhead.
+///
+/// `regex_compile_ns` times only query regex compilation.
+/// `candidate_trigram_eval_ns` times constraint construction and trigram
+/// candidate evaluation. `non_ascii_superset_ns` times ONLY the actual
+/// case-insensitive non-ASCII superset extension of a constrained
+/// (`candidate.is_some()`) candidate set when non-ASCII metadata exists; it is
+/// zero for case-sensitive, full-scan, or all-ASCII queries. The snapshot
+/// non-ASCII count/list is precomputed once at snapshot load and is never
+/// scanned or fabricated inside a timed phase.
+///
 /// Counters are semantic work counts, not times:
 /// `candidate_files >= scanned_files >= content_read_files`, where path/lang
 /// filters run between candidate and scanned, and content availability is
 /// checked between scanned and content-read. `content_read_bytes` is the sum
-/// of bytes read for `content_read_files`. `non_ascii_superset_applied` records
-/// whether the case-insensitive non-ASCII superset policy was applied to a
-/// constrained (non-full-scan) candidate set. `files_matched` counts files
-/// whose full query verified, and `hits_returned` is the number of hits in the
-/// returned outcome.
+/// of logical captured content-pack bytes read for `content_read_files` (mmap
+/// bytes, not filesystem/disk I/O bytes). `non_ascii_superset_applied` records
+/// whether the non-ASCII superset extension actually ran (case-insensitive,
+/// constrained candidate set, and at least one non-ASCII source file).
+/// `files_matched` counts files whose full query verified, and `hits_returned`
+/// is the number of hits in the returned outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchPhaseMetrics {
-    pub compile_ns: u64,
-    pub candidate_plan_ns: u64,
+    pub regex_compile_ns: u64,
+    pub candidate_trigram_eval_ns: u64,
+    pub non_ascii_superset_ns: u64,
     pub candidate_order_ns: u64,
     pub candidate_filter_ns: u64,
     pub content_read_ns: u64,
@@ -782,6 +798,12 @@ fn load_generation_with_store(
             .then_with(|| a.cmp(b))
     });
     let tree_index = PathDirectoryIndex::from_files(&files);
+    let mut non_ascii_doc_ids: Vec<u32> = files
+        .values()
+        .filter(|meta| !meta.is_ascii)
+        .map(|meta| meta.doc_id)
+        .collect();
+    non_ascii_doc_ids.sort_unstable();
     Ok(Arc::new(SnapshotData {
         segments,
         doc_states,
@@ -790,6 +812,7 @@ fn load_generation_with_store(
         file_scan_order,
         tree_index,
         doc_to_file,
+        non_ascii_doc_ids,
         generation: generation.to_string(),
         sqlite_path: sqlite_path.clone(),
         source_root: manifest
@@ -826,6 +849,12 @@ impl Searcher {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Cached count of non-ASCII source files in the loaded snapshot,
+    /// precomputed once at snapshot load (never a per-query sweep).
+    pub fn non_ascii_file_count(&self) -> usize {
+        self.snapshot.non_ascii_doc_ids.len()
     }
 
     /// Bounded one-hop SCIP relationship query over an already-loaded
@@ -1027,11 +1056,11 @@ impl Searcher {
             compiled.push(re);
         }
         if compiled.is_empty() {
-            add_phase_ns!(compile_ns, compile_start);
+            add_phase_ns!(regex_compile_ns, compile_start);
             return Ok(SearchOutcome::default());
         }
-        add_phase_ns!(compile_ns, compile_start);
-        let plan_start = metrics.as_ref().map(|_| Instant::now());
+        add_phase_ns!(regex_compile_ns, compile_start);
+        let trigram_eval_start = metrics.as_ref().map(|_| Instant::now());
 
         // 2. Conservative trigram constraint from the HIR of every pattern.
         let mut parts: Vec<Constraint> = Vec::new();
@@ -1056,33 +1085,37 @@ impl Searcher {
         }
         let constraint = Constraint::and(parts);
         let mut candidate = self.eval_constraint(&constraint)?;
-        if !q.case_sensitive {
-            // Unicode simple case folding can match non-ASCII source
-            // characters (e.g. the Kelvin sign against a query "k"). The byte
-            // index folds ASCII only, so always verify non-ASCII files too:
-            // this is a provable superset, not a heuristic.
+        add_phase_ns!(candidate_trigram_eval_ns, trigram_eval_start);
+
+        // Unicode simple case folding can match non-ASCII source characters
+        // (e.g. the Kelvin sign against a query "k"). The byte index folds
+        // ASCII only, so a constrained case-insensitive candidate set is
+        // extended with the precomputed non-ASCII file list. This is a
+        // provable superset, not a heuristic; no per-query O(F) scan is done.
+        let should_extend_superset =
+            !q.case_sensitive && candidate.is_some() && !self.snapshot.non_ascii_doc_ids.is_empty();
+        let superset_start = if should_extend_superset {
+            let start = metrics.as_ref().map(|_| Instant::now());
             if let Some(set) = candidate.as_mut() {
-                set.extend(
-                    self.snapshot
-                        .files
-                        .values()
-                        .filter(|f| !f.is_ascii)
-                        .map(|f| f.doc_id),
-                );
+                set.extend(self.snapshot.non_ascii_doc_ids.iter().copied());
             }
-        }
+            start
+        } else {
+            None
+        };
+        let non_ascii_superset_applied = should_extend_superset;
+        add_phase_ns!(non_ascii_superset_ns, superset_start);
         let full_scan = candidate.is_none();
         let candidate_files = candidate
             .as_ref()
             .map(|s| s.len())
             .unwrap_or(self.snapshot.files.len());
         if let Some(m) = metrics.as_deref_mut() {
-            m.non_ascii_files = self.snapshot.files.values().filter(|f| !f.is_ascii).count();
-            m.non_ascii_superset_applied = !q.case_sensitive && candidate.is_some();
+            m.non_ascii_files = self.snapshot.non_ascii_doc_ids.len();
+            m.non_ascii_superset_applied = non_ascii_superset_applied;
             m.candidate_files = candidate_files;
             m.full_scan = full_scan;
         }
-        add_phase_ns!(candidate_plan_ns, plan_start);
         // Also checkpoint after candidate planning: a query with an empty
         // candidate set must not return a successful empty result after the
         // deadline has expired.

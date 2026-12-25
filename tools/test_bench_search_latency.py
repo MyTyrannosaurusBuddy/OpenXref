@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -54,34 +55,55 @@ def spec_by_id(query_id: str) -> dict:
     raise AssertionError(f"missing frozen query {query_id}")
 
 
-def observation_from_expected(expected: dict, fixture_info: dict) -> dict:
-    hits = [dict(hit) for hit in expected["hits"]]
+def observation_from_expected(expected: dict, fixture_info: dict, repeats: int = 3) -> dict:
+    hits = [copy.deepcopy(hit) for hit in expected["hits"]]
+    digest = B.canonical_hits_sha256(hits)
     counters = {
-        "candidate_files": int(fixture_info["files"]),
-        "scanned_files": int(fixture_info["files"]),
-        "content_read_files": int(fixture_info["files"]),
-        "content_read_bytes": int(fixture_info["bytes"]),
+        "candidate_files": int(expected["candidate_files"]),
+        "scanned_files": int(expected["scanned_files"]),
+        "content_read_files": int(expected["content_read_files"]),
+        "content_read_bytes": int(expected["content_read_bytes"]),
         "files_matched": int(expected["files_matched"]),
-        "hits_returned": len(hits),
+        "hits_returned": int(expected["hit_count"]),
         "non_ascii_files": int(fixture_info["non_ascii_files"]),
         "non_ascii_superset_applied": bool(expected["non_ascii_superset_applied"]),
         "full_scan": bool(expected["full_scan"]),
         "truncated": bool(expected["truncated"]),
     }
+    outcome = {
+        "complete": bool(expected["complete"]),
+        "truncated": bool(expected["truncated"]),
+        "next_offset": expected["next_offset"],
+        "hits_returned": int(expected["hit_count"]),
+    }
+    phase = {field: 10 for field in B.PHASE_FIELDS}
+    runs = [
+        {
+            "run": index,
+            "wall_ns": 1000,
+            "normal_wall_ns": 900,
+            "phase_ns": dict(phase),
+            "phase_sum_ns": B.phase_sum(phase),
+            "counts": copy.deepcopy(counters),
+            "outcome": copy.deepcopy(outcome),
+            "hits_sha256": digest,
+        }
+        for index in range(repeats)
+    ]
     return {
-        "timing_method": "cli_process_wall",
-        "phase_ns": None,
-        "phase_sum_ns": None,
-        "wall_samples_ns": [100, 200, 300],
-        "runs": None,
+        "timing_method": "probe_in_process",
+        "measurement_order": B.MEASUREMENT_ORDER,
+        "repeats": repeats,
+        "warmup": 1,
+        "phase_ns": dict(phase),
+        "phase_sum_ns": B.phase_sum(phase),
+        "wall_samples_ns": [1000] * repeats,
+        "normal_wall_samples_ns": [900] * repeats,
+        "runs": runs,
         "counters": counters,
-        "outcome": {
-            "complete": bool(expected["complete"]),
-            "truncated": bool(expected["truncated"]),
-            "next_offset": expected["next_offset"],
-            "hits_returned": len(hits),
-        },
+        "outcome": outcome,
         "hits": hits,
+        "hits_sha256": digest,
     }
 
 
@@ -89,7 +111,7 @@ def valid_phase_run(**overrides) -> dict:
     counts = {
         "candidate_files": 10,
         "scanned_files": 5,
-        "content_read_files": 3,
+        "content_read_files": 5,
         "content_read_bytes": 300,
         "files_matched": 2,
         "hits_returned": 1,
@@ -122,6 +144,72 @@ def valid_phase_run(**overrides) -> dict:
     return run
 
 
+def make_probe_payload(
+    spec: dict,
+    expected: dict,
+    fixture_info: dict,
+    build_info: dict,
+    probe_sha: str,
+    snapshot: str = "gen-test",
+    warmup: int = 1,
+    repeats: int = 3,
+) -> dict:
+    hits = [copy.deepcopy(hit) for hit in expected["hits"]]
+    digest = B.canonical_hits_sha256(hits)
+    counts = {
+        "candidate_files": expected["candidate_files"],
+        "scanned_files": expected["scanned_files"],
+        "content_read_files": expected["content_read_files"],
+        "content_read_bytes": expected["content_read_bytes"],
+        "files_matched": expected["files_matched"],
+        "hits_returned": expected["hit_count"],
+        "non_ascii_files": fixture_info["non_ascii_files"],
+        "non_ascii_superset_applied": expected["non_ascii_superset_applied"],
+        "full_scan": expected["full_scan"],
+        "truncated": expected["truncated"],
+    }
+    outcome = {
+        "candidate_files": counts["candidate_files"],
+        "scanned_files": counts["scanned_files"],
+        "files_matched": counts["files_matched"],
+        "hits_returned": counts["hits_returned"],
+        "full_scan": counts["full_scan"],
+        "truncated": counts["truncated"],
+        "degraded": False,
+    }
+    phase = {field: 10 for field in B.PHASE_FIELDS}
+    runs = [
+        {
+            "run": index,
+            "wall_ns": 1000,
+            "normal_wall_ns": 900,
+            "phase_ns": dict(phase),
+            "counts": copy.deepcopy(counts),
+            "outcome": copy.deepcopy(outcome),
+            "hits_sha256": digest,
+        }
+        for index in range(repeats)
+    ]
+    return {
+        "schema": B.PROBE_SCHEMA,
+        "schema_version": B.PROBE_SCHEMA_VERSION,
+        "kind": "openxref-search-phase-probe",
+        "tool": copy.deepcopy(build_info),
+        "probe_binary_sha256": probe_sha,
+        "snapshot_id": snapshot,
+        "query": B.query_string(spec),
+        "limit": spec["limit"],
+        "warmup": warmup,
+        "repeats": repeats,
+        "measurement_order": B.MEASUREMENT_ORDER,
+        "runs": runs,
+        "outcome": outcome,
+        "counts": counts,
+        "hits": hits,
+        "hits_sha256": digest,
+    }
+
+
 class FixtureOracleTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -133,6 +221,8 @@ class FixtureOracleTest(unittest.TestCase):
         B.create_git_fixture(cls.root)
         cls.blobs = B.read_git_blobs(cls.root)
         cls.blob_map = {path: raw for path, raw in cls.blobs}
+        cls.fixture_info["manifest_sha256"] = B.fixture_manifest_sha256(cls.blobs)
+        cls.fixture_info["manifest_algorithm"] = B.MANIFEST_ALGORITHM
 
     @classmethod
     def tearDownClass(cls):
@@ -230,6 +320,13 @@ class FixtureOracleTest(unittest.TestCase):
         self.assertTrue(high["truncated"])
         self.assertFalse(high["complete"])
         self.assertEqual(high["next_offset"], 20)
+        self.assertEqual(high["candidate_files"], 120)
+        self.assertEqual(high["scanned_files"], 21)
+        self.assertEqual(high["content_read_files"], high["scanned_files"])
+        self.assertEqual(
+            high["content_read_bytes"],
+            sum(len(self.blob_map[path]) for path in high["scanned_paths"]),
+        )
         paths = [h["path"] for h in high["hits"]]
         self.assertEqual(paths, sorted(paths, key=lambda p: p.encode("utf-8")))
         self.assertEqual(len(set(paths)), 20)
@@ -253,10 +350,15 @@ class FixtureOracleTest(unittest.TestCase):
         # checked: exact lines/bytes/order for all 200 returned hits).
         cap = B.build_oracle(spec_by_id("per_file_cap"), self.blobs)
         self.assertTrue(cap["cap_truncated"])
-        self.assertEqual(cap["retained_total"], 500)
         self.assertEqual(cap["hit_count"], 200)
         self.assertTrue(cap["truncated"])
         self.assertEqual(cap["next_offset"], 200)
+        self.assertEqual(cap["content_read_files"], cap["scanned_files"])
+        self.assertEqual(cap["content_read_files"], 31)
+        self.assertEqual(
+            cap["content_read_bytes"],
+            sum(len(self.blob_map[path]) for path in cap["scanned_paths"]),
+        )
         dense_path = cap["hits"][0]["path"]
         self.assertEqual(dense_path, "src/gamma/file_000119.c")
         dense_text = self.blob_map[dense_path].decode("utf-8")
@@ -280,6 +382,33 @@ class FixtureOracleTest(unittest.TestCase):
         self.assertTrue(cap600["truncated"])
         self.assertIsNone(cap600["next_offset"])
         self.assertTrue(cap600["cap_truncated"])
+        self.assertEqual(cap600["content_read_bytes"], cap["content_read_bytes"])
+
+    def test_all_ascii_absent_literal_at_fixed_10k_100k_scales_has_no_sweep(self):
+        for size in (10_000, 100_000):
+            blobs = [
+                (f"src/ascii/file_{index:06d}.c", b"const int ascii_value = 1;\n")
+                for index in range(size)
+            ]
+            for case_sensitive in (False, True):
+                spec = {
+                    "id": "all_ascii_absent",
+                    "category": "all_ascii_absent",
+                    "text": "no_such_166_token",
+                    "case_sensitive": case_sensitive,
+                    "path_regex": None,
+                    "limit": 20,
+                }
+                expected = B.build_oracle(spec, blobs)
+                self.assertEqual(expected["hit_count"], 0)
+                self.assertEqual(expected["candidate_files"], 0)
+                self.assertEqual(expected["scanned_files"], 0)
+                self.assertEqual(expected["content_read_files"], 0)
+                self.assertEqual(expected["content_read_bytes"], 0)
+                self.assertEqual(expected["non_ascii_files"], 0)
+                self.assertFalse(expected["non_ascii_superset_applied"])
+                self.assertFalse(expected["full_scan"])
+                self.assertTrue(expected["complete"])
 
     def test_oracle_coordinate_check_can_detect_distortion(self):
         expected = B.build_oracle(spec_by_id("unique_case_insensitive"), self.blobs)
@@ -306,16 +435,20 @@ class FixtureOracleTest(unittest.TestCase):
     def test_phase_counter_invariants_and_no_double_count_negative_controls(self):
         run = valid_phase_run()
         B.validate_phase_run(run, limit=10)
-        self.assertEqual(B.phase_sum(run["phase_ns"]), 80)
+        self.assertEqual(B.phase_sum(run["phase_ns"]), 90)
         # Sequential phases cannot exceed outer wall beyond small tolerance.
         overlapped = valid_phase_run(phase_value=200_000, wall_ns=1000)
         with self.assertRaises(B.BenchError) as ctx:
             B.validate_phase_run(overlapped, limit=10)
         self.assertEqual(ctx.exception.code, "phase_counters_inconsistent")
-        # Counter ordering invariants candidate >= scanned >= content_read.
+        # Counter ordering/invariant controls.
         for change, expected_code in (
             ({"counts": {"scanned_files": 11}}, "phase_counters_inconsistent"),
             ({"counts": {"content_read_files": 6}}, "phase_counters_inconsistent"),
+            (
+                {"counts": {"content_read_files": 0, "content_read_bytes": 999_999}},
+                "phase_counters_inconsistent",
+            ),
             ({"counts": {"files_matched": 6}}, "phase_counters_inconsistent"),
             ({"counts": {"hits_returned": 11}}, "phase_counters_inconsistent"),
         ):
@@ -396,7 +529,84 @@ class FixtureOracleTest(unittest.TestCase):
                 B.validate_query_observation(
                     high_spec, bad, high_expected, self.fixture_info, self.blobs
                 )
-            self.assertEqual(ctx.exception.code, "oracle_mismatch")
+            self.assertIn(ctx.exception.code, ("oracle_mismatch", "phase_counters_inconsistent"))
+
+        # P2-2 content-read negative controls: zero files + huge bytes,
+        # overstated/understated bytes, and counts above fixture size.
+        for mutate in (
+            lambda o: [
+                o["counters"].update({"content_read_files": 0, "content_read_bytes": 999_999}),
+                o["runs"][0]["counts"].update(
+                    {"content_read_files": 0, "content_read_bytes": 999_999}
+                ),
+            ],
+            lambda o: [
+                o["counters"].update(
+                    {"content_read_bytes": o["counters"]["content_read_bytes"] + 1}
+                ),
+                o["runs"][0]["counts"].update(
+                    {"content_read_bytes": o["runs"][0]["counts"]["content_read_bytes"] + 1}
+                ),
+            ],
+            lambda o: [
+                o["counters"].update(
+                    {"content_read_bytes": o["counters"]["content_read_bytes"] - 1}
+                ),
+                o["runs"][0]["counts"].update(
+                    {"content_read_bytes": o["runs"][0]["counts"]["content_read_bytes"] - 1}
+                ),
+            ],
+            lambda o: [
+                o["counters"].update({"scanned_files": int(self.fixture_info["files"]) + 1}),
+                o["runs"][0]["counts"].update(
+                    {"scanned_files": int(self.fixture_info["files"]) + 1}
+                ),
+            ],
+        ):
+            bad = copy.deepcopy(high_obs)
+            mutate(bad)
+            with self.assertRaises(B.BenchError):
+                B.validate_query_observation(
+                    high_spec, bad, high_expected, self.fixture_info, self.blobs
+                )
+
+        # Per-run/aggregate consistency negative controls.
+        bad = copy.deepcopy(high_obs)
+        bad["counters"]["scanned_files"] += 1
+        with self.assertRaises(B.BenchError):
+            B.validate_query_observation(
+                high_spec, bad, high_expected, self.fixture_info, self.blobs
+            )
+        bad = copy.deepcopy(high_obs)
+        bad["runs"][0]["counts"]["content_read_bytes"] += 1
+        with self.assertRaises(B.BenchError):
+            B.validate_query_observation(
+                high_spec, bad, high_expected, self.fixture_info, self.blobs
+            )
+        bad = copy.deepcopy(high_obs)
+        bad["runs"].pop()
+        with self.assertRaises(B.BenchError):
+            B.validate_query_observation(
+                high_spec, bad, high_expected, self.fixture_info, self.blobs
+            )
+        bad = copy.deepcopy(high_obs)
+        del bad["runs"][0]["wall_ns"]
+        with self.assertRaises(B.BenchError):
+            B.validate_query_observation(
+                high_spec, bad, high_expected, self.fixture_info, self.blobs
+            )
+        bad = copy.deepcopy(high_obs)
+        bad["wall_samples_ns"][0] += 1
+        with self.assertRaises(B.BenchError):
+            B.validate_query_observation(
+                high_spec, bad, high_expected, self.fixture_info, self.blobs
+            )
+        bad = copy.deepcopy(high_obs)
+        bad["runs"][0]["phase_ns"]["final_sort_ns"] += 5000
+        with self.assertRaises(B.BenchError):
+            B.validate_query_observation(
+                high_spec, bad, high_expected, self.fixture_info, self.blobs
+            )
 
 
 class HarnessContractTest(unittest.TestCase):
@@ -409,6 +619,8 @@ class HarnessContractTest(unittest.TestCase):
         )
         B.create_git_fixture(cls.fixture_root)
         cls.blobs = B.read_git_blobs(cls.fixture_root)
+        cls.fixture_info["manifest_sha256"] = B.fixture_manifest_sha256(cls.blobs)
+        cls.fixture_info["manifest_algorithm"] = B.MANIFEST_ALGORITHM
         cls.binary = resolve_test_binary()
         cls._report = None
 
@@ -452,8 +664,20 @@ class HarnessContractTest(unittest.TestCase):
         report = self.get_report()
         B.validate_public_report(report)
         self.assertEqual(report["schema"], B.SCHEMA)
-        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["schema_version"], 2)
         self.assertEqual(report["kind"], "public-environment-diagnostic")
+        self.assertEqual(set(report["probe"].keys()), B.PROBE_KEYS)
+        if report["probe"]["used"]:
+            probe_path = B.resolve_probe(Path(self.binary), None)
+            self.assertIsNotNone(probe_path)
+            self.assertEqual(report["probe"]["sha256"], B.file_sha256(probe_path))
+            self.assertEqual(report["probe"]["build_info"], report["binary"]["build_info"])
+            self.assertEqual(report["probe"]["schema"], B.PROBE_SCHEMA)
+            self.assertEqual(report["probe"]["schema_version"], B.PROBE_SCHEMA_VERSION)
+            self.assertEqual(report["probe"]["measurement_order"], B.MEASUREMENT_ORDER)
+        else:
+            for key in ("name", "sha256", "build_info", "schema", "schema_version", "measurement_order"):
+                self.assertIsNone(report["probe"][key])
         self.assertEqual([entry["files"] for entry in report["sizes"]], [60, 120])
         self.assertEqual(report["parameters"]["repeats"], 3)
         self.assertEqual(report["parameters"]["warmup"], 1)
@@ -467,6 +691,8 @@ class HarnessContractTest(unittest.TestCase):
         for entry in report["sizes"]:
             self.assertEqual(entry["fixture"]["files"], entry["files"])
             self.assertEqual(entry["fixture"]["non_ascii_files"], entry["files"] // 4)
+            self.assertEqual(entry["fixture"]["manifest_algorithm"], B.MANIFEST_ALGORITHM)
+            self.assertRegex(entry["fixture"]["manifest_sha256"], r"^[0-9a-f]{64}$")
             self.assertEqual(entry["index"]["indexed_files"], entry["files"])
             self.assertTrue(entry["controls"]["oracle_passed"])
             for query in entry["queries"]:
@@ -479,11 +705,65 @@ class HarnessContractTest(unittest.TestCase):
                 self.assertGreaterEqual(wall["p95"], wall["p50"])
                 self.assertTrue(query["oracle"]["passed"])
                 self.assertNotIn("text", query["hits"][0] if query["hits"] else {})
-                if query["phase_ns"] is not None:
+                runs = query["runs"]
+                self.assertEqual(len(runs), 3)
+                self.assertEqual(set(runs[0].keys()), B.RUN_KEYS)
+                self.assertEqual([run["run"] for run in runs], [0, 1, 2])
+                self.assertEqual(
+                    query["wall_ns"],
+                    B.wall_stats([run["wall_ns"] for run in runs]),
+                )
+                self.assertEqual(len(query["full_hits_sha256"]), 64)
+                self.assertTrue(all(run["hits_sha256"] == query["full_hits_sha256"] for run in runs))
+                for run in runs:
+                    self.assertTrue(run["oracle"]["passed"])
+                    self.assertEqual(run["counts"], query["counters"])
+                    self.assertEqual(run["outcome"], query["outcome"])
+                if report["probe"]["used"]:
                     self.assertEqual(set(query["phase_ns"]), set(B.PHASE_FIELDS))
                     self.assertEqual(
                         query["phase_sum_ns"], sum(query["phase_ns"].values())
                     )
+                    self.assertEqual(query["measurement_order"], B.MEASUREMENT_ORDER)
+                    self.assertEqual(
+                        query["normal_wall_ns"],
+                        B.wall_stats([run["normal_wall_ns"] for run in runs]),
+                    )
+                    self.assertEqual(
+                        query["observer_overhead"],
+                        B.observer_overhead_stats(
+                            [run["normal_wall_ns"] for run in runs],
+                            [run["wall_ns"] for run in runs],
+                        ),
+                    )
+                    self.assertEqual(
+                        query["counters"]["content_read_files"],
+                        query["counters"]["scanned_files"],
+                    )
+                    self.assertEqual(
+                        query["counters"]["content_read_bytes"],
+                        query["oracle"]["expected_content_read_bytes"],
+                    )
+                    for run in runs:
+                        self.assertEqual(
+                            run["counts"]["content_read_files"],
+                            run["counts"]["scanned_files"],
+                        )
+                        self.assertEqual(
+                            run["counts"]["content_read_bytes"],
+                            run["oracle"]["expected_content_read_bytes"],
+                        )
+                        self.assertLessEqual(run["counts"]["scanned_files"], entry["files"])
+                        self.assertLessEqual(run["counts"]["content_read_bytes"], entry["fixture"]["bytes"])
+                        self.assertEqual(set(run["phase_ns"]), set(B.PHASE_FIELDS))
+                else:
+                    self.assertEqual(query["measurement_order"], B.CLI_MEASUREMENT_ORDER)
+                    self.assertIsNone(query["normal_wall_ns"])
+                    self.assertIsNone(query["observer_overhead"])
+                    self.assertIsNone(query["phase_ns"])
+                    for run in runs:
+                        self.assertIsNone(run["normal_wall_ns"])
+                        self.assertIsNone(run["phase_ns"])
         self.assertEqual(report["phase_boundaries"]["double_counted"], False)
         self.assertEqual(report["phase_boundaries"]["non_overlapping_sequential"], True)
         self.assertTrue(report["attribution"]["explains_164"] is False)
@@ -523,6 +803,58 @@ class HarnessContractTest(unittest.TestCase):
             B.validate_public_report(report, forbidden_substrings=["src/alpha/file_000000.c"])
         self.assertEqual(ctx.exception.code, "report_allowlist_violation")
 
+        # P2-1/P2-2 consistency negative controls: identity, first-repeat
+        # counts, aggregate mismatch, run count/missing field, wall/phase
+        # tamper, digest tamper, and content-read counter distortions.
+        consistency_cases = []
+        if report["probe"]["used"]:
+            bad = copy.deepcopy(report)
+            bad["probe"]["build_info"]["commit"] = "wrong"
+            consistency_cases.append(bad)
+            bad = copy.deepcopy(report)
+            bad["sizes"][0]["queries"][0]["runs"][0]["counts"]["scanned_files"] += 1
+            consistency_cases.append(bad)
+            bad = copy.deepcopy(report)
+            bad["sizes"][0]["queries"][0]["wall_ns"]["p50"] += 1
+            consistency_cases.append(bad)
+            bad = copy.deepcopy(report)
+            bad["sizes"][0]["queries"][0]["runs"][0]["phase_ns"]["final_sort_ns"] += 1
+            consistency_cases.append(bad)
+            bad = copy.deepcopy(report)
+            bad["sizes"][0]["queries"][0]["runs"].pop()
+            consistency_cases.append(bad)
+            bad = copy.deepcopy(report)
+            del bad["sizes"][0]["queries"][0]["runs"][0]["oracle"]
+            consistency_cases.append(bad)
+            bad = copy.deepcopy(report)
+            bad["sizes"][0]["queries"][0]["runs"][0]["hits_sha256"] = "0" * 64
+            consistency_cases.append(bad)
+        q = report["sizes"][0]["queries"][0]
+        bad = copy.deepcopy(report)
+        tq = bad["sizes"][0]["queries"][0]
+        tq["counters"]["content_read_files"] = 0
+        tq["counters"]["content_read_bytes"] = 999_999
+        for run in tq["runs"]:
+            run["counts"]["content_read_files"] = 0
+            run["counts"]["content_read_bytes"] = 999_999
+        consistency_cases.append(bad)
+        for delta in (1, -1):
+            bad = copy.deepcopy(report)
+            tq = bad["sizes"][0]["queries"][0]
+            tq["counters"]["content_read_bytes"] = max(0, tq["counters"]["content_read_bytes"] + delta)
+            for run in tq["runs"]:
+                run["counts"]["content_read_bytes"] = max(0, run["counts"]["content_read_bytes"] + delta)
+            consistency_cases.append(bad)
+        bad = copy.deepcopy(report)
+        tq = bad["sizes"][0]["queries"][0]
+        tq["counters"]["scanned_files"] = bad["sizes"][0]["files"] + 1
+        for run in tq["runs"]:
+            run["counts"]["scanned_files"] = bad["sizes"][0]["files"] + 1
+        consistency_cases.append(bad)
+        for bad in consistency_cases:
+            with self.assertRaises(B.BenchError):
+                B.validate_public_report(bad)
+
         # No raw frozen query strings or absolute temporary paths leak.
         serialized = json.dumps(report, ensure_ascii=True)
         for item in B.FROZEN_QUERIES:
@@ -541,12 +873,14 @@ class HarnessContractTest(unittest.TestCase):
             self.assertEqual(len(kelvin["hits"]), 1)
             self.assertEqual(
                 kelvin["hits"][0]["path"],
-                f"src/gamma/file_{int(size * B.DEFAULT_NON_ASCII_RATIO) - 1:06d}.c",
+                f"src/gamma/file_{round(size * B.DEFAULT_NON_ASCII_RATIO) - 1:06d}.c",
             )
             self.assertEqual(queries["unicode_kelvin_case_sensitive_no_hit"]["oracle"]["hit_count"], 0)
             self.assertEqual(queries["case_sensitive_no_hit"]["oracle"]["hit_count"], 0)
             self.assertEqual(queries["unique_case_insensitive"]["oracle"]["hit_count"], 1)
             self.assertEqual(queries["absent_no_hit"]["oracle"]["hit_count"], 0)
+            self.assertTrue(queries["absent_no_hit"]["counters"]["non_ascii_superset_applied"])
+            self.assertFalse(queries["case_sensitive_no_hit"]["counters"]["non_ascii_superset_applied"])
             literal = queries["literal_dot_negative_control"]
             self.assertEqual(literal["oracle"]["hit_count"], 1)
             self.assertEqual(literal["hits"][0]["path"], "src/beta/file_000001.c")
@@ -558,6 +892,12 @@ class HarnessContractTest(unittest.TestCase):
             self.assertFalse(cap["outcome"]["complete"])
             self.assertTrue(cap["outcome"]["truncated"])
             self.assertEqual(cap["outcome"]["next_offset"], 200)
+            self.assertEqual(cap["counters"]["content_read_files"], cap["counters"]["scanned_files"])
+            self.assertEqual(cap["counters"]["content_read_files"], size // 4 + 1)
+            self.assertEqual(
+                cap["counters"]["content_read_bytes"],
+                cap["oracle"]["expected_content_read_bytes"],
+            )
             first_start_line = cap["hits"][0]["start_line"]
             first_line = cap["hits"][0]["line"]
             for index, hit in enumerate(cap["hits"]):
@@ -573,6 +913,8 @@ class HarnessContractTest(unittest.TestCase):
             self.assertTrue(high["outcome"]["truncated"])
             self.assertEqual(high["outcome"]["next_offset"], 20)
             self.assertEqual(len(high["hits"]), 20)
+            self.assertEqual(high["counters"]["scanned_files"], 21)
+            self.assertEqual(high["counters"]["content_read_files"], 21)
             high_paths = [h["path"] for h in high["hits"]]
             self.assertEqual(high_paths, sorted(high_paths, key=lambda p: p.encode("utf-8")))
             self.assertEqual(len(set(high_paths)), 20)
@@ -580,6 +922,8 @@ class HarnessContractTest(unittest.TestCase):
             filtered = queries["path_filter"]
             self.assertTrue(all(h["path"].startswith("src/alpha/") for h in filtered["hits"]))
             self.assertEqual(filtered["outcome"]["next_offset"], 7)
+            self.assertEqual(filtered["counters"]["scanned_files"], 8)
+            self.assertEqual(filtered["counters"]["content_read_files"], 8)
 
             short = queries["short_full_scan"]
             self.assertTrue(short["counters"]["full_scan"])
@@ -591,10 +935,26 @@ class HarnessContractTest(unittest.TestCase):
                 self.assertTrue(short["outcome"]["truncated"])
                 self.assertEqual(short["outcome"]["next_offset"], 20)
 
-            if report["parameters"]["probe_available"]:
+            if report["probe"]["used"]:
                 for query in entry["queries"]:
                     self.assertIsNotNone(query["phase_ns"])
                     self.assertIsNotNone(query["counters"]["content_read_files"])
+                    self.assertEqual(
+                        query["counters"]["content_read_files"],
+                        query["counters"]["scanned_files"],
+                    )
+                    self.assertEqual(
+                        query["counters"]["content_read_bytes"],
+                        query["oracle"]["expected_content_read_bytes"],
+                    )
+                    self.assertEqual(
+                        query["counters"]["candidate_files"],
+                        query["oracle"]["expected_candidate_files"],
+                    )
+                    self.assertEqual(
+                        query["counters"]["scanned_files"],
+                        query["oracle"]["expected_scanned_files"],
+                    )
                     self.assertLessEqual(
                         query["counters"]["content_read_files"],
                         query["counters"]["scanned_files"],
@@ -603,14 +963,70 @@ class HarnessContractTest(unittest.TestCase):
                         query["counters"]["scanned_files"],
                         query["counters"]["candidate_files"],
                     )
+                    if query["id"] in (
+                        "case_sensitive_no_hit",
+                        "unicode_kelvin_case_sensitive_no_hit",
+                        "unique_case_sensitive",
+                    ):
+                        self.assertEqual(query["phase_ns"]["non_ascii_superset_ns"], 0)
+                    self.assertEqual(
+                        set(query["phase_ns"]),
+                        set(B.PHASE_FIELDS),
+                    )
 
     def test_phase_reports_explicit_insufficient_without_counters(self):
-        # CLI fallback observation has no phase counters; only oracle fields
-        # are validated, and report allowlist permits explicit null phases.
+        # CLI fallback observation has no phase/normal-wall counters; oracle
+        # fields and readable-fixture consistency are still validated where
+        # present, and explicit null phase fields are allowed only there.
         expected = B.build_oracle(spec_by_id("unique_case_insensitive"), self.blobs)
-        observation = observation_from_expected(expected, self.fixture_info)
-        for key in ("content_read_files", "content_read_bytes", "files_matched", "non_ascii_files", "non_ascii_superset_applied"):
-            observation["counters"][key] = None
+        hits = [copy.deepcopy(hit) for hit in expected["hits"]]
+        digest = B.canonical_hits_sha256(hits)
+        counters = {
+            "candidate_files": expected["candidate_files"],
+            "scanned_files": expected["scanned_files"],
+            "content_read_files": None,
+            "content_read_bytes": None,
+            "files_matched": None,
+            "hits_returned": len(hits),
+            "non_ascii_files": None,
+            "non_ascii_superset_applied": None,
+            "full_scan": expected["full_scan"],
+            "truncated": expected["truncated"],
+        }
+        outcome = {
+            "complete": expected["complete"],
+            "truncated": expected["truncated"],
+            "next_offset": expected["next_offset"],
+            "hits_returned": len(hits),
+        }
+        runs = [
+            {
+                "run": index,
+                "wall_ns": 100 + index,
+                "normal_wall_ns": None,
+                "phase_ns": None,
+                "phase_sum_ns": None,
+                "counts": copy.deepcopy(counters),
+                "outcome": copy.deepcopy(outcome),
+                "hits_sha256": digest,
+            }
+            for index in range(3)
+        ]
+        observation = {
+            "timing_method": "cli_process_wall",
+            "measurement_order": B.CLI_MEASUREMENT_ORDER,
+            "repeats": 3,
+            "warmup": 1,
+            "phase_ns": None,
+            "phase_sum_ns": None,
+            "wall_samples_ns": [100, 101, 102],
+            "normal_wall_samples_ns": None,
+            "runs": runs,
+            "counters": counters,
+            "outcome": outcome,
+            "hits": hits,
+            "hits_sha256": digest,
+        }
         B.validate_query_observation(
             spec_by_id("unique_case_insensitive"),
             observation,
@@ -620,6 +1036,72 @@ class HarnessContractTest(unittest.TestCase):
         )
         self.assertIsNone(observation["phase_ns"])
         self.assertIsNone(observation["phase_sum_ns"])
+
+    def test_probe_identity_args_and_missing_extra_fields_rejected(self):
+        spec = spec_by_id("unique_case_insensitive")
+        expected = B.build_oracle(spec, self.blobs)
+        build_info = {
+            "version": "0.1.0",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "dirty": "false",
+            "index_format": 22,
+        }
+        probe_sha = "a" * 64
+        payload = make_probe_payload(
+            spec, expected, self.fixture_info, build_info, probe_sha
+        )
+
+        def invoke(data: dict) -> dict:
+            completed = subprocess.CompletedProcess(
+                args=["fake-probe"],
+                returncode=0,
+                stdout=json.dumps(data).encode("utf-8"),
+                stderr=b"",
+            )
+            with mock.patch.object(B, "run_capture", return_value=completed):
+                return B.run_probe_query(
+                    Path("fake-probe"),
+                    Path("index"),
+                    "gen-test",
+                    spec,
+                    repeats=3,
+                    warmups=1,
+                    expected_build_info=build_info,
+                    expected_probe_sha256=probe_sha,
+                )
+
+        observation = invoke(payload)
+        self.assertEqual(len(observation["runs"]), 3)
+        self.assertEqual(observation["probe_identity"]["schema"], B.PROBE_SCHEMA)
+        self.assertEqual(observation["counters"]["hits_returned"], 1)
+
+        mutators = [
+            lambda p: p.update({"schema_version": 1}),
+            lambda p: p.update({"schema": "wrong-schema"}),
+            lambda p: p["tool"].update({"commit": "wrong"}),
+            lambda p: p.update({"probe_binary_sha256": "b" * 64}),
+            lambda p: p.update({"snapshot_id": "wrong-pin"}),
+            lambda p: p.update({"query": "wrong query"}),
+            lambda p: p.update({"limit": 21}),
+            lambda p: p.update({"warmup": 0}),
+            lambda p: p.update({"warmup": 2}),
+            lambda p: p.update({"repeats": 4}),
+            lambda p: p.pop("schema"),
+            lambda p: p.update({"extra_mismatch": 1}),
+            lambda p: p["runs"].pop(),
+            lambda p: p["runs"][0].update({"run": 1}),
+            lambda p: p["runs"][0].update({"hits_sha256": "0" * 64}),
+            lambda p: p["runs"][0]["counts"].update({"scanned_files": 999}),
+            lambda p: p["runs"][0]["phase_ns"].update({"final_sort_ns": 10**6}),
+            lambda p: p["runs"][0].update({"normal_wall_ns": -1}),
+            lambda p: p["runs"][0].pop("counts"),
+            lambda p: p["runs"][0].update({"outcome": dict(p["runs"][0]["outcome"], truncated=True)}),
+        ]
+        for mutate in mutators:
+            bad = copy.deepcopy(payload)
+            mutate(bad)
+            with self.assertRaises(B.BenchError):
+                invoke(bad)
 
     def test_output_guard_refuses_existing_symlink_and_reserved_names(self):
         self.assertIsNone(B.output_guard("-"))

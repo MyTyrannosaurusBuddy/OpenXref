@@ -37,8 +37,16 @@ from pathlib import Path
 from typing import Any
 
 TOOL = "tools/bench-search-latency.py"
-SCHEMA = "openxref-search-latency-attribution-v1"
-SCHEMA_VERSION = 1
+SCHEMA = "openxref-search-latency-attribution-v2"
+SCHEMA_VERSION = 2
+PROBE_SCHEMA = "openxref-search-phase-probe-v2"
+PROBE_SCHEMA_VERSION = 2
+MEASUREMENT_ORDER = "normal_then_instrumented"
+CLI_MEASUREMENT_ORDER = "cli_process_wall_only"
+MANIFEST_ALGORITHM = (
+    "sha256 over sorted paths of: path_utf8 + NUL + size_decimal + NUL + "
+    "sha256(raw_bytes).digest() + LF"
+)
 DEFAULT_SEED = 166166
 DEFAULT_NON_ASCII_RATIO = 0.25
 DEFAULT_SIZES = (10000, 100000)
@@ -66,8 +74,9 @@ DENSE_MARKER = "CAPDENSE166"
 KELVIN_MARKER = "\u212a" + "elvin166marker"
 
 PHASE_FIELDS = (
-    "compile_ns",
-    "candidate_plan_ns",
+    "regex_compile_ns",
+    "candidate_trigram_eval_ns",
+    "non_ascii_superset_ns",
     "candidate_order_ns",
     "candidate_filter_ns",
     "content_read_ns",
@@ -190,10 +199,11 @@ FROZEN_QUERIES: list[dict[str, Any]] = [
 LIMITATIONS = [
     "Environment diagnostic only; not a latency SLO, production guarantee, or capacity plan.",
     "Public synthetic fixture with fixed seed; cannot explain or attribute the #164 musl aggregate, private corpora, or AOSP/Android17 production behavior.",
-    "Warm in-process observations on one host; no cache drop, no concurrency, and phase breakdown depends on the opt-in probe example being available.",
+    "Warm in-process observations on one host; no cache drop, no concurrency, and phase breakdown depends on the opt-in probe example being available. Normal-vs-instrumented same-library wall observations are descriptive observer-overhead evidence only, never a pass threshold.",
     "Phase timers are sequential non-overlapping elapsed buckets around existing search work; the sum may be below outer wall time due to untimed checkpoints/observer overhead and is checked not to exceed wall time (never double-counted).",
-    "CLI fallback wall time includes per-invocation process startup and snapshot load; it is not comparable to in-process probe phase breakdown.",
-    "Public report allowlist contains only public synthetic identifiers, aggregate counts/bytes/timings, fixed query classes and synthetic hit coordinates; no private paths, revisions or queries are included.",
+    "content_read_bytes is logical captured content-pack bytes read (mmap), not filesystem/disk I/O bytes; on the readable public fixture content_read_files equals scanned_files and content_read_bytes equals the exact sum of scanned file byte sizes.",
+    "CLI fallback wall time includes per-invocation process startup and snapshot load; it has no in-process phase/counter breakdown or normal-path paired timing and is not comparable to in-process probe phase breakdown.",
+    "Public report allowlist contains only public synthetic identifiers, per-run raw wall/phase/counter/outcome/hit-digest/oracle evidence, aggregate counts/bytes/timings, fixed query classes and synthetic hit coordinates; no private paths, revisions, queries or source snippets are included.",
     "Attribution status is insufficient_to_attribute unless all oracle/counter/phase/no-double-count checks pass with probe phase counters; even then it describes only this public synthetic environment diagnostic.",
 ]
 
@@ -203,12 +213,18 @@ PHASE_BOUNDARIES = {
     "double_counted": False,
     "note": (
         "Each phase is a sequential non-overlapping elapsed bucket around "
-        "existing search work: compile -> candidate_plan -> candidate_order "
-        "(filter compile + deterministic id order) -> per-candidate "
-        "candidate_filter -> content_read -> verify -> hit_collect -> "
-        "final_sort. Counters are semantic counts, not time. Untimed "
-        "checkpoints/observer overhead can make the phase sum smaller than "
-        "outer wall time; every measured run is checked for sum(phases) <= wall."
+        "existing search work: regex_compile -> candidate_trigram_eval "
+        "(constraint build + trigram candidate evaluation) -> "
+        "non_ascii_superset (only actual cached non-ASCII superset extension "
+        "for constrained case-insensitive candidates when non-ASCII files "
+        "exist; zero otherwise) -> candidate_order (filter compile + "
+        "deterministic id order) -> per-candidate candidate_filter -> "
+        "content_read -> verify -> hit_collect -> final_sort. The snapshot "
+        "non-ASCII count/list is precomputed once at load, never scanned or "
+        "fabricated inside a query phase. Counters are semantic counts, not "
+        "time. Untimed checkpoints/observer overhead can make the phase sum "
+        "smaller than outer wall time; every measured run is checked for "
+        "sum(phases) <= wall."
     ),
 }
 
@@ -218,6 +234,7 @@ TOP_KEYS = {
     "schema_version",
     "kind",
     "binary",
+    "probe",
     "environment",
     "parameters",
     "sizes",
@@ -228,6 +245,15 @@ TOP_KEYS = {
 }
 BINARY_KEYS = {"name", "sha256", "build_info"}
 BUILD_INFO_KEYS = {"version", "commit", "dirty", "index_format"}
+PROBE_KEYS = {
+    "used",
+    "name",
+    "sha256",
+    "build_info",
+    "schema",
+    "schema_version",
+    "measurement_order",
+}
 ENVIRONMENT_KEYS = {
     "platform",
     "system",
@@ -249,7 +275,15 @@ PARAMETER_KEYS = {
     "query_ids",
 }
 SIZE_KEYS = {"files", "fixture", "index", "queries", "controls"}
-FIXTURE_KEYS = {"files", "bytes", "non_ascii_files", "seed", "non_ascii_ratio"}
+FIXTURE_KEYS = {
+    "files",
+    "bytes",
+    "non_ascii_files",
+    "seed",
+    "non_ascii_ratio",
+    "manifest_sha256",
+    "manifest_algorithm",
+}
 INDEX_KEYS = {
     "indexed_files",
     "skipped_files",
@@ -269,17 +303,28 @@ QUERY_KEYS = {
     "category",
     "limit",
     "timing_method",
+    "measurement_order",
     "repeats",
     "warmup",
     "wall_ns",
+    "normal_wall_ns",
+    "observer_overhead",
     "phase_ns",
     "phase_sum_ns",
     "counters",
     "outcome",
     "oracle",
+    "full_hits_sha256",
     "hits",
+    "runs",
 }
 WALL_KEYS = {"p50", "p95", "max", "min", "samples_ns"}
+OBSERVER_OVERHEAD_KEYS = {
+    "normal_p50_ns",
+    "instrumented_p50_ns",
+    "delta_p50_ns",
+    "ratio_p50",
+}
 COUNTER_KEYS = set(COUNTER_FIELDS)
 OUTCOME_KEYS = {"complete", "truncated", "next_offset", "hits_returned"}
 ORACLE_KEYS = {
@@ -291,6 +336,26 @@ ORACLE_KEYS = {
     "expected_complete",
     "expected_truncated",
     "expected_next_offset",
+    "expected_candidate_files",
+    "expected_scanned_files",
+    "expected_content_read_files",
+    "expected_content_read_bytes",
+    "expected_files_matched",
+    "expected_hits_returned",
+    "expected_non_ascii_files",
+    "expected_non_ascii_superset_applied",
+    "expected_full_scan",
+}
+RUN_KEYS = {
+    "run",
+    "wall_ns",
+    "normal_wall_ns",
+    "phase_ns",
+    "phase_sum_ns",
+    "counts",
+    "outcome",
+    "hits_sha256",
+    "oracle",
 }
 HIT_KEYS = {
     "path",
@@ -477,6 +542,8 @@ def public_fixture_info(info: dict[str, Any]) -> dict[str, Any]:
         "non_ascii_files": int(info["non_ascii_files"]),
         "seed": int(info["seed"]),
         "non_ascii_ratio": float(info["non_ascii_ratio"]),
+        "manifest_sha256": str(info["manifest_sha256"]),
+        "manifest_algorithm": MANIFEST_ALGORITHM,
     }
 
 
@@ -539,14 +606,44 @@ def create_git_fixture(root: Path) -> None:
     root = Path(root)
     env = git_env()
     run_checked(["git", "-c", "init.defaultBranch=main", "init", "-q"], cwd=root, env=env, code="fixture_failed")
-    run_checked(["git", "-C", root, "config", "user.name", "public-fixture"], env=env, code="fixture_failed")
-    run_checked(["git", "-C", root, "config", "user.email", "fixture@example.invalid"], env=env, code="fixture_failed")
-    run_checked(["git", "-C", root, "add", "-A"], env=env, code="fixture_failed")
-    run_checked(
-        ["git", "-C", root, "commit", "-q", "-m", "public synthetic search latency fixture"],
-        env=env,
-        code="fixture_failed",
+    run_checked(["git", "-C", root, "config", "core.autocrlf", "false"], env=env, code="fixture_failed")
+    # Use one deterministic fast-import stream instead of per-file `git add`
+    # (hundreds of seconds at 100k files on Windows). Raw bytes are stored
+    # exactly as generated, so raw Git blobs match the public manifest digest.
+    entries: list[tuple[str, bytes]] = []
+    for path in root.rglob("*"):
+        if not path.is_file() or ".git" in path.parts:
+            continue
+        rel = path.relative_to(root).as_posix()
+        entries.append((rel, path.read_bytes()))
+    entries.sort(key=lambda item: item[0].encode("utf-8"))
+    parts = bytearray()
+    for mark, (rel, data) in enumerate(entries, start=1):
+        parts += f"blob\nmark :{mark}\ndata {len(data)}\n".encode("ascii")
+        parts += data
+        parts += b"\n"
+    commit_mark = len(entries) + 1
+    message = b"public synthetic search latency fixture\n"
+    parts += (
+        b"commit refs/heads/main\n"
+        + f"mark :{commit_mark}\n".encode("ascii")
+        + b"author public-fixture <fixture@example.invalid> 946684800 +0000\n"
+        + b"committer public-fixture <fixture@example.invalid> 946684800 +0000\n"
     )
+    parts += f"data {len(message)}\n".encode("ascii") + message
+    parts += b"deleteall\n"
+    for mark, (rel, _) in enumerate(entries, start=1):
+        parts += f"M 100644 :{mark} {rel}\n".encode("utf-8")
+    result = run_capture(
+        ["git", "-C", root, "fast-import", "--quiet"],
+        timeout=300,
+        env=env,
+        input_bytes=bytes(parts),
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace")[-1000:]
+        fail("fixture_failed", f"git fast-import failed: {stderr!r}")
+    run_checked(["git", "-C", root, "read-tree", "HEAD"], env=env, code="fixture_failed")
 
 
 def read_git_blobs(repo: Path) -> list[tuple[str, bytes]]:
@@ -613,6 +710,59 @@ def read_git_blobs(repo: Path) -> list[tuple[str, bytes]]:
     return blobs
 
 
+def fixture_manifest_sha256(blobs: list[tuple[str, bytes]]) -> str:
+    """Digest the public synthetic manifest (sorted path, size, raw hash)."""
+    digest = hashlib.sha256()
+    for path, raw in sorted(blobs, key=lambda item: item[0].encode("utf-8")):
+        digest.update(path.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(len(raw)).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(raw).digest())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def fixture_manifest_from_params(
+    size: int, seed: int, non_ascii_ratio: float
+) -> tuple[str, int, int]:
+    """Deterministically recompute manifest digest/bytes/non-ASCII count."""
+    if size <= 0 or size > MAX_FILES:
+        fail("insufficient_resources", f"size {size} outside supported 1..={MAX_FILES}")
+    n_non_ascii = non_ascii_target(size, non_ascii_ratio)
+    kelvin_index = n_non_ascii - 1 if n_non_ascii > 0 else -1
+    digest = hashlib.sha256()
+    total_bytes = 0
+    # Sorted path order: src/alpha/*, src/beta/*, src/gamma/* (indices by
+    # bucket modulo 3), matching fixture_manifest_sha256(blobs).
+    for bucket_offset in range(3):
+        for index in range(bucket_offset, size, 3):
+            path = fixture_path(index)
+            raw = fixture_file_content(
+                index,
+                size,
+                seed,
+                kelvin_index,
+                index < n_non_ascii,
+            ).encode("utf-8")
+            total_bytes += len(raw)
+            digest.update(path.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(str(len(raw)).encode("ascii"))
+            digest.update(b"\0")
+            digest.update(hashlib.sha256(raw).digest())
+            digest.update(b"\n")
+    return digest.hexdigest(), total_bytes, n_non_ascii
+
+
+def canonical_hits_sha256(hits: list[dict[str, Any]]) -> str:
+    """Deterministic SHA-256 over the full normalized hit objects."""
+    payload = json.dumps(
+        hits, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def page_envelope(limit: int, truncated: bool, hits_len: int, retained_total: int | None = None) -> dict[str, Any]:
     """Derive complete/truncated/next_offset for a single search(limit) call."""
     complete = not truncated
@@ -632,8 +782,63 @@ def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
+def _literal_grams(text: str) -> set[bytes] | None:
+    """ASCII-lowercased distinct trigrams for a literal, or None for All."""
+    data = text.encode("utf-8")
+    if len(data) < 3:
+        return None
+    lowered = bytes(byte + 32 if 65 <= byte <= 90 else byte for byte in data)
+    return {lowered[index : index + 3] for index in range(len(lowered) - 2)}
+
+
+def _make_hit(path: str, text: str, start_char: int, end_char: int) -> dict[str, Any]:
+    prefix = text[:start_char]
+    line0 = prefix.count("\n")
+    line_start_char = prefix.rfind("\n") + 1
+    start_byte = len(prefix.encode("utf-8"))
+    line_start_byte = len(text[:line_start_char].encode("utf-8"))
+    end_byte = len(text[:end_char].encode("utf-8"))
+    line_end_char = text.find("\n", start_char)
+    if line_end_char < 0:
+        line_end_char = len(text)
+    line_text = text[line_start_char:line_end_char].rstrip("\r\n")
+    line_end_byte = line_start_byte + len(line_text.encode("utf-8"))
+    match_end_in_line = min(end_byte, line_end_byte) - line_start_byte
+    match_end_in_line = max(0, min(match_end_in_line, len(line_text.encode("utf-8"))))
+    line_bytes = line_text.encode("utf-8")
+    try:
+        line_prefix = line_bytes[:match_end_in_line].decode("utf-8")
+    except UnicodeDecodeError:
+        line_prefix = line_text
+    end_prefix = text[:end_char]
+    end_line0 = end_prefix.count("\n")
+    end_line_start_char = end_prefix.rfind("\n") + 1
+    return {
+        "path": path,
+        "line": line0 + 1,
+        "col": start_byte - line_start_byte + 1,
+        "start_byte": start_byte,
+        "end_byte": end_byte,
+        "start_line": line0,
+        "start_character": utf16_len(text[line_start_char:start_char]),
+        "end_line": end_line0,
+        "end_character": utf16_len(text[end_line_start_char:end_char]),
+        "text": line_text,
+        "kind": "match",
+        "highlight_start": utf16_len(text[line_start_char:start_char]),
+        "highlight_end": utf16_len(line_prefix),
+    }
+
+
 def build_oracle(spec: dict[str, Any], blobs: list[tuple[str, bytes]]) -> dict[str, Any]:
-    """Independent raw Git blob oracle for one frozen literal query spec."""
+    """Independent raw Git blob oracle + exact search-world simulation.
+
+    Computes candidate files from ASCII-lowercased trigrams, non-ASCII
+    superset, path filter, scan order/stop behavior, exact hit order and
+    coordinates, partial/cap semantics, and exact content-read counters
+    (scanned files, logical bytes read, files matched). This is an oracle for
+    the frozen literal queries and never reads the worktree or private data.
+    """
     flags = 0 if spec["case_sensitive"] else re.IGNORECASE
     pattern = re.compile(re.escape(spec["text"]), flags)
     path_re = (
@@ -641,89 +846,112 @@ def build_oracle(spec: dict[str, Any], blobs: list[tuple[str, bytes]]) -> dict[s
         if spec.get("path_regex")
         else None
     )
-    all_hits: list[dict[str, Any]] = []
-    cap_truncated = False
-    for path, raw in blobs:
-        if path_re is not None and path_re.search(path) is None:
-            continue
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            fail("oracle_failed", "non-UTF-8 blob in synthetic fixture")
-        char_matches: list[tuple[int, int]] = []
-        for match in pattern.finditer(text):
-            if len(char_matches) >= PER_FILE_MATCH_CAP:
-                cap_truncated = True
-                break
-            char_matches.append((match.start(), match.end()))
-        if not char_matches:
-            continue
-        for start_char, end_char in char_matches:
-            prefix = text[:start_char]
-            line0 = prefix.count("\n")
-            line_start_char = prefix.rfind("\n") + 1
-            start_byte = len(prefix.encode("utf-8"))
-            line_start_byte = len(text[:line_start_char].encode("utf-8"))
-            end_byte = len(text[:end_char].encode("utf-8"))
-            line_end_char = text.find("\n", start_char)
-            if line_end_char < 0:
-                line_end_char = len(text)
-            line_text = text[line_start_char:line_end_char].rstrip("\r\n")
-            line_end_byte = line_start_byte + len(line_text.encode("utf-8"))
-            match_end_in_line = min(end_byte, line_end_byte) - line_start_byte
-            match_end_in_line = max(0, min(match_end_in_line, len(line_text.encode("utf-8"))))
-            # Decode the exact UTF-8 prefix of the line up to the match end.
-            line_bytes = line_text.encode("utf-8")
-            try:
-                line_prefix = line_bytes[:match_end_in_line].decode("utf-8")
-            except UnicodeDecodeError:
-                line_prefix = line_text
-            end_prefix = text[:end_char]
-            end_line0 = end_prefix.count("\n")
-            end_line_start_char = end_prefix.rfind("\n") + 1
-            all_hits.append(
-                {
-                    "path": path,
-                    "line": line0 + 1,
-                    "col": start_byte - line_start_byte + 1,
-                    "start_byte": start_byte,
-                    "end_byte": end_byte,
-                    "start_line": line0,
-                    "start_character": utf16_len(text[line_start_char:start_char]),
-                    "end_line": end_line0,
-                    "end_character": utf16_len(text[end_line_start_char:end_char]),
-                    "text": line_text,
-                    "kind": "match",
-                    "highlight_start": utf16_len(text[line_start_char:start_char]),
-                    "highlight_end": utf16_len(line_prefix),
-                }
-            )
-    all_hits.sort(key=lambda hit: (hit["path"].encode("utf-8"), hit["line"], hit["col"]))
-    limit = int(spec["limit"])
-    expected_hits = all_hits[:limit]
-    retained_total = len(all_hits)
-    truncated = bool(cap_truncated or retained_total > limit)
-    next_offset = (
-        len(expected_hits)
-        if truncated and retained_total > limit
-        else None
-    )
+    blob_map = {path: raw for path, raw in blobs}
+    sorted_blobs = sorted(blobs, key=lambda item: item[0].encode("utf-8"))
+    non_ascii_paths = {
+        path for path, raw in sorted_blobs if any(byte >= 0x80 for byte in raw)
+    }
     literal_bytes = spec["text"].encode("utf-8")
     full_scan = len(literal_bytes) < 3 or (
         not spec["case_sensitive"] and not spec["text"].isascii()
     )
-    non_ascii_superset = (not spec["case_sensitive"]) and (not full_scan)
+    if full_scan:
+        candidate_paths = [path for path, _ in sorted_blobs]
+        non_ascii_superset = False
+    else:
+        grams = _literal_grams(spec["text"]) or set()
+        matched = []
+        for path, raw in sorted_blobs:
+            lowered = raw.lower()
+            if all(gram in lowered for gram in grams):
+                matched.append(path)
+        candidate_set = set(matched)
+        if not spec["case_sensitive"]:
+            candidate_set |= non_ascii_paths
+        candidate_paths = sorted(candidate_set, key=lambda path: path.encode("utf-8"))
+        non_ascii_superset = (not spec["case_sensitive"]) and bool(non_ascii_paths)
+
+    limit = int(spec["limit"])
+    hits: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int]] = set()
+    files_matched: set[str] = set()
+    scanned_files = 0
+    content_read_files = 0
+    content_read_bytes = 0
+    scanned_paths: list[str] = []
+    truncated = False
+    cap_truncated = False
+    beyond_limit_truncated = False
+    hit_limit_hit = False
+
+    for path in candidate_paths:
+        if path_re is not None and path_re.search(path) is None:
+            continue
+        raw = blob_map[path]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            fail("oracle_failed", "non-UTF-8 blob in synthetic fixture")
+        scanned_files += 1
+        content_read_files += 1
+        content_read_bytes += len(raw)
+        scanned_paths.append(path)
+        if len(hits) >= limit:
+            if pattern.search(text) is not None:
+                truncated = True
+                beyond_limit_truncated = True
+                break
+            continue
+        if pattern.search(text) is None:
+            continue
+        files_matched.add(path)
+        char_matches: list[tuple[int, int]] = []
+        file_truncated = False
+        for match in pattern.finditer(text):
+            if len(char_matches) >= PER_FILE_MATCH_CAP:
+                file_truncated = True
+                cap_truncated = True
+                break
+            char_matches.append((match.start(), match.end()))
+        file_hits: list[dict[str, Any]] = []
+        for start_char, end_char in char_matches:
+            hit = _make_hit(path, text, start_char, end_char)
+            key = (hit["path"], hit["line"], hit["col"])
+            if key in seen:
+                continue
+            seen.add(key)
+            file_hits.append(hit)
+        if file_truncated:
+            truncated = True
+        file_hits.sort(key=lambda hit: (hit["line"], hit["col"]))
+        for hit in file_hits:
+            if len(hits) >= limit:
+                truncated = True
+                beyond_limit_truncated = True
+                hit_limit_hit = True
+                break
+            hits.append(hit)
+        if hit_limit_hit:
+            break
+    hits.sort(key=lambda hit: (hit["path"].encode("utf-8"), hit["line"], hit["col"]))
+    next_offset = limit if truncated and beyond_limit_truncated else None
+    complete = not truncated
     return {
-        "hits": expected_hits,
-        "retained_total": retained_total,
+        "hits": hits,
         "cap_truncated": cap_truncated,
         "truncated": truncated,
-        "complete": not truncated,
+        "complete": complete,
         "next_offset": next_offset,
-        "files_matched": len({hit["path"] for hit in expected_hits}),
+        "candidate_files": len(candidate_paths),
+        "scanned_files": scanned_files,
+        "content_read_files": content_read_files,
+        "content_read_bytes": content_read_bytes,
+        "scanned_paths": scanned_paths,
+        "files_matched": len(files_matched),
         "full_scan": full_scan,
         "non_ascii_superset_applied": non_ascii_superset,
-        "hit_count": len(expected_hits),
+        "hit_count": len(hits),
+        "non_ascii_files": len(non_ascii_paths),
     }
 
 
@@ -744,7 +972,7 @@ def validate_phase_run(run: dict[str, Any], limit: int) -> None:
     wall_ns = validate_int(run.get("wall_ns"), "wall_ns")
     phase = run.get("phase_ns")
     if not isinstance(phase, dict) or set(phase.keys()) != set(PHASE_FIELDS):
-        fail("oracle_mismatch", "phase_ns must contain exactly the eight phase fields")
+        fail("oracle_mismatch", "phase_ns must contain exactly the nine phase fields")
     for field in PHASE_FIELDS:
         validate_int(phase[field], field)
     total_phase = phase_sum(phase)
@@ -780,6 +1008,11 @@ def validate_phase_run(run: dict[str, Any], limit: int) -> None:
         fail("phase_counters_inconsistent", "scanned_files exceeds candidate_files")
     if counts["content_read_files"] > counts["scanned_files"]:
         fail("phase_counters_inconsistent", "content_read_files exceeds scanned_files")
+    if counts["content_read_files"] == 0 and counts["content_read_bytes"] != 0:
+        fail(
+            "phase_counters_inconsistent",
+            "content_read_files is zero but content_read_bytes is non-zero",
+        )
     if counts["files_matched"] > counts["scanned_files"]:
         fail("phase_counters_inconsistent", "files_matched exceeds scanned_files")
     if counts["hits_returned"] > limit and counts["truncated"] is False:
@@ -821,6 +1054,49 @@ def normalize_cli_hit(hit: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+PROBE_TOP_KEYS = {
+    "schema",
+    "schema_version",
+    "kind",
+    "tool",
+    "probe_binary_sha256",
+    "snapshot_id",
+    "query",
+    "limit",
+    "warmup",
+    "repeats",
+    "measurement_order",
+    "runs",
+    "outcome",
+    "counts",
+    "hits",
+    "hits_sha256",
+}
+PROBE_RUN_KEYS = {
+    "run",
+    "wall_ns",
+    "normal_wall_ns",
+    "phase_ns",
+    "counts",
+    "outcome",
+    "hits_sha256",
+}
+PROBE_OUTCOME_KEYS = {
+    "candidate_files",
+    "scanned_files",
+    "files_matched",
+    "hits_returned",
+    "full_scan",
+    "truncated",
+    "degraded",
+}
+
+
+def check_exact_keys(value: Any, expected: set[str], context: str, code: str) -> None:
+    if not isinstance(value, dict) or set(value.keys()) != expected:
+        fail(code, f"{context} fields are missing or mismatched")
+
+
 def run_probe_query(
     probe: Path,
     index_dir: Path,
@@ -829,8 +1105,12 @@ def run_probe_query(
     *,
     repeats: int,
     warmups: int,
+    expected_build_info: dict[str, Any],
+    expected_probe_sha256: str,
     timeout: int = 300,
 ) -> dict[str, Any]:
+    if warmups < MIN_WARMUP:
+        fail("probe_identity_mismatch", "warmup must be >= 1")
     result = run_capture(
         [
             probe,
@@ -857,50 +1137,83 @@ def run_probe_query(
         payload = json.loads(result.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         fail("probe_failed", "search_phase_probe did not emit valid JSON")
-    if payload.get("kind") != "openxref-search-phase-probe":
-        fail("probe_failed", "unexpected probe kind")
-    if payload.get("limit") != spec["limit"] or payload.get("repeats") != repeats:
-        fail("probe_failed", "probe echoed mismatched limit/repeats")
-    runs = payload.get("runs")
+    check_exact_keys(payload, PROBE_TOP_KEYS, "probe payload", "probe_identity_mismatch")
+    if payload["schema"] != PROBE_SCHEMA or payload["schema_version"] != PROBE_SCHEMA_VERSION:
+        fail("probe_identity_mismatch", "probe schema/version mismatch")
+    if payload["kind"] != "openxref-search-phase-probe":
+        fail("probe_identity_mismatch", "unexpected probe kind")
+    check_exact_keys(
+        payload["tool"], BUILD_INFO_KEYS, "probe tool identity", "probe_identity_mismatch"
+    )
+    if payload["tool"] != expected_build_info:
+        fail("probe_identity_mismatch", "probe build identity differs from CLI identity")
+    probe_sha = payload["probe_binary_sha256"]
+    if not isinstance(probe_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", probe_sha):
+        fail("probe_identity_mismatch", "probe binary sha256 missing or malformed")
+    if probe_sha != expected_probe_sha256:
+        fail("probe_identity_mismatch", "probe binary sha256 differs from executed probe")
+    if payload["snapshot_id"] != snapshot:
+        fail("probe_identity_mismatch", "probe echoed wrong snapshot pin")
+    if payload["query"] != query_string(spec):
+        fail("probe_identity_mismatch", "probe echoed wrong query")
+    if payload["limit"] != int(spec["limit"]):
+        fail("probe_identity_mismatch", "probe echoed wrong limit")
+    if payload["warmup"] != int(warmups) or int(warmups) < MIN_WARMUP:
+        fail("probe_identity_mismatch", "probe echoed wrong warmup")
+    if payload["repeats"] != int(repeats):
+        fail("probe_identity_mismatch", "probe echoed wrong repeats")
+    if payload["measurement_order"] != MEASUREMENT_ORDER:
+        fail("probe_identity_mismatch", "probe measurement_order mismatch")
+    runs = payload["runs"]
     if not isinstance(runs, list) or len(runs) != repeats:
-        fail("probe_failed", "probe emitted wrong number of measured runs")
-    counters = payload.get("counts")
-    if not isinstance(counters, dict) or set(counters.keys()) != set(COUNTER_FIELDS):
-        fail("probe_failed", "probe counts schema mismatch")
-    outcome = payload.get("outcome")
-    if not isinstance(outcome, dict):
-        fail("probe_failed", "probe outcome schema mismatch")
-    hits = payload.get("hits")
-    if not isinstance(hits, list):
+        fail("probe_identity_mismatch", "probe emitted wrong number of measured runs")
+    counters = payload["counts"]
+    check_exact_keys(counters, set(COUNTER_FIELDS), "probe counts", "probe_failed")
+    outcome = payload["outcome"]
+    check_exact_keys(outcome, PROBE_OUTCOME_KEYS, "probe outcome", "probe_failed")
+    hits_raw = payload["hits"]
+    if not isinstance(hits_raw, list):
         fail("probe_failed", "probe hits schema mismatch")
+    hits = [normalize_probe_hit(hit) for hit in hits_raw]
+    hits_digest = canonical_hits_sha256(hits)
+    payload_digest = payload["hits_sha256"]
+    if payload_digest != hits_digest:
+        fail("probe_identity_mismatch", "probe hits digest differs from observed full hits")
     runs_normalized: list[dict[str, Any]] = []
-    for run in runs:
-        runs_normalized.append(run)
-    observation = {
-        "timing_method": "probe_in_process",
-        "phase_ns": {
-            field: int(median_int([int(run["phase_ns"][field]) for run in runs_normalized]))
-            for field in PHASE_FIELDS
-        },
-        "phase_sum_ns": sum(
-            int(median_int([int(run["phase_ns"][field]) for run in runs_normalized]))
-            for field in PHASE_FIELDS
-        ),
-        "wall_samples_ns": [int(run["wall_ns"]) for run in runs_normalized],
-        "runs": runs_normalized,
-        "counters": dict(counters),
-        "outcome": page_envelope(
-            int(spec["limit"]),
-            bool(outcome["truncated"]),
-            len(hits),
-        ),
-        "hits": [normalize_probe_hit(hit) for hit in hits],
-        "probe_outcome": outcome,
-    }
-    # Validate every measured run, including no-double-count sum <= wall.
-    validate_probe_phase_counters(observation, int(spec["limit"]))
+    for expected_index, run in enumerate(runs):
+        check_exact_keys(run, PROBE_RUN_KEYS, "probe run", "probe_failed")
+        if run["run"] != expected_index:
+            fail("probe_identity_mismatch", "probe run index/order mismatch")
+        if isinstance(run["wall_ns"], bool) or not isinstance(run["wall_ns"], int) or run["wall_ns"] < 0:
+            fail("probe_failed", "probe run wall_ns invalid")
+        if (
+            isinstance(run["normal_wall_ns"], bool)
+            or not isinstance(run["normal_wall_ns"], int)
+            or run["normal_wall_ns"] < 0
+        ):
+            fail("probe_failed", "probe run normal_wall_ns invalid")
+        if run["hits_sha256"] != hits_digest:
+            fail("probe_identity_mismatch", "probe run hits digest mismatch")
+        check_exact_keys(run["counts"], set(COUNTER_FIELDS), "probe run counts", "probe_failed")
+        check_exact_keys(run["outcome"], PROBE_OUTCOME_KEYS, "probe run outcome", "probe_failed")
+        if run["counts"] != counters or run["outcome"] != outcome:
+            fail("probe_identity_mismatch", "probe run evidence disagrees with top-level evidence")
+        validate_phase_run(run, int(spec["limit"]))
+        run_truncated = bool(run["outcome"]["truncated"])
+        runs_normalized.append(
+            {
+                "run": expected_index,
+                "wall_ns": int(run["wall_ns"]),
+                "normal_wall_ns": int(run["normal_wall_ns"]),
+                "phase_ns": {field: int(run["phase_ns"][field]) for field in PHASE_FIELDS},
+                "phase_sum_ns": phase_sum(run["phase_ns"]),
+                "counts": dict(run["counts"]),
+                "outcome": page_envelope(int(spec["limit"]), run_truncated, len(hits)),
+                "hits_sha256": hits_digest,
+            }
+        )
     if (
-        payload["outcome"].get("hits_returned") != len(hits)
+        outcome.get("hits_returned") != len(hits)
         or counters.get("hits_returned") != len(hits)
     ):
         fail("probe_failed", "probe hits count disagrees with outcome/counts")
@@ -908,6 +1221,42 @@ def run_probe_query(
         "truncated"
     ) != outcome.get("truncated"):
         fail("probe_failed", "probe counts flags disagree with outcome")
+    if not isinstance(payload["outcome"].get("degraded"), bool):
+        fail("probe_failed", "probe degraded flag invalid")
+    phase_ns_median = {
+        field: int(median_int([run["phase_ns"][field] for run in runs_normalized]))
+        for field in PHASE_FIELDS
+    }
+    wall_samples = [run["wall_ns"] for run in runs_normalized]
+    normal_wall_samples = [run["normal_wall_ns"] for run in runs_normalized]
+    observation = {
+        "timing_method": "probe_in_process",
+        "measurement_order": payload["measurement_order"],
+        "repeats": int(repeats),
+        "warmup": int(warmups),
+        "phase_ns": phase_ns_median,
+        "phase_sum_ns": phase_sum(phase_ns_median),
+        "wall_samples_ns": wall_samples,
+        "normal_wall_samples_ns": normal_wall_samples,
+        "runs": runs_normalized,
+        "counters": dict(counters),
+        "outcome": page_envelope(
+            int(spec["limit"]),
+            bool(outcome["truncated"]),
+            len(hits),
+        ),
+        "hits": hits,
+        "hits_sha256": hits_digest,
+        "probe_outcome": outcome,
+        "probe_identity": {
+            "schema": payload["schema"],
+            "schema_version": payload["schema_version"],
+            "probe_binary_sha256": probe_sha,
+            "build_info": expected_build_info,
+            "measurement_order": payload["measurement_order"],
+        },
+    }
+    validate_probe_phase_counters(observation, int(spec["limit"]))
     return observation
 
 
@@ -980,10 +1329,15 @@ def run_cli_query(
             fail("cli_failed", "CLI search returned non-deterministic hits across repeats")
         if payload.get("complete") != first.get("complete"):
             fail("cli_failed", "CLI search returned non-deterministic completeness")
+        if payload.get("next_offset") != first.get("next_offset"):
+            fail("cli_failed", "CLI search returned non-deterministic next_offset")
+        for field in ("candidate_files", "scanned_files", "full_scan"):
+            if payload.get(field) != first.get(field):
+                fail("cli_failed", "CLI search returned non-deterministic counters")
     complete = bool(first.get("complete"))
     truncated = not complete
     hits = [normalize_cli_hit(hit) for hit in canonical_hits]
-    limit = int(spec["limit"])
+    hits_digest = canonical_hits_sha256(hits)
     counters = {
         "candidate_files": first.get("candidate_files"),
         "scanned_files": first.get("scanned_files"),
@@ -996,20 +1350,39 @@ def run_cli_query(
         "full_scan": bool(first.get("full_scan")),
         "truncated": truncated,
     }
+    outcome = {
+        "complete": complete,
+        "truncated": truncated,
+        "next_offset": first.get("next_offset"),
+        "hits_returned": len(hits),
+    }
+    runs = [
+        {
+            "run": index,
+            "wall_ns": int(wall_ns),
+            "normal_wall_ns": None,
+            "phase_ns": None,
+            "phase_sum_ns": None,
+            "counts": dict(counters),
+            "outcome": dict(outcome),
+            "hits_sha256": hits_digest,
+        }
+        for index, wall_ns in enumerate(wall_samples)
+    ]
     return {
         "timing_method": "cli_process_wall",
+        "measurement_order": CLI_MEASUREMENT_ORDER,
+        "repeats": int(repeats),
+        "warmup": int(warmups),
         "phase_ns": None,
         "phase_sum_ns": None,
         "wall_samples_ns": wall_samples,
-        "runs": None,
+        "normal_wall_samples_ns": None,
+        "runs": runs,
         "counters": counters,
-        "outcome": {
-            "complete": complete,
-            "truncated": truncated,
-            "next_offset": first.get("next_offset"),
-            "hits_returned": len(hits),
-        },
+        "outcome": outcome,
         "hits": hits,
+        "hits_sha256": hits_digest,
     }
 
 
@@ -1028,6 +1401,99 @@ HIT_COMPARE_FIELDS = (
 )
 
 
+def _validate_counts_exact(
+    spec_id: str,
+    counters: dict[str, Any],
+    expected: dict[str, Any],
+    fixture_info: dict[str, Any],
+    timing_method: str,
+    source: str,
+) -> None:
+    required = set(COUNTER_FIELDS)
+    if timing_method == "probe_in_process":
+        if set(counters.keys()) != required:
+            fail("phase_counters_inconsistent", f"{spec_id}: {source} counter fields incomplete")
+        if any(counters.get(field) is None for field in COUNTER_FIELDS):
+            fail("phase_counters_inconsistent", f"{spec_id}: {source} has null counters")
+    else:
+        if not isinstance(counters, dict) or not set(counters.keys()).issubset(required):
+            fail("oracle_mismatch", f"{spec_id}: {source} counter fields invalid")
+    file_count = int(fixture_info["files"])
+    total_bytes = int(fixture_info["bytes"])
+    expected_values = {
+        "candidate_files": expected["candidate_files"],
+        "scanned_files": expected["scanned_files"],
+        "content_read_files": expected["content_read_files"],
+        "content_read_bytes": expected["content_read_bytes"],
+        "files_matched": expected["files_matched"],
+        "hits_returned": expected["hit_count"],
+        "non_ascii_files": expected["non_ascii_files"],
+        "non_ascii_superset_applied": expected["non_ascii_superset_applied"],
+        "full_scan": expected["full_scan"],
+        "truncated": expected["truncated"],
+    }
+    for field in (
+        "candidate_files",
+        "scanned_files",
+        "content_read_files",
+        "content_read_bytes",
+        "files_matched",
+        "hits_returned",
+        "non_ascii_files",
+    ):
+        if counters.get(field) is not None:
+            validate_int(counters[field], f"{spec_id}: {source} {field}")
+    for field in ("non_ascii_superset_applied", "full_scan", "truncated"):
+        if counters.get(field) is not None and not isinstance(counters[field], bool):
+            fail("oracle_mismatch", f"{spec_id}: {source} {field} must be boolean")
+    for field, value in expected_values.items():
+        observed = counters.get(field)
+        if observed is None:
+            if timing_method == "probe_in_process":
+                fail("oracle_mismatch", f"{spec_id}: {source} missing {field}")
+            continue
+        if observed != value:
+            fail(
+                "oracle_mismatch",
+                f"{spec_id}: {source} {field} observed {observed!r} != oracle {value!r}",
+            )
+    candidate = counters.get("candidate_files")
+    scanned = counters.get("scanned_files")
+    content_files = counters.get("content_read_files")
+    content_bytes = counters.get("content_read_bytes")
+    if candidate is not None and candidate > file_count:
+        fail("oracle_mismatch", f"{spec_id}: {source} candidate_files exceeds fixture files")
+    if scanned is not None:
+        if candidate is not None and scanned > candidate:
+            fail("phase_counters_inconsistent", f"{spec_id}: {source} scanned > candidate")
+        if scanned > file_count:
+            fail("oracle_mismatch", f"{spec_id}: {source} scanned_files exceeds fixture files")
+    if content_files is not None:
+        if scanned is not None and content_files > scanned:
+            fail("phase_counters_inconsistent", f"{spec_id}: {source} content_read_files > scanned")
+        if content_files > file_count:
+            fail("oracle_mismatch", f"{spec_id}: {source} content_read_files exceeds fixture files")
+    if content_bytes is not None:
+        if content_bytes > total_bytes:
+            fail("oracle_mismatch", f"{spec_id}: {source} content_read_bytes exceeds fixture bytes")
+        if content_files is not None and content_files == 0 and content_bytes != 0:
+            fail(
+                "phase_counters_inconsistent",
+                f"{spec_id}: {source} zero content_read_files with non-zero bytes",
+            )
+        if content_files is not None and content_bytes < 0:
+            fail("oracle_mismatch", f"{spec_id}: {source} negative content_read_bytes")
+    if timing_method == "probe_in_process" and content_files is not None and scanned is not None:
+        if content_files != scanned:
+            fail(
+                "phase_counters_inconsistent",
+                f"{spec_id}: {source} readable fixture requires content_read_files == scanned_files",
+            )
+    if counters.get("files_matched") is not None and scanned is not None:
+        if counters["files_matched"] > scanned:
+            fail("phase_counters_inconsistent", f"{spec_id}: {source} files_matched > scanned")
+
+
 def validate_query_observation(
     spec: dict[str, Any],
     observation: dict[str, Any],
@@ -1039,6 +1505,19 @@ def validate_query_observation(
     limit = int(spec["limit"])
     file_count = int(fixture_info["files"])
     total_bytes = int(fixture_info["bytes"])
+    timing_method = observation.get("timing_method")
+    if timing_method not in ("probe_in_process", "cli_process_wall"):
+        fail("oracle_mismatch", f"{spec['id']}: invalid timing_method")
+    if "manifest_sha256" in fixture_info:
+        if fixture_info["manifest_sha256"] != fixture_manifest_sha256(blobs):
+            fail("oracle_mismatch", f"{spec['id']}: fixture manifest digest mismatch")
+    blob_map = {path: raw for path, raw in blobs}
+    manifest_selected_bytes = sum(
+        len(blob_map.get(path, b"")) for path in set(expected.get("scanned_paths", []))
+    )
+    if manifest_selected_bytes != expected["content_read_bytes"]:
+        fail("oracle_failed", f"{spec['id']}: oracle scanned bytes disagree with manifest")
+
     observed_hits = observation["hits"]
     expected_hits = expected["hits"]
     if not isinstance(observed_hits, list):
@@ -1050,7 +1529,6 @@ def validate_query_observation(
         )
     if observation["outcome"]["hits_returned"] != len(observed_hits):
         fail("oracle_mismatch", f"{spec['id']}: outcome hits_returned mismatch")
-    # Exact order, hit fields and coordinates (not just a prefix).
     for index, (observed, oracle_hit) in enumerate(zip(observed_hits, expected_hits)):
         for field in HIT_COMPARE_FIELDS:
             if observed.get(field) != oracle_hit[field]:
@@ -1064,87 +1542,26 @@ def validate_query_observation(
                     "oracle_mismatch",
                     f"{spec['id']}: hit {index} field {field} differs from oracle",
                 )
-            if observation["timing_method"] == "probe_in_process" and observed.get(field) is None:
+            if timing_method == "probe_in_process" and observed.get(field) is None:
                 fail("oracle_mismatch", f"{spec['id']}: probe hit missing {field}")
 
     outcome = observation["outcome"]
-    if bool(outcome["complete"]) != bool(expected["complete"]):
-        fail("oracle_mismatch", f"{spec['id']}: complete differs from oracle")
-    if bool(outcome["truncated"]) != bool(expected["truncated"]):
-        fail("oracle_mismatch", f"{spec['id']}: truncated differs from oracle")
-    if outcome["next_offset"] != expected["next_offset"]:
-        fail("oracle_mismatch", f"{spec['id']}: next_offset differs from oracle")
+    for field, value in (
+        ("complete", expected["complete"]),
+        ("truncated", expected["truncated"]),
+        ("next_offset", expected["next_offset"]),
+        ("hits_returned", len(expected_hits)),
+    ):
+        if outcome.get(field) != value:
+            fail("oracle_mismatch", f"{spec['id']}: outcome {field} differs from oracle")
 
     counters = observation["counters"]
-    if counters.get("hits_returned") != len(expected_hits):
-        fail("oracle_mismatch", f"{spec['id']}: hits_returned differs from oracle")
-    if counters.get("full_scan") is None or bool(counters["full_scan"]) != bool(expected["full_scan"]):
-        fail("oracle_mismatch", f"{spec['id']}: full_scan differs from oracle")
+    _validate_counts_exact(spec["id"], counters, expected, fixture_info, timing_method, "aggregate")
 
-    candidate = counters.get("candidate_files")
-    scanned = counters.get("scanned_files")
-    if candidate is not None:
-        validate_int(candidate, "candidate_files")
-        if candidate > file_count:
-            fail("oracle_mismatch", f"{spec['id']}: candidate_files exceeds file count")
-        if expected["full_scan"] and candidate != file_count:
-            fail("oracle_mismatch", f"{spec['id']}: full scan must have all candidates")
-    if scanned is not None:
-        validate_int(scanned, "scanned_files")
-        if candidate is not None and scanned > candidate:
-            fail("oracle_mismatch", f"{spec['id']}: scanned_files exceeds candidate_files")
-    hit_paths = {hit["path"] for hit in expected_hits}
-    hit_bytes = 0
-    blob_sizes = {path: len(raw) for path, raw in blobs}
-    for path in hit_paths:
-        hit_bytes += blob_sizes.get(path, 0)
-    if candidate is not None and candidate < len(hit_paths):
-        fail("oracle_mismatch", f"{spec['id']}: candidate_files below matching hit files")
-    if scanned is not None and scanned < len(hit_paths):
-        fail("oracle_mismatch", f"{spec['id']}: scanned_files below matching hit files")
-    files_matched = counters.get("files_matched")
-    if files_matched is not None:
-        if files_matched != expected["files_matched"]:
-            fail("oracle_mismatch", f"{spec['id']}: files_matched differs from oracle")
-    content_files = counters.get("content_read_files")
-    content_bytes = counters.get("content_read_bytes")
-    if content_files is not None:
-        validate_int(content_files, "content_read_files")
-        if scanned is not None and content_files > scanned:
-            fail("oracle_mismatch", f"{spec['id']}: content_read_files exceeds scanned_files")
-        if content_files < len(hit_paths):
-            fail("oracle_mismatch", f"{spec['id']}: content_read_files below hit files")
-    if content_bytes is not None:
-        validate_int(content_bytes, "content_read_bytes")
-        if content_bytes > total_bytes:
-            fail("oracle_mismatch", f"{spec['id']}: content_read_bytes exceeds fixture bytes")
-        if content_bytes < hit_bytes:
-            fail("oracle_mismatch", f"{spec['id']}: content_read_bytes below hit file bytes")
-    non_ascii_files = counters.get("non_ascii_files")
-    if non_ascii_files is not None:
-        if non_ascii_files != int(fixture_info["non_ascii_files"]):
-            fail("oracle_mismatch", f"{spec['id']}: non_ascii_files differs from fixture")
-    non_ascii_applied = counters.get("non_ascii_superset_applied")
-    if non_ascii_applied is not None:
-        if bool(non_ascii_applied) != bool(expected["non_ascii_superset_applied"]):
-            fail("oracle_mismatch", f"{spec['id']}: non_ascii_superset_applied differs from oracle")
-        if non_ascii_applied and candidate is not None:
-            if candidate < int(fixture_info["non_ascii_files"]):
-                fail(
-                    "oracle_mismatch",
-                    f"{spec['id']}: non-ASCII superset omitted non-ASCII files",
-                )
-    if bool(counters.get("truncated")) != bool(expected["truncated"]):
-        fail("oracle_mismatch", f"{spec['id']}: counter truncated differs from oracle")
-
-    # Phase counters are additionally validated per run when present.
-    if observation["timing_method"] == "probe_in_process":
-        validate_probe_phase_counters(observation, limit)
-        for run in observation["runs"]:
-            if run["counts"]["hits_returned"] != len(expected_hits):
-                fail("oracle_mismatch", f"{spec['id']}: run hits_returned differs from oracle")
-
-    return {
+    hits_digest = canonical_hits_sha256(observed_hits)
+    if observation.get("hits_sha256") not in (None, hits_digest):
+        fail("oracle_mismatch", f"{spec['id']}: observed full hit digest mismatch")
+    oracle_result = {
         "passed": True,
         "hit_count": len(observed_hits),
         "order_and_coords": True,
@@ -1153,7 +1570,85 @@ def validate_query_observation(
         "expected_complete": bool(expected["complete"]),
         "expected_truncated": bool(expected["truncated"]),
         "expected_next_offset": expected["next_offset"],
+        "expected_candidate_files": expected["candidate_files"],
+        "expected_scanned_files": expected["scanned_files"],
+        "expected_content_read_files": expected["content_read_files"],
+        "expected_content_read_bytes": expected["content_read_bytes"],
+        "expected_files_matched": expected["files_matched"],
+        "expected_hits_returned": expected["hit_count"],
+        "expected_non_ascii_files": expected["non_ascii_files"],
+        "expected_non_ascii_superset_applied": expected["non_ascii_superset_applied"],
+        "expected_full_scan": expected["full_scan"],
     }
+
+    runs = observation.get("runs")
+    if not isinstance(runs, list) or not runs:
+        fail("oracle_mismatch", f"{spec['id']}: per-run evidence missing")
+    repeats = observation.get("repeats")
+    if repeats is not None and len(runs) != repeats:
+        fail("oracle_mismatch", f"{spec['id']}: per-run count differs from repeats")
+    for expected_run_index, run in enumerate(runs):
+        if not isinstance(run, dict):
+            fail("oracle_mismatch", f"{spec['id']}: run {expected_run_index} must be an object")
+        if run.get("run") != expected_run_index:
+            fail("oracle_mismatch", f"{spec['id']}: run order/index mismatch")
+        wall_ns = validate_int(run.get("wall_ns"), f"{spec['id']}: run wall_ns")
+        if timing_method == "probe_in_process":
+            validate_int(
+                run.get("normal_wall_ns"), f"{spec['id']}: run normal_wall_ns"
+            )
+            validate_phase_run(run, limit)
+            if run.get("phase_sum_ns") != phase_sum(run["phase_ns"]):
+                fail("oracle_mismatch", f"{spec['id']}: run phase_sum_ns mismatch")
+        else:
+            if run.get("normal_wall_ns") is not None:
+                fail("oracle_mismatch", f"{spec['id']}: CLI fallback run has normal_wall_ns")
+            if run.get("phase_ns") is not None or run.get("phase_sum_ns") is not None:
+                fail("oracle_mismatch", f"{spec['id']}: CLI fallback run has phase_ns")
+        run_counts = run.get("counts")
+        _validate_counts_exact(
+            spec["id"], run_counts, expected, fixture_info, timing_method, f"run[{expected_run_index}]"
+        )
+        if run_counts != counters:
+            fail("oracle_mismatch", f"{spec['id']}: run counters differ from aggregate")
+        run_outcome = run.get("outcome")
+        for field, value in (
+            ("complete", expected["complete"]),
+            ("truncated", expected["truncated"]),
+            ("next_offset", expected["next_offset"]),
+            ("hits_returned", len(expected_hits)),
+        ):
+            if not isinstance(run_outcome, dict) or run_outcome.get(field) != value:
+                fail(
+                    "oracle_mismatch",
+                    f"{spec['id']}: run[{expected_run_index}] outcome {field} differs from oracle",
+                )
+        if run_outcome != outcome:
+            fail("oracle_mismatch", f"{spec['id']}: run outcome differs from aggregate")
+        if run.get("hits_sha256") != hits_digest:
+            fail("oracle_mismatch", f"{spec['id']}: run full hit digest mismatch")
+        run["oracle"] = copy.deepcopy(oracle_result)
+
+    wall_samples = [int(run["wall_ns"]) for run in runs]
+    if observation.get("wall_samples_ns") is not None and observation["wall_samples_ns"] != wall_samples:
+        fail("oracle_mismatch", f"{spec['id']}: wall samples disagree with per-run wall_ns")
+    if timing_method == "probe_in_process":
+        normal_samples = [int(run["normal_wall_ns"]) for run in runs]
+        if (
+            observation.get("normal_wall_samples_ns") is not None
+            and observation["normal_wall_samples_ns"] != normal_samples
+        ):
+            fail("oracle_mismatch", f"{spec['id']}: normal wall samples disagree with runs")
+        for field in PHASE_FIELDS:
+            med = int(median_int([run["phase_ns"][field] for run in runs]))
+            if observation.get("phase_ns") is None or observation["phase_ns"].get(field) != med:
+                fail("oracle_mismatch", f"{spec['id']}: aggregate phase {field} disagrees with runs")
+        if observation.get("phase_sum_ns") != phase_sum(observation["phase_ns"]):
+            fail("oracle_mismatch", f"{spec['id']}: aggregate phase_sum_ns mismatch")
+    observation["hits_sha256"] = hits_digest
+    observation["full_hits_sha256"] = hits_digest
+    observation["oracle"] = oracle_result
+    return oracle_result
 
 
 def median_int(values: list[int]) -> int:
@@ -1175,12 +1670,41 @@ def percentile_nearest_rank(values: list[int], percent: int) -> int:
 def wall_stats(samples: list[int]) -> dict[str, Any]:
     if len(samples) < MIN_REPEATS:
         fail("oracle_mismatch", "fewer than three measured wall samples")
+    for sample in samples:
+        validate_bounded_ns(sample, "wall_sample_ns")
     return {
         "p50": median_int(samples),
         "p95": percentile_nearest_rank(samples, 95),
         "max": max(int(value) for value in samples),
         "min": min(int(value) for value in samples),
         "samples_ns": [int(value) for value in samples],
+    }
+
+
+MAX_DURATION_NS = 24 * 60 * 60 * 1_000_000_000
+
+
+def validate_bounded_ns(value: Any, name: str) -> int:
+    parsed = validate_int(value, name)
+    if parsed > MAX_DURATION_NS:
+        fail("oracle_mismatch", f"{name} exceeds bounded diagnostic range")
+    return parsed
+
+
+def observer_overhead_stats(normal_samples: list[int], instrumented_samples: list[int]) -> dict[str, Any]:
+    normal = wall_stats(normal_samples)
+    instrumented = wall_stats(instrumented_samples)
+    delta = instrumented["p50"] - normal["p50"]
+    ratio = (
+        round(instrumented["p50"] / normal["p50"], 6)
+        if normal["p50"] > 0
+        else None
+    )
+    return {
+        "normal_p50_ns": normal["p50"],
+        "instrumented_p50_ns": instrumented["p50"],
+        "delta_p50_ns": delta,
+        "ratio_p50": ratio,
     }
 
 
@@ -1428,8 +1952,158 @@ def _check_keys(value: Any, expected: set[str], context: str) -> None:
             fail("report_allowlist_violation", f"{context} contains forbidden key {key!r}")
 
 
+def _consistency(condition: Any, message: str) -> None:
+    if not condition:
+        fail("report_consistency_violation", message)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_hex64(value: Any, context: str) -> None:
+    _consistency(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
+        f"{context} must be a 64-char lowercase hex sha256",
+    )
+
+
+def _check_wall_obj(obj: Any, context: str) -> None:
+    _check_keys(obj, WALL_KEYS, context)
+    samples = obj["samples_ns"]
+    _consistency(
+        isinstance(samples, list) and len(samples) >= MIN_REPEATS,
+        f"{context} samples must have >= {MIN_REPEATS} runs",
+    )
+    for key in ("p50", "p95", "max", "min"):
+        validate_bounded_ns(obj[key], f"{context}.{key}")
+    for sample in samples:
+        validate_bounded_ns(sample, f"{context}.samples_ns[]")
+    expected = wall_stats([int(sample) for sample in samples])
+    _consistency(obj == expected, f"{context} does not match recomputed stats")
+
+
+def _check_counters_obj(counters: Any, context: str, allow_null: bool, file_count: int, total_bytes: int) -> None:
+    _check_keys(counters, COUNTER_KEYS, context)
+    int_fields = (
+        "candidate_files",
+        "scanned_files",
+        "content_read_files",
+        "content_read_bytes",
+        "files_matched",
+        "hits_returned",
+        "non_ascii_files",
+    )
+    bool_fields = ("non_ascii_superset_applied", "full_scan", "truncated")
+    for field in int_fields:
+        value = counters[field]
+        if value is None:
+            _consistency(allow_null, f"{context}.{field} null not allowed")
+            continue
+        validate_bounded_ns(value, f"{context}.{field}")
+        if field in ("candidate_files", "scanned_files", "content_read_files", "files_matched", "non_ascii_files"):
+            _consistency(value <= file_count, f"{context}.{field} exceeds fixture files")
+        if field == "content_read_bytes":
+            _consistency(value <= total_bytes, f"{context}.content_read_bytes exceeds fixture bytes")
+    for field in bool_fields:
+        value = counters[field]
+        if value is None:
+            _consistency(allow_null, f"{context}.{field} null not allowed")
+            continue
+        _consistency(isinstance(value, bool), f"{context}.{field} must be boolean")
+    candidate = counters["candidate_files"]
+    scanned = counters["scanned_files"]
+    content_files = counters["content_read_files"]
+    content_bytes = counters["content_read_bytes"]
+    files_matched = counters["files_matched"]
+    if candidate is not None and scanned is not None:
+        _consistency(scanned <= candidate, f"{context} scanned_files exceeds candidate_files")
+    if scanned is not None and content_files is not None:
+        _consistency(content_files <= scanned, f"{context} content_read_files exceeds scanned_files")
+    if scanned is not None and files_matched is not None:
+        _consistency(files_matched <= scanned, f"{context} files_matched exceeds scanned_files")
+    if content_files is not None and content_bytes is not None:
+        if content_files == 0:
+            _consistency(content_bytes == 0, f"{context} zero content_read_files with non-zero bytes")
+        _consistency(content_bytes >= 0, f"{context} negative content_read_bytes")
+    if files_matched is not None and scanned is not None:
+        _consistency(files_matched <= scanned, f"{context} files_matched exceeds scanned_files")
+
+
+def _check_run_oracle_matches(
+    oracle: Any,
+    counts: dict[str, Any],
+    outcome: dict[str, Any],
+    context: str,
+) -> None:
+    _check_keys(oracle, ORACLE_KEYS, f"{context}.oracle")
+    _consistency(oracle["passed"] is True, f"{context} oracle not passed")
+    for key in ("order_and_coords", "complete_truncated_next_offset", "counters_and_flags"):
+        _consistency(oracle[key] is True, f"{context} oracle {key} not true")
+    _consistency(oracle["hit_count"] == outcome["hits_returned"], f"{context} oracle hit_count mismatch")
+    _consistency(oracle["expected_complete"] == outcome["complete"], f"{context} oracle expected_complete mismatch")
+    _consistency(oracle["expected_truncated"] == outcome["truncated"], f"{context} oracle expected_truncated mismatch")
+    _consistency(oracle["expected_next_offset"] == outcome["next_offset"], f"{context} oracle expected_next_offset mismatch")
+    mapping = {
+        "expected_candidate_files": "candidate_files",
+        "expected_scanned_files": "scanned_files",
+        "expected_content_read_files": "content_read_files",
+        "expected_content_read_bytes": "content_read_bytes",
+        "expected_files_matched": "files_matched",
+        "expected_hits_returned": "hits_returned",
+        "expected_non_ascii_files": "non_ascii_files",
+        "expected_non_ascii_superset_applied": "non_ascii_superset_applied",
+        "expected_full_scan": "full_scan",
+    }
+    for oracle_key, counter_key in mapping.items():
+        expected = oracle[oracle_key]
+        observed = counts.get(counter_key)
+        if observed is None:
+            continue
+        _consistency(observed == expected, f"{context} {counter_key} != oracle {oracle_key}")
+    _consistency(
+        oracle["expected_content_read_files"] == oracle["expected_scanned_files"],
+        f"{context} oracle readable-fixture files mismatch",
+    )
+    _consistency(
+        oracle["expected_content_read_files"] <= int(counts.get("candidate_files") or oracle["expected_candidate_files"]),
+        f"{context} oracle content files exceeds candidates",
+    )
+
+
+def _check_public_hits(hits: Any, hit_count: int, fixture_bytes: int, probe_used: bool, context: str) -> None:
+    _consistency(isinstance(hits, list), f"{context}.hits must be a list")
+    _consistency(len(hits) == hit_count, f"{context} public hit count mismatch")
+    for index, hit in enumerate(hits):
+        _check_keys(hit, PUBLIC_HIT_KEYS, f"{context}.hits[{index}]")
+        _consistency(
+            isinstance(hit["path"], str)
+            and hit["path"]
+            and not hit["path"].startswith("/")
+            and not hit["path"].startswith("\\")
+            and ".." not in hit["path"].split("/"),
+            f"{context}.hits[{index}].path invalid",
+        )
+        _consistency(isinstance(hit["kind"], str), f"{context}.hits[{index}].kind invalid")
+        for key in ("line", "col"):
+            if hit[key] is None:
+                _consistency(not probe_used, f"{context}.hits[{index}].{key} missing for probe")
+            else:
+                _consistency(_is_int(hit[key]) and hit[key] >= 1, f"{context}.hits[{index}].{key} invalid")
+        for key in ("start_byte", "end_byte"):
+            _consistency(_is_int(hit[key]) and 0 <= hit[key] <= fixture_bytes, f"{context}.hits[{index}].{key} invalid")
+        _consistency(hit["start_byte"] <= hit["end_byte"], f"{context}.hits[{index}] range invalid")
+        for key in ("start_line", "end_line", "start_character", "end_character"):
+            _consistency(_is_int(hit[key]) and hit[key] >= 0, f"{context}.hits[{index}].{key} invalid")
+        for key in ("highlight_start", "highlight_end"):
+            _consistency(
+                hit[key] is None or (_is_int(hit[key]) and hit[key] >= 0),
+                f"{context}.hits[{index}].{key} invalid",
+            )
+
+
 def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[str, ...] = ()) -> None:
-    """Strict recursive allowlist and leak check for the public report."""
+    """Strict recursive allowlist, leak and per-run/aggregate consistency check."""
     _check_keys(report, TOP_KEYS, "report")
     if report["schema"] != SCHEMA or report["schema_version"] != SCHEMA_VERSION:
         fail("report_allowlist_violation", "report schema identity mismatch")
@@ -1437,8 +2111,35 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
         fail("report_allowlist_violation", "report kind mismatch")
     _check_keys(report["binary"], BINARY_KEYS, "binary")
     _check_keys(report["binary"]["build_info"], BUILD_INFO_KEYS, "binary.build_info")
+    _check_hex64(report["binary"]["sha256"], "binary.sha256")
+    _check_keys(report["probe"], PROBE_KEYS, "probe")
+    probe_used = report["probe"]["used"]
+    _consistency(isinstance(probe_used, bool), "probe.used must be boolean")
+    if probe_used:
+        _consistency(
+            isinstance(report["probe"]["name"], str)
+            and report["probe"]["name"]
+            and "/" not in report["probe"]["name"]
+            and "\\" not in report["probe"]["name"],
+            "probe.name invalid",
+        )
+        _check_hex64(report["probe"]["sha256"], "probe.sha256")
+        _check_keys(report["probe"]["build_info"], BUILD_INFO_KEYS, "probe.build_info")
+        _consistency(report["probe"]["build_info"] == report["binary"]["build_info"], "probe build_info differs from CLI")
+        _consistency(report["probe"]["schema"] == PROBE_SCHEMA, "probe schema mismatch")
+        _consistency(report["probe"]["schema_version"] == PROBE_SCHEMA_VERSION, "probe schema_version mismatch")
+        _consistency(report["probe"]["measurement_order"] == MEASUREMENT_ORDER, "probe measurement_order mismatch")
+    else:
+        for key in ("name", "sha256", "build_info", "schema", "schema_version", "measurement_order"):
+            _consistency(report["probe"][key] is None, f"probe.{key} must be null when unused")
     _check_keys(report["environment"], ENVIRONMENT_KEYS, "environment")
     _check_keys(report["parameters"], PARAMETER_KEYS, "parameters")
+    params = report["parameters"]
+    _consistency(params["probe_available"] is probe_used, "parameters.probe_available mismatch")
+    _consistency(_is_int(params["repeats"]) and params["repeats"] >= MIN_REPEATS, "parameters.repeats invalid")
+    _consistency(_is_int(params["warmup"]) and params["warmup"] >= MIN_WARMUP, "parameters.warmup invalid")
+    expected_ids = [spec["id"] for spec in FROZEN_QUERIES]
+    _consistency(params["query_ids"] == expected_ids, "parameters.query_ids mismatch")
     _check_keys(report["attribution"], ATTRIBUTION_KEYS, "attribution")
     _check_keys(report["phase_boundaries"], PHASE_BOUNDARY_KEYS, "phase_boundaries")
     _check_keys(report["controls"], TOP_CONTROL_KEYS, "controls")
@@ -1461,25 +2162,142 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
         fail("report_allowlist_violation", "phase boundary ordering mismatch")
     if not isinstance(report["sizes"], list) or not report["sizes"]:
         fail("report_allowlist_violation", "sizes must be a non-empty list")
+    spec_by_id = {spec["id"]: spec for spec in FROZEN_QUERIES}
     for size_entry in report["sizes"]:
         _check_keys(size_entry, SIZE_KEYS, "size")
-        _check_keys(size_entry["fixture"], FIXTURE_KEYS, "size.fixture")
+        _consistency(_is_int(size_entry["files"]) and size_entry["files"] > 0, "size.files invalid")
+        fixture = size_entry["fixture"]
+        _check_keys(fixture, FIXTURE_KEYS, "size.fixture")
+        _check_hex64(fixture["manifest_sha256"], "fixture.manifest_sha256")
+        _consistency(fixture["manifest_algorithm"] == MANIFEST_ALGORITHM, "fixture manifest algorithm mismatch")
+        _consistency(fixture["files"] == size_entry["files"], "fixture files mismatch")
+        _consistency(_is_int(fixture["bytes"]) and fixture["bytes"] > 0, "fixture bytes invalid")
+        _consistency(_is_int(fixture["non_ascii_files"]) and 0 <= fixture["non_ascii_files"] <= fixture["files"], "fixture non_ascii invalid")
+        _consistency(fixture["seed"] == params["seed"], "fixture seed mismatch")
+        _consistency(fixture["non_ascii_ratio"] == params["non_ascii_ratio"], "fixture ratio mismatch")
+        recomputed_manifest, recomputed_bytes, recomputed_non_ascii = fixture_manifest_from_params(
+            int(size_entry["files"]), int(params["seed"]), float(params["non_ascii_ratio"])
+        )
+        _consistency(fixture["manifest_sha256"] == recomputed_manifest, "fixture manifest digest mismatch")
+        _consistency(fixture["bytes"] == recomputed_bytes, "fixture bytes differ from manifest")
+        _consistency(fixture["non_ascii_files"] == recomputed_non_ascii, "fixture non_ascii count differs from manifest")
         _check_keys(size_entry["index"], INDEX_KEYS, "size.index")
+        _consistency(size_entry["index"]["format"] == report["binary"]["build_info"]["index_format"], "index format mismatch")
+        _consistency(size_entry["index"]["indexed_files"] == size_entry["files"], "indexed file count mismatch")
         _check_keys(size_entry["controls"], SIZE_CONTROL_KEYS, "size.controls")
-        if not isinstance(size_entry["queries"], list) or not size_entry["queries"]:
-            fail("report_allowlist_violation", "size.queries must be non-empty")
+        _consistency(bool(size_entry["controls"]["oracle_passed"]) is True, "size oracle_passed false")
+        if probe_used:
+            _consistency(size_entry["controls"]["phase_no_double_count"] is True, "size phase_no_double_count false")
+            _consistency(size_entry["controls"]["counters_consistent"] is True, "size counters_consistent false")
+        if not isinstance(size_entry["queries"], list) or len(size_entry["queries"]) != len(FROZEN_QUERIES):
+            fail("report_allowlist_violation", "size.queries must contain the frozen query set")
+        file_count = int(fixture["files"])
+        total_bytes = int(fixture["bytes"])
         for query in size_entry["queries"]:
             _check_keys(query, QUERY_KEYS, "query")
-            _check_keys(query["wall_ns"], WALL_KEYS, "query.wall_ns")
-            if query["phase_ns"] is not None:
+            _consistency(query["id"] in spec_by_id, "unknown query id in report")
+            spec = spec_by_id[query["id"]]
+            _consistency(query["category"] == spec["category"], "query category mismatch")
+            _consistency(query["limit"] == int(spec["limit"]), "query limit mismatch")
+            _consistency(query["timing_method"] == ("probe_in_process" if probe_used else "cli_process_wall"), "query timing_method mismatch")
+            _consistency(query["measurement_order"] == (MEASUREMENT_ORDER if probe_used else CLI_MEASUREMENT_ORDER), "query measurement_order mismatch")
+            _consistency(query["repeats"] == params["repeats"], "query repeats mismatch")
+            _consistency(query["warmup"] == params["warmup"], "query warmup mismatch")
+            _check_wall_obj(query["wall_ns"], f"{query['id']}.wall_ns")
+            if probe_used:
+                _check_wall_obj(query["normal_wall_ns"], f"{query['id']}.normal_wall_ns")
+                _check_keys(query["observer_overhead"], OBSERVER_OVERHEAD_KEYS, "query.observer_overhead")
                 _check_keys(query["phase_ns"], set(PHASE_FIELDS), "query.phase_ns")
-            _check_keys(query["counters"], COUNTER_KEYS, "query.counters")
+                query_phase_sum = sum(validate_bounded_ns(query["phase_ns"][f], f) for f in PHASE_FIELDS)
+                _consistency(query["phase_sum_ns"] == query_phase_sum, "query phase_sum_ns mismatch")
+            else:
+                _consistency(query["normal_wall_ns"] is None, "CLI fallback normal_wall_ns must be null")
+                _consistency(query["observer_overhead"] is None, "CLI fallback observer_overhead must be null")
+                _consistency(query["phase_ns"] is None and query["phase_sum_ns"] is None, "CLI fallback phase must be null")
+            _check_counters_obj(
+                query["counters"], f"{query['id']}.counters", not probe_used, file_count, total_bytes
+            )
             _check_keys(query["outcome"], OUTCOME_KEYS, "query.outcome")
-            _check_keys(query["oracle"], ORACLE_KEYS, "query.oracle")
-            if not isinstance(query["hits"], list):
-                fail("report_allowlist_violation", "query.hits must be a list")
-            for hit in query["hits"]:
-                _check_keys(hit, PUBLIC_HIT_KEYS, "query.hits[]")
+            outcome = query["outcome"]
+            _consistency(outcome["complete"] == (not outcome["truncated"]), "outcome complete/truncated mismatch")
+            _consistency(outcome["truncated"] == query["counters"]["truncated"], "outcome/counters truncated mismatch")
+            _consistency(outcome["hits_returned"] == query["counters"]["hits_returned"], "outcome/counters hits_returned mismatch")
+            _consistency(_is_int(outcome["hits_returned"]) and outcome["hits_returned"] <= int(spec["limit"]), "outcome hits_returned out of bounds")
+            if outcome["next_offset"] is not None:
+                _consistency(_is_int(outcome["next_offset"]) and 0 <= outcome["next_offset"] <= int(spec["limit"]), "outcome next_offset out of bounds")
+            _check_run_oracle_matches(query["oracle"], query["counters"], outcome, query["id"])
+            _consistency(query["oracle"]["passed"] is True, "query oracle not passed")
+            _check_hex64(query["full_hits_sha256"], "query.full_hits_sha256")
+            _check_public_hits(
+                query["hits"], outcome["hits_returned"], total_bytes, probe_used, query["id"]
+            )
+            runs = query["runs"]
+            _consistency(isinstance(runs, list) and len(runs) == query["repeats"], "query runs count mismatch")
+            for expected_run_index, run in enumerate(runs):
+                _check_keys(run, RUN_KEYS, "query.runs[]")
+                _consistency(run["run"] == expected_run_index, "run index/order mismatch")
+                validate_bounded_ns(run["wall_ns"], "run.wall_ns")
+                if probe_used:
+                    validate_bounded_ns(run["normal_wall_ns"], "run.normal_wall_ns")
+                    _check_keys(run["phase_ns"], set(PHASE_FIELDS), "run.phase_ns")
+                    for field in PHASE_FIELDS:
+                        validate_bounded_ns(run["phase_ns"][field], f"run.phase_ns.{field}")
+                    _consistency(run["phase_sum_ns"] == phase_sum(run["phase_ns"]), "run phase_sum_ns mismatch")
+                    check_run = {
+                        "wall_ns": run["wall_ns"],
+                        "phase_ns": run["phase_ns"],
+                        "counts": run["counts"],
+                        "outcome": query["counters"],
+                    }
+                    validate_phase_run(check_run, int(spec["limit"]))
+                else:
+                    _consistency(run["normal_wall_ns"] is None, "CLI fallback run normal_wall_ns must be null")
+                    _consistency(run["phase_ns"] is None and run["phase_sum_ns"] is None, "CLI fallback run phase must be null")
+                _check_counters_obj(
+                    run["counts"], f"{query['id']}.runs[{expected_run_index}].counts", not probe_used, file_count, total_bytes
+                )
+                _check_keys(run["outcome"], OUTCOME_KEYS, "run.outcome")
+                _consistency(run["outcome"] == outcome, "run outcome differs from aggregate")
+                _check_hex64(run["hits_sha256"], "run.hits_sha256")
+                _consistency(run["hits_sha256"] == query["full_hits_sha256"], "run full hit digest differs from query")
+                _check_keys(run["oracle"], ORACLE_KEYS, "run.oracle")
+                _check_run_oracle_matches(run["oracle"], run["counts"], run["outcome"], f"{query['id']}.run[{expected_run_index}]")
+                _consistency(run["oracle"] == query["oracle"], "run oracle differs from query oracle")
+                _consistency(run["counts"] == query["counters"], "run counters differ from aggregate")
+                if probe_used:
+                    _consistency(
+                        run["counts"]["content_read_files"] == run["counts"]["scanned_files"],
+                        "readable fixture requires content_read_files == scanned_files per run",
+                    )
+                    _consistency(
+                        run["counts"]["content_read_files"] == run["oracle"]["expected_content_read_files"],
+                        "run content_read_files differs from oracle expected",
+                    )
+                    _consistency(
+                        run["counts"]["content_read_bytes"] == run["oracle"]["expected_content_read_bytes"],
+                        "run content_read_bytes differs from oracle expected",
+                    )
+                summary_expected = wall_stats([int(r["wall_ns"]) for r in runs])
+                _consistency(query["wall_ns"] == summary_expected, "aggregate wall_ns mismatch")
+                if probe_used:
+                    normal_expected = wall_stats([int(r["normal_wall_ns"]) for r in runs])
+                    _consistency(query["normal_wall_ns"] == normal_expected, "aggregate normal_wall_ns mismatch")
+                    overhead_expected = observer_overhead_stats(
+                        [int(r["normal_wall_ns"]) for r in runs],
+                        [int(r["wall_ns"]) for r in runs],
+                    )
+                    _consistency(query["observer_overhead"] == overhead_expected, "observer_overhead mismatch")
+                    for field in PHASE_FIELDS:
+                        med = median_int([int(r["phase_ns"][field]) for r in runs])
+                        _consistency(query["phase_ns"][field] == med, "aggregate phase_ns mismatch")
+            if probe_used:
+                _consistency(query["counters"]["content_read_files"] == query["counters"]["scanned_files"], "readable fixture aggregate files mismatch")
+                _consistency(query["counters"]["content_read_files"] == query["oracle"]["expected_content_read_files"], "aggregate content_read_files differs from oracle")
+                _consistency(query["counters"]["content_read_bytes"] == query["oracle"]["expected_content_read_bytes"], "aggregate content_read_bytes differs from oracle")
+                _consistency(
+                    not (query["counters"]["content_read_files"] == 0 and query["counters"]["content_read_bytes"] != 0),
+                    "zero content_read_files with non-zero bytes",
+                )
     # Recursively reject forbidden keys anywhere (including nested objects
     # that are not specifically schema-checked above).
     def walk(value: Any) -> None:
@@ -1573,6 +2391,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     build_info = get_build_info(binary)
     binary_sha256 = file_sha256(binary)
     probe = resolve_probe(binary, args.probe or None)
+    probe_sha256 = file_sha256(probe) if probe is not None else None
 
     with tempfile.TemporaryDirectory(prefix="xref-search-latency-") as tmp:
         work_root = Path(tmp)
@@ -1598,6 +2417,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 )
             if sum(len(raw) for _, raw in blobs) != fixture_info["bytes"]:
                 fail("oracle_failed", "raw Git blob byte total differs from fixture")
+            fixture_info["manifest_sha256"] = fixture_manifest_sha256(blobs)
+            fixture_info["manifest_algorithm"] = MANIFEST_ALGORITHM
             index_result = run_capture(
                 [
                     binary,
@@ -1644,6 +2465,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         spec,
                         repeats=int(args.repeats),
                         warmups=int(args.warmup),
+                        expected_build_info=build_info,
+                        expected_probe_sha256=probe_sha256,
                     )
                 else:
                     observation = run_cli_query(
@@ -1669,23 +2492,56 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     counters.setdefault(key, None)
                 counters["hits_returned"] = len(observation["hits"])
                 phase_ns = observation["phase_ns"]
+                normal_wall = (
+                    wall_stats(observation["normal_wall_samples_ns"])
+                    if probe is not None
+                    else None
+                )
+                overhead = (
+                    observer_overhead_stats(
+                        observation["normal_wall_samples_ns"],
+                        observation["wall_samples_ns"],
+                    )
+                    if probe is not None
+                    else None
+                )
+                public_runs = []
+                for raw_run in observation["runs"]:
+                    public_runs.append(
+                        {
+                            "run": raw_run["run"],
+                            "wall_ns": raw_run["wall_ns"],
+                            "normal_wall_ns": raw_run["normal_wall_ns"],
+                            "phase_ns": raw_run["phase_ns"],
+                            "phase_sum_ns": raw_run["phase_sum_ns"],
+                            "counts": raw_run["counts"],
+                            "outcome": raw_run["outcome"],
+                            "hits_sha256": raw_run["hits_sha256"],
+                            "oracle": raw_run["oracle"],
+                        }
+                    )
                 query_report = {
                     "id": spec["id"],
                     "category": spec["category"],
                     "limit": int(spec["limit"]),
                     "timing_method": observation["timing_method"],
+                    "measurement_order": observation["measurement_order"],
                     "repeats": int(args.repeats),
                     "warmup": int(args.warmup),
                     "wall_ns": wall,
+                    "normal_wall_ns": normal_wall,
+                    "observer_overhead": overhead,
                     "phase_ns": phase_ns,
                     "phase_sum_ns": observation["phase_sum_ns"],
                     "counters": counters,
                     "outcome": observation["outcome"],
                     "oracle": oracle_result,
+                    "full_hits_sha256": observation["full_hits_sha256"],
                     "hits": [
                         {key: hit.get(key) for key in PUBLIC_HIT_KEYS}
                         for hit in observation["hits"]
                     ],
+                    "runs": public_runs,
                 }
                 query_reports.append(query_report)
                 if not oracle_result["passed"]:
@@ -1748,6 +2604,15 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             if supported
             else "insufficient_to_attribute"
         )
+        probe_report = {
+            "used": probe is not None,
+            "name": probe.name if probe is not None else None,
+            "sha256": probe_sha256 if probe is not None else None,
+            "build_info": copy.deepcopy(build_info) if probe is not None else None,
+            "schema": PROBE_SCHEMA if probe is not None else None,
+            "schema_version": PROBE_SCHEMA_VERSION if probe is not None else None,
+            "measurement_order": MEASUREMENT_ORDER if probe is not None else None,
+        }
         report = {
             "schema": SCHEMA,
             "schema_version": SCHEMA_VERSION,
@@ -1757,6 +2622,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "sha256": binary_sha256,
                 "build_info": build_info,
             },
+            "probe": probe_report,
             "environment": environment,
             "parameters": {
                 "sizes": sizes,
@@ -1787,6 +2653,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             str(repo_dir) if "repo_dir" in locals() else "",
             str(index_dir) if "index_dir" in locals() else "",
             str(binary.resolve().parent),
+            str(probe.resolve()) if probe is not None else "",
         ] + [query_string(spec) for spec in FROZEN_QUERIES] + [
             spec["text"] for spec in FROZEN_QUERIES
         ]
