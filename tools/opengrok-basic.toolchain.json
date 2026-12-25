@@ -213,7 +213,7 @@
       },
       "posix_native_source": {
         "platform_family": "posix",
-        "source_attribution": "universal_ctags_source_release",
+        "source_attribution": "observed_native_binary_reference_source_unverified",
         "requires_executable_pin": false,
         "source_archive": {
           "url": "https://github.com/universal-ctags/ctags/releases/download/v6.2.1/universal-ctags-6.2.1.tar.gz",
@@ -226,7 +226,8 @@
           "Compiled:",
           "Optional compiled features:"
         ],
-        "note": "Native POSIX build from the pinned official Universal Ctags 6.2.1 source release; executable hash/bytes and full --version output are recorded from the actual fresh binary, not claimed as MSYS2 packages. Native builds are not byte-pinned across compilers/platforms."
+        "note": "Default native POSIX profile records the observed launcher/executable hash/bytes and --version output; the pinned official Universal Ctags 6.2.1 source archive is reference provenance only and is NOT claimed as independently verified from the launcher. Claim local_source_build_evidence_matched only with explicit --ctags-source-evidence JSON matching the pinned source archive and the observed executable hash/bytes.",
+        "verified_source_attribution": "local_source_build_evidence_matched"
       }
     }
   },
@@ -258,7 +259,9 @@
         "Cargo.toml",
         "Cargo.lock"
       ],
-      "note": "A fresh clean build from a checked-out commit whose production Rust tree (crates/, Cargo.toml, Cargo.lock) matches the pinned baseline commit is allowed with explicit build_binding metadata; cross-platform binary sha256/size are recorded, not required equal to the Windows reference."
-    }
+      "note": "A fresh clean build from a checked-out commit whose production Rust tree (crates/, Cargo.toml, Cargo.lock) matches the pinned baseline commit is allowed with explicit build_binding metadata; cross-platform binary sha256/size are recorded, not required equal to the Windows reference.",
+      "production_tree_identity_method": "sha256 of `git ls-tree -r --full-tree <commit> -- crates Cargo.toml Cargo.lock` bytes; runner compares baseline_commit vs build_info.commit Git objects directly and records the tree fingerprint"
+    },
+    "baseline_production_tree_sha256": "78fd97135dbffb2bccd6b3216afa98178b359d4bd3766f9c464244592f843848"
   }
 }

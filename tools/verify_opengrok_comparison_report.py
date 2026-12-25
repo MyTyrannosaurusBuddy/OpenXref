@@ -19,6 +19,7 @@ import importlib.util
 import json
 import math
 import re
+import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
@@ -47,6 +48,8 @@ NATIVE_CTAGS_SOURCE = {
     "bytes": 3122094,
     "sha256": "2c63efe9e0e083dc50e6fdd8c5414781cc8873d8c8940cf553c01870ed962f8c",
 }
+EXPECTED_PRODUCTION_TREE_SHA256 = "78fd97135dbffb2bccd6b3216afa98178b359d4bd3766f9c464244592f843848"
+PRODUCTION_TREE_SCOPE = ["crates/", "Cargo.toml", "Cargo.lock"]
 EXPECTED_QUERY_IDS = [
     "literal_detach_tasks",
     "literal_sugov_update_single_freq",
@@ -199,11 +202,13 @@ def validate_manifest(tasks_doc: dict[str, Any], corpus_manifest: dict[str, Any]
     profiles = require_dict(toolchain_doc.get("ctags", {}).get("profiles"), "schema_error", "toolchain manifest ctags.profiles")
     require("windows_msys2_reference" in profiles and "posix_native_source" in profiles, "schema_error", "toolchain manifest must define windows_msys2_reference and posix_native_source ctags profiles")
     require(profiles["posix_native_source"].get("source_archive") == NATIVE_CTAGS_SOURCE, "schema_error", "toolchain native ctags source archive pin mismatch")
+    require(profiles["posix_native_source"].get("source_attribution") == "observed_native_binary_reference_source_unverified" and profiles["posix_native_source"].get("verified_source_attribution") == "local_source_build_evidence_matched", "schema_error", "toolchain native ctags attribution contract mismatch")
     require(profiles["windows_msys2_reference"].get("executable", {}).get("sha256") == "499bf496bbdb71aed4c37033d57d1c07c388c7e5aa3f5da5b16d0652db9210cd", "schema_error", "toolchain Windows ctags executable pin mismatch")
     xo = require_dict(toolchain_doc.get("openxref"), "schema_error", "toolchain manifest openxref")
     require(xo.get("baseline_commit") == EXPECTED_BASELINE_COMMIT and xo.get("version") == EXPECTED_BASELINE_VERSION and xo.get("index_format") == EXPECTED_INDEX_FORMAT, "schema_error", "toolchain manifest OpenXref baseline pin mismatch")
+    require(xo.get("baseline_production_tree_sha256") == EXPECTED_PRODUCTION_TREE_SHA256, "schema_error", "toolchain manifest production tree identity pin mismatch")
     require(xo.get("reference_baseline_binary") == EXPECTED_REFERENCE_BINARY, "schema_error", "toolchain manifest reference baseline binary pin mismatch")
-    require(xo.get("fresh_clean_build", {}).get("allowed") is True and xo["fresh_clean_build"].get("production_tree_scope") == ["crates/", "Cargo.toml", "Cargo.lock"], "schema_error", "toolchain manifest fresh build binding scope mismatch")
+    require(xo.get("fresh_clean_build", {}).get("allowed") is True and xo["fresh_clean_build"].get("production_tree_scope") == PRODUCTION_TREE_SCOPE, "schema_error", "toolchain manifest fresh build binding scope mismatch")
     corpus = require_dict(tasks_doc.get("corpus"), "schema_error", "manifest.corpus")
     require(corpus.get("capture_commit_expected") == EXPECTED_CAPTURE_COMMIT, "corpus_mismatch", "manifest corpus capture_commit_expected mismatch")
     expected_corpus = corpus_manifest["corpus"]
@@ -581,13 +586,34 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     require(build.get("version") == EXPECTED_BASELINE_VERSION, "binary_invalid", "binary version must match pinned baseline 0.1.0")
     build_commit = require_nonzero_hex(build.get("commit"), 40, "binary_invalid", "binary commit")
     require(build.get("index_format") == EXPECTED_INDEX_FORMAT, "binary_invalid", "binary build-info index_format must be 22")
-    require(bin_sha != EXPECTED_REFERENCE_BINARY["sha256"] or bin_size == EXPECTED_REFERENCE_BINARY["size"], "binary_invalid", "binary matches pinned reference sha256 but size differs")
+    if bin_sha == EXPECTED_REFERENCE_BINARY["sha256"]:
+        require(bin_size == EXPECTED_REFERENCE_BINARY["size"], "binary_invalid", "binary matches pinned reference sha256 but size differs")
+        require(build_commit == EXPECTED_BASELINE_COMMIT, "binary_invalid", "binary matches pinned reference sha256 but build commit is not the pinned baseline commit", {"expected": EXPECTED_BASELINE_COMMIT, "actual": build_commit})
     binding = require_dict(binary.get("build_binding"), "binary_invalid", "binary.build_binding")
     expected_kind = "baseline_commit_build" if build_commit == EXPECTED_BASELINE_COMMIT else "fresh_clean_build_same_production_tree"
     require(binding.get("kind") == expected_kind, "binary_invalid", "binary build_binding.kind does not match build commit/baseline", {"expected": expected_kind, "actual": binding.get("kind"), "build_commit": build_commit})
     require(binding.get("baseline_commit") == EXPECTED_BASELINE_COMMIT and binding.get("binary_build_commit") == build_commit and binding.get("version") == EXPECTED_BASELINE_VERSION and binding.get("index_format") == EXPECTED_INDEX_FORMAT and binding.get("expected_index_format") == EXPECTED_INDEX_FORMAT, "binary_invalid", "binary build_binding identity fields mismatch", binding)
     require(binding.get("baseline_reference_binary") == EXPECTED_REFERENCE_BINARY and binding.get("binary_sha256") == bin_sha and binding.get("binary_size") == bin_size, "binary_invalid", "binary build_binding binary identity mismatch", binding)
-    require(binding.get("production_tree_matches_baseline") is True and binding.get("production_tree_scope") == ["crates/", "Cargo.toml", "Cargo.lock"] and binding.get("clean_build") is True, "binary_invalid", "binary build_binding production baseline match/clean flags missing")
+    require(binding.get("production_tree_matches_baseline") is True and binding.get("production_tree_sha256") == EXPECTED_PRODUCTION_TREE_SHA256 and binding.get("production_tree_scope") == PRODUCTION_TREE_SCOPE and binding.get("clean_build") is True, "binary_invalid", "binary build_binding production tree identity/clean flags mismatch")
+    compare = require_dict(binding.get("production_tree_compare"), "binary_invalid", "binary.build_binding.production_tree_compare")
+    require(compare.get("baseline_commit") == EXPECTED_BASELINE_COMMIT and compare.get("binary_build_commit") == build_commit and compare.get("git_diff_exit_code") == 0 and compare.get("baseline_tree_sha256") == EXPECTED_PRODUCTION_TREE_SHA256 and compare.get("build_tree_sha256") == EXPECTED_PRODUCTION_TREE_SHA256 and isinstance(compare.get("identity_method"), str) and "ls-tree" in compare["identity_method"], "binary_invalid", "binary production tree comparison evidence mismatch", compare)
+    # Fresh builds must be independently bound to the fixed baseline production
+    # tree identity from the actual Git object named by build-info.commit; a
+    # self-reported tree hash or bool is not sufficient. The pinned baseline
+    # commit itself is fixed by this verifier and needs no local Git object.
+    if build_commit != EXPECTED_BASELINE_COMMIT:
+        try:
+            tree_proc = subprocess.run(
+                ["git", "-C", str(ROOT), "ls-tree", "-r", "--full-tree", build_commit, "--", *PRODUCTION_TREE_SCOPE],
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise VerifyError("binary_invalid", f"could not independently verify fresh build commit production tree: {exc}")
+        if tree_proc.returncode != 0:
+            raise VerifyError("binary_invalid", "fresh build commit object is missing or unreadable for independent production tree verification", {"build_commit": build_commit, "git_returncode": tree_proc.returncode, "stderr": tree_proc.stderr.decode("utf-8", "replace")[-500:]})
+        actual_tree_sha = hashlib.sha256(tree_proc.stdout).hexdigest()
+        require(actual_tree_sha == EXPECTED_PRODUCTION_TREE_SHA256, "binary_invalid", "fresh build commit production tree does not match pinned baseline tree", {"build_commit": build_commit, "expected_tree_sha256": EXPECTED_PRODUCTION_TREE_SHA256, "actual_tree_sha256": actual_tree_sha})
     require_hex(binary.get("repo_head"), 40, "binary_invalid", "repo_head")
 
     tc = require_dict(report.get("toolchain"), "toolchain_mismatch", "toolchain")
@@ -617,14 +643,29 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         require(ct.get("extract_note") == spec_profile["extract_note"] and "source_archive" not in ct, "toolchain_mismatch", "Windows ctags profile must not claim native source archive")
     else:
         spec_profile = profiles["posix_native_source"]
-        require(ct.get("source_attribution") == "universal_ctags_source_release", "toolchain_mismatch", "native ctags profile must record universal_ctags_source_release attribution, not MSYS2 packages", ct.get("source_attribution"))
-        require(ct.get("source_archive") == spec_profile["source_archive"] == NATIVE_CTAGS_SOURCE, "toolchain_mismatch", "native ctags source archive provenance mismatch", ct.get("source_archive"))
+        attribution = ct.get("source_attribution")
+        require(attribution in {"observed_native_binary_reference_source_unverified", "local_source_build_evidence_matched"}, "toolchain_mismatch", "native ctags profile must record observed unverified attribution or matched local source-build evidence attribution", attribution)
+        require(ct.get("source_archive") == spec_profile["source_archive"] == NATIVE_CTAGS_SOURCE, "toolchain_mismatch", "native ctags reference source archive mismatch", ct.get("source_archive"))
         require(ct.get("packages") == [], "toolchain_mismatch", "native ctags profile must not claim MSYS2 packages", ct.get("packages"))
         require(ct.get("required_version_fields") == spec_profile["required_version_fields"], "toolchain_mismatch", "native ctags validation fields mismatch")
         for field in spec_profile["required_version_fields"]:
             require(field in str(ct.get("version_output", "")), "toolchain_mismatch", f"native ctags version output missing build/feature field: {field}")
-        require_nonzero_hex(ct.get("executable_sha256"), 64, "toolchain_mismatch", "native ctags executable sha256")
-        require_int(ct.get("executable_bytes"), "toolchain_mismatch", "native ctags executable bytes", minimum=1)
+        ct_sha = require_nonzero_hex(ct.get("executable_sha256"), 64, "toolchain_mismatch", "native ctags executable sha256")
+        ct_bytes = require_int(ct.get("executable_bytes"), "toolchain_mismatch", "native ctags executable bytes", minimum=1)
+        launcher = require_dict(ct.get("observed_launcher"), "toolchain_mismatch", "toolchain.ctags.observed_launcher")
+        require(launcher.get("sha256") == ct_sha and launcher.get("bytes") == ct_bytes and isinstance(launcher.get("is_script_wrapper"), bool) and launcher.get("hash_is_of_path_passed_as_ctags") is True, "toolchain_mismatch", "native observed launcher hash/bytes metadata mismatch", launcher)
+        verification = require_dict(ct.get("source_archive_verification"), "toolchain_mismatch", "toolchain.ctags.source_archive_verification")
+        if attribution == "observed_native_binary_reference_source_unverified":
+            require(verification.get("status") == "reference_only_not_independently_verified" and isinstance(verification.get("note"), str) and "not" in verification["note"].lower(), "toolchain_mismatch", "native default profile must mark source archive reference provenance as not independently verified", verification)
+            require("source_build_evidence" not in ct, "toolchain_mismatch", "unverified native profile must not carry source_build_evidence", ct.get("source_build_evidence"))
+        else:
+            require(launcher.get("is_script_wrapper") is False, "toolchain_mismatch", "script wrapper/forwarder cannot claim matched local source-build evidence for the observed launcher")
+            require(verification.get("status") == "matched_local_source_build_evidence" and isinstance(verification.get("note"), str) and "local" in verification["note"].lower(), "toolchain_mismatch", "verified native profile missing matched local evidence marker", verification)
+            evidence = require_dict(ct.get("source_build_evidence"), "toolchain_mismatch", "toolchain.ctags.source_build_evidence")
+            require(evidence.get("schema") == "openxref-opengrok-ctags-source-evidence-v1" and evidence.get("source_archive") == NATIVE_CTAGS_SOURCE and evidence.get("executable_sha256") == ct_sha and evidence.get("executable_bytes") == ct_bytes and isinstance(evidence.get("build_method"), str) and evidence["build_method"].strip(), "toolchain_mismatch", "local source-build evidence does not match observed executable or pinned source archive", evidence)
+            require(isinstance(evidence.get("source_archive_file"), str) and bool(evidence["source_archive_file"]) and evidence.get("source_archive_file_sha256") == NATIVE_CTAGS_SOURCE["sha256"] and evidence.get("source_archive_file_bytes") == NATIVE_CTAGS_SOURCE["bytes"], "toolchain_mismatch", "local source-build evidence does not bind the actually verified local source archive file", evidence)
+            require_nonzero_hex(evidence.get("evidence_sha256"), 64, "toolchain_mismatch", "ctags source evidence sha256")
+            require_int(evidence.get("evidence_bytes"), "toolchain_mismatch", "ctags source evidence bytes", minimum=1)
     jv = require_dict(tc.get("java"), "toolchain_mismatch", "toolchain.java")
     spec_java = toolchain_doc["java"]
     require(jv.get("major") == spec_java["required_major"] == 21 and jv.get("version") == spec_java["reference_version"] and jv.get("vendor") == spec_java["reference_vendor"], "toolchain_mismatch", "Java version/vendor mismatch")
@@ -636,6 +677,7 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         "tomcat_source_archive": spec_tom["source_archive"],
         "ctags_packages": profiles["windows_msys2_reference"]["packages"] if profile == "windows_msys2_reference" else [],
         "ctags_source_archive": profiles["posix_native_source"]["source_archive"] if profile == "posix_native_source" else None,
+        "ctags_source_attribution": ct.get("source_attribution"),
         "java_reference": {k: spec_java[k] for k in ("required_major", "reference_version", "reference_vendor", "reference_version_output")},
         "run_method": toolchain_doc["run_method"],
     }

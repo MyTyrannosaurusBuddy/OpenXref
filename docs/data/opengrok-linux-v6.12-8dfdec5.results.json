@@ -20638,13 +20638,22 @@
         "Cargo.toml",
         "Cargo.lock"
       ],
-      "clean_build": true
+      "clean_build": true,
+      "production_tree_sha256": "78fd97135dbffb2bccd6b3216afa98178b359d4bd3766f9c464244592f843848",
+      "production_tree_compare": {
+        "baseline_commit": "8dfdec541ea0c9253ab2827664d664786cb89afd",
+        "binary_build_commit": "8dfdec541ea0c9253ab2827664d664786cb89afd",
+        "git_diff_exit_code": 0,
+        "baseline_tree_sha256": "78fd97135dbffb2bccd6b3216afa98178b359d4bd3766f9c464244592f843848",
+        "build_tree_sha256": "78fd97135dbffb2bccd6b3216afa98178b359d4bd3766f9c464244592f843848",
+        "identity_method": "sha256 of `git ls-tree -r --full-tree <commit> -- crates Cargo.toml Cargo.lock` bytes; runner compares baseline_commit vs build_info.commit Git objects directly and records the tree fingerprint"
+      }
     }
   },
   "toolchain": {
     "manifest": {
       "path": "tools/opengrok-basic.toolchain.json",
-      "sha256": "5d4b4febb81d9adbc57110bcefa15e89293b8c860f997e4a8a6c324ea772a7c7",
+      "sha256": "18fc8035df4eddf6845528b94c9839f341913c72d9eab961b33a0ea0f73f1529",
       "schema": "openxref-opengrok-basic-toolchain-v1"
     },
     "resolution_attempts": [],
@@ -20886,7 +20895,8 @@
         "query_api": "OpenGrok GET /source/api/v1/search?full=...|path=...; OpenXref GET /api/v1/search?snapshot_id=...&q=... or /api/v1/files/basename|basename-prefix endpoints."
       },
       "ctags_profile": "windows_msys2_reference",
-      "ctags_source_archive": null
+      "ctags_source_archive": null,
+      "ctags_source_attribution": "msys2_packages"
     },
     "index_ms": {
       "openxref": 2153.515,

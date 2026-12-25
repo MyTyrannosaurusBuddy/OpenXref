@@ -70,14 +70,25 @@ refs/symbol 准确性。
     `universal-ctags-6.2.1.tar.gz`
     （`https://github.com/universal-ctags/ctags/releases/download/v6.2.1/universal-ctags-6.2.1.tar.gz`，
     3,122,094 B，SHA-256
-    `2c63efe9e0e083dc50e6fdd8c5414781cc8873d8c8940cf553c01870ed962f8c`）；runner
-    仅接受 `Universal Ctags 6.2.1` 且 `--version` 含 `Compiled:` /
-    `Optional compiled features:` 的 native 二进制，记录实际 executable
-    hash/bytes、完整 version output 与 source archive，`packages=[]`，
-    `source_attribution=universal_ctags_source_release`；不要求跨平台 executable
-    hash 相同，但 verifier 严格拒绝 native profile 冒充 MSYS2 包或 Windows profile
-    冒充 native 源码；未知/缺失 profile 在运行前 typed blocker。两者 `--version`
-    首行均为 `Universal Ctags 6.2.1, Copyright (C) 2015-2025 Universal Ctags Team`。
+    `2c63efe9e0e083dc50e6fdd8c5414781cc8873d8c8940cf553c01870ed962f8c`）仅作为明确标注的参考来源；
+    runner 仅接受 `Universal Ctags 6.2.1` 且 `--version` 含 `Compiled:` /
+    `Optional compiled features:` 的 native 二进制，`packages=[]`。默认记录
+    **实际观察到的 `--ctags` 路径（launcher/executable）** 的 SHA-256/bytes、
+    `is_script_wrapper`（shebang 检测）、完整 version output 与 source archive，
+    `source_attribution=observed_native_binary_reference_source_unverified`，
+    `source_archive_verification.status=reference_only_not_independently_verified`，
+    明确不声称该路径来自 pinned 官方源码归档；不要求跨平台 executable hash 相同。
+    只有显式传入 `--ctags-source-evidence <evidence.json>`，且 evidence 绑定实际
+    observed executable hash/bytes、`source_archive_file` 本地归档文件被 runner 实际读取且
+    SHA-256/bytes 等于 pinned 归档、`build_method` 非空时，才记
+    `source_attribution=local_source_build_evidence_matched`、
+    `source_archive_verification.status=matched_local_source_build_evidence` 并保留
+    evidence 文件 hash/bytes；脚本 wrapper/forwarder 不允许声称 matched local evidence。
+    verifier 与 runner 同规则：接受未验证 observed-launcher 语义但拒绝未提供 evidence 就声称
+    `universal_ctags_source_release`、缺/错本地归档文件绑定、evidence 与 executable 错配、
+    wrapper 声称已匹配、native profile 冒充 MSYS2 包或 Windows profile 冒充 native 源码；
+    未知/缺失 profile 在运行前 typed blocker。两者 `--version` 首行均为
+    `Universal Ctags 6.2.1, Copyright (C) 2015-2025 Universal Ctags Team`。
 - **JDK 21**：Adoptium Temurin `21.0.10+7-LTS`（Windows x64，`java -version` 完整
   输出固定在 toolchain manifest/report）；OpenGrok indexer 日志报告
   `Java version: 21.0.10+7-LTS`、`OpenGrok v1.15.1 rev 3e069b91...`。
@@ -97,15 +108,24 @@ refs/symbol 准确性。
   `gen-1798179985019`；查询走 `/api/v1/search` 或
   `/api/v1/files/basename` / `/api/v1/files/basename-prefix`（显式 `snapshot_id`）。
   - **固定 binary/build identity 绑定**：toolchain manifest 固定 baseline commit
-    `8dfdec5...`、version `0.1.0`、index format `22`、Windows reference binary
+    `8dfdec5...`、version `0.1.0`、index format `22`、生产树指纹
+    `baseline_production_tree_sha256=78fd9713...f843848`（`git ls-tree -r --full-tree
+    <commit> -- crates Cargo.toml Cargo.lock` 输出的 SHA-256）、Windows reference binary
     SHA-256/size（`09e920...` / `21,292,544`）。报告必须含 `binary.build_binding`：
-    baseline commit 构建记 `kind=baseline_commit_build`；若使用其它 clean commit
-    的 fresh actual build（例如当前 main 仅含 tools/docs 改动），runner 校验
-    `git diff --quiet 8dfdec5... -- crates Cargo.toml Cargo.lock` 为干净后记
-    `kind=fresh_clean_build_same_production_tree`、实际 `binary_build_commit`、
-    `binary_sha256`/`binary_size`、`production_tree_matches_baseline=true` 与
-    `clean_build=true`；不要求跨平台 binary hash 相同，但 verifier 拒绝 40 个 0
-    的 build/capture commit、把 index format 改为非 22、或不一致的 build_binding。
+    - baseline commit 构建记 `kind=baseline_commit_build`；
+    - 其它 clean commit 的 fresh actual build（例如当前 main 仅含 tools/docs 改动）：
+      runner **直接以 `build_info.commit` 所指 Git commit 对象**（不是当前 checkout）
+      执行 `git cat-file -e` 与 `git ls-tree` 计算生产树指纹，并 `git diff --quiet
+      baseline build_commit -- crates Cargo.toml Cargo.lock`，要求指纹等于 manifest 固定值；
+      缺对象/树不符 → typed `binary_binding_invalid` 拒绝；通过后记
+      `kind=fresh_clean_build_same_production_tree`、实际 `binary_build_commit`、
+      `binary_sha256`/`binary_size`、`production_tree_sha256`、
+      `production_tree_compare.{baseline_tree_sha256,build_tree_sha256,git_diff_exit_code}`；
+    - verifier 对 fresh build **独立运行 git ls-tree** 验证该 commit 对象的生产树指纹等于固定
+      常量（缺对象/不符拒绝），不只信任报告自报 bool/sha；对 pinned Windows reference
+      binary 的 sha256/size，runner 与 verifier 都要求 `binary_build_commit == baseline`；
+    - 拒绝 40 个 0 的 build/capture commit、把 index format 改为非 22、或任何不一致的
+      build_binding。
   - 固定切片 capture commit 要求等于确定性值
     `773392c76a50a523b939b51487c31bc5a40a4534`（`corpus.capture_commit_expected`），
     runner 与 verifier 都拒绝其它值/全 0；**`--warmup` 至少为 1**（至少 1 次丢弃
@@ -113,7 +133,8 @@ refs/symbol 准确性。
     报告 `benchmark.warmup=0` 或 `warm_repeats.warmup_passes=0`。
   - 归档保留原 Windows 真实运行数字（索引/启动/延迟/响应 bytes/查询结果均未改写）；
     新增/补齐 `toolchain.profile`、`ctags.profile`、`ctags.source_attribution`、
-    `sources.ctags_profile/sources.ctags_source_archive` 与 `binary.build_binding`
+    `sources.ctags_profile/sources.ctags_source_attribution/sources.ctags_source_archive` 与
+    `binary.build_binding`（含 `production_tree_sha256` / `production_tree_compare`）
     合同字段，使 runner 与 verifier 对 Windows reference profile 使用同一规则。
 - 运行环境：Windows 11 AMD64、Python 3.12.10；所有 capture/index/data/Tomcat/
   config/source 都在临时目录，结束时停止进程并清理；不写生产目录/索引/源码。
@@ -121,7 +142,7 @@ refs/symbol 准确性。
 ## 冻结 12 个查询与对照结果
 
 归档：`docs/data/opengrok-linux-v6.12-8dfdec5.results.json`
-（schema `openxref-opengrok-basic-comparison-benchmark-v1`，1,247,202 B；原 Windows
+（schema `openxref-opengrok-basic-comparison-benchmark-v1`，1,247,997 B；原 Windows
 真实查询/计时/字节数字保留，仅补齐上述 profile/build_binding 合同元数据）。
 归纳：**7 个真正可比较查询全部与 raw git-blob 真值一致（7/7 matched）**；
 **5 个语义不等价/错误查询明确标 `non_equivalent_* / unsupported`，各自只对
@@ -236,7 +257,7 @@ OpenXref 返回上限 partial（20/184）、1 个 OpenGrok per-file cap（61/194
     响应但不同步归一、删/增/改 hits/lines/files、伪造 counts/timing/aggregate、
     改 classification/differences/limitations 等均返回 typed JSON 错误与非零
     退出码。
-- `tools/test_bench_opengrok_basic.py` 共 **28 tests**：真实归档通过验证器
+- `tools/test_bench_opengrok_basic.py` 共 **33 tests**：真实归档通过验证器
   （12 queries / 36 query-repeat / 72 product-repeat / 7 comparable matched /
   5 non-equivalent / 1 expected HTTP error / 1 truncated），另有 manifest truth
   篡改、缺失/额外/乱序 query、corpus/binary/toolchain/pin 篡改、request target/
@@ -244,11 +265,16 @@ OpenXref 返回上限 partial（20/184）、1 个 OpenGrok per-file cap（61/194
   篡改、comparison/differences 篡改、timing/aggregate/summary/limitations 篡改、
   warmup=0/warmup_passes=0、capture_commit 40 个 0、binary commit 40 个 0、
   binary+index format 同时改 1、build_binding/fresh-clean-build 绑定与 kind
-  篡改、native ctags profile 正控 + 冒充 MSYS2/错 source archive/缺 build
-  features/零 hash/profile 标签不符/Windows 冒充 native 负控、CLI 退出码与 JSON、
-  benchmark `--out` 既有文件/dangling symlink/existing-file symlink 拒绝、非法
-  repeats/`--warmup 0`/缺 parent、缺失工具 typed blocker + 尝试记录、错误哈希
-  blocker 等负控。
+  篡改；**真实 Git commit 对象** runner/verifier 负控（生产树不同的真实 commit、
+  缺 Git 对象、reference sha/size 改标 fresh commit；HEAD 合法 fresh same-tree
+  正控 + runner baseline reference 正控）；native ctags profile 正控（默认 observed
+  launcher/forwarder 明确未验证 + 显式 local evidence 匹配正控）+ 冒充 MSYS2/
+  旧 `universal_ctags_source_release`/错 source archive/缺 build features/零 hash/
+  profile 标签不符/Windows 冒充 native/未验证带 evidence/wrapper 声称已匹配/
+  缺本地归档文件绑定/错归档 hash/evidence executable 错配/launcher 错配/sources
+  attribution 不一致等负控；CLI 退出码与 JSON、benchmark `--out` 既有文件/
+  dangling symlink/existing-file symlink 拒绝、非法 repeats/`--warmup 0`/缺 parent、
+  缺失工具 typed blocker + 尝试记录、错误哈希 blocker 等负控。
 - CI package job 已加入离线 `OpenGrok basic comparison benchmark verifier and
   negative controls` 测试步骤（只跑 verifier/负控与归档，不下载工具、不启动
   OpenGrok/网络）。
@@ -260,7 +286,7 @@ $ python tools/bench-opengrok-basic.py --binary target\release\xref.exe --fetch 
   --opengrok-home <og>/opengrok-1.15.1 --tomcat-home <tc>/apache-tomcat-10.1.62 \
   --ctags <ctags>/ctags.exe --java <jdk21>/bin/java.exe \
   --repeats 3 --warmup 1 --out docs/data/opengrok-linux-v6.12-8dfdec5.results.json
-report_bytes=1246189
+report_bytes=1247997
 
 $ python tools/verify_opengrok_comparison_report.py \
   --report docs/data/opengrok-linux-v6.12-8dfdec5.results.json
@@ -286,7 +312,7 @@ $ python tools/verify_opengrok_comparison_report.py \
 }
 
 $ python tools/test_bench_opengrok_basic.py -v
-Ran 28 tests in 6.484s
+Ran 33 tests in 10.578s
 OK
 ```
 
@@ -300,8 +326,10 @@ OK
 #      windows_msys2_reference: MSYS2 包列表（11 包）下载校验 sha256，用 tar --zstd 或 7z 解包，
 #        将各包 mingw64/bin/*.dll 与 ctags.exe 收集到同一 ctags/bin/（精确 exe sha 固定）；
 #      posix_native_source: 下载官方 universal-ctags-6.2.1.tar.gz（sha256 2c63efe9...962f8c）
-#        原生编译安装，记录实际 executable sha/bytes、--version 完整输出（Compiled/Optional features）与源码来源；
-#        不得冒称 MSYS2 包。
+#        原生编译安装；默认记录实际 --ctags 路径（observed launcher/executable）sha/bytes、--version
+#        完整输出（Compiled/Optional features）与 reference-only 的 source archive 元数据（明确未独立验证）；
+#        若要声称 local_source_build_evidence_matched，需 --ctags-source-evidence JSON 绑定 observed
+#        executable 与本地 archive 文件 sha/bytes（runner 实际读取校验），wrapper 不可声称；不得冒称 MSYS2 包。
 #    JDK 需为 pin 的 Adoptium Temurin 21.0.10+7-LTS（java -version 记录在报告中）
 
 # 2) 构建/确认 clean OpenXref binary（与归档 baseline 8dfdec5 一致）
@@ -319,8 +347,9 @@ python tools/bench-opengrok-basic.py \
   --repeats 3 --warmup 1 \
   --out /tmp/opengrok-linux-new-report.json
 # --warmup 必须 >= 1（0 被拒绝）；也支持离线同 blob 切片: --corpus /path/to/linux-v6.12-sched-slice
-# 允许 fresh clean build 的 OpenXref（生产 Rust tree 与基线 8dfdec5 一致）并记录显式 build_binding；
-# Windows reference binary 仍严格 pin sha/size，native ctags profile 仅允许非 Windows .exe 二进制。
+# 允许 fresh clean build 的 OpenXref（build_info.commit 所指 Git 对象的生产 Rust tree 与基线 8dfdec5
+# 一致，verifier 也独立 git ls-tree 验证）并记录显式 build_binding；Windows reference binary 严格 pin
+# sha/size 且必须对应 baseline commit；native ctags profile 仅允许非 Windows .exe 二进制。
 
 # 4) 校验归档/新报告与负控测试
 python tools/verify_opengrok_comparison_report.py --report /tmp/opengrok-linux-new-report.json

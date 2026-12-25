@@ -158,6 +158,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--opengrok-home", default=os.environ.get("OPENGROK_HOME", ""))
     parser.add_argument("--tomcat-home", default=os.environ.get("OPENGROK_TOMCAT_HOME", ""))
     parser.add_argument("--ctags", default=os.environ.get("OPENGROK_CTAGS", ""))
+    parser.add_argument("--ctags-source-evidence", default=os.environ.get("OPENGROK_CTAGS_SOURCE_EVIDENCE", ""), help="optional local JSON evidence matching pinned native ctags source archive and observed executable hash/bytes")
     parser.add_argument("--java", default=os.environ.get("OPENGROK_JAVA", ""))
     args = parser.parse_args(argv)
     if not args.binary:
@@ -558,10 +559,13 @@ def resolve_toolchain(args: argparse.Namespace, tc: dict[str, Any]) -> dict[str,
         if ctags_hash != profile_spec["executable"]["sha256"] or ctags_bytes != profile_spec["executable"]["bytes"]:
             attempts.append({"check": "ctags_executable", "path": str(ctags_path), "result": "sha256_or_size_mismatch", "profile": ctags_profile, "expected": profile_spec["executable"], "actual": {"sha256": ctags_hash, "bytes": ctags_bytes}})
             raise ToolchainBlocker("opengrok_toolchain_mismatch", "Windows ctags executable does not match pinned MSYS2 reference profile", attempts)
+        if args.ctags_source_evidence:
+            attempts.append({"check": "ctags_source_evidence", "result": "unsupported_for_windows_msys2_profile"})
+            raise ToolchainBlocker("opengrok_toolchain_mismatch", "--ctags-source-evidence is only valid for the posix_native_source profile", attempts)
     elif os.name != "nt":
         ctags_profile = "posix_native_source"
         profile_spec = ctags_profiles.get(ctags_profile)
-        if not profile_spec or profile_spec.get("source_attribution") != "universal_ctags_source_release":
+        if not profile_spec or profile_spec.get("source_attribution") != "observed_native_binary_reference_source_unverified":
             attempts.append({"check": "ctags_profile", "path": str(ctags_path), "result": "profile_missing_in_manifest", "profile": ctags_profile})
             raise ToolchainBlocker("opengrok_toolchain_mismatch", "native ctags profile is missing from pinned toolchain manifest", attempts)
     else:
@@ -619,13 +623,103 @@ def resolve_toolchain(args: argparse.Namespace, tc: dict[str, Any]) -> dict[str,
             "packages": profile_spec["packages"],
             "extract_note": profile_spec["extract_note"],
         })
+        source_attribution = profile_spec["source_attribution"]
     else:
+        try:
+            with open(ctags_path, "rb") as fh:
+                head = fh.read(64)
+        except OSError as exc:
+            attempts.append({"check": "ctags_observed_launcher", "path": str(ctags_path), "result": "read_failed", "error": str(exc)})
+            raise ToolchainBlocker("opengrok_toolchain_mismatch", "could not read native ctags launcher bytes", attempts)
+        is_script_wrapper = head.startswith(b"#!")
+        source_attribution = profile_spec["source_attribution"]
+        source_archive_verification = {
+            "status": "reference_only_not_independently_verified",
+            "note": "Recorded executable_sha256/bytes and --version output are of the path passed as --ctags (observed launcher/executable). The pinned official Universal Ctags source archive is reference provenance only and is not claimed as independently verified from that executable.",
+        }
+        source_build_evidence = None
+        if args.ctags_source_evidence:
+            ev_path = Path(args.ctags_source_evidence)
+            if not ev_path.is_absolute():
+                ev_path = Path(os.path.abspath(ev_path))
+            if not ev_path.is_file():
+                attempts.append({"check": "ctags_source_evidence", "path": str(ev_path), "result": "file_missing"})
+                raise ToolchainBlocker("opengrok_toolchain_mismatch", "local ctags source/build evidence file not found", attempts)
+            try:
+                ev_bytes = ev_path.read_bytes()
+                evidence = json.loads(ev_bytes.decode("utf-8"))
+            except Exception as exc:
+                attempts.append({"check": "ctags_source_evidence", "path": str(ev_path), "result": "invalid_json", "error": str(exc)})
+                raise ToolchainBlocker("opengrok_toolchain_mismatch", "local ctags source/build evidence is not valid JSON", attempts)
+            problems = []
+            if is_script_wrapper:
+                problems.append("observed --ctags path is a script wrapper/forwarder; source-build evidence must bind the actual executable, not a forwarder")
+            if not isinstance(evidence, dict) or evidence.get("schema") != "openxref-opengrok-ctags-source-evidence-v1":
+                problems.append("schema must be openxref-opengrok-ctags-source-evidence-v1")
+            if not isinstance(evidence, dict) or evidence.get("source_archive") != profile_spec["source_archive"]:
+                problems.append("source_archive must equal pinned official Universal Ctags 6.2.1 source archive")
+            if not isinstance(evidence, dict) or evidence.get("executable_sha256") != ctags_hash or evidence.get("executable_bytes") != ctags_bytes:
+                problems.append("executable_sha256/bytes must equal observed --ctags path hash/bytes")
+            if not isinstance(evidence, dict) or not isinstance(evidence.get("build_method"), str) or not evidence["build_method"].strip():
+                problems.append("build_method must be a non-empty string")
+            archive_path = None
+            archive_hash = None
+            archive_bytes = None
+            if isinstance(evidence, dict) and isinstance(evidence.get("source_archive_file"), str) and evidence["source_archive_file"].strip():
+                raw_archive = Path(evidence["source_archive_file"])
+                archive_path = raw_archive if raw_archive.is_absolute() else (ev_path.parent / raw_archive)
+                if not archive_path.is_file():
+                    problems.append("source_archive_file does not exist as a local file")
+                else:
+                    try:
+                        data = archive_path.read_bytes()
+                        archive_hash = sha256_bytes(data)
+                        archive_bytes = len(data)
+                    except OSError as exc:
+                        problems.append(f"could not read source_archive_file: {exc}")
+            else:
+                problems.append("source_archive_file must be a non-empty path to the local source archive")
+            if archive_hash is not None and archive_hash != profile_spec["source_archive"]["sha256"]:
+                problems.append("source_archive_file sha256 does not match pinned official Universal Ctags 6.2.1 source archive")
+            if archive_bytes is not None and archive_bytes != profile_spec["source_archive"]["bytes"]:
+                problems.append("source_archive_file bytes do not match pinned official Universal Ctags 6.2.1 source archive")
+            if problems:
+                attempts.append({"check": "ctags_source_evidence", "path": str(ev_path), "result": "evidence_mismatch", "problems": problems})
+                raise ToolchainBlocker("opengrok_toolchain_mismatch", "local ctags source/build evidence does not match observed executable or pinned source archive", attempts)
+            source_attribution = profile_spec["verified_source_attribution"]
+            source_archive_verification = {
+                "status": "matched_local_source_build_evidence",
+                "note": "Local evidence JSON source_archive matched pinned official release; the local source_archive_file was read and its sha256/bytes matched the pinned archive, and executable_sha256/bytes matched the observed --ctags path; this is local provenance evidence, not external supply-chain attestation.",
+                "source_archive_file_sha256": archive_hash,
+                "source_archive_file_bytes": archive_bytes,
+            }
+            source_build_evidence = {
+                "evidence_sha256": sha256_bytes(ev_bytes),
+                "evidence_bytes": len(ev_bytes),
+                "schema": evidence["schema"],
+                "source_archive": evidence["source_archive"],
+                "source_archive_file": str(archive_path),
+                "source_archive_file_sha256": archive_hash,
+                "source_archive_file_bytes": archive_bytes,
+                "executable_sha256": evidence["executable_sha256"],
+                "executable_bytes": evidence["executable_bytes"],
+                "build_method": evidence["build_method"],
+            }
         ctags_report.update({
-            "source_attribution": profile_spec["source_attribution"],
+            "source_attribution": source_attribution,
+            "observed_launcher": {
+                "sha256": ctags_hash,
+                "bytes": ctags_bytes,
+                "is_script_wrapper": is_script_wrapper,
+                "hash_is_of_path_passed_as_ctags": True,
+            },
             "source_archive": profile_spec["source_archive"],
+            "source_archive_verification": source_archive_verification,
             "required_version_fields": profile_spec["required_version_fields"],
             "packages": [],
         })
+        if source_build_evidence is not None:
+            ctags_report["source_build_evidence"] = source_build_evidence
     toolchain = {
         "manifest": {
             "path": "tools/opengrok-basic.toolchain.json",
@@ -675,6 +769,7 @@ def resolve_toolchain(args: argparse.Namespace, tc: dict[str, Any]) -> dict[str,
         "tomcat_source_archive": tomcat_spec["source_archive"],
         "ctags_packages": profile_spec["packages"] if ctags_profile == "windows_msys2_reference" else [],
         "ctags_source_archive": profile_spec.get("source_archive") if ctags_profile == "posix_native_source" else None,
+        "ctags_source_attribution": source_attribution,
         "java_reference": {k: java_spec[k] for k in ("required_major", "reference_version", "reference_vendor", "reference_version_output")},
         "run_method": tc["run_method"],
     }
@@ -749,6 +844,61 @@ def parse_build_info(binary: str) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{40}", info["commit"]):
         fail("build_info_invalid", f"unexpected build commit: {info['commit']}")
     return {"version": info["version"], "commit": info["commit"], "dirty": False, "dirty_label": info["dirty"], "index_format": int(info["index_format"])}
+
+
+def compute_build_binding(root: Path, build_info: dict[str, Any], binary_sha256: str, binary_size: int, xo_spec: dict[str, Any]) -> dict[str, Any]:
+    baseline_commit = xo_spec["baseline_commit"]
+    baseline_ref = xo_spec["reference_baseline_binary"]
+    if build_info["version"] != xo_spec["version"] or build_info["index_format"] != xo_spec["index_format"]:
+        fail("binary_binding_invalid", "binary build-info version/index_format does not match pinned benchmark baseline", {"expected": {"version": xo_spec["version"], "index_format": xo_spec["index_format"]}, "actual": build_info})
+    build_commit = build_info["commit"]
+    build_scope = list(xo_spec["fresh_clean_build"]["production_tree_scope"])
+    obj_proc = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{build_commit}^{{commit}}"], capture_output=True, timeout=30)
+    if obj_proc.returncode != 0:
+        fail("binary_binding_invalid", "build-info commit object is missing from local Git object database", {"build_commit": build_commit, "git_returncode": obj_proc.returncode})
+    def production_tree_fingerprint(commit: str) -> str:
+        proc = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "--full-tree", commit, "--", *build_scope], capture_output=True, timeout=30)
+        if proc.returncode != 0:
+            fail("binary_binding_invalid", "could not compute production tree fingerprint", {"commit": commit, "git_returncode": proc.returncode, "stderr": proc.stderr.decode("utf-8", "replace")[-500:]})
+        return sha256_bytes(proc.stdout)
+    expected_tree_sha = xo_spec["baseline_production_tree_sha256"]
+    baseline_tree_sha = production_tree_fingerprint(baseline_commit)
+    if baseline_tree_sha != expected_tree_sha:
+        fail("binary_binding_invalid", "pinned baseline commit production tree fingerprint does not match manifest pin", {"baseline_commit": baseline_commit, "expected_tree_sha256": expected_tree_sha, "baseline_tree_sha256": baseline_tree_sha})
+    build_tree_sha = production_tree_fingerprint(build_commit)
+    diff_proc = subprocess.run(["git", "-C", str(root), "diff", "--quiet", baseline_commit, build_commit, "--", *build_scope], capture_output=True, timeout=30)
+    production_tree_matches = baseline_tree_sha == build_tree_sha == expected_tree_sha and diff_proc.returncode == 0
+    if not production_tree_matches:
+        fail("binary_binding_invalid", "binary build-info commit production Rust tree does not match pinned baseline commit", {"baseline_commit": baseline_commit, "binary_build_commit": build_commit, "scope": build_scope, "expected_tree_sha256": expected_tree_sha, "baseline_tree_sha256": baseline_tree_sha, "build_tree_sha256": build_tree_sha, "git_diff_returncode": diff_proc.returncode})
+    if binary_sha256 == baseline_ref["sha256"]:
+        if binary_size != baseline_ref["size"] or build_commit != baseline_commit:
+            fail("binary_binding_invalid", "binary matches pinned reference sha256 but size/build commit does not match pinned baseline commit", {"expected": baseline_ref, "expected_commit": baseline_commit, "actual": {"size": binary_size, "commit": build_commit}})
+        build_kind = "baseline_commit_build"
+    else:
+        build_kind = "baseline_commit_build" if build_commit == baseline_commit else "fresh_clean_build_same_production_tree"
+    return {
+        "kind": build_kind,
+        "baseline_commit": baseline_commit,
+        "binary_build_commit": build_commit,
+        "version": build_info["version"],
+        "index_format": build_info["index_format"],
+        "expected_index_format": xo_spec["index_format"],
+        "baseline_reference_binary": baseline_ref,
+        "binary_sha256": binary_sha256,
+        "binary_size": binary_size,
+        "production_tree_matches_baseline": True,
+        "production_tree_sha256": expected_tree_sha,
+        "production_tree_scope": build_scope,
+        "production_tree_compare": {
+            "baseline_commit": baseline_commit,
+            "binary_build_commit": build_commit,
+            "git_diff_exit_code": diff_proc.returncode,
+            "baseline_tree_sha256": baseline_tree_sha,
+            "build_tree_sha256": build_tree_sha,
+            "identity_method": xo_spec["fresh_clean_build"]["production_tree_identity_method"],
+        },
+        "clean_build": True,
+    }
 
 
 class OpenGrokEnv:
@@ -1252,34 +1402,7 @@ def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], BaseExcepti
         binary_sha256 = sha256_bytes(binary_bytes)
         binary_size = len(binary_bytes)
         xo_spec = toolchain_doc["openxref"]
-        baseline_commit = xo_spec["baseline_commit"]
-        baseline_ref = xo_spec["reference_baseline_binary"]
-        if build_info["version"] != xo_spec["version"] or build_info["index_format"] != xo_spec["index_format"]:
-            fail("binary_binding_invalid", "binary build-info version/index_format does not match pinned benchmark baseline", {"expected": {"version": xo_spec["version"], "index_format": xo_spec["index_format"]}, "actual": build_info})
-        diff_proc = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", baseline_commit, "--", *xo_spec["fresh_clean_build"]["production_tree_scope"]], capture_output=True, timeout=30)
-        production_tree_matches = diff_proc.returncode == 0
-        if not production_tree_matches:
-            fail("binary_binding_invalid", "current production Rust tree does not match pinned baseline commit", {"baseline_commit": baseline_commit, "scope": xo_spec["fresh_clean_build"]["production_tree_scope"], "git_diff_returncode": diff_proc.returncode})
-        if binary_sha256 == baseline_ref["sha256"]:
-            if binary_size != baseline_ref["size"] or build_info["commit"] != baseline_commit:
-                fail("binary_binding_invalid", "binary matches reference sha256 but size/commit does not match pinned baseline", {"expected": baseline_ref, "actual": {"size": binary_size, "commit": build_info["commit"]}})
-            build_kind = "baseline_commit_build"
-        else:
-            build_kind = "baseline_commit_build" if build_info["commit"] == baseline_commit else "fresh_clean_build_same_production_tree"
-        build_binding = {
-            "kind": build_kind,
-            "baseline_commit": baseline_commit,
-            "binary_build_commit": build_info["commit"],
-            "version": build_info["version"],
-            "index_format": build_info["index_format"],
-            "expected_index_format": xo_spec["index_format"],
-            "baseline_reference_binary": baseline_ref,
-            "binary_sha256": binary_sha256,
-            "binary_size": binary_size,
-            "production_tree_matches_baseline": True,
-            "production_tree_scope": xo_spec["fresh_clean_build"]["production_tree_scope"],
-            "clean_build": True,
-        }
+        build_binding = compute_build_binding(ROOT, build_info, binary_sha256, binary_size, xo_spec)
         repo_head_result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
         repo_head = repo_head_result.stdout.strip() if repo_head_result.returncode == 0 else None
 

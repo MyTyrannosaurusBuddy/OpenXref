@@ -27,6 +27,27 @@ assert spec is not None and spec.loader is not None
 V = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(V)
 
+bench_spec = importlib.util.spec_from_file_location("bench_opengrok_basic", BENCH_PATH)
+assert bench_spec is not None and bench_spec.loader is not None
+B = importlib.util.module_from_spec(bench_spec)
+bench_spec.loader.exec_module(B)
+
+
+def git_output(*args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
+
+
+def git_head_commit() -> str:
+    return git_output("rev-parse", "HEAD")
+
+
+def make_tree_mismatched_commit() -> str:
+    empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    return subprocess.check_output(
+        ["git", "-C", str(ROOT), "-c", "user.name=OpenXref Test", "-c", "user.email=test@example.invalid", "commit-tree", empty_tree, "-m", "synthetic mismatched tree for negative control"],
+        text=True,
+    ).strip()
+
 
 class ManifestTest(unittest.TestCase):
     @classmethod
@@ -54,6 +75,11 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(self.toolchain["ctags"]["profiles"]["posix_native_source"]["source_archive"]["sha256"], "2c63efe9e0e083dc50e6fdd8c5414781cc8873d8c8940cf553c01870ed962f8c")
         self.assertEqual(self.toolchain["openxref"]["baseline_commit"], "8dfdec541ea0c9253ab2827664d664786cb89afd")
         self.assertEqual(self.toolchain["openxref"]["index_format"], 22)
+        self.assertEqual(self.toolchain["openxref"]["baseline_production_tree_sha256"], V.EXPECTED_PRODUCTION_TREE_SHA256)
+        native_spec = self.toolchain["ctags"]["profiles"]["posix_native_source"]
+        self.assertEqual(native_spec["source_attribution"], "observed_native_binary_reference_source_unverified")
+        self.assertEqual(native_spec["verified_source_attribution"], "local_source_build_evidence_matched")
+        self.assertEqual(self.toolchain["ctags"]["profiles"]["windows_msys2_reference"]["source_attribution"], "msys2_packages")
 
     def test_frozen_truth_oracle_counts(self):
         by_id = {q["id"]: q for q in self.tasks["queries"]}
@@ -319,16 +345,24 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         self.mutate_and_expect(binding_sha_tamper, "binary_invalid")
 
     def test_fresh_clean_build_binding_accepted_and_kind_checked(self):
+        head = git_head_commit()
+        # HEAD in this repository has the same production Rust tree as the
+        # pinned baseline, so it is a legitimate fresh-clean-build positive.
+        head_tree = subprocess.check_output(
+            ["git", "-C", str(ROOT), "ls-tree", "-r", "--full-tree", head, "--", *V.PRODUCTION_TREE_SCOPE]
+        )
+        self.assertEqual(hashlib.sha256(head_tree).hexdigest(), V.EXPECTED_PRODUCTION_TREE_SHA256)
         report = copy.deepcopy(self.report)
         report["binary"]["sha256"] = "11" * 32
         report["binary"]["size"] = 12345678
-        report["binary"]["build_info"]["commit"] = "e418f4152852558021642eb98ae6f3752ebbf398"
+        report["binary"]["build_info"]["commit"] = head
         report["binary"]["build_binding"].update({
             "kind": "fresh_clean_build_same_production_tree",
-            "binary_build_commit": "e418f4152852558021642eb98ae6f3752ebbf398",
+            "binary_build_commit": head,
             "binary_sha256": "11" * 32,
             "binary_size": 12345678,
         })
+        report["binary"]["build_binding"]["production_tree_compare"]["binary_build_commit"] = head
         result = V.verify_report(report, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
         self.assertTrue(result["ok"])
 
@@ -338,24 +372,111 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             V.verify_report(bad, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
         self.assertEqual(ctx.exception.code, "binary_invalid")
 
-    def test_native_ctags_profile_accepted_and_misattribution_rejected(self):
+        # A commit with a genuinely different production tree must be rejected
+        # by the verifier's own Git lookup even when the report self-reports the
+        # expected tree sha256/bool and kind.
+        mismatched = make_tree_mismatched_commit()
+        bad_tree = copy.deepcopy(report)
+        bad_tree["binary"]["build_info"]["commit"] = mismatched
+        bad_tree["binary"]["build_binding"]["binary_build_commit"] = mismatched
+        bad_tree["binary"]["build_binding"]["production_tree_compare"]["binary_build_commit"] = mismatched
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(bad_tree, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
+        self.assertEqual(ctx.exception.code, "binary_invalid")
+        self.assertIn("does not match pinned baseline tree", ctx.exception.message)
+
+        # Missing Git object for a fresh build is a typed refusal, not trust in
+        # self-reported production_tree_matches_baseline.
+        missing_obj = copy.deepcopy(report)
+        missing_commit = "f" * 40
+        missing_obj["binary"]["build_info"]["commit"] = missing_commit
+        missing_obj["binary"]["build_binding"]["binary_build_commit"] = missing_commit
+        missing_obj["binary"]["build_binding"]["production_tree_compare"]["binary_build_commit"] = missing_commit
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(missing_obj, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
+        self.assertEqual(ctx.exception.code, "binary_invalid")
+        self.assertIn("missing or unreadable", ctx.exception.message)
+
+        # The pinned Windows reference binary sha/size must bind the baseline
+        # commit; re-labelling it as a fresh build from HEAD is rejected.
+        reference_fresh = copy.deepcopy(report)
+        reference_fresh["binary"]["sha256"] = V.EXPECTED_REFERENCE_BINARY["sha256"]
+        reference_fresh["binary"]["size"] = V.EXPECTED_REFERENCE_BINARY["size"]
+        reference_fresh["binary"]["build_binding"]["binary_sha256"] = V.EXPECTED_REFERENCE_BINARY["sha256"]
+        reference_fresh["binary"]["build_binding"]["binary_size"] = V.EXPECTED_REFERENCE_BINARY["size"]
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(reference_fresh, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
+        self.assertEqual(ctx.exception.code, "binary_invalid")
+        self.assertIn("build commit is not the pinned baseline commit", ctx.exception.message)
+
+    def _native_report(self):
         native = copy.deepcopy(self.report)
         tc = native["toolchain"]
         tc["profile"] = "posix_native_source"
         ct = tc["ctags"]
         ct["profile"] = "posix_native_source"
-        ct["source_attribution"] = "universal_ctags_source_release"
-        ct["source_archive"] = V.NATIVE_CTAGS_SOURCE
+        ct["source_attribution"] = "observed_native_binary_reference_source_unverified"
+        ct["source_archive"] = copy.deepcopy(V.NATIVE_CTAGS_SOURCE)
         ct["packages"] = []
         ct.pop("extract_note", None)
         ct["required_version_fields"] = ["Compiled:", "Optional compiled features:"]
         ct["executable_sha256"] = "aa4df56d" + "1" * 56
-        ct["executable_bytes"] = 654321
+        ct["executable_bytes"] = 98
+        ct["observed_launcher"] = {
+            "sha256": ct["executable_sha256"],
+            "bytes": 98,
+            "is_script_wrapper": True,
+            "hash_is_of_path_passed_as_ctags": True,
+        }
+        ct["source_archive_verification"] = {
+            "status": "reference_only_not_independently_verified",
+            "note": "Reference source archive only; source provenance is not independently verified from the observed launcher.",
+        }
         tc["sources"]["ctags_profile"] = "posix_native_source"
         tc["sources"]["ctags_packages"] = []
-        tc["sources"]["ctags_source_archive"] = V.NATIVE_CTAGS_SOURCE
+        tc["sources"]["ctags_source_archive"] = copy.deepcopy(V.NATIVE_CTAGS_SOURCE)
+        tc["sources"]["ctags_source_attribution"] = "observed_native_binary_reference_source_unverified"
+        return native
+
+    def _verified_native_report(self):
+        verified = self._native_report()
+        tc = verified["toolchain"]
+        ct = tc["ctags"]
+        ct["source_attribution"] = "local_source_build_evidence_matched"
+        ct["observed_launcher"]["is_script_wrapper"] = False
+        ct["source_archive_verification"] = {
+            "status": "matched_local_source_build_evidence",
+            "note": "Local source/build evidence matched the observed executable hash/bytes and the pinned source archive.",
+            "source_archive_file_sha256": V.NATIVE_CTAGS_SOURCE["sha256"],
+            "source_archive_file_bytes": V.NATIVE_CTAGS_SOURCE["bytes"],
+        }
+        ct["source_build_evidence"] = {
+            "evidence_sha256": "a" * 64,
+            "evidence_bytes": 320,
+            "schema": "openxref-opengrok-ctags-source-evidence-v1",
+            "source_archive": copy.deepcopy(V.NATIVE_CTAGS_SOURCE),
+            "source_archive_file": "/tmp/universal-ctags-6.2.1.tar.gz",
+            "source_archive_file_sha256": V.NATIVE_CTAGS_SOURCE["sha256"],
+            "source_archive_file_bytes": V.NATIVE_CTAGS_SOURCE["bytes"],
+            "executable_sha256": ct["executable_sha256"],
+            "executable_bytes": ct["executable_bytes"],
+            "build_method": "official source archive unpacked and compiled natively",
+        }
+        tc["sources"]["ctags_source_attribution"] = "local_source_build_evidence_matched"
+        return verified
+
+    def test_native_ctags_profile_accepted_and_misattribution_rejected(self):
+        # Default native POSIX profile: honest observed-launcher attribution,
+        # explicitly not claiming the pinned source archive was verified.
+        native = self._native_report()
         result = V.verify_report(native, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
         self.assertTrue(result["ok"])
+        self.assertEqual(native["toolchain"]["ctags"]["source_attribution"], "observed_native_binary_reference_source_unverified")
+
+        # Explicit local source/build evidence matching archive file + observed
+        # executable allows the stronger local attribution.
+        verified = self._verified_native_report()
+        self.assertTrue(V.verify_report(verified, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)["ok"])
 
         def expect_toolchain_mismatch(report):
             with self.assertRaises(V.VerifyError) as ctx:
@@ -365,6 +486,10 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         def claim_msys2(s):
             s["toolchain"]["ctags"]["packages"] = copy.deepcopy(self.toolchain["ctags"]["packages"])
         expect_toolchain_mismatch((lambda r: (claim_msys2(r), r)[1])(copy.deepcopy(native)))
+
+        def old_unverified_claim(s):
+            s["toolchain"]["ctags"]["source_attribution"] = "universal_ctags_source_release"
+        expect_toolchain_mismatch((lambda r: (old_unverified_claim(r), r)[1])(copy.deepcopy(native)))
 
         def wrong_native_source(s):
             s["toolchain"]["ctags"]["source_archive"]["sha256"] = "0" * 64
@@ -390,6 +515,38 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         def missing_profile(s):
             del s["toolchain"]["profile"]
         expect_toolchain_mismatch((lambda r: (missing_profile(r), r)[1])(copy.deepcopy(self.report)))
+
+        def unverified_with_evidence(s):
+            s["toolchain"]["ctags"]["source_build_evidence"] = copy.deepcopy(verified["toolchain"]["ctags"]["source_build_evidence"])
+        expect_toolchain_mismatch((lambda r: (unverified_with_evidence(r), r)[1])(copy.deepcopy(native)))
+
+        def forwarder_claims_verified(s):
+            s["toolchain"]["ctags"]["observed_launcher"]["is_script_wrapper"] = True
+        expect_toolchain_mismatch((lambda r: (forwarder_claims_verified(r), r)[1])(copy.deepcopy(verified)))
+
+        def missing_local_archive_binding(s):
+            del s["toolchain"]["ctags"]["source_build_evidence"]["source_archive_file_sha256"]
+        expect_toolchain_mismatch((lambda r: (missing_local_archive_binding(r), r)[1])(copy.deepcopy(verified)))
+
+        def wrong_local_archive_hash(s):
+            s["toolchain"]["ctags"]["source_build_evidence"]["source_archive_file_sha256"] = "0" * 64
+        expect_toolchain_mismatch((lambda r: (wrong_local_archive_hash(r), r)[1])(copy.deepcopy(verified)))
+
+        def wrong_evidence_executable(s):
+            s["toolchain"]["ctags"]["source_build_evidence"]["executable_sha256"] = "0" * 64
+        expect_toolchain_mismatch((lambda r: (wrong_evidence_executable(r), r)[1])(copy.deepcopy(verified)))
+
+        def launcher_mismatch(s):
+            s["toolchain"]["ctags"]["observed_launcher"]["bytes"] = 123
+        expect_toolchain_mismatch((lambda r: (launcher_mismatch(r), r)[1])(copy.deepcopy(native)))
+
+        def sources_attribution_mismatch(s):
+            s["toolchain"]["sources"]["ctags_source_attribution"] = "local_source_build_evidence_matched"
+        expect_toolchain_mismatch((lambda r: (sources_attribution_mismatch(r), r)[1])(copy.deepcopy(native)))
+
+        def bad_verification_status(s):
+            s["toolchain"]["ctags"]["source_archive_verification"]["status"] = "matched_local_source_build_evidence"
+        expect_toolchain_mismatch((lambda r: (bad_verification_status(r), r)[1])(copy.deepcopy(native)))
 
     def test_toolchain_index_and_webapp_evidence_tamper_rejected(self):
         def index_ms(r):
@@ -866,6 +1023,92 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             missing = subprocess.run([sys.executable, str(VERIFIER_PATH), "--report", str(Path(tmp) / "missing.json")], capture_output=True, text=True, timeout=60)
             self.assertNotEqual(missing.returncode, 0)
             self.assertEqual(json.loads(missing.stdout)["error"]["code"], "input_error")
+
+
+class BuildBindingRealGitTest(unittest.TestCase):
+    """Runner-side binary binding gate using real Git commit objects."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.toolchain = json.loads(TOOLCHAIN_PATH.read_text(encoding="utf-8"))
+        cls.xo = cls.toolchain["openxref"]
+        probe = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "-e", f"{cls.xo['baseline_commit']}^{{commit}}"],
+            capture_output=True,
+            timeout=30,
+        )
+        if probe.returncode != 0:
+            raise unittest.SkipTest("pinned baseline commit object unavailable in shallow clone")
+
+    def _build_info(self, commit: str, version: str = "0.1.0", index_format: int = 22):
+        return {"version": version, "commit": commit, "dirty": False, "dirty_label": "false", "index_format": index_format}
+
+    def test_baseline_reference_positive(self):
+        ref = self.xo["reference_baseline_binary"]
+        binding = B.compute_build_binding(
+            ROOT,
+            self._build_info(self.xo["baseline_commit"]),
+            ref["sha256"],
+            ref["size"],
+            self.xo,
+        )
+        self.assertEqual(binding["kind"], "baseline_commit_build")
+        self.assertEqual(binding["production_tree_sha256"], V.EXPECTED_PRODUCTION_TREE_SHA256)
+        self.assertEqual(binding["production_tree_compare"]["git_diff_exit_code"], 0)
+        self.assertEqual(binding["production_tree_compare"]["baseline_tree_sha256"], V.EXPECTED_PRODUCTION_TREE_SHA256)
+        self.assertEqual(binding["production_tree_compare"]["build_tree_sha256"], V.EXPECTED_PRODUCTION_TREE_SHA256)
+
+    def test_fresh_clean_build_same_tree_positive(self):
+        head = git_head_commit()
+        tree = subprocess.check_output(
+            ["git", "-C", str(ROOT), "ls-tree", "-r", "--full-tree", head, "--", *V.PRODUCTION_TREE_SCOPE]
+        )
+        self.assertEqual(hashlib.sha256(tree).hexdigest(), V.EXPECTED_PRODUCTION_TREE_SHA256)
+        binding = B.compute_build_binding(
+            ROOT,
+            self._build_info(head),
+            "22" * 32,
+            12345678,
+            self.xo,
+        )
+        self.assertEqual(binding["kind"], "fresh_clean_build_same_production_tree")
+        self.assertEqual(binding["binary_build_commit"], head)
+        self.assertEqual(binding["production_tree_compare"]["binary_build_commit"], head)
+        self.assertEqual(binding["production_tree_compare"]["git_diff_exit_code"], 0)
+
+    def test_old_binary_with_mismatched_production_tree_rejected(self):
+        # A real commit object whose production Rust tree differs from the
+        # pinned baseline, even with a valid build-info version/format and a
+        # clean binary label, must be refused by the runner itself.
+        old = make_tree_mismatched_commit()
+        with self.assertRaises(B.BenchError) as ctx:
+            B.compute_build_binding(ROOT, self._build_info(old), "33" * 32, 999, self.xo)
+        self.assertEqual(ctx.exception.code, "binary_binding_invalid")
+        self.assertIn("does not match pinned baseline commit", ctx.exception.message)
+
+        missing = "e" * 40
+        with self.assertRaises(B.BenchError) as ctx:
+            B.compute_build_binding(ROOT, self._build_info(missing), "33" * 32, 999, self.xo)
+        self.assertEqual(ctx.exception.code, "binary_binding_invalid")
+        self.assertIn("missing from local Git object database", ctx.exception.message)
+
+    def test_reference_hash_requires_baseline_commit(self):
+        head = git_head_commit()
+        ref = self.xo["reference_baseline_binary"]
+        with self.assertRaises(B.BenchError) as ctx:
+            B.compute_build_binding(ROOT, self._build_info(head), ref["sha256"], ref["size"], self.xo)
+        self.assertEqual(ctx.exception.code, "binary_binding_invalid")
+        self.assertIn("matches pinned reference sha256", ctx.exception.message)
+
+    def test_version_and_index_format_checked(self):
+        base = self.xo["baseline_commit"]
+        ref = self.xo["reference_baseline_binary"]
+        with self.assertRaises(B.BenchError) as ctx:
+            B.compute_build_binding(ROOT, self._build_info(base, version="9.9.9"), ref["sha256"], ref["size"], self.xo)
+        self.assertEqual(ctx.exception.code, "binary_binding_invalid")
+        with self.assertRaises(B.BenchError) as ctx:
+            B.compute_build_binding(ROOT, self._build_info(base, index_format=1), ref["sha256"], ref["size"], self.xo)
+        self.assertEqual(ctx.exception.code, "binary_binding_invalid")
 
 
 class BenchmarkCliBoundaryTest(unittest.TestCase):
