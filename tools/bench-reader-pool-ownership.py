@@ -246,7 +246,7 @@ def git(root: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def prepare_fixture(binary: Path, work: Path) -> tuple[Path, Path, str]:
+def prepare_fixture(binary: Path, work: Path) -> tuple[Path, Path, str, str]:
     repo = work / "repo"
     index = work / "index"
     repo.mkdir()
@@ -258,6 +258,9 @@ def prepare_fixture(binary: Path, work: Path) -> tuple[Path, Path, str]:
     git(repo, "config", "core.precomposeunicode", "false")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "pool stress fixture")
+    commit = git(repo, "rev-parse", "HEAD")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        fail("fixture_git_failed", "fixture HEAD commit invalid")
     indexed = subprocess.run(
         [str(binary), "index", str(repo), "-o", str(index)],
         capture_output=True,
@@ -271,7 +274,116 @@ def prepare_fixture(binary: Path, work: Path) -> tuple[Path, Path, str]:
     pin = (index / "CURRENT").read_text(encoding="utf-8").strip()
     if not pin:
         fail("fixture_index_failed", "CURRENT pin empty")
-    return repo, index, pin
+    return repo, index, pin, commit
+
+
+def raw_git_blob(repo: Path, commit: str, rel: str) -> bytes:
+    result = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "blob", f"{commit}:{rel}"],
+        capture_output=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        fail("fixture_git_failed", "git cat-file blob failed for oracle")
+    return result.stdout
+
+
+def _utf16_col(line: str, byte_col: int) -> int:
+    prefix = line.encode("utf-8")[:byte_col].decode("utf-8")
+    return len(prefix.encode("utf-16-le")) // 2
+
+
+def compute_expected_responses(
+    repo: Path, commit: str, pin: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Independent oracle from frozen Git raw blobs (never calls HTTP)."""
+    query = SEARCH_QUERY.encode("utf-8")
+    ordered_hits: list[dict[str, Any]] = []
+    total_matches = 0
+    files_with_matches = 0
+    expected_files: dict[str, Any] = {}
+    scan_limit = 5
+    for rel in sorted(FILE_PATHS):
+        raw = raw_git_blob(repo, commit, rel)
+        text = raw.decode("utf-8")
+        all_lines = text.split("\n")
+        # Exact fixed file-window response for [1,5): lines[1:5].
+        expected_files[rel] = {
+            "snapshot_id": pin,
+            "path": rel,
+            "lang": "c",
+            "encoding": "utf-8-lossy",
+            "start_line": 1,
+            "end_line": 5,
+            "total_lines": len(all_lines),
+            "lines": all_lines[1:5],
+        }
+        file_matches = 0
+        offset = 0
+        line_start = 0
+        for line_index, line in enumerate(all_lines):
+            line_bytes = line.encode("utf-8")
+            search_from = 0
+            while True:
+                byte_col = line_bytes.find(query, search_from)
+                if byte_col < 0:
+                    break
+                file_matches += 1
+                total_matches += 1
+                start_byte = line_start + byte_col
+                end_byte = start_byte + len(query)
+                start_char = _utf16_col(line, byte_col)
+                end_char = _utf16_col(line, byte_col + len(query))
+                ordered_hits.append(
+                    {
+                        "path": rel,
+                        "kind": "match",
+                        "text": line,
+                        "start_byte": start_byte,
+                        "end_byte": end_byte,
+                        "start_line": line_index,
+                        "start_character": start_char,
+                        "end_line": line_index,
+                        "end_character": end_char,
+                        "highlight_start": start_char,
+                        "highlight_end": end_char,
+                    }
+                )
+                search_from = byte_col + len(query)
+            line_start += len(line_bytes) + (1 if line_index < len(all_lines) - 1 else 0)
+            offset = line_start
+        if file_matches:
+            files_with_matches += 1
+    del offset
+    if total_matches <= scan_limit:
+        fail("fixture_git_failed", "fixed fixture must exceed search page limit")
+    # Fixed public search page: first scan_limit ordered raw-blob hits.
+    want = scan_limit + 1
+    scanned = 0
+    seen = 0
+    for rel in sorted(FILE_PATHS):
+        raw = raw_git_blob(repo, commit, rel)
+        matches_in_file = raw.count(query)
+        scanned += 1
+        seen += matches_in_file
+        if seen >= want:
+            break
+    expected_search = {
+        "snapshot_id": pin,
+        "hits": ordered_hits[:scan_limit],
+        "next_offset": scan_limit,
+        "complete": False,
+        "truncated": True,
+        "candidate_files": files_with_matches,
+        "scanned_files": scanned,
+        "full_scan": False,
+    }
+    return expected_search, expected_files
+
+
+def response_matches_expected(actual: Any, expected: dict[str, Any]) -> bool:
+    """Exact full-field/ordered-oracle response comparison (no partial checks)."""
+    return isinstance(actual, dict) and actual == expected
 
 
 def child_affinity(workers: int):
@@ -383,6 +495,8 @@ def run_requests(
     file_threads: int,
     requests_per_thread: int,
     timeout: float,
+    expected_search: dict[str, Any],
+    expected_files: dict[str, Any],
 ) -> dict[str, Any]:
     total_threads = search_threads + file_threads
     barrier = threading.Barrier(total_threads)
@@ -444,31 +558,8 @@ def run_requests(
                 status, payload, _ = http_json(port, target, timeout)
                 record(status, payload)
                 if status == 200:
-                    if kind == "search":
-                        hits = payload.get("hits") if isinstance(payload, dict) else None
-                        ok = (
-                            isinstance(hits, list)
-                            and len(hits) == 5
-                            and all(
-                                isinstance(hit, dict)
-                                and isinstance(hit.get("text"), str)
-                                and SEARCH_QUERY in hit["text"]
-                                for hit in hits
-                            )
-                        )
-                    else:
-                        lines = payload.get("lines") if isinstance(payload, dict) else None
-                        ok = (
-                            isinstance(payload, dict)
-                            and payload.get("path") == rel
-                            and payload.get("start_line") == 1
-                            and payload.get("end_line") == 5
-                            and isinstance(lines, list)
-                            and len(lines) == 4
-                            and all(isinstance(line, str) for line in lines)
-                            and any("caller_" in line for line in lines)
-                        )
-                    record_oracle(ok)
+                    expected = expected_search if kind == "search" else expected_files[rel]
+                    record_oracle(response_matches_expected(payload, expected))
             except Exception:
                 with lock:
                     counts["exceptions"] += 1
@@ -571,7 +662,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         # Output must stay outside the temporary fixture/index/work tree.
         if _within(out_path, work):
             fail("output_protected_tree", "refusing output inside temporary work tree")
-        repo, index, pin = prepare_fixture(binary, work)
+        repo, index, pin, commit = prepare_fixture(binary, work)
+        expected_search, expected_files = compute_expected_responses(repo, commit, pin)
         port = free_port()
         proc, handles = start_server(binary, repo, index, port, args.workers, work)
         health_before = wait_health(
@@ -591,6 +683,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             args.file_threads,
             args.requests_per_thread,
             args.timeout,
+            expected_search,
+            expected_files,
         )
         status, health_after_raw, _ = http_json(port, "/api/v1/health", args.timeout)
         if status != 200 or not isinstance(health_after_raw, dict):
@@ -639,8 +733,12 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "file_threads": args.file_threads,
                 "requests_per_thread": args.requests_per_thread,
                 "barrier_start": True,
-                "search_query_class": "fixed_unique_marker",
-                "file_window_lines": 5,
+                "search_query_class": "high_frequency_literal",
+                "search_limit": 5,
+                "file_window_start_line": 1,
+                "file_window_end_line": 5,
+                "file_window_returned_lines": 4,
+                "oracle_kind": "independent_raw_git_blob_exact_response",
             },
             "http": public_http,
             "admission_before": before,

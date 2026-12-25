@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
@@ -184,6 +185,101 @@ class EvaluateAndGuardTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "output_exists")
 
 
+class OracleTest(unittest.TestCase):
+    def test_raw_git_blob_oracle_and_forged_response_controls(self):
+        with tempfile.TemporaryDirectory(prefix="openxref-173-oracle-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            B.write_fixture_repo(repo)
+            B.git(repo, "init", "-q")
+            B.git(repo, "config", "user.email", "oracle@example.invalid")
+            B.git(repo, "config", "user.name", "Oracle Test")
+            B.git(repo, "config", "core.autocrlf", "false")
+            B.git(repo, "config", "core.precomposeunicode", "false")
+            B.git(repo, "add", "-A")
+            B.git(repo, "commit", "-q", "-m", "oracle fixture")
+            commit = B.git(repo, "rev-parse", "HEAD")
+            pin = "pin-oracle-test"
+            expected_search, expected_files = B.compute_expected_responses(repo, commit, pin)
+            self.assertEqual(
+                set(expected_search),
+                {
+                    "snapshot_id",
+                    "hits",
+                    "next_offset",
+                    "complete",
+                    "truncated",
+                    "candidate_files",
+                    "scanned_files",
+                    "full_scan",
+                },
+            )
+            self.assertEqual(expected_search["snapshot_id"], pin)
+            self.assertEqual(expected_search["candidate_files"], 4)
+            self.assertEqual(expected_search["scanned_files"], 1)
+            self.assertEqual(expected_search["full_scan"], False)
+            self.assertEqual(expected_search["truncated"], True)
+            self.assertEqual(expected_search["complete"], False)
+            self.assertEqual(expected_search["next_offset"], 5)
+            self.assertEqual(len(expected_search["hits"]), 5)
+            self.assertEqual([h["start_line"] for h in expected_search["hits"]], [5, 6, 7, 8, 9])
+            self.assertEqual(
+                set(expected_search["hits"][0]),
+                {
+                    "path",
+                    "kind",
+                    "text",
+                    "start_byte",
+                    "end_byte",
+                    "start_line",
+                    "start_character",
+                    "end_line",
+                    "end_character",
+                    "highlight_start",
+                    "highlight_end",
+                },
+            )
+            self.assertTrue(B.response_matches_expected(expected_search, expected_search))
+            self.assertEqual(set(expected_files), set(B.FILE_PATHS))
+            self.assertEqual(expected_files["src/file_0000.c"]["lines"][0],
+                             "int caller_0000(int x) { return helper_0000(x) + 2; }")
+            self.assertEqual(expected_files["src/file_0000.c"]["end_line"], 5)
+            self.assertEqual(expected_files["src/file_0000.c"]["total_lines"], 13)
+
+            def reject_search(mutate):
+                bad = copy.deepcopy(expected_search)
+                mutate(bad)
+                self.assertFalse(B.response_matches_expected(bad, expected_search))
+
+            reject_search(lambda r: r.update({"snapshot_id": "wrong-generation"}))
+            reject_search(lambda r: r["hits"].__setitem__(
+                slice(None),
+                [{"text": "hot_signal forged"} for _ in range(5)],
+            ))
+            reject_search(lambda r: r["hits"].__setitem__(1, copy.deepcopy(r["hits"][0])))
+            reject_search(lambda r: r["hits"].reverse())
+            reject_search(lambda r: r["hits"][0].update({"text": "forged"}))
+            reject_search(lambda r: r["hits"][0].update({"start_byte": r["hits"][0]["start_byte"] + 1}))
+            reject_search(lambda r: r["hits"][0].update({"start_character": 0}))
+            reject_search(lambda r: r["hits"][0].pop("highlight_end"))
+            reject_search(lambda r: r["hits"][0].update({"extra": 1}))
+            reject_search(lambda r: r.update({"complete": True}))
+            reject_search(lambda r: r.update({"truncated": False}))
+            reject_search(lambda r: r.update({"next_offset": None}))
+            reject_search(lambda r: r.update({"candidate_files": 1}))
+            reject_search(lambda r: r.pop("scanned_files"))
+
+            bad_file = copy.deepcopy(expected_files["src/file_0000.c"])
+            bad_file["lines"][0] = "caller_FAKE/nonsense/x/y"
+            self.assertFalse(B.response_matches_expected(bad_file, expected_files["src/file_0000.c"]))
+            bad_file = copy.deepcopy(expected_files["src/file_0000.c"])
+            bad_file["lines"] = bad_file["lines"][:3]
+            self.assertFalse(B.response_matches_expected(bad_file, expected_files["src/file_0000.c"]))
+            bad_file = copy.deepcopy(expected_files["src/file_0000.c"])
+            bad_file["snapshot_id"] = "wrong"
+            self.assertFalse(B.response_matches_expected(bad_file, expected_files["src/file_0000.c"]))
+
+
 class RealServerSmokeTest(unittest.TestCase):
     def test_real_server_small_stress_passes_with_public_report(self):
         binary = default_binary()
@@ -227,6 +323,17 @@ class RealServerSmokeTest(unittest.TestCase):
             self.assertEqual(report["http"]["status_500"], 0)
             self.assertEqual(report["http"]["no_idle_connection_500"], 0)
             self.assertEqual(report["http"]["retries"], 0)
+            self.assertEqual(
+                report["workload"]["search_query_class"], "high_frequency_literal"
+            )
+            self.assertEqual(report["workload"]["search_limit"], 5)
+            self.assertEqual(report["workload"]["file_window_start_line"], 1)
+            self.assertEqual(report["workload"]["file_window_end_line"], 5)
+            self.assertEqual(report["workload"]["file_window_returned_lines"], 4)
+            self.assertEqual(
+                report["workload"]["oracle_kind"],
+                "independent_raw_git_blob_exact_response",
+            )
             self.assertTrue(report["redaction"]["self_check_ok"])
             after = report["admission_after"]
             self.assertEqual(after["queue_entries_total"], 12)

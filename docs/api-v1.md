@@ -152,6 +152,10 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
   复现 `no idle connection` 500/never_started；candidate `623e1cd` 0 HTTP500、
   0 never_started、2/4-core 各 6400 HTTP200、4-core 12/12 报告 passed、
   mixed_heavy 保持 96 partial/light 各 132 success、零重试/伪 busy。
+  独立冻结 Git raw blob 精确响应 oracle（含 ordered hits、byte/UTF16 坐标、
+  [1,5) 四行 file 响应与全部固定字段）复核见
+  `docs/data/reader-pool-ownership-173.oracle-recheck.json`；原归档
+  `docs/data/reader-pool-ownership-173.results.json` bytes/测量保持不变。
 - 时间均为基于 `Instant` 的单调毫秒（向下取整），不是 wall-clock；`*_max`
   是进程生命周期最大值、无 reset/窗口，`*_total` 速率需外部两次采样差分；
   本端点不提供 histogram/分桶。
