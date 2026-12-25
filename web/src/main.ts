@@ -195,6 +195,36 @@ interface FileResponse {
   total_lines: number
   lines: string[]
 }
+/** One #156 fixed-snapshot whole-file literal find match. Line/character are
+ * 0-based half-open UTF-16; byte offsets are 0-based half-open UTF-8 bytes. */
+interface FileFindEntry {
+  line: number
+  character: number
+  end_line: number
+  end_character: number
+  byte_start: number
+  byte_end: number
+}
+type FileLiteralOutcome = 'complete' | 'truncated' | 'budget_exhausted'
+interface FileFindWork {
+  algorithm: string
+  scan_budget_bytes: number
+  bytes_read: number
+  bytes_scanned: number
+  files_read: number
+  files_scanned: number
+  matches_seen: number
+  entries_returned: number
+}
+interface FileFindResponse {
+  snapshot_id: string
+  path: string
+  needle: string
+  limit: number
+  entries: FileFindEntry[]
+  outcome: FileLiteralOutcome
+  work: FileFindWork
+}
 interface FileHistoryEntry {
   commit: string
   parents: string[]
@@ -553,6 +583,8 @@ interface CapabilitiesResponse {
     symbol_location_by_id?: boolean
     /** #143 opt-in literal exact_path refs filtering. */
     refs_exact_path?: boolean
+    /** #156 fixed-snapshot whole-file literal find. */
+    file_literal_find?: boolean
   }
   file_diff_pair?: {
     old_snapshot_id?: unknown
@@ -736,6 +768,8 @@ function showSnapshotError(
   error: unknown,
   preserveSymbolSuggestions = false,
 ) {
+  currentFilePin = null
+  invalidateFileFindForNavigation()
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
   if (!preserveSymbolSuggestions) invalidateSymbolPrefixSuggestions()
@@ -973,6 +1007,7 @@ const treeEl = document.getElementById('tree') as HTMLElement
 const resultsEl = document.getElementById('results') as HTMLDivElement
 const editorEl = document.getElementById('editor') as HTMLDivElement
 const filebarEl = document.getElementById('filebar') as HTMLDivElement
+const fileFindEl = document.getElementById('file-find') as HTMLDivElement
 const symbolLocationContextEl = document.getElementById(
   'symbol-location-context',
 ) as HTMLDivElement
@@ -1367,6 +1402,35 @@ let fileDiffPanel: {
 } | null = null
 let fileDiffCapability: boolean | null = null
 let fileDiffPair: { oldSnapshotId: string; newSnapshotId: string } | null = null
+/** #156 whole-file literal find in the open file view. Independent of
+ * viewEpoch/detailEpoch/xref panels: Find requests never navigate, modify URL
+ * or history, clear source, or steal focus. */
+let fileFindCapability = false
+let fileFindPanelOpen = false
+let fileFindToken = 0
+let fileFindNavigationToken = 0
+let fileFindInputEl: HTMLInputElement | null = null
+let fileFindStatusEl: HTMLElement | null = null
+let fileFindResultsEl: HTMLElement | null = null
+let fileFindNoteEl: HTMLElement | null = null
+/** Fixed snapshot pin of the currently rendered file view; null outside an
+ * editor view or after snapshot invalidation. Find requires this AND the
+ * capability AND pin === loaded snapshotId. */
+let currentFilePin: string | null = null
+interface FileFindState {
+  token: number
+  snapshotId: string
+  path: string
+  needle: string
+  phase: 'loading' | 'success' | 'error'
+  outcome?: FileLiteralOutcome
+  entries: FileFindEntry[]
+  activeIndex: number | null
+  errorKind?: string
+  errorCode?: string
+  httpStatus?: number
+}
+let fileFindState: FileFindState | null = null
 const FILE_BLAME_MAX_LINES = 200
 /** Directory page size when the backend advertises #38 pagination. */
 const DIRECTORY_PAGE_SIZE = 50
@@ -1434,6 +1498,7 @@ async function loadDirectoryPaginationCapability() {
   fileBlameCapability = null
   fileDiffCapability = null
   fileDiffPair = null
+  fileFindCapability = false
   syncBasenameModeOptions()
   try {
     const caps = await api<CapabilitiesResponse>('/api/v1/capabilities')
@@ -1460,6 +1525,7 @@ async function loadDirectoryPaginationCapability() {
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
     fileDiffPair = parseFileDiffPair(caps)
+    fileFindCapability = caps.features?.file_literal_find === true
     syncBasenameModeOptions()
     if (caps.features?.tree_direct_children_pagination === true) {
       directoryPaginationMode = 'paged'
@@ -1491,6 +1557,7 @@ async function loadDirectoryPaginationCapability() {
       fileBlameCapability = false
       fileDiffCapability = false
       fileDiffPair = null
+      fileFindCapability = false
       directoryPaginationMode = 'legacy'
       syncBasenameModeOptions()
       return
@@ -1512,6 +1579,7 @@ async function loadDirectoryPaginationCapability() {
     refsExactPathCapability = false
     fileDiffCapability = false
     fileDiffPair = null
+    fileFindCapability = false
     directoryPaginationMode = 'error'
     directoryCapabilityError = String(e)
     syncBasenameModeOptions()
@@ -1622,6 +1690,21 @@ const xrefSpansField = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 })
 
+/** Explicit #156 literal-find highlight; only applied after verifying the
+ * returned coordinates still contain the literal needle in the loaded
+ * window (never clamped to an unrelated glyph or faked for stale windows). */
+const setFileFindHighlight = StateEffect.define<DecorationSet>()
+const fileFindHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setFileFindHighlight)) return effect.value
+    }
+    return value.map(tr.changes)
+  },
+  provide: (field) => EditorView.decorations.from(field),
+})
+
 function langExt(lang: string | null): Extension {
   switch (lang) {
     case 'c':
@@ -1694,6 +1777,7 @@ const view = new EditorView({
       }),
       langCompartment.of([]),
       xrefSpansField,
+      fileFindHighlightField,
       EditorView.domEventHandlers({
         click: (event, v) => {
           const includeEl =
@@ -1785,6 +1869,10 @@ view.dom.addEventListener('click', (event) => {
 
 function show(which: 'welcome' | 'results' | 'editor') {
   if (which !== 'results') resultBatch += 1
+  if (which !== 'editor') {
+    currentFilePin = null
+    invalidateFileFindForNavigation()
+  }
   welcomeEl.hidden = which !== 'welcome'
   resultsEl.hidden = which !== 'results'
   editorEl.hidden = which !== 'editor'
@@ -5237,6 +5325,20 @@ function renderFilebar(path: string, start: number, end: number, total: number) 
   filebarEl.appendChild(
     el('span', 'filebar-meta', `lines ${start + 1}–${end} of ${total}`),
   )
+  const canFind = fileFindEntryAvailable() && currentPath === path
+  if (!canFind && (fileFindPanelOpen || fileFindState)) {
+    invalidateFileFindForNavigation()
+  }
+  if (canFind) {
+    const find = el('button', 'file-link file-find-open', 'Find in file')
+    find.type = 'button'
+    find.title = 'Find literal text across the entire pinned file'
+    find.setAttribute('aria-label', `Find literal text in ${path}`)
+    find.setAttribute('aria-expanded', String(fileFindPanelOpen))
+    find.setAttribute('aria-controls', 'file-find')
+    find.onclick = () => openOrFocusFileFindPanel()
+    filebarEl.appendChild(find)
+  }
   const history = el('button', 'file-link file-history-open', 'File history')
   history.type = 'button'
   history.title = 'Show history for this path at the pinned snapshot'
@@ -5528,6 +5630,873 @@ interface OpenFileOptions {
   isStillCurrent?: () => boolean
 }
 
+// ---------------------------------------------------------------------------
+// #156 fixed-snapshot whole-file literal find (in the open file view)
+// ---------------------------------------------------------------------------
+
+class FileFindHttpError extends Error {
+  readonly status: number
+  readonly code: string
+  constructor(message: string, status: number, code: string) {
+    super(message)
+    this.name = 'FileFindHttpError'
+    this.status = status
+    this.code = code
+  }
+}
+
+function fileFindEntryAvailable(): boolean {
+  return (
+    fileFindCapability &&
+    currentPath !== null &&
+    currentFilePin !== null &&
+    snapshotId !== '' &&
+    currentFilePin === snapshotId
+  )
+}
+
+function syncFileFindEntryButtons(): void {
+  for (const button of Array.from(
+    filebarEl.querySelectorAll<HTMLButtonElement>('.file-find-open'),
+  )) {
+    button.setAttribute('aria-expanded', String(fileFindPanelOpen))
+  }
+}
+
+function clearFileFindHighlight(): void {
+  view.dispatch({ effects: setFileFindHighlight.of(Decoration.none) })
+}
+
+function clearFileFindNavigationNote(): void {
+  if (fileFindNoteEl) {
+    fileFindNoteEl.hidden = true
+    fileFindNoteEl.textContent = ''
+  }
+}
+
+function setFileFindNavigationNote(message: string): void {
+  if (!fileFindNoteEl) return
+  fileFindNoteEl.hidden = false
+  fileFindNoteEl.textContent = message
+}
+
+function invalidateFileFindForNavigation(
+  opts: { keepEntry?: boolean } = {},
+): void {
+  fileFindToken += 1
+  fileFindNavigationToken += 1
+  fileFindState = null
+  if (fileFindPanelOpen) {
+    fileFindPanelOpen = false
+    fileFindEl.hidden = true
+    fileFindEl.replaceChildren()
+    fileFindInputEl = null
+    fileFindStatusEl = null
+    fileFindResultsEl = null
+    fileFindNoteEl = null
+  }
+  delete fileFindEl.dataset.state
+  delete fileFindEl.dataset.outcome
+  delete fileFindEl.dataset.count
+  delete fileFindEl.dataset.snapshotId
+  delete fileFindEl.dataset.path
+  delete fileFindEl.dataset.needle
+  clearFileFindHighlight()
+  if (opts.keepEntry) {
+    syncFileFindEntryButtons()
+    return
+  }
+  for (const button of Array.from(
+    filebarEl.querySelectorAll<HTMLButtonElement>('.file-find-open'),
+  )) {
+    button.remove()
+  }
+}
+
+function closeFileFindPanel(returnFocus: boolean): void {
+  const wasOpen = fileFindPanelOpen
+  fileFindToken += 1
+  fileFindNavigationToken += 1
+  fileFindState = null
+  fileFindPanelOpen = false
+  clearFileFindHighlight()
+  fileFindEl.hidden = true
+  fileFindEl.replaceChildren()
+  fileFindInputEl = null
+  fileFindStatusEl = null
+  fileFindResultsEl = null
+  fileFindNoteEl = null
+  delete fileFindEl.dataset.state
+  delete fileFindEl.dataset.outcome
+  delete fileFindEl.dataset.count
+  delete fileFindEl.dataset.snapshotId
+  delete fileFindEl.dataset.path
+  delete fileFindEl.dataset.needle
+  syncFileFindEntryButtons()
+  if (returnFocus && wasOpen) {
+    const entry = filebarEl.querySelector<HTMLButtonElement>('.file-find-open')
+    if (entry && !entry.disabled) entry.focus()
+  }
+}
+
+function buildFileFindPanel(): void {
+  fileFindEl.replaceChildren()
+  const head = el('div', 'file-find-head')
+  head.appendChild(el('div', 'file-find-title', 'Find in file'))
+  head.appendChild(
+    el(
+      'span',
+      'file-find-scope',
+      'Literal, case-sensitive search across the entire pinned file',
+    ),
+  )
+  const close = el('button', 'file-find-close', 'Close')
+  close.type = 'button'
+  close.setAttribute('aria-label', 'Close find in file')
+  close.onclick = () => closeFileFindPanel(true)
+  head.appendChild(close)
+  fileFindEl.appendChild(head)
+
+  const form = el('form', 'file-find-form')
+  const input = el('input', 'file-find-input') as HTMLInputElement
+  input.type = 'text'
+  input.autocomplete = 'off'
+  input.spellcheck = false
+  input.setAttribute('aria-label', 'Literal text to find in file')
+  input.placeholder = 'Literal text (single line, no trim)'
+  const submit = el('button', 'file-find-submit', 'Find') as HTMLButtonElement
+  submit.type = 'submit'
+  form.append(input, submit)
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    submitFileFind()
+  })
+  input.addEventListener('input', () => resetFileFindResultsForInputChange())
+  fileFindEl.appendChild(form)
+
+  const status = el('div', 'file-find-status', 'Press Enter to search the pinned file.')
+  status.setAttribute('role', 'status')
+  status.setAttribute('aria-live', 'polite')
+  const results = el('div', 'file-find-results')
+  const note = el('div', 'file-find-note')
+  note.hidden = true
+  fileFindEl.append(status, results, note)
+  fileFindEl.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeFileFindPanel(true)
+    }
+  })
+  fileFindInputEl = input
+  fileFindStatusEl = status
+  fileFindResultsEl = results
+  fileFindNoteEl = note
+}
+
+function openOrFocusFileFindPanel(): void {
+  if (!fileFindEntryAvailable()) return
+  if (!fileFindPanelOpen) {
+    fileFindPanelOpen = true
+    fileFindEl.hidden = false
+    if (!fileFindEl.querySelector('.file-find-form')) buildFileFindPanel()
+    delete fileFindEl.dataset.state
+    delete fileFindEl.dataset.outcome
+    delete fileFindEl.dataset.count
+    fileFindEl.dataset.snapshotId = currentFilePin ?? ''
+    fileFindEl.dataset.path = currentPath ?? ''
+    syncFileFindEntryButtons()
+  }
+  fileFindInputEl?.focus()
+}
+
+function resetFileFindResultsForInputChange(): void {
+  fileFindToken += 1
+  fileFindNavigationToken += 1
+  fileFindState = null
+  clearFileFindHighlight()
+  delete fileFindEl.dataset.outcome
+  delete fileFindEl.dataset.count
+  fileFindEl.dataset.state = 'idle'
+  if (fileFindResultsEl) fileFindResultsEl.replaceChildren()
+  clearFileFindNavigationNote()
+  if (fileFindStatusEl) {
+    fileFindStatusEl.className = 'file-find-status'
+    fileFindStatusEl.removeAttribute('aria-busy')
+    fileFindStatusEl.removeAttribute('data-outcome')
+    fileFindStatusEl.textContent = 'Press Enter to search the pinned file.'
+  }
+}
+
+function fileFindUtf8Length(value: string): number {
+  return new TextEncoder().encode(value).length
+}
+
+function validateFileFindLiteral(value: string): string | null {
+  if (value.includes('\u0000') || value.includes('\r') || value.includes('\n')) {
+    return 'literal must be a single line without NUL, CR or LF'
+  }
+  if (fileFindUtf8Length(value) > 4096) {
+    return 'literal exceeds 4096 UTF-8 bytes'
+  }
+  return null
+}
+
+function applyFileFindError(
+  state: FileFindState,
+  kind: string,
+  httpStatus: number | undefined,
+  code: string | undefined,
+  message: string,
+): void {
+  state.phase = 'error'
+  state.errorKind = kind
+  state.errorCode = code
+  state.httpStatus = httpStatus
+  state.entries = []
+  state.activeIndex = null
+  state.outcome = undefined
+  fileFindEl.dataset.state = 'error'
+  delete fileFindEl.dataset.outcome
+  delete fileFindEl.dataset.count
+  clearFileFindNavigationNote()
+  if (fileFindResultsEl) fileFindResultsEl.replaceChildren()
+  if (fileFindStatusEl) {
+    fileFindStatusEl.className = 'file-find-status'
+    fileFindStatusEl.removeAttribute('aria-busy')
+    fileFindStatusEl.removeAttribute('data-outcome')
+    const errorEl = el('div', 'file-find-error', message)
+    errorEl.setAttribute('role', 'alert')
+    errorEl.dataset.errorKind = kind
+    if (code !== undefined) errorEl.dataset.errorCode = code
+    if (httpStatus !== undefined) errorEl.dataset.httpStatus = String(httpStatus)
+    fileFindStatusEl.replaceChildren(errorEl)
+  }
+}
+
+function parseFileFindResponse(
+  raw: unknown,
+  pin: string,
+  path: string,
+  needle: string,
+):
+  | { response: FileFindResponse }
+  | { errorKind: 'snapshot_mismatch' | 'invalid_response'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      errorKind: 'invalid_response',
+      message: 'Find response was not a JSON object; no results are shown.',
+    }
+  }
+  const body = raw as Record<string, unknown>
+  if (body.snapshot_id !== pin) {
+    return {
+      errorKind: 'snapshot_mismatch',
+      message:
+        'Find response snapshot_id does not match the pinned file snapshot; no results are shown and no fallback or re-pin was attempted.',
+    }
+  }
+  const keys = Object.keys(body).sort()
+  if (
+    keys.join(',') !==
+      'entries,limit,needle,outcome,path,snapshot_id,work' ||
+    body.path !== path ||
+    body.needle !== needle ||
+    body.limit !== 20 ||
+    (body.outcome !== 'complete' &&
+      body.outcome !== 'truncated' &&
+      body.outcome !== 'budget_exhausted') ||
+    !Array.isArray(body.entries) ||
+    body.entries.length > 20
+  ) {
+    return {
+      errorKind: 'invalid_response',
+      message:
+        'Find response did not match the requested pin/path/needle/limit/outcome contract; no results are shown.',
+    }
+  }
+  const needleUtf16 = needle.length
+  const needleBytes = fileFindUtf8Length(needle)
+  const entries: FileFindEntry[] = []
+  for (const rawEntry of body.entries) {
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      return { errorKind: 'invalid_response', message: 'Find response entry is not an object.' }
+    }
+    const entry = rawEntry as Record<string, unknown>
+    const entryKeys = Object.keys(entry).sort().join(',')
+    if (entryKeys !== 'byte_end,byte_start,character,end_character,end_line,line') {
+      return { errorKind: 'invalid_response', message: 'Find response entry fields are invalid.' }
+    }
+    const values = [
+      entry.line,
+      entry.character,
+      entry.end_line,
+      entry.end_character,
+      entry.byte_start,
+      entry.byte_end,
+    ]
+    if (
+      values.some((value) => typeof value !== 'number' || !Number.isInteger(value) || value < 0) ||
+      entry.end_line !== entry.line ||
+      (entry.end_character as number) < (entry.character as number) ||
+      (entry.byte_end as number) < (entry.byte_start as number) ||
+      (entry.end_character as number) - (entry.character as number) !== needleUtf16 ||
+      (entry.byte_end as number) - (entry.byte_start as number) !== needleBytes
+    ) {
+      return {
+        errorKind: 'invalid_response',
+        message: 'Find response entry coordinates are invalid for the literal needle.',
+      }
+    }
+    entries.push({
+      line: entry.line as number,
+      character: entry.character as number,
+      end_line: entry.end_line as number,
+      end_character: entry.end_character as number,
+      byte_start: entry.byte_start as number,
+      byte_end: entry.byte_end as number,
+    })
+  }
+  if (body.outcome === 'truncated' && entries.length !== 20) {
+    return {
+      errorKind: 'invalid_response',
+      message: 'Truncated find response must contain the default Top-K entries.',
+    }
+  }
+  const rawWork = body.work
+  if (!rawWork || typeof rawWork !== 'object' || Array.isArray(rawWork)) {
+    return { errorKind: 'invalid_response', message: 'Find response work accounting is missing.' }
+  }
+  const work = rawWork as Record<string, unknown>
+  const workKeys = Object.keys(work).sort().join(',')
+  if (
+    workKeys !==
+      'algorithm,bytes_read,bytes_scanned,entries_returned,files_read,files_scanned,matches_seen,scan_budget_bytes' ||
+    typeof work.algorithm !== 'string' ||
+    work.algorithm.length === 0 ||
+    work.scan_budget_bytes !== 8388608 ||
+    work.entries_returned !== entries.length ||
+    work.files_read !== 1 ||
+    work.files_scanned !== 1
+  ) {
+    return { errorKind: 'invalid_response', message: 'Find response work accounting is invalid.' }
+  }
+  for (const key of [
+    'bytes_read',
+    'bytes_scanned',
+    'matches_seen',
+    'entries_returned',
+  ] as const) {
+    const value = work[key]
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      return { errorKind: 'invalid_response', message: 'Find response work counters are invalid.' }
+    }
+  }
+  if (
+    (work.bytes_scanned as number) > (work.bytes_read as number) ||
+    (work.bytes_read as number) > 8388608 ||
+    (work.matches_seen as number) < entries.length ||
+    (body.outcome === 'truncated' && (work.matches_seen as number) !== 21) ||
+    (body.outcome === 'complete' && (work.matches_seen as number) !== entries.length)
+  ) {
+    return { errorKind: 'invalid_response', message: 'Find response work counters are inconsistent.' }
+  }
+  return {
+    response: {
+      snapshot_id: pin,
+      path,
+      needle,
+      limit: 20,
+      entries,
+      outcome: body.outcome as FileLiteralOutcome,
+      work: work as unknown as FileFindWork,
+    },
+  }
+}
+
+function renderFileFindSuccess(state: FileFindState, response: FileFindResponse): void {
+  state.phase = 'success'
+  state.outcome = response.outcome
+  state.entries = response.entries
+  state.activeIndex = null
+  const entries = response.entries
+  const count = entries.length
+  fileFindEl.dataset.state = 'success'
+  fileFindEl.dataset.outcome = response.outcome
+  fileFindEl.dataset.count = String(count)
+  clearFileFindNavigationNote()
+  if (fileFindStatusEl) {
+    fileFindStatusEl.className =
+      `file-find-status file-find-outcome file-find-outcome-${response.outcome}`
+    fileFindStatusEl.removeAttribute('aria-busy')
+    fileFindStatusEl.dataset.outcome = response.outcome
+    let summary: string
+    if (response.outcome === 'complete') {
+      summary = `complete · ${count} match${count === 1 ? '' : 'es'} returned from the entirely scanned pinned file`
+    } else if (response.outcome === 'truncated') {
+      summary = `truncated · first ${count} matches returned; more matches exist (not all results)`
+    } else if (count === 0) {
+      summary = 'budget_exhausted · partial result — no matches in the scanned prefix; results may exist beyond the fixed 8 MiB scan budget (not a no-match answer)'
+    } else {
+      summary = `budget_exhausted · partial results — ${count} match${count === 1 ? '' : 'es'} returned; more matches may exist beyond the fixed 8 MiB scan budget`
+    }
+    fileFindStatusEl.textContent = summary
+  }
+  if (!fileFindResultsEl) return
+  fileFindResultsEl.replaceChildren()
+  if (response.outcome === 'complete' && count === 0) {
+    fileFindResultsEl.appendChild(
+      el('div', 'file-find-empty', 'No literal matches in the pinned file.'),
+    )
+  }
+  if (response.outcome === 'budget_exhausted' && count === 0) {
+    fileFindResultsEl.appendChild(
+      el(
+        'div',
+        'file-find-partial-empty',
+        'No matches in the scanned prefix; this is a partial result, not a no-match answer.',
+      ),
+    )
+  }
+  entries.forEach((entry, index) => {
+    const row = el('button', 'file-find-hit') as HTMLButtonElement
+    row.type = 'button'
+    row.dataset.index = String(index)
+    row.dataset.snapshotId = state.snapshotId
+    row.dataset.path = state.path
+    row.dataset.needle = state.needle
+    row.dataset.line = String(entry.line)
+    row.dataset.character = String(entry.character)
+    row.dataset.endLine = String(entry.end_line)
+    row.dataset.endCharacter = String(entry.end_character)
+    row.dataset.byteStart = String(entry.byte_start)
+    row.dataset.byteEnd = String(entry.byte_end)
+    row.textContent = `Line ${entry.line + 1} · UTF-16 ${entry.character}–${entry.end_character} · bytes ${entry.byte_start}–${entry.byte_end}`
+    row.setAttribute(
+      'aria-label',
+      `Match ${index + 1} of ${count} at line ${entry.line + 1}, UTF-16 character ${entry.character} to ${entry.end_character}`,
+    )
+    row.onclick = () => void selectFileFindResult(index, row, state.token)
+    fileFindResultsEl!.appendChild(row)
+  })
+}
+
+function fileFindRequestStillCurrent(
+  token: number,
+  state: FileFindState,
+  pin: string,
+  path: string,
+): boolean {
+  return (
+    fileFindPanelOpen &&
+    fileFindState === state &&
+    fileFindToken === token &&
+    state.token === token &&
+    currentPath === path &&
+    currentFilePin === pin &&
+    snapshotId === pin
+  )
+}
+
+async function requestFileFind(
+  pin: string,
+  path: string,
+  needle: string,
+): Promise<unknown> {
+  const url =
+    `${API_BASE}/api/v1/file/find?snapshot_id=${qs(pin)}` +
+    `&path=${qs(path)}&needle=${qs(needle)}`
+  const response = await fetch(url)
+  let body: unknown = null
+  try {
+    body = await response.json()
+  } catch {
+    body = null
+  }
+  if (!response.ok) {
+    const object =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as { error?: unknown; code?: unknown })
+        : {}
+    const message =
+      typeof object.error === 'string' && object.error.length > 0
+        ? object.error
+        : `HTTP ${response.status}`
+    const code =
+      typeof object.code === 'string' && object.code.length > 0
+        ? object.code
+        : 'http_error'
+    throw new FileFindHttpError(message, response.status, code)
+  }
+  return body
+}
+
+function submitFileFind(): void {
+  if (!fileFindPanelOpen) return
+  const value = fileFindInputEl?.value ?? ''
+  fileFindToken += 1
+  fileFindNavigationToken += 1
+  const token = fileFindToken
+  fileFindState = null
+  clearFileFindHighlight()
+  clearFileFindNavigationNote()
+  if (fileFindResultsEl) fileFindResultsEl.replaceChildren()
+  delete fileFindEl.dataset.outcome
+  delete fileFindEl.dataset.count
+  if (fileFindStatusEl) {
+    fileFindStatusEl.className = 'file-find-status'
+    fileFindStatusEl.removeAttribute('aria-busy')
+    fileFindStatusEl.removeAttribute('data-outcome')
+    fileFindStatusEl.textContent = ''
+  }
+  if (!fileFindEntryAvailable()) {
+    const state: FileFindState = {
+      token,
+      snapshotId: currentFilePin ?? '',
+      path: currentPath ?? '',
+      needle: value,
+      phase: 'error',
+      entries: [],
+      activeIndex: null,
+    }
+    fileFindState = state
+    fileFindEl.dataset.state = 'error'
+    applyFileFindError(
+      state,
+      'unavailable',
+      undefined,
+      'file_find_unavailable',
+      'Find in file is unavailable without capabilities.features.file_literal_find and a valid fixed snapshot pin; no request was sent.',
+    )
+    return
+  }
+  if (value.length === 0) {
+    fileFindState = null
+    fileFindEl.dataset.state = 'idle'
+    if (fileFindStatusEl) {
+      fileFindStatusEl.textContent = 'Enter a non-empty single-line literal to find.'
+    }
+    return
+  }
+  const invalidReason = validateFileFindLiteral(value)
+  if (invalidReason) {
+    const state: FileFindState = {
+      token,
+      snapshotId: currentFilePin ?? '',
+      path: currentPath ?? '',
+      needle: value,
+      phase: 'error',
+      entries: [],
+      activeIndex: null,
+    }
+    fileFindState = state
+    fileFindEl.dataset.state = 'error'
+    applyFileFindError(
+      state,
+      'invalid_input',
+      undefined,
+      'invalid_input',
+      `Invalid literal: ${invalidReason}. No request was sent.`,
+    )
+    return
+  }
+  const pin = currentFilePin as string
+  const path = currentPath as string
+  const needle = value
+  const state: FileFindState = {
+    token,
+    snapshotId: pin,
+    path,
+    needle,
+    phase: 'loading',
+    entries: [],
+    activeIndex: null,
+  }
+  fileFindState = state
+  fileFindEl.dataset.state = 'loading'
+  fileFindEl.dataset.snapshotId = pin
+  fileFindEl.dataset.path = path
+  fileFindEl.dataset.needle = needle
+  if (fileFindStatusEl) {
+    fileFindStatusEl.className = 'file-find-status file-find-loading'
+    fileFindStatusEl.removeAttribute('data-outcome')
+    fileFindStatusEl.setAttribute('aria-busy', 'true')
+    fileFindStatusEl.textContent = 'Searching the entire pinned file…'
+  }
+  void (async () => {
+    try {
+      const raw = await requestFileFind(pin, path, needle)
+      if (!fileFindRequestStillCurrent(token, state, pin, path)) return
+      const parsed = parseFileFindResponse(raw, pin, path, needle)
+      if ('errorKind' in parsed) {
+        applyFileFindError(
+          state,
+          parsed.errorKind,
+          undefined,
+          parsed.errorKind,
+          parsed.message,
+        )
+        return
+      }
+      renderFileFindSuccess(state, parsed.response)
+    } catch (error) {
+      if (!fileFindRequestStillCurrent(token, state, pin, path)) return
+      if (error instanceof FileFindHttpError) {
+        if (error.status === 409 && error.code === 'file_content_unavailable') {
+          applyFileFindError(
+            state,
+            'content_unavailable',
+            409,
+            error.code,
+            `File content is unavailable for exact literal search (${error.message}). This is not a no-match result.`,
+          )
+        } else if (error.status === 409 && error.code === 'snapshot_mismatch') {
+          applyFileFindError(
+            state,
+            'snapshot_mismatch',
+            409,
+            error.code,
+            `Snapshot mismatch (${error.message}). No fallback, retry or re-pin was attempted.`,
+          )
+        } else if (error.status === 409) {
+          applyFileFindError(
+            state,
+            'conflict',
+            409,
+            error.code,
+            `File find conflict (${error.code}): ${error.message}. No fallback was attempted.`,
+          )
+        } else if (error.status === 404) {
+          applyFileFindError(
+            state,
+            'not_found',
+            404,
+            error.code,
+            `File not found in the pinned snapshot (${error.message}). No fallback to another file or snapshot was attempted.`,
+          )
+        } else if (error.status === 400) {
+          applyFileFindError(
+            state,
+            'bad_request',
+            400,
+            error.code,
+            `Invalid find request (${error.message}).`,
+          )
+        } else if (error.status === 500) {
+          applyFileFindError(
+            state,
+            'internal',
+            500,
+            error.code,
+            `File find failed (${error.message}).`,
+          )
+        } else {
+          applyFileFindError(
+            state,
+            'http_error',
+            error.status,
+            error.code,
+            `File find failed with HTTP ${error.status} (${error.message}).`,
+          )
+        }
+      } else {
+        applyFileFindError(
+          state,
+          'network_error',
+          undefined,
+          undefined,
+          `File find failed: ${String(error)}. The file view and URL were left unchanged.`,
+        )
+      }
+    }
+  })()
+}
+
+function locateFileFindMatch(
+  entry: FileFindEntry,
+  needle: string,
+): { from: number; to: number } | null {
+  if (
+    !currentPath ||
+    !currentFilePin ||
+    !snapshotId ||
+    currentFilePin !== snapshotId
+  ) {
+    return null
+  }
+  if (entry.end_line !== entry.line) return null
+  const relative = entry.line - currentStartLine
+  if (
+    !Number.isInteger(relative) ||
+    relative < 0 ||
+    relative >= view.state.doc.lines
+  ) {
+    return null
+  }
+  const line = view.state.doc.line(relative + 1)
+  if (
+    !Number.isInteger(entry.character) ||
+    !Number.isInteger(entry.end_character) ||
+    entry.character < 0 ||
+    entry.end_character > line.text.length ||
+    entry.character >= entry.end_character
+  ) {
+    return null
+  }
+  // UTF-16 code-unit offsets match JS string indices and CodeMirror doc
+  // positions. Verify the literal bytes/units at the returned coordinates
+  // actually equal the needle before drawing any highlight (never silently
+  // clamp to an unrelated glyph or claim a stale window's match).
+  if (line.text.slice(entry.character, entry.end_character) !== needle) {
+    return null
+  }
+  return {
+    from: line.from + entry.character,
+    to: line.from + entry.end_character,
+  }
+}
+
+function applyFileFindHighlight(entry: FileFindEntry, needle: string): boolean {
+  const located = locateFileFindMatch(entry, needle)
+  if (!located) {
+    clearFileFindHighlight()
+    return false
+  }
+  view.dispatch({
+    effects: setFileFindHighlight.of(
+      Decoration.set([
+        Decoration.mark({ class: 'file-find-match' }).range(
+          located.from,
+          located.to,
+        ),
+      ]),
+    ),
+  })
+  view.dispatch({
+    effects: EditorView.scrollIntoView(located.from, { y: 'center' }),
+  })
+  return true
+}
+
+function reapplyActiveFileFindHighlight(): void {
+  const state = fileFindState
+  if (
+    !fileFindPanelOpen ||
+    !state ||
+    state.phase !== 'success' ||
+    state.activeIndex === null
+  ) {
+    return
+  }
+  const entry = state.entries[state.activeIndex]
+  if (!entry) return
+  applyFileFindHighlight(entry, state.needle)
+}
+
+async function selectFileFindResult(
+  index: number,
+  row: HTMLButtonElement,
+  token: number,
+): Promise<void> {
+  const state = fileFindState
+  if (
+    !state ||
+    state.phase !== 'success' ||
+    !fileFindPanelOpen ||
+    fileFindToken !== token ||
+    state.token !== token
+  ) {
+    return
+  }
+  if (
+    state.path !== currentPath ||
+    state.snapshotId !== currentFilePin ||
+    state.snapshotId !== snapshotId
+  ) {
+    return
+  }
+  const entry = state.entries[index]
+  if (!entry) return
+  const navigationToken = ++fileFindNavigationToken
+  clearFileFindHighlight()
+  state.activeIndex = index
+  if (fileFindResultsEl) {
+    for (const button of Array.from(
+      fileFindResultsEl.querySelectorAll<HTMLButtonElement>('.file-find-hit'),
+    )) {
+      const active = button === row
+      button.classList.toggle('file-find-hit-active', active)
+      if (active) button.setAttribute('aria-current', 'true')
+      else button.removeAttribute('aria-current')
+    }
+  }
+  clearFileFindNavigationNote()
+  const pin = state.snapshotId
+  const path = state.path
+  const needle = state.needle
+  const stateToken = token
+  if (locateFileFindMatch(entry, needle)) {
+    if (
+      fileFindState !== state ||
+      fileFindToken !== stateToken ||
+      fileFindNavigationToken !== navigationToken
+    ) {
+      return
+    }
+    applyFileFindHighlight(entry, needle)
+    return
+  }
+  // The target line is already loaded in the current window but the literal
+  // at the returned coordinates did not match. Do not reload the same window
+  // (which would rewrite the URL) or fabricate a highlight: report the
+  // mismatch in the Find panel and leave the view untouched.
+  const relativeWindowLine = entry.line - currentStartLine
+  if (
+    Number.isInteger(relativeWindowLine) &&
+    relativeWindowLine >= 0 &&
+    relativeWindowLine < view.state.doc.lines
+  ) {
+    setFileFindNavigationNote(
+      'The returned coordinates did not match the literal text in the loaded window; no highlight was applied.',
+    )
+    return
+  }
+  const stillCurrent = (): boolean =>
+    fileFindPanelOpen &&
+    fileFindState === state &&
+    fileFindToken === stateToken &&
+    state.token === stateToken &&
+    fileFindNavigationToken === navigationToken &&
+    currentPath === path &&
+    currentFilePin === pin &&
+    snapshotId === pin
+  const opened = await openFile(path, entry.line, undefined, {
+    snapshot: pin,
+    deferViewCommit: true,
+    isStillCurrent: stillCurrent,
+    recordHistory: false,
+  })
+  if (!stillCurrent()) return
+  if (opened.status === 'committed') {
+    if (
+      fileFindState !== state ||
+      state.token !== stateToken ||
+      state.activeIndex !== index
+    ) {
+      return
+    }
+    if (!applyFileFindHighlight(entry, needle)) {
+      setFileFindNavigationNote(
+        'Loaded the target window, but the returned coordinates did not match the literal text in it; no highlight was applied.',
+      )
+    }
+  } else if (opened.status === 'failed') {
+    setFileFindNavigationNote(
+      `Could not load the target window (${String(opened.error ?? 'error')}); no highlight was applied. The current file view was left unchanged.`,
+    )
+  }
+}
+
 /**
  * Open a file. With a target line, load a bounded window around it and
  * remember its absolute start; without one, start at the beginning.
@@ -5544,9 +6513,17 @@ async function openFile(
     return { status: 'failed' }
   }
   const deferred = opts.deferViewCommit === true
+  const sameFileForFind =
+    currentPath === path &&
+    currentFilePin === requestedPin &&
+    fileFindState !== null &&
+    fileFindState.path === path &&
+    fileFindState.snapshotId === requestedPin
   let epoch = viewEpoch
   let detail = detailEpoch
   if (!deferred) {
+    if (!sameFileForFind) invalidateFileFindForNavigation()
+    else clearFileFindHighlight()
     restoreNormalStats()
     epoch = ++viewEpoch
     detail = ++detailEpoch
@@ -5554,6 +6531,7 @@ async function openFile(
     // Old content may still be on screen until the new file arrives; it must
     // not accept clicks that would use the new request's coordinates.
     currentPath = null
+    currentFilePin = null
     currentEndLine = 0
     clearXref()
     clearSpanDecorations()
@@ -5598,6 +6576,8 @@ async function openFile(
     }
     if (deferred) {
       if (!(opts.isStillCurrent?.() ?? false)) return { status: 'superseded' }
+      if (!sameFileForFind) invalidateFileFindForNavigation()
+      else clearFileFindHighlight()
       // Selected-symbol file opens commit the view only after the file fetch
       // succeeds; failures leave the candidate list, row state, URL/history,
       // stats and candidate ownership untouched.
@@ -5606,6 +6586,7 @@ async function openFile(
       detail = ++detailEpoch
       invalidatePathPrefixSearch()
       currentPath = null
+      currentFilePin = null
       currentEndLine = 0
       clearXref()
       clearSpanDecorations()
@@ -5626,6 +6607,7 @@ async function openFile(
       focusRow.dataset.resultBatch === String(resultBatch) &&
       document.activeElement === focusRow
     currentPath = path
+    currentFilePin = requestedPin
     currentStartLine = res.start_line
     currentEndLine = res.end_line
     const trailingSyntheticEmpty =
@@ -5647,7 +6629,10 @@ async function openFile(
           .map((line) => line.replace(/\r+$/, ''))
           .join('\n'),
       },
-      effects: langCompartment.reconfigure(langExt(res.lang)),
+      effects: [
+        langCompartment.reconfigure(langExt(res.lang)),
+        setFileFindHighlight.of(Decoration.none),
+      ],
     })
     const urlChar = opts.recordChar ?? targetChar
     const state = fileUrlState(
@@ -5669,6 +6654,7 @@ async function openFile(
         void showXref(targetLine, targetChar, epoch, false)
       }
     }
+    if (sameFileForFind && fileFindPanelOpen) reapplyActiveFileFindHighlight()
     if (shouldFocusEditor) view.focus()
     void loadSpans(path, res.start_line, res.end_line, epoch, requestedPin)
     return { status: 'committed', fileEpoch: epoch, detailEpoch: detail }
@@ -11799,6 +12785,8 @@ async function applyUrlState(
   // Recording is controlled by the caller (`recordHistory: false` /
   // `record: false`), not by a global suppression that would also drop a
   // user's new search/file while a slow restore is still pending.
+  currentFilePin = null
+  invalidateFileFindForNavigation()
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
   invalidateSymbolPrefixSuggestions()
@@ -12094,6 +13082,10 @@ resultsEl.addEventListener('keydown', (event) => {
 })
 
 searchModeEl.addEventListener('change', () => {
+  // A search-mode change is a new view intent even when the draft is empty
+  // (early return below): old file-find results/highlights must not linger,
+  // while the Find in file entry stays available for the current file view.
+  invalidateFileFindForNavigation({ keepEntry: true })
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
   invalidateSymbolPrefixSuggestions()

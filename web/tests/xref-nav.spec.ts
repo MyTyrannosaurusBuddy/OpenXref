@@ -187,6 +187,13 @@ interface MockOptions {
   xrefDelayMs?: number | ((url: URL) => number)
   refsDelayMs?: number
   refsExactPathCapability?: boolean
+  /** #156 whole-file literal find capability/response/race controls. */
+  fileFindCapability?: boolean
+  fileFind?:
+    | { status?: number; json: Record<string, unknown> }
+    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+  fileFindDelayMs?: number | ((url: URL) => number)
+  fileFindGate?: Promise<void> | ((url: URL) => Promise<void>)
   /** Optional #130 reference-preview file window response/error per request. */
   fileWindow?:
     | { status?: number; json: Record<string, unknown> }
@@ -422,6 +429,54 @@ async function installMocks(page: Page, options: MockOptions = {}) {
       })
       return
     }
+    if (p === '/api/v1/file/find') {
+      const delayMs =
+        typeof options.fileFindDelayMs === 'function'
+          ? options.fileFindDelayMs(url)
+          : options.fileFindDelayMs ?? 0
+      await delay(delayMs)
+      if (options.fileFindGate) {
+        const gate =
+          typeof options.fileFindGate === 'function'
+            ? options.fileFindGate(url)
+            : options.fileFindGate
+        await gate
+      }
+      const custom =
+        typeof options.fileFind === 'function'
+          ? options.fileFind(url)
+          : options.fileFind
+      if (custom) {
+        await route.fulfill({
+          status: custom.status ?? 200,
+          json: custom.json,
+        })
+        return
+      }
+      const path = url.searchParams.get('path') ?? ''
+      const needle = url.searchParams.get('needle') ?? ''
+      await route.fulfill({
+        json: {
+          snapshot_id: snapshotNow,
+          path,
+          needle,
+          limit: 20,
+          entries: [],
+          outcome: 'complete',
+          work: {
+            algorithm: 'content_pack_bytes_kmp_utf16_lines',
+            scan_budget_bytes: 8388608,
+            bytes_read: 0,
+            bytes_scanned: 0,
+            files_read: 1,
+            files_scanned: 1,
+            matches_seen: 0,
+            entries_returned: 0,
+          },
+        },
+      })
+      return
+    }
     if (p === '/api/v1/file') {
       const delayMs =
         typeof options.fileWindowDelayMs === 'function'
@@ -475,6 +530,8 @@ async function installMocks(page: Page, options: MockOptions = {}) {
                   ? INCLUDE
                   : path === 'src/eol.c'
                     ? MIXED_EOL
+                    : path === 'src/repeat.c'
+                      ? 'aaaa\nababa\n'
                     : path === 'README.md'
                     ? '# fixture\n'
                     : SYSTEMCALLS
@@ -968,6 +1025,9 @@ async function installMocks(page: Page, options: MockOptions = {}) {
             ...(options.symbolLocationCapability === true
               ? ['/api/v1/symbols/location']
               : []),
+            ...(options.fileFindCapability === true
+              ? ['/api/v1/file/find']
+              : []),
             ...(options.treeDescendantCapability === true
               ? ['/api/v1/tree/descendants']
               : []),
@@ -1007,6 +1067,7 @@ async function installMocks(page: Page, options: MockOptions = {}) {
               options.symbolNameQualifiedCapability === true,
             refs_exact_path: options.refsExactPathCapability === true,
             symbol_location_by_id: options.symbolLocationCapability === true,
+            file_literal_find: options.fileFindCapability === true,
           },
           ...(diffPair ? { file_diff_pair: diffPair } : {}),
         },
@@ -29315,4 +29376,1087 @@ test('exact path accumulated returned-row evidence stays partial across a comple
   await expect(status).toHaveAttribute('data-evidence-complete', 'true')
   await expect(page.locator('.xref-refs-partial-note')).toHaveCount(0)
   await expect(page.locator('.xref-ref-partial')).toHaveCount(0)
+})
+
+// ---------------------------------------------------------------------------
+// #156 fixed-snapshot whole-file literal find in the open file view
+// ---------------------------------------------------------------------------
+
+function fileFindEntry(
+  line: number,
+  character: number,
+  needle: string,
+  byteStart: number,
+): Record<string, unknown> {
+  return {
+    line,
+    character,
+    end_line: line,
+    end_character: character + needle.length,
+    byte_start: byteStart,
+    byte_end: byteStart + new TextEncoder().encode(needle).length,
+  }
+}
+
+function fileFindBody(
+  snapshot_id: string,
+  path: string,
+  needle: string,
+  entries: Array<Record<string, unknown>>,
+  outcome: 'complete' | 'truncated' | 'budget_exhausted' = 'complete',
+  workOverrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const bytes = new TextEncoder().encode(needle).length
+  const defaultBytesRead =
+    outcome === 'budget_exhausted' ? 8388608 : Math.max(64, bytes)
+  const work = {
+    algorithm: 'content_pack_bytes_kmp_utf16_lines',
+    scan_budget_bytes: 8388608,
+    bytes_read: defaultBytesRead,
+    bytes_scanned: defaultBytesRead,
+    files_read: 1,
+    files_scanned: 1,
+    matches_seen: outcome === 'truncated' ? 21 : entries.length,
+    entries_returned: entries.length,
+    ...workOverrides,
+  }
+  return {
+    snapshot_id,
+    path,
+    needle,
+    limit: 20,
+    entries,
+    outcome,
+    work,
+  }
+}
+
+function findSpansForPath(url: URL) {
+  return {
+    ...defaultSpans,
+    path: url.searchParams.get('path') ?? '',
+    start_line: Number(url.searchParams.get('start_line') ?? '0'),
+    end_line: Number(url.searchParams.get('end_line') ?? '0'),
+    spans: [],
+    includes: [],
+  }
+}
+
+test('file find explicit literal flow preserves API order/overlaps and renderer coordinates, keeps focus and sends no implicit reads', async ({
+  page,
+}) => {
+  const findRequests: string[] = []
+  await installMocks(page, {
+    fileFindCapability: true,
+    spans: findSpansForPath,
+    fileFind: (url) => {
+      findRequests.push(url.toString())
+      const path = url.searchParams.get('path') ?? ''
+      const needle = url.searchParams.get('needle') ?? ''
+      if (path === 'src/repeat.c' && needle === 'aa') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(0, 0, needle, 0),
+            fileFindEntry(0, 1, needle, 1),
+            fileFindEntry(0, 2, needle, 2),
+          ]),
+        }
+      }
+      if (path === 'src/repeat.c' && needle === 'aba') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(1, 0, needle, 5),
+            fileFindEntry(1, 2, needle, 7),
+          ]),
+        }
+      }
+      return { json: fileFindBody(SNAPSHOT, path, needle, []) }
+    },
+  })
+  const counts = { find: 0, file: 0, xref: 0 }
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    const path = url.pathname.replace(/^\/openxref/, '')
+    if (path === '/api/v1/file/find') counts.find += 1
+    else if (path === '/api/v1/file') counts.file += 1
+    else if (path === '/api/v1/xref') counts.xref += 1
+  })
+  await page.goto(`./?path=src/repeat.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('repeat.c')
+  await expect(page.locator('.cm-line')).toHaveCount(3)
+  const baselineFile = counts.file
+  const baselineXref = counts.xref
+  const initialUrl = page.url()
+  const initialHistory = await page.evaluate(() => history.length)
+
+  await expect(page.locator('.file-find-open')).toBeVisible()
+  await page.locator('.file-find-open').click()
+  await expect(page.locator('.file-find')).toBeVisible()
+  await expect(page.locator('.file-find-input')).toBeFocused()
+  expect(findRequests).toHaveLength(0)
+  expect(counts.find).toBe(0)
+  expect(counts.file).toBe(baselineFile)
+  expect(counts.xref).toBe(baselineXref)
+
+  await page.locator('.file-find-input').fill('aa')
+  expect(findRequests).toHaveLength(0)
+  await page.locator('.file-find-input').press('Enter')
+  expect(findRequests).toHaveLength(1)
+  expect(counts.find).toBe(1)
+  const requestUrl = new URL(findRequests[0])
+  expect(requestUrl.pathname.replace(/^\/openxref/, '')).toBe(
+    '/api/v1/file/find',
+  )
+  expect([...requestUrl.searchParams.keys()].sort()).toEqual([
+    'needle',
+    'path',
+    'snapshot_id',
+  ])
+  expect(requestUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(requestUrl.searchParams.get('path')).toBe('src/repeat.c')
+  expect(requestUrl.searchParams.get('needle')).toBe('aa')
+  expect(findRequests[0]).toContain('needle=aa')
+  expect(findRequests[0]).not.toMatch(/limit=|budget=|cursor=/)
+
+  const hits = page.locator('.file-find-hit')
+  await expect(hits).toHaveCount(3)
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute(
+    'data-outcome',
+    'complete',
+  )
+  await expect(page.locator('.file-find-outcome')).toContainText(
+    'complete · 3 matches returned',
+  )
+  await expect(page.locator('.file-find-empty')).toHaveCount(0)
+  for (const [index, expected] of [
+    [0, ['0', '0', '2', '0', '2']],
+    [1, ['0', '1', '3', '1', '3']],
+    [2, ['0', '2', '4', '2', '4']],
+  ] as const) {
+    const row = hits.nth(index)
+    await expect(row).toHaveAttribute('data-index', String(index))
+    await expect(row).toHaveAttribute('data-snapshot-id', SNAPSHOT)
+    await expect(row).toHaveAttribute('data-path', 'src/repeat.c')
+    await expect(row).toHaveAttribute('data-needle', 'aa')
+    await expect(row).toHaveAttribute('data-line', expected[0])
+    await expect(row).toHaveAttribute('data-character', expected[1])
+    await expect(row).toHaveAttribute('data-end-character', expected[2])
+    await expect(row).toHaveAttribute('data-byte-start', expected[3])
+    await expect(row).toHaveAttribute('data-byte-end', expected[4])
+  }
+
+  // Tab from the input reaches the submit button and then result rows; Enter
+  // activates the focused row and highlights the exact literal match.
+  await expect(page.locator('.file-find-input')).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.file-find-submit')).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(hits.nth(0)).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.file-find-match')).toHaveCount(1)
+  await expect(page.locator('.file-find-match')).toHaveText('aa')
+  await expect(hits.nth(0)).toHaveAttribute('aria-current', 'true')
+  expect(await page.locator('.file-find-hit').count()).toBe(3)
+  expect(counts.find).toBe(1)
+  expect(counts.file).toBe(baselineFile)
+  expect(counts.xref).toBe(baselineXref)
+  expect(page.url()).toBe(initialUrl)
+  expect(await page.evaluate(() => history.length)).toBe(initialHistory)
+
+  // Clicking the third overlapping row moves the highlight there without any
+  // extra request or URL/history change.
+  await hits.nth(2).click()
+  await expect(hits.nth(2)).toHaveAttribute('aria-current', 'true')
+  await expect(page.locator('.file-find-match')).toHaveCount(1)
+  await expect(page.locator('.file-find-match')).toHaveText('aa')
+  expect(counts.find).toBe(1)
+  expect(page.url()).toBe(initialUrl)
+  expect(await page.evaluate(() => history.length)).toBe(initialHistory)
+
+  // Opening/closing another #xref panel (File history) leaves Find open with
+  // its results/highlight intact and sends no extra Find request.
+  await page.locator('.file-history-open').click()
+  await expect(page.locator('.file-history-panel')).toBeVisible()
+  await expect(page.locator('#file-find')).toBeVisible()
+  await expect(page.locator('.file-find-hit')).toHaveCount(3)
+  await expect(page.locator('.file-find-match')).toHaveText('aa')
+  await page.locator('.file-history-close').click()
+  await expect(page.locator('.file-history-panel')).toHaveCount(0)
+  await expect(page.locator('#file-find')).toBeVisible()
+  await expect(page.locator('.file-find-hit')).toHaveCount(3)
+  await expect(page.locator('.file-find-match')).toHaveText('aa')
+  expect(counts.find).toBe(1)
+
+  // Input changes invalidate old results and highlights without a request.
+  await page.locator('.file-find-input').fill('aba')
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await expect(page.locator('.file-find-outcome')).toHaveCount(0)
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  expect(findRequests).toHaveLength(1)
+  await page.locator('.file-find-input').press('Enter')
+  expect(findRequests).toHaveLength(2)
+  await expect(hits).toHaveCount(2)
+  await expect(hits.nth(0)).toHaveAttribute('data-line', '1')
+  await expect(hits.nth(0)).toHaveAttribute('data-character', '0')
+  await expect(hits.nth(1)).toHaveAttribute('data-line', '1')
+  await expect(hits.nth(1)).toHaveAttribute('data-character', '2')
+  await hits.nth(1).click()
+  await expect(page.locator('.file-find-match')).toHaveText('aba')
+  expect(counts.file).toBe(baselineFile)
+  expect(counts.xref).toBe(baselineXref)
+
+  // Explicit Escape/close returns focus to the Find in file entry.
+  await hits.nth(1).press('Escape')
+  await expect(page.locator('.file-find')).toBeHidden()
+  await expect(page.locator('.file-find-open')).toBeFocused()
+  expect(findRequests).toHaveLength(2)
+  expect(counts.find).toBe(2)
+  expect(page.url()).toBe(initialUrl)
+  expect(await page.evaluate(() => history.length)).toBe(initialHistory)
+})
+
+test('file find separates complete, truncated, budget_exhausted, typed errors, local validation and renders malicious text as inert data', async ({
+  page,
+}) => {
+  let findCalls = 0
+  const fileRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.method() !== 'GET') return
+    const pathname = new URL(request.url()).pathname.replace(/^\/openxref/, '')
+    if (pathname === '/api/v1/file') fileRequests.push(request.url())
+  })
+  await installMocks(page, {
+    fileFindCapability: true,
+    spans: findSpansForPath,
+    fileFind: (url) => {
+      findCalls += 1
+      const path = url.searchParams.get('path') ?? ''
+      const needle = url.searchParams.get('needle') ?? ''
+      if (needle === 'empty') {
+        return { json: fileFindBody(SNAPSHOT, path, needle, [], 'complete') }
+      }
+      if (needle === 'badentrycoords') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            {
+              line: 1,
+              character: 0,
+              end_line: 1,
+              end_character: 99,
+              byte_start: 0,
+              byte_end: 1,
+            },
+          ]),
+        }
+      }
+      if (needle === 'badwork') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [], 'complete', {
+            entries_returned: 5,
+          }),
+        }
+      }
+      if (needle === 'badworkcount') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [], 'complete', {
+            bytes_read: 5,
+            bytes_scanned: 10,
+          }),
+        }
+      }
+      if (needle === 'badneedle') {
+        return {
+          json: {
+            ...fileFindBody(SNAPSHOT, path, needle, []),
+            needle: 'other',
+          },
+        }
+      }
+      if (needle === 'badlimit') {
+        return {
+          json: {
+            ...fileFindBody(SNAPSHOT, path, needle, []),
+            limit: 21,
+          },
+        }
+      }
+      if (needle === 'wrongplace') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            {
+              line: 1,
+              character: 0,
+              end_line: 1,
+              end_character: 10,
+              byte_start: 2,
+              byte_end: 12,
+            },
+          ]),
+        }
+      }
+      if (needle === 'trunc') {
+        const entries = Array.from({ length: 20 }, () =>
+          fileFindEntry(0, 0, needle, 0),
+        )
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, entries, 'truncated', {
+            matches_seen: 21,
+          }),
+        }
+      }
+      if (needle === 'budget') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [], 'budget_exhausted', {
+            bytes_read: 8388608,
+            bytes_scanned: 8388608,
+          }),
+        }
+      }
+      if (needle === 'snap') {
+        return {
+          status: 409,
+          json: {
+            error: 'snapshot pin mismatch',
+            code: 'snapshot_mismatch',
+            retryable: false,
+          },
+        }
+      }
+      if (needle === 'content') {
+        return {
+          status: 409,
+          json: {
+            error: 'file content is binary (NUL in the first 8 KiB)',
+            code: 'file_content_unavailable',
+            retryable: false,
+          },
+        }
+      }
+      if (needle === 'missing') {
+        return {
+          status: 404,
+          json: { error: 'file missing', code: 'not_found', retryable: false },
+        }
+      }
+      if (needle === 'bad') {
+        return {
+          status: 400,
+          json: {
+            error: 'bad literal <img src=x onerror="window.__fileFindPwned=1">',
+            code: 'bad_request',
+            retryable: false,
+          },
+        }
+      }
+      if (needle === 'boom') {
+        return {
+          status: 500,
+          json: {
+            error: '<img src=x onerror="window.__fileFindPwned=1">',
+            code: 'internal',
+            retryable: false,
+          },
+        }
+      }
+      if (needle === 'invalidpin') {
+        return {
+          json: fileFindBody(OLD_SNAPSHOT, path, needle, [], 'complete'),
+        }
+      }
+      if (needle === 'invalidshape') {
+        return {
+          json: {
+            snapshot_id: SNAPSHOT,
+            path,
+            needle,
+            limit: 20,
+            entries: [],
+            outcome: 'complete',
+          },
+        }
+      }
+      if (path === 'src/eol.c' && needle === 'b') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(1, 0, needle, 3),
+          ]),
+        }
+      }
+      if (path === 'src/eol.c' && needle === 'c') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(1, 2, needle, 5),
+          ]),
+        }
+      }
+      if (path === 'src/eol.c' && needle === '😀x') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(2, 0, needle, 7),
+          ]),
+        }
+      }
+      return { json: fileFindBody(SNAPSHOT, path, needle, []) }
+    },
+  })
+  await page.route(/\/api\/v1\/file\/find\?/, async (route) => {
+    const needle = new URL(route.request().url()).searchParams.get('needle')
+    if (needle === 'netfail') {
+      await route.abort('failed')
+      return
+    }
+    await route.fallback()
+  })
+  await page.goto(`./?path=src/eol.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('eol.c')
+  await expect(page.locator('.cm-line')).toHaveCount(4)
+  const sourceBefore = await page.evaluate(
+    () =>
+      (window as unknown as {
+        __xrefView: { state: { doc: { toString: () => string } } }
+      }).__xrefView.state.doc.toString(),
+  )
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  await page.locator('.file-find-open').click()
+  const input = page.locator('.file-find-input')
+  await expect(input).toBeFocused()
+
+  const expectSourceUrlFocusStable = async () => {
+    await expect(input).toBeFocused()
+    expect(
+      await page.evaluate(
+        () =>
+          (window as unknown as {
+            __xrefView: { state: { doc: { toString: () => string } } }
+          }).__xrefView.state.doc.toString(),
+      ),
+    ).toBe(sourceBefore)
+    expect(page.url()).toBe(urlBefore)
+    expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+    await expect(page.locator('.cm-content')).toContainText('😀x')
+  }
+
+  await input.fill('empty')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute(
+    'data-outcome',
+    'complete',
+  )
+  await expect(page.locator('.file-find-outcome')).toContainText(
+    'complete · 0 matches returned',
+  )
+  await expect(page.locator('.file-find-empty')).toBeVisible()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await expectSourceUrlFocusStable()
+
+  await input.fill('trunc')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute(
+    'data-outcome',
+    'truncated',
+  )
+  await expect(page.locator('.file-find-outcome')).toContainText('truncated')
+  await expect(page.locator('.file-find-outcome')).toContainText(
+    'more matches exist',
+  )
+  await expect(page.locator('.file-find-outcome')).toContainText(
+    'not all results',
+  )
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await expect(page.locator('.file-find-empty')).toHaveCount(0)
+  expect(await page.locator('.file-find').textContent()).not.toMatch(/load more/i)
+  await expectSourceUrlFocusStable()
+
+  await input.fill('budget')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute(
+    'data-outcome',
+    'budget_exhausted',
+  )
+  await expect(page.locator('.file-find-outcome')).toContainText('partial')
+  await expect(page.locator('.file-find-outcome')).toContainText(
+    'not a no-match',
+  )
+  await expect(page.locator('.file-find-partial-empty')).toBeVisible()
+  await expect(page.locator('.file-find-empty')).toHaveCount(0)
+  await expectSourceUrlFocusStable()
+
+  for (const [needle, kind, status, code] of [
+    ['snap', 'snapshot_mismatch', '409', 'snapshot_mismatch'],
+    ['content', 'content_unavailable', '409', 'file_content_unavailable'],
+    ['missing', 'not_found', '404', 'not_found'],
+    ['bad', 'bad_request', '400', 'bad_request'],
+    ['boom', 'internal', '500', 'internal'],
+  ] as const) {
+    await input.fill(needle)
+    await input.press('Enter')
+    const error = page.locator('.file-find-error')
+    await expect(error).toBeVisible()
+    await expect(error).toHaveAttribute('data-error-kind', kind)
+    await expect(error).toHaveAttribute('data-error-code', code)
+    await expect(error).toHaveAttribute('data-http-status', status)
+    await expect(page.locator('.file-find-hit')).toHaveCount(0)
+    await expect(page.locator('.file-find-match')).toHaveCount(0)
+    if (kind === 'snapshot_mismatch') {
+      await expect(error).toContainText('No fallback')
+    }
+    await expectSourceUrlFocusStable()
+  }
+  await expect(page.locator('.file-find-error')).toContainText('<img src=x')
+  expect(await page.locator('.file-find img').count()).toBe(0)
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __fileFindPwned?: number }).__fileFindPwned,
+    ),
+  ).toBeUndefined()
+  const callsAfterErrors = findCalls
+
+  await input.fill('invalidpin')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-error')).toHaveAttribute(
+    'data-error-kind',
+    'snapshot_mismatch',
+  )
+  await expect(page.locator('.file-find-error')).toHaveAttribute(
+    'data-error-code',
+    'snapshot_mismatch',
+  )
+  expect(
+    await page.locator('.file-find-error').getAttribute('data-http-status'),
+  ).toBeNull()
+  await expectSourceUrlFocusStable()
+
+  await input.fill('invalidshape')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-error')).toHaveAttribute(
+    'data-error-kind',
+    'invalid_response',
+  )
+  await expect(page.locator('.file-find-error')).toContainText(
+    'did not match the requested pin/path/needle/limit/outcome',
+  )
+  await expectSourceUrlFocusStable()
+
+  // Response structure/echo/work/coordinate validation is fail-closed: every
+  // malformed 200 response renders only a panel-local invalid_response error.
+  for (const [needle, message] of [
+    ['badneedle', 'did not match the requested pin/path/needle/limit/outcome'],
+    ['badlimit', 'did not match the requested pin/path/needle/limit/outcome'],
+    ['badentrycoords', 'coordinates are invalid for the literal needle'],
+    ['badwork', 'work accounting is invalid'],
+    ['badworkcount', 'work counters are inconsistent'],
+  ] as const) {
+    await input.fill(needle)
+    await input.press('Enter')
+    await expect(page.locator('.file-find-error')).toHaveAttribute(
+      'data-error-kind',
+      'invalid_response',
+    )
+    await expect(page.locator('.file-find-error')).toContainText(message)
+    await expect(page.locator('.file-find-hit')).toHaveCount(0)
+    await expect(page.locator('.file-find-match')).toHaveCount(0)
+    await expectSourceUrlFocusStable()
+  }
+
+  // Network/abort failure is a distinct typed error confined to the panel; it
+  // does not clear the source, move focus or rewrite URL/history.
+  await input.fill('netfail')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-error')).toHaveAttribute(
+    'data-error-kind',
+    'network_error',
+  )
+  await expect(page.locator('.file-find-error')).toContainText(
+    'file view and URL were left unchanged',
+  )
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  await expectSourceUrlFocusStable()
+
+  // Local validation: empty (no request), NUL (no request) and >4096 UTF-8
+  // bytes (no request) never reach the backend; the exact 4096-byte boundary
+  // is accepted and sent literally.
+  const callsBeforeLocal = findCalls
+  await input.fill('')
+  await page.locator('.file-find-submit').click()
+  await expect(page.locator('.file-find-status')).toContainText('non-empty')
+  await expect(page.locator('.file-find-error')).toHaveCount(0)
+  expect(findCalls).toBe(callsBeforeLocal)
+  await input.evaluate((element) => {
+    const target = element as HTMLInputElement
+    target.value = 'a\u0000b'
+    target.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await page.locator('.file-find-submit').click()
+  await expect(page.locator('.file-find-error')).toHaveAttribute(
+    'data-error-kind',
+    'invalid_input',
+  )
+  await expect(page.locator('.file-find-error')).toContainText('NUL')
+  expect(findCalls).toBe(callsBeforeLocal)
+  const exact4096 = 'é'.repeat(2048)
+  await input.fill(exact4096)
+  await input.press('Enter')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute(
+    'data-outcome',
+    'complete',
+  )
+  await expect(page.locator('.file-find-error')).toHaveCount(0)
+  expect(findCalls).toBe(callsBeforeLocal + 1)
+  await input.fill('é'.repeat(2048) + 'a')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-error')).toHaveAttribute(
+    'data-error-kind',
+    'invalid_input',
+  )
+  await expect(page.locator('.file-find-error')).toContainText('4096')
+  expect(findCalls).toBe(callsBeforeLocal + 1)
+  await input.focus()
+  await expectSourceUrlFocusStable()
+  expect(callsAfterErrors).toBeGreaterThan(0)
+
+  // In-window coordinates whose literal slice does not equal the needle never
+  // reload the window, rewrite URL/history or fake a highlight; the panel
+  // shows an explicit mismatch note instead.
+  const fileRequestsBeforeWrongPlace = fileRequests.length
+  await input.fill('wrongplace')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.locator('.file-find-hit').click()
+  await expect(page.locator('.file-find-hit')).toHaveAttribute(
+    'aria-current',
+    'true',
+  )
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  await expect(page.locator('.file-find-note')).toBeVisible()
+  await expect(page.locator('.file-find-note')).toContainText(
+    'did not match the literal text in the loaded window',
+  )
+  await expect(page.locator('.file-find-error')).toHaveCount(0)
+  expect(fileRequests.length).toBe(fileRequestsBeforeWrongPlace)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+  expect(
+    await page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            __xrefView: { state: { doc: { toString: () => string } } }
+          }
+        ).__xrefView.state.doc.toString(),
+    ),
+  ).toBe(sourceBefore)
+
+  // Actual renderer coordinates in the loaded window: CRLF trailing CR is
+  // trimmed by the existing viewer contract while the bare CR stays a real
+  // character; emoji is two UTF-16 code units. Highlights cover the exact
+  // needle without any clamping or stale-window fabrication.
+  await input.fill('b')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.locator('.file-find-hit').click()
+  await expect(page.locator('.file-find-match')).toHaveText('b')
+  expect(
+    await page.evaluate(() => {
+      const view = (
+        window as unknown as {
+          __xrefView: { state: { doc: { line: (n: number) => { text: string } } } }
+        }
+      ).__xrefView
+      return view.state.doc.line(2).text
+    }),
+  ).toBe('b\rc')
+  await input.fill('c')
+  await input.press('Enter')
+  await page.locator('.file-find-hit').click()
+  await expect(page.locator('.file-find-match')).toHaveText('c')
+  await input.fill('😀x')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveAttribute(
+    'data-character',
+    '0',
+  )
+  await expect(page.locator('.file-find-hit')).toHaveAttribute(
+    'data-end-character',
+    '3',
+  )
+  await page.locator('.file-find-hit').click()
+  await expect(page.locator('.file-find-match')).toHaveText('😀x')
+  expect(
+    await page.evaluate(() => {
+      const view = (
+        window as unknown as {
+          __xrefView: {
+            state: { doc: { line: (n: number) => { text: string }; lines: number } }
+          }
+        }
+      ).__xrefView
+      return { line3: view.state.doc.line(3).text, lines: view.state.doc.lines }
+    }),
+  ).toEqual({ line3: '😀x', lines: 4 })
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+})
+
+test('file find capability gate hides the entry when disabled and exposes no requests', async ({
+  page,
+}) => {
+  let findRequests = 0
+  page.on('request', (request) => {
+    if (request.url().includes('/api/v1/file/find')) findRequests += 1
+  })
+  await installMocks(page, { fileFindCapability: false, spans: findSpansForPath })
+  await page.goto('./')
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await expect(page.locator('.file-find-open')).toHaveCount(0)
+  await expect(page.locator('#file-find')).toBeHidden()
+  await page.goto(`./?path=src/systemcalls.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.file-find-open')).toHaveCount(0)
+  await expect(page.locator('#file-find')).toBeHidden()
+  expect(findRequests).toBe(0)
+  await expect(page.locator('.file-history-open')).toHaveCount(1)
+})
+
+test('file find invalidates on input, close/Escape, search/file changes and in-app Back/Forward while keeping focus rules', async ({
+  page,
+}) => {
+  let findCalls = 0
+  await installMocks(page, {
+    fileFindCapability: true,
+    spans: findSpansForPath,
+    fileFind: (url) => {
+      findCalls += 1
+      const path = url.searchParams.get('path') ?? ''
+      const needle = url.searchParams.get('needle') ?? ''
+      if (path === 'src/systemcalls.c' && needle === 'panic') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(3, 4, needle, 35),
+          ]),
+        }
+      }
+      return { json: fileFindBody(SNAPSHOT, path, needle, []) }
+    },
+  })
+  await page.goto('./')
+  await expect(page.locator('#stats')).toContainText('2 files')
+  await expect(page.locator('.file-find-open')).toHaveCount(0)
+  await page.locator('#search').fill('panic')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  // In-app Back goes to search results; Forward returns to the same file via
+  // applyUrlState and must invalidate old find results (no stale panel/rows).
+  await page.locator('.file-find-open').click()
+  await page.locator('.file-find-input').fill('panic')
+  await page.locator('.file-find-input').press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.goBack()
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  const callsBeforeForward = findCalls
+  await page.goForward()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.file-find-open')).toBeVisible()
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  expect(findCalls).toBe(callsBeforeForward)
+
+  // Input change clears results; close and Escape return focus to the entry.
+  await page.locator('.file-find-open').click()
+  await page.locator('.file-find-input').fill('panic')
+  await page.locator('.file-find-input').press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.locator('.file-find-input').fill('pan')
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await expect(page.locator('.file-find-outcome')).toHaveCount(0)
+  await page.locator('.file-find-submit').click()
+  const callsAfterCloseSubmit = findCalls
+  await page.locator('.file-find-close').click()
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-open')).toBeFocused()
+  expect(findCalls).toBe(callsAfterCloseSubmit)
+  await page.locator('.file-find-open').click()
+  await page.locator('.file-find-input').fill('panic')
+  await page.locator('.file-find-input').press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.locator('.file-find-input').press('Escape')
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-open')).toBeFocused()
+
+  // A search/mode switch invalidates old results and a different file opened
+  // afterwards starts without stale find state.
+  await page.locator('.file-find-open').click()
+  await page.locator('.file-find-input').fill('panic')
+  await page.locator('.file-find-input').press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  const callsBeforeSearch = findCalls
+  await page.locator('#search').fill('panic')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.file-find-open')).toBeVisible()
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  expect(findCalls).toBe(callsBeforeSearch)
+  await expect(page.locator('.cm-content')).toContainText('panic')
+
+  // Mode change with an empty draft invalidates old results/highlights while
+  // the Find entry stays available for the still-open file view.
+  await page.locator('.file-find-open').click()
+  await page.locator('.file-find-input').fill('panic')
+  await page.locator('.file-find-input').press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.locator('.file-find-hit').click()
+  await expect(page.locator('.file-find-match')).toHaveCount(1)
+  const callsBeforeMode = findCalls
+  await page.locator('#search').fill('')
+  await page.locator('#search-mode').selectOption('file')
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  await expect(page.locator('.file-find-open')).toBeVisible()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  expect(findCalls).toBe(callsBeforeMode)
+})
+
+test('file find large-file target window preserves find state, does not commit stale windows, and drops late/error responses without touching focus/source/URL', async ({
+  page,
+}) => {
+  const findRequests: string[] = []
+  let pendingFindGate: Promise<void> = Promise.resolve()
+  let startPendingFind!: () => void
+  let pendingFindStarted = Promise.resolve()
+  const armPendingFind = () => {
+    let release!: () => void
+    pendingFindGate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    pendingFindStarted = new Promise<void>((resolve) => {
+      startPendingFind = resolve
+    })
+    return () => release()
+  }
+  await installMocks(page, {
+    fileFindCapability: true,
+    spans: findSpansForPath,
+    fileFindGate: async (url) => {
+      const needle = url.searchParams.get('needle') ?? ''
+      if (needle === 'lateFind' || needle === 'boomFind') {
+        startPendingFind()
+        await pendingFindGate
+      }
+    },
+    fileFind: (url) => {
+      findRequests.push(url.toString())
+      const path = url.searchParams.get('path') ?? ''
+      const needle = url.searchParams.get('needle') ?? ''
+      if (needle === 'boomFind') {
+        return {
+          status: 500,
+          json: {
+            error: 'late failure must not clear the view',
+            code: 'internal',
+            retryable: false,
+          },
+        }
+      }
+      if (needle === 'lateFind') {
+        return { json: fileFindBody(SNAPSHOT, path, needle, []) }
+      }
+      if (needle === 'early_marker') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(100, 5, needle, 4000),
+          ]),
+        }
+      }
+      if (needle === 'late_marker') {
+        return {
+          json: fileFindBody(SNAPSHOT, path, needle, [
+            fileFindEntry(5200, 5, needle, 100000),
+          ]),
+        }
+      }
+      return { json: fileFindBody(SNAPSHOT, path, needle, []) }
+    },
+  })
+  let holdWindow = false
+  let releaseWindow: () => void = () => {}
+  let markWindowStarted: () => void = () => {}
+  let windowStarted = Promise.resolve()
+  page.route('**/api/v1/file?**', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.replace(/^\/openxref/, '') !== '/api/v1/file') {
+      await route.fallback()
+      return
+    }
+    const start = Number(url.searchParams.get('start_line') ?? '0')
+    if (holdWindow && start >= 5000) {
+      markWindowStarted()
+      await new Promise<void>((resolve) => {
+        releaseWindow = resolve
+      })
+    }
+    await route.fallback()
+  })
+  await page.goto(`./?path=src/huge.c&snapshot_id=${SNAPSHOT}`)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6000')
+  const baselineUrl = page.url()
+  const baselineHistory = await page.evaluate(() => history.length)
+  const sourceBefore = await page.evaluate(
+    () =>
+      (window as unknown as {
+        __xrefView: { state: { doc: { toString: () => string } } }
+      }).__xrefView.state.doc.toString(),
+  )
+
+  await page.locator('.file-find-open').click()
+  const input = page.locator('.file-find-input')
+  await input.fill('early_marker')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.locator('.file-find-hit').click()
+  await expect(page.locator('.file-find-match')).toHaveText('early_marker')
+  expect(page.url()).toBe(baselineUrl)
+
+  // Select the >5000-line result: hold the target window fetch and replace
+  // the find with early_marker while it is pending. The stale late window
+  // must be dropped and the early highlight must win.
+  await input.fill('late_marker')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  holdWindow = true
+  windowStarted = new Promise<void>((resolve) => {
+    markWindowStarted = resolve
+  })
+  await page.locator('.file-find-hit').click()
+  await windowStarted
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6000')
+  await input.fill('early_marker')
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await input.press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await page.locator('.file-find-hit').click()
+  await expect(page.locator('.file-find-match')).toHaveText('early_marker')
+  releaseWindow()
+  await page.waitForTimeout(150)
+  await expect(page.locator('#filebar')).toContainText('lines 1–5000 of 6000')
+  await expect(page.locator('.file-find-match')).toHaveText('early_marker')
+  expect(page.url()).toBe(baselineUrl)
+
+  // Now perform the late result selection with a held target window and let
+  // it commit: panel/results persist and only the real target window gets the
+  // verified highlight.
+  await input.fill('late_marker')
+  await input.press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  windowStarted = new Promise<void>((resolve) => {
+    markWindowStarted = resolve
+  })
+  await page.locator('.file-find-hit').click()
+  await windowStarted
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  releaseWindow()
+  await expect(page.locator('#filebar')).toContainText('lines 5001–6000 of 6000')
+  await expect(page.locator('.file-find-match')).toHaveText('late_marker')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  await expect(page.locator('.file-find-hit')).toHaveAttribute(
+    'aria-current',
+    'true',
+  )
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute(
+    'data-outcome',
+    'complete',
+  )
+  const urlAfterWindow = new URL(page.url())
+  expect(urlAfterWindow.searchParams.get('path')).toBe('src/huge.c')
+  expect(urlAfterWindow.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(urlAfterWindow.searchParams.get('line')).toBe('5201')
+  expect(
+    await page.evaluate(() => {
+      const view = (
+        window as unknown as {
+          __xrefView: { state: { doc: { line: (n: number) => { text: string } } } }
+        }
+      ).__xrefView
+      return view.state.doc.line(201).text
+    }),
+  ).toBe('void late_marker(void) { }')
+  holdWindow = false
+
+  // Late find response after switching to search must be dropped; a late
+  // error must not steal focus, clear source or modify URL/history.
+  const releaseFind = armPendingFind()
+  await input.fill('lateFind')
+  await input.press('Enter')
+  await pendingFindStarted
+  await page.locator('.cm-content').click()
+  const focusBeforeSwitch = await page.evaluate(
+    () => document.activeElement?.className ?? '',
+  )
+  expect(focusBeforeSwitch).toContain('cm-content')
+  await page.locator('#search').fill('panic')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit').first()).toBeVisible()
+  releaseFind()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.hit').first()).toBeVisible()
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+
+  await page.locator('.hit').first().click()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await page.locator('.file-find-open').click()
+  const releaseErrorFind = armPendingFind()
+  await page.locator('.file-find-input').fill('boomFind')
+  await page.locator('.file-find-input').press('Enter')
+  await pendingFindStarted
+  const urlBeforeError = page.url()
+  const historyBeforeError = await page.evaluate(() => history.length)
+  const sourceBeforeError = await page.evaluate(
+    () =>
+      (window as unknown as {
+        __xrefView: { state: { doc: { toString: () => string } } }
+      }).__xrefView.state.doc.toString(),
+  )
+  await page.locator('.cm-content').click()
+  releaseErrorFind()
+  await expect(page.locator('.file-find-error')).toBeVisible()
+  await expect(page.locator('.file-find-error')).toHaveAttribute(
+    'data-error-kind',
+    'internal',
+  )
+  await expect(page.locator('.file-find-error')).toContainText(
+    'late failure must not clear the view',
+  )
+  expect(
+    await page.evaluate(() => document.activeElement?.className ?? ''),
+  ).toContain('cm-content')
+  expect(
+    await page.evaluate(
+      () =>
+        (window as unknown as {
+          __xrefView: { state: { doc: { toString: () => string } } }
+        }).__xrefView.state.doc.toString(),
+    ),
+  ).toBe(sourceBeforeError)
+  expect(page.url()).toBe(urlBeforeError)
+  expect(await page.evaluate(() => history.length)).toBe(historyBeforeError)
+  expect(sourceBefore.length).toBeGreaterThan(0)
+  expect(baselineHistory).toBeGreaterThan(0)
+  expect(
+    findRequests.filter((url) => url.includes('needle=boomFind')),
+  ).toHaveLength(1)
 })

@@ -26,6 +26,7 @@ export default defineConfig({
     '**/xref-refs-exact-path-real.e2e.ts',
     '**/xref-keyboard-a11y-real.e2e.ts',
     '**/xref-refs-keyboard-bounded-real.e2e.ts',
+    '**/file-find-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },
