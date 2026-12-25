@@ -863,6 +863,59 @@ class HarnessContractTest(unittest.TestCase):
         if self.binary is not None:
             self.assertNotIn(str(Path(self.binary).resolve()), serialized)
 
+    def test_offline_verifier_recomputes_hits_digest_and_oracle_negative_controls(self):
+        report = self.get_report()
+        B.validate_public_report(report)
+
+        # 1) Replace/duplicate a query entry (still 11 entries): must be rejected
+        # by frozen exact query-id order and independent per-query oracle check.
+        replaced = copy.deepcopy(report)
+        replaced["sizes"][0]["queries"][1] = copy.deepcopy(
+            replaced["sizes"][0]["queries"][0]
+        )
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(replaced)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # 2) Mutate first hit line to 999999 without updating digest: must be
+        # rejected even though self-reported oracle flags/digest remain hex.
+        mutated_hit = copy.deepcopy(report)
+        target_query = next(
+            q for q in mutated_hit["sizes"][0]["queries"] if q["hits"]
+        )
+        target_query["hits"][0]["line"] = 999999
+        with self.assertRaises(B.BenchError) as ctx:
+            B.validate_public_report(mutated_hit)
+        self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # 3) Inflate content_read_bytes AND self-reported oracle expected value
+        # together: recomputed raw Git blob oracle must still reject.
+        if report["probe"]["used"]:
+            mutated_bytes = copy.deepcopy(report)
+            target_query = next(
+                q
+                for q in mutated_bytes["sizes"][0]["queries"]
+                if q["counters"]["content_read_bytes"] is not None
+            )
+            target_query["counters"]["content_read_bytes"] += 1
+            target_query["oracle"]["expected_content_read_bytes"] += 1
+            for run in target_query["runs"]:
+                run["counts"]["content_read_bytes"] += 1
+                run["oracle"]["expected_content_read_bytes"] += 1
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(mutated_bytes)
+            self.assertEqual(ctx.exception.code, "report_consistency_violation")
+
+        # Deterministic in-memory blobs match the recorded manifest digest and
+        # query public hits/digest are independently reproducible.
+        params = report["parameters"]
+        for entry in report["sizes"]:
+            blobs = B.fixture_blobs_from_params(
+                int(entry["files"]), int(params["seed"]), float(params["non_ascii_ratio"])
+            )
+            self.assertEqual(B.fixture_manifest_sha256(blobs), entry["fixture"]["manifest_sha256"])
+            self.assertEqual(sum(len(raw) for _, raw in blobs), entry["fixture"]["bytes"])
+
     def test_report_oracle_details_kelvin_no_hit_cap_partial_and_phase(self):
         report = self.get_report()
         for entry in report["sizes"]:
@@ -893,11 +946,12 @@ class HarnessContractTest(unittest.TestCase):
             self.assertTrue(cap["outcome"]["truncated"])
             self.assertEqual(cap["outcome"]["next_offset"], 200)
             self.assertEqual(cap["counters"]["content_read_files"], cap["counters"]["scanned_files"])
-            self.assertEqual(cap["counters"]["content_read_files"], size // 4 + 1)
-            self.assertEqual(
-                cap["counters"]["content_read_bytes"],
-                cap["oracle"]["expected_content_read_bytes"],
-            )
+            if report["probe"]["used"]:
+                self.assertEqual(cap["counters"]["content_read_files"], size // 4 + 1)
+                self.assertEqual(
+                    cap["counters"]["content_read_bytes"],
+                    cap["oracle"]["expected_content_read_bytes"],
+                )
             first_start_line = cap["hits"][0]["start_line"]
             first_line = cap["hits"][0]["line"]
             for index, hit in enumerate(cap["hits"]):
@@ -913,8 +967,14 @@ class HarnessContractTest(unittest.TestCase):
             self.assertTrue(high["outcome"]["truncated"])
             self.assertEqual(high["outcome"]["next_offset"], 20)
             self.assertEqual(len(high["hits"]), 20)
-            self.assertEqual(high["counters"]["scanned_files"], 21)
-            self.assertEqual(high["counters"]["content_read_files"], 21)
+            if report["probe"]["used"]:
+                self.assertEqual(high["counters"]["scanned_files"], 21)
+                self.assertEqual(high["counters"]["content_read_files"], 21)
+            else:
+                # CLI/HTTP full_search_json inspects search(limit+1)=21 hits
+                # plus one lookahead file, while returning the first 20 hits.
+                self.assertEqual(high["counters"]["scanned_files"], 22)
+                self.assertIsNone(high["counters"]["content_read_files"])
             high_paths = [h["path"] for h in high["hits"]]
             self.assertEqual(high_paths, sorted(high_paths, key=lambda p: p.encode("utf-8")))
             self.assertEqual(len(set(high_paths)), 20)
@@ -922,8 +982,12 @@ class HarnessContractTest(unittest.TestCase):
             filtered = queries["path_filter"]
             self.assertTrue(all(h["path"].startswith("src/alpha/") for h in filtered["hits"]))
             self.assertEqual(filtered["outcome"]["next_offset"], 7)
-            self.assertEqual(filtered["counters"]["scanned_files"], 8)
-            self.assertEqual(filtered["counters"]["content_read_files"], 8)
+            if report["probe"]["used"]:
+                self.assertEqual(filtered["counters"]["scanned_files"], 8)
+                self.assertEqual(filtered["counters"]["content_read_files"], 8)
+            else:
+                self.assertEqual(filtered["counters"]["scanned_files"], 9)
+                self.assertIsNone(filtered["counters"]["content_read_files"])
 
             short = queries["short_full_scan"]
             self.assertTrue(short["counters"]["full_scan"])

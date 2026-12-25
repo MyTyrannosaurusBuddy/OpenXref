@@ -154,6 +154,14 @@ ratio），明确**不作通过阈值**。
   public report verifier 逐 run/聚合重算 wall、normal wall、observer
   overhead、phase stats，检查 oracle/计数/manifest digest/content 一致性与
   边界，并拒绝上述篡改与泄漏。
+- **离线 verifier 独立重算 oracle**：`validate_public_report` 不再信任报告
+  自报的 `oracle_passed`/`oracle`/`full_hits_sha256`；它从冻结 sizes/query ids
+  与参数确定性重建公开 fixture blobs，用同一 raw Git blob oracle 独立重算
+  每个 query 的完整 hits（含被公开投影省略的 `text`）、digest、counters 和
+  outcome，再与报告逐字段对比；CLI 无 probe fallback 按 `full_search_json`
+  的 `search(limit+1)` 页面语义重算并保留 `line`/`col`=null 口径。负控覆盖
+  替换/重复 query 条目、篡改 hit line、同时改 content_read_bytes 与自报
+  oracle expected 值。
 
 ## 实际 10k/100k 公开实跑（2026-12-25）
 

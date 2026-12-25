@@ -755,6 +755,29 @@ def fixture_manifest_from_params(
     return digest.hexdigest(), total_bytes, n_non_ascii
 
 
+def fixture_blobs_from_params(
+    size: int, seed: int, non_ascii_ratio: float
+) -> list[tuple[str, bytes]]:
+    """Deterministically rebuild public synthetic blobs in sorted path order."""
+    if size <= 0 or size > MAX_FILES:
+        fail("insufficient_resources", f"size {size} outside supported 1..={MAX_FILES}")
+    n_non_ascii = non_ascii_target(size, non_ascii_ratio)
+    kelvin_index = n_non_ascii - 1 if n_non_ascii > 0 else -1
+    blobs: list[tuple[str, bytes]] = []
+    for bucket_offset in range(3):
+        for index in range(bucket_offset, size, 3):
+            path = fixture_path(index)
+            raw = fixture_file_content(
+                index,
+                size,
+                seed,
+                kelvin_index,
+                index < n_non_ascii,
+            ).encode("utf-8")
+            blobs.append((path, raw))
+    return blobs
+
+
 def canonical_hits_sha256(hits: list[dict[str, Any]]) -> str:
     """Deterministic SHA-256 over the full normalized hit objects."""
     payload = json.dumps(
@@ -953,6 +976,39 @@ def build_oracle(spec: dict[str, Any], blobs: list[tuple[str, bytes]]) -> dict[s
         "hit_count": len(hits),
         "non_ascii_files": len(non_ascii_paths),
     }
+
+
+def build_cli_oracle_page(
+    spec: dict[str, Any], blobs: list[tuple[str, bytes]]
+) -> dict[str, Any]:
+    """Model CLI/HTTP page semantics: search(limit+1), return first limit hits.
+
+    `full_search_json` asks search for `limit + offset + 1` hits to distinguish
+    exact-limit from truncated, then returns the first `limit` hits. The CLI
+    fallback therefore sees scanned/candidate counters from that `limit+1`
+    search and `complete=false` when `has_more` even if `SearchOutcome.truncated`
+    itself was false.
+    """
+    limit = int(spec["limit"])
+    search_spec = dict(spec)
+    search_spec["limit"] = limit + 1
+    full = build_oracle(search_spec, blobs)
+    page_hits = full["hits"][:limit]
+    has_more = len(full["hits"]) > limit
+    complete = (not full["truncated"]) and not has_more
+    truncated = not complete
+    next_offset = limit if (has_more and len(page_hits) > 0 and limit <= 10000) else None
+    expected = dict(full)
+    expected.update(
+        {
+            "hits": page_hits,
+            "hit_count": len(page_hits),
+            "complete": complete,
+            "truncated": truncated,
+            "next_offset": next_offset,
+        }
+    )
+    return expected
 
 
 def phase_sum(phase_ns: dict[str, int]) -> int:
@@ -2163,9 +2219,15 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
     if not isinstance(report["sizes"], list) or not report["sizes"]:
         fail("report_allowlist_violation", "sizes must be a non-empty list")
     spec_by_id = {spec["id"]: spec for spec in FROZEN_QUERIES}
+    previous_size: int | None = None
     for size_entry in report["sizes"]:
         _check_keys(size_entry, SIZE_KEYS, "size")
         _consistency(_is_int(size_entry["files"]) and size_entry["files"] > 0, "size.files invalid")
+        _consistency(
+            previous_size is None or size_entry["files"] > previous_size,
+            "sizes must be unique and strictly ordered",
+        )
+        previous_size = int(size_entry["files"])
         fixture = size_entry["fixture"]
         _check_keys(fixture, FIXTURE_KEYS, "size.fixture")
         _check_hex64(fixture["manifest_sha256"], "fixture.manifest_sha256")
@@ -2175,8 +2237,13 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
         _consistency(_is_int(fixture["non_ascii_files"]) and 0 <= fixture["non_ascii_files"] <= fixture["files"], "fixture non_ascii invalid")
         _consistency(fixture["seed"] == params["seed"], "fixture seed mismatch")
         _consistency(fixture["non_ascii_ratio"] == params["non_ascii_ratio"], "fixture ratio mismatch")
-        recomputed_manifest, recomputed_bytes, recomputed_non_ascii = fixture_manifest_from_params(
+        recomputed_blobs = fixture_blobs_from_params(
             int(size_entry["files"]), int(params["seed"]), float(params["non_ascii_ratio"])
+        )
+        recomputed_manifest = fixture_manifest_sha256(recomputed_blobs)
+        recomputed_bytes = sum(len(raw) for _, raw in recomputed_blobs)
+        recomputed_non_ascii = non_ascii_target(
+            int(size_entry["files"]), float(params["non_ascii_ratio"])
         )
         _consistency(fixture["manifest_sha256"] == recomputed_manifest, "fixture manifest digest mismatch")
         _consistency(fixture["bytes"] == recomputed_bytes, "fixture bytes differ from manifest")
@@ -2191,6 +2258,11 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
             _consistency(size_entry["controls"]["counters_consistent"] is True, "size counters_consistent false")
         if not isinstance(size_entry["queries"], list) or len(size_entry["queries"]) != len(FROZEN_QUERIES):
             fail("report_allowlist_violation", "size.queries must contain the frozen query set")
+        _consistency(
+            [item.get("id") if isinstance(item, dict) else None for item in size_entry["queries"]]
+            == expected_ids,
+            "size.queries must be the frozen query ids in exact order",
+        )
         file_count = int(fixture["files"])
         total_bytes = int(fixture["bytes"])
         for query in size_entry["queries"]:
@@ -2231,6 +2303,91 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
             _check_public_hits(
                 query["hits"], outcome["hits_returned"], total_bytes, probe_used, query["id"]
             )
+            # Offline verifier independently rebuilds the deterministic public
+            # fixture blobs and oracle; it never trusts report self-attested
+            # hits/digest/oracle/counters/outcome.
+            expected_oracle = (
+                build_oracle(spec, recomputed_blobs)
+                if probe_used
+                else build_cli_oracle_page(spec, recomputed_blobs)
+            )
+            expected_full_hits = expected_oracle["hits"]
+            if probe_used:
+                expected_digest_hits = expected_full_hits
+            else:
+                expected_digest_hits = [
+                    {**hit, "line": None, "col": None} for hit in expected_full_hits
+                ]
+            expected_public_hits = [
+                {key: hit.get(key) for key in PUBLIC_HIT_KEYS}
+                for hit in expected_digest_hits
+            ]
+            _consistency(
+                query["hits"] == expected_public_hits,
+                f"{query['id']} public hits differ from recomputed raw Git blob oracle",
+            )
+            _consistency(
+                query["full_hits_sha256"] == canonical_hits_sha256(expected_digest_hits),
+                f"{query['id']} full_hits_sha256 differs from recomputed oracle",
+            )
+            expected_oracle_fields = {
+                "hit_count": len(expected_full_hits),
+                "expected_complete": bool(expected_oracle["complete"]),
+                "expected_truncated": bool(expected_oracle["truncated"]),
+                "expected_next_offset": expected_oracle["next_offset"],
+                "expected_candidate_files": expected_oracle["candidate_files"],
+                "expected_scanned_files": expected_oracle["scanned_files"],
+                "expected_content_read_files": expected_oracle["content_read_files"],
+                "expected_content_read_bytes": expected_oracle["content_read_bytes"],
+                "expected_files_matched": expected_oracle["files_matched"],
+                "expected_hits_returned": expected_oracle["hit_count"],
+                "expected_non_ascii_files": expected_oracle["non_ascii_files"],
+                "expected_non_ascii_superset_applied": expected_oracle[
+                    "non_ascii_superset_applied"
+                ],
+                "expected_full_scan": expected_oracle["full_scan"],
+            }
+            for field, expected_value in expected_oracle_fields.items():
+                _consistency(
+                    query["oracle"].get(field) == expected_value,
+                    f"{query['id']} oracle.{field} differs from recomputed oracle",
+                )
+            expected_outcome = {
+                "complete": bool(expected_oracle["complete"]),
+                "truncated": bool(expected_oracle["truncated"]),
+                "next_offset": expected_oracle["next_offset"],
+                "hits_returned": len(expected_full_hits),
+            }
+            _consistency(
+                outcome == expected_outcome,
+                f"{query['id']} outcome differs from recomputed oracle",
+            )
+            expected_counters = {
+                "candidate_files": expected_oracle["candidate_files"],
+                "scanned_files": expected_oracle["scanned_files"],
+                "content_read_files": expected_oracle["content_read_files"],
+                "content_read_bytes": expected_oracle["content_read_bytes"],
+                "files_matched": expected_oracle["files_matched"],
+                "hits_returned": len(expected_full_hits),
+                "non_ascii_files": expected_oracle["non_ascii_files"],
+                "non_ascii_superset_applied": expected_oracle[
+                    "non_ascii_superset_applied"
+                ],
+                "full_scan": expected_oracle["full_scan"],
+                "truncated": expected_oracle["truncated"],
+            }
+            for field, expected_value in expected_counters.items():
+                observed = query["counters"].get(field)
+                if observed is None:
+                    _consistency(
+                        not probe_used,
+                        f"{query['id']} counters.{field} missing for probe report",
+                    )
+                else:
+                    _consistency(
+                        observed == expected_value,
+                        f"{query['id']} counters.{field} differs from recomputed oracle",
+                    )
             runs = query["runs"]
             _consistency(isinstance(runs, list) and len(runs) == query["repeats"], "query runs count mismatch")
             for expected_run_index, run in enumerate(runs):
@@ -2477,7 +2634,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         repeats=int(args.repeats),
                         warmups=int(args.warmup),
                     )
-                expected = build_oracle(spec, blobs)
+                expected = (
+                    build_oracle(spec, blobs)
+                    if probe is not None
+                    else build_cli_oracle_page(spec, blobs)
+                )
                 oracle_result = validate_query_observation(
                     spec,
                     observation,
