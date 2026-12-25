@@ -31,6 +31,15 @@ def load_schema(name: str) -> dict:
     return schema
 
 
+def write_lf(path: Path, text: str) -> None:
+    """Write a UTF-8 fixture with fixed LF line endings on every platform.
+
+    Path.write_text() translates '\\n' to os.linesep on Windows; fixtures that
+    assert LF-only line splitting must stay byte-identical across platforms.
+    """
+    path.write_bytes(text.encode("utf-8"))
+
+
 SCHEMAS = {
     "error": load_schema("error.schema.json"),
     "search": load_schema("search-response.schema.json"),
@@ -69,40 +78,34 @@ class ApiSchemaTest(unittest.TestCase):
         root = Path(cls.tmp.name)
         cls.corpus = root / "corpus"
         cls.corpus.mkdir()
-        (cls.corpus / "a.h").write_text("int helper(void);\n", encoding="utf-8")
-        (cls.corpus / "a.c").write_text(
+        write_lf(cls.corpus / "a.h", "int helper(void);\n")
+        write_lf(
+            cls.corpus / "a.c",
             '#include "a.h"\n'
             "int helper(void) { return 1; }\n"
             "int caller(void) { return helper() + missing_name; }\n",
-            encoding="utf-8",
         )
         # 205 one-hit lines let the tests observe search limit clamping:
         # limit=0 -> effective 1 hit; limit=201 -> effective 200 hits.
-        (cls.corpus / "many.c").write_text(
+        write_lf(
+            cls.corpus / "many.c",
             "".join(f"int m{i}(void) {{ return needle; }}\n" for i in range(205)),
-            encoding="utf-8",
         )
-        (cls.corpus / "utf16.c").write_text(
+        write_lf(
+            cls.corpus / "utf16.c",
             "/* 😀 */ int alpha(void) { return 1; }\n"
             "int beta(void) { return alpha(); }\n",
-            encoding="utf-8",
         )
-        (cls.corpus / "huge.txt").write_text(
+        write_lf(
+            cls.corpus / "huge.txt",
             "".join("z" * 100 + "\n" for _ in range(5000)),
-            encoding="utf-8",
         )
         # #156 literal find fixtures: literal %/+ space and NFC/NFD content,
         # plus two files whose pack bytes are corrupted below into binary NUL
         # and invalid UTF-8 content for typed file_content_unavailable tests.
-        (cls.corpus / "find_literal.txt").write_text(
-            "lit %+ caf\u00e9\nCafe\u0301 lit %+\n", encoding="utf-8"
-        )
-        (cls.corpus / "find_probe_binary.txt").write_text(
-            "find probe text\n", encoding="utf-8"
-        )
-        (cls.corpus / "find_probe_encoding.txt").write_text(
-            "find probe text\n", encoding="utf-8"
-        )
+        write_lf(cls.corpus / "find_literal.txt", "lit %+ caf\u00e9\nCafe\u0301 lit %+\n")
+        write_lf(cls.corpus / "find_probe_binary.txt", "find probe text\n")
+        write_lf(cls.corpus / "find_probe_encoding.txt", "find probe text\n")
         cls.request_count = 0
         cls.index = root / "index"
         subprocess.run(
@@ -721,7 +724,7 @@ class ApiSchemaTest(unittest.TestCase):
             root = Path(tmp)
             corpus = root / "corpus"
             corpus.mkdir()
-            (corpus / "a.c").write_text("int a(void) { return 1; }\n", encoding="utf-8")
+            write_lf(corpus / "a.c", "int a(void) { return 1; }\n")
             index = root / "index"
             subprocess.run(
                 [str(BINARY), "index", str(corpus), "-o", str(index)],
@@ -730,7 +733,7 @@ class ApiSchemaTest(unittest.TestCase):
                 text=True,
             )
             gen_a = (index / "CURRENT").read_text().strip()
-            (corpus / "a.c").write_text("int a(void) { return 2; }\n", encoding="utf-8")
+            write_lf(corpus / "a.c", "int a(void) { return 2; }\n")
             subprocess.run(
                 [str(BINARY), "index", str(corpus), "-o", str(index)],
                 check=True,
@@ -802,6 +805,127 @@ class ApiSchemaTest(unittest.TestCase):
                 self.assertEqual(
                     current["items"][0]["data"]["lines"],
                     ["int a(void) { return 2; }", ""],
+                )
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+
+    def test_context_real_http_crlf_negative_control_keeps_cr_and_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            write_lf(corpus / "a.c", "int a(void) { return 1; }\n")
+            # Exact raw CRLF bytes: LF-only splitting must keep the trailing
+            # CR as part of the line, never stripped to fit an assertion.
+            (corpus / "crlf.c").write_bytes(b"int c(void) { return 3; }\r\n")
+            index = root / "index"
+            subprocess.run(
+                [str(BINARY), "index", str(corpus), "-o", str(index)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            gen_a = (index / "CURRENT").read_text(encoding="utf-8").strip()
+            write_lf(corpus / "a.c", "int a(void) { return 2; }\n")
+            subprocess.run(
+                [str(BINARY), "index", str(corpus), "-o", str(index)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            gen_b = (index / "CURRENT").read_text(encoding="utf-8").strip()
+            self.assertNotEqual(gen_a, gen_b)
+            port = free_port()
+            server = subprocess.Popen(
+                [
+                    str(BINARY),
+                    "serve",
+                    "-i",
+                    str(index),
+                    "-r",
+                    str(corpus),
+                    "-p",
+                    str(port),
+                    "--bind",
+                    "127.0.0.1",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/api/v1/health", timeout=1
+                        ) as response:
+                            if response.status == 200:
+                                break
+                    except OSError:
+                        time.sleep(0.05)
+                else:
+                    self.fail("temporary CRLF fixture server did not become healthy")
+
+                def post(payload: dict) -> tuple[int, object]:
+                    request = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/v1/context",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            return response.status, json.loads(response.read())
+                    except urllib.error.HTTPError as error:
+                        return error.code, json.loads(error.read())
+
+                # Cross-generation pin is typed 409, never a silent pin switch.
+                status, stale = post(
+                    {
+                        "snapshot_id": gen_a,
+                        "items": [{"kind": "file", "path": "crlf.c"}],
+                    }
+                )
+                self.assertEqual(status, 409, stale)
+                self.assertEqual(stale["code"], "snapshot_mismatch")
+                self.assertFalse(stale["retryable"])
+
+                # New generation content is exact LF; the CRLF fixture keeps its
+                # raw trailing CR in both context file items and direct /file.
+                status, current = post(
+                    {
+                        "snapshot_id": gen_b,
+                        "items": [
+                            {"kind": "file", "path": "a.c"},
+                            {"kind": "file", "path": "crlf.c"},
+                        ],
+                    }
+                )
+                self.assertEqual(status, 200, current)
+                self.assertEqual(current["snapshot_id"], gen_b)
+                self.assertEqual(
+                    current["items"][0]["data"]["lines"],
+                    ["int a(void) { return 2; }", ""],
+                )
+                self.assertEqual(
+                    current["items"][1]["data"]["lines"],
+                    ["int c(void) { return 3; }\r", ""],
+                )
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/v1/file?path=crlf.c"
+                    f"&snapshot_id={urllib.parse.quote(gen_b)}",
+                    timeout=10,
+                ) as response:
+                    self.assertEqual(response.status, 200)
+                    direct = json.load(response)
+                self.assertEqual(direct["path"], "crlf.c")
+                self.assertEqual(
+                    direct["lines"], ["int c(void) { return 3; }\r", ""]
                 )
             finally:
                 server.terminate()
@@ -1141,9 +1265,9 @@ class ApiSchemaTest(unittest.TestCase):
             root = Path(tmp)
             corpus = root / "corpus"
             corpus.mkdir()
-            (corpus / "a.c").write_text(
+            write_lf(
+                corpus / "a.c",
                 "int exact_helper(void) { return exact_helper(); }\n",
-                encoding="utf-8",
             )
             index = root / "index"
             subprocess.run(
