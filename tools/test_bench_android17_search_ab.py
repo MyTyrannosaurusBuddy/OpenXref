@@ -764,6 +764,20 @@ class HarnessTests(unittest.TestCase):
                     B._ensure_private_work_dir(None, [protected_tmp])
                 self.assertEqual(ctx.exception.code, "output_inside_protected_tree")
             self.assertEqual(list(protected_tmp.iterdir()), [])
+            # If the created path unexpectedly lands inside a protected root,
+            # it is removed before failing (no residual directory).
+            def fake_mkdtemp(prefix: str) -> str:
+                leaked = protected_tmp / "leaked-work-dir"
+                leaked.mkdir()
+                return str(leaked)
+
+            with mock.patch.object(B.tempfile, "gettempdir", return_value=str(root)), mock.patch.object(
+                B.tempfile, "mkdtemp", side_effect=fake_mkdtemp
+            ):
+                with self.assertRaises(B.BenchError) as ctx:
+                    B._ensure_private_work_dir(None, [protected_tmp])
+                self.assertEqual(ctx.exception.code, "output_inside_protected_tree")
+            self.assertFalse((protected_tmp / "leaked-work-dir").exists())
             # Manifest mount count is observed, not a constant.
             self.assertEqual(B._manifest_identity(source, "gen-t")["mounts"], 3)
             other = fake_index(root / "othermounts", "gen-t", mounts=2)

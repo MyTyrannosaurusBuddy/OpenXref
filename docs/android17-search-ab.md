@@ -28,7 +28,7 @@ format22 artifact 与 #164 冻结单读 workload，比较公开 clean 基线
   - 原始 v1 报告由 `tools/bench-android17-search-ab.py` 旧版本生成，归档
     `tool_sha256=07f63ca30df7cb61c30c1ee06ef7f055d8f916b9bba9c7ef325573c4a3f4a0b4`；
     验收工具加固后当前 v2 脚本 SHA-256 为
-    `fb11bfcefe85e21c3a6e90dae0273de93c97a75757221892b07eef67c0c0f00a`（`--verify-report` 强制 v1 报告匹配已归档旧摘要、v2 报告匹配当前脚本
+    `f1e1c3dbd861dc80e7b57ae9f673130c9de15c5ca5dbb7946421b245baa55a4a`（`--verify-report` 强制 v1 报告匹配已归档旧摘要、v2 报告匹配当前脚本
     摘要，全零/任意摘要均拒绝）。原报告事件与结论未改写。
 - **只读 artifact 与预检**：仅复用 #146 已授权既有 immutable artifact
   （公开聚合规模 `files=103,033 / symbols=2,866,954 / refs=19,139,032 /
@@ -213,7 +213,8 @@ marker、无 glibc markers）才置 `static_elf=true` / `musl_release=true`，
   报告与私有 evidence，identity 失败零输出（单测覆盖）。
 - **二次复审窄修**：默认临时 work-dir 在 `mkdtemp` 前检查实际临时父目录
   resolve 不在受保护树内（`TMPDIR` 指向原 artifact 时直接 typed 拒绝、零新
-  目录/文件），显式 work-dir 逻辑保持；物理 reader 独立性检查包含任何已存在
+  目录/文件），创建后若实际落点落入受保护树则在 fail 前 `rmtree` 清理该目录
+  （真正零残留）；显式 work-dir 逻辑保持；物理 reader 独立性检查包含任何已存在
   的 `index.sqlite-shm`（symlink/共享 `(dev,ino)` 硬链接拒绝），但内容指纹
   仍按 #164 规则排除 transient shm；v2 synthetic 报告也对 `search_unique`
   `result_count=1`、`search_no_hit` `result_count=0`、complete 成功 oracle

@@ -1505,6 +1505,7 @@ def _ensure_private_work_dir(path_text: str | None, forbidden_roots: list[Path] 
         created = Path(tempfile.mkdtemp(prefix="openxref-169-work-"))
         for root in forbidden_roots:
             if _path_is_within(created, Path(root)):
+                shutil.rmtree(created, ignore_errors=True)
                 fail(
                     "output_inside_protected_tree",
                     "refusing created temporary work directory inside protected artifact/source/repo tree",
