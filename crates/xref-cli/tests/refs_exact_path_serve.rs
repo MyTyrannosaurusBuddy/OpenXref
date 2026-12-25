@@ -2396,7 +2396,7 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
     // structural boundary, wrong-pin batch error, request/work budgets.
     let ctx_listed = client_b.request("tools/list", json!({}));
     let ctx_tools = ctx_listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(ctx_tools.len(), 16);
+    assert_eq!(ctx_tools.len(), 17);
     let context_tool = ctx_tools
         .iter()
         .find(|tool| tool["name"] == "openxref_context")
