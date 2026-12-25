@@ -47,19 +47,19 @@ use xref_index::history::{
     DIFF_CONTEXT_LINES, MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
 };
 use xref_index::search::{
-    byte_to_utf16_position, utf16_to_byte_col, AstPlannerBudget, BasenamePrefixQueryError,
-    DirectoryDescendantQueryError, FileLiteralOutcome, FileLiteralQueryError, QueryError,
-    SearchDeadlineExceeded, Searcher, SearcherPool, SymbolLocationQueryError,
-    SymbolLocationResolution, SymbolPrefixQueryError, SymbolQualifiedOutcome,
-    SymbolQualifiedQueryError, SymbolSubstringOutcome, SymbolSubstringQueryError, TreeEntry,
-    TreePageCursor, DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT,
-    DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_FILE_LITERAL_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
-    DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
-    MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT, MAX_DIRECTORY_DESCENDANT_PATH_BYTES,
-    MAX_FILE_LITERAL_LIMIT, MAX_FILE_LITERAL_NEEDLE_BYTES, MAX_FILE_LITERAL_SCAN_BYTES,
-    MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_QUALIFIED_BYTES,
-    MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS, MAX_SYMBOL_SUBSTRING_BYTES,
-    MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
+    byte_to_utf16_position, utf16_to_byte_col, validate_full_text_query, AstPlannerBudget,
+    BasenamePrefixQueryError, DirectoryDescendantQueryError, FileLiteralOutcome,
+    FileLiteralQueryError, QueryError, SearchDeadlineExceeded, Searcher, SearcherPool,
+    SymbolLocationQueryError, SymbolLocationResolution, SymbolPrefixQueryError,
+    SymbolQualifiedOutcome, SymbolQualifiedQueryError, SymbolSubstringOutcome,
+    SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
+    DEFAULT_BASENAME_LIMIT, DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_FILE_LITERAL_LIMIT,
+    DEFAULT_PATH_PREFIX_LIMIT, DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT,
+    DEFAULT_SYMBOL_SUBSTRING_LIMIT, MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT,
+    MAX_DIRECTORY_DESCENDANT_PATH_BYTES, MAX_FILE_LITERAL_LIMIT, MAX_FILE_LITERAL_NEEDLE_BYTES,
+    MAX_FILE_LITERAL_SCAN_BYTES, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT,
+    MAX_SYMBOL_QUALIFIED_BYTES, MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
+    MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
 use xref_index::store::{
     FileMeta, RefPathCursor, RefPathPage, RefPathQueryError, RelationshipDirection,
@@ -352,6 +352,11 @@ pub struct AdmissionStats {
     /// Started full-text search executions that stopped at a cooperative
     /// checkpoint because the handler future was dropped/cancelled.
     pub search_cancelled_executions_total: u64,
+    /// Admitted full-text search requests whose worker observed cancellation
+    /// before heavy work/execution started (after pin/limit/query validation and
+    /// with the deadline not yet expired). Never counted as started/finished/
+    /// errored or as `search_cancelled_executions_total`.
+    pub search_cancelled_before_start_total: u64,
     /// Sum of completed execution durations (monotonic ms; real executions only).
     pub execution_ms_total: u64,
     pub execution_ms_max: u64,
@@ -381,6 +386,7 @@ struct AdmissionMetrics {
     executions_errored: AtomicU64,
     executions_panicked: AtomicU64,
     search_cancelled_executions: AtomicU64,
+    search_cancelled_before_start: AtomicU64,
     execution_ms_total: AtomicU64,
     execution_ms_max: AtomicU64,
 }
@@ -429,6 +435,9 @@ impl AdmissionMetrics {
             executions_panicked_total: self.executions_panicked.load(Ordering::Relaxed),
             search_cancelled_executions_total: self
                 .search_cancelled_executions
+                .load(Ordering::Relaxed),
+            search_cancelled_before_start_total: self
+                .search_cancelled_before_start
                 .load(Ordering::Relaxed),
             execution_ms_total: self.execution_ms_total.load(Ordering::Relaxed),
             execution_ms_max: self.execution_ms_max.load(Ordering::Relaxed),
@@ -846,6 +855,44 @@ impl std::fmt::Display for SearchCancelled {
 
 impl std::error::Error for SearchCancelled {}
 
+/// Typed early cooperative cancellation marker: cancellation was observed
+/// after pin/limit validation but before parse/regex compile/planning/posting
+/// work started. Counted as admitted-but-not-started, never as a running
+/// execution cancellation or an internal/504 error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchCancelledBeforeStart;
+
+impl std::fmt::Display for SearchCancelledBeforeStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("full-text search cancelled before search work started")
+    }
+}
+
+impl std::error::Error for SearchCancelledBeforeStart {}
+
+/// Stop cause recorded at the first checkpoint that actually returns true.
+/// Fixed priority at one checkpoint: an already-expired wall deadline wins
+/// over the cancellation flag. A deadline stop followed by a later flag change
+/// is therefore never rewritten; independent errors are never rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchStopCause {
+    Deadline,
+    Cancelled,
+}
+
+fn map_search_checkpoint_error(
+    stop_cause: Option<SearchStopCause>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if error.downcast_ref::<SearchDeadlineExceeded>().is_some()
+        && stop_cause == Some(SearchStopCause::Cancelled)
+    {
+        anyhow::Error::new(SearchCancelled)
+    } else {
+        error
+    }
+}
+
 #[cfg(test)]
 mod search_disconnect_test_hook {
     use super::SearchCancelFlag;
@@ -854,6 +901,13 @@ mod search_disconnect_test_hook {
     use std::sync::{Mutex, OnceLock};
 
     struct Gate {
+        skip: usize,
+        seen: usize,
+        entered: Sender<(usize, Option<SearchCancelFlag>)>,
+        release: Receiver<()>,
+    }
+
+    struct PrestartGate {
         entered: Sender<Option<SearchCancelFlag>>,
         release: Receiver<()>,
     }
@@ -863,15 +917,58 @@ mod search_disconnect_test_hook {
         ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn prestart_active() -> &'static Mutex<HashMap<String, PrestartGate>> {
+        static ACTIVE: OnceLock<Mutex<HashMap<String, PrestartGate>>> = OnceLock::new();
+        ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Deterministically block the admitted search worker before execution
+    /// starts, after lease acquisition (granted) but before heavy search work.
+    pub(super) fn install_prestart(
+        query: &str,
+    ) -> (Receiver<Option<SearchCancelFlag>>, Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        prestart_active().lock().unwrap().insert(
+            query.to_string(),
+            PrestartGate {
+                entered: entered_tx,
+                release: release_rx,
+            },
+        );
+        (entered_rx, release_tx)
+    }
+
+    pub(super) fn on_prestart(query: &str, cancel: &SearchCancelFlag) {
+        let gate = prestart_active().lock().unwrap().remove(query);
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(Some(cancel.clone()));
+            let _ = gate.release.recv();
+        }
+    }
+
     /// Test-only, cfg(test)-compiled checkpoint gate. No production debug
     /// endpoint or release-build hook is added. Gates are keyed by their
-    /// unique test query so concurrent tests never interfere.
-    pub(super) fn install(query: &str) -> (Receiver<Option<SearchCancelFlag>>, Sender<()>) {
+    /// unique test query so concurrent tests never interfere. `skip` lets a
+    /// deterministic test block at a later checkpoint after real scanning has
+    /// already progressed (0 = first checkpoint).
+    pub(super) fn install(
+        query: &str,
+    ) -> (Receiver<(usize, Option<SearchCancelFlag>)>, Sender<()>) {
+        install_after(query, 0)
+    }
+
+    pub(super) fn install_after(
+        query: &str,
+        skip: usize,
+    ) -> (Receiver<(usize, Option<SearchCancelFlag>)>, Sender<()>) {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         active().lock().unwrap().insert(
             query.to_string(),
             Gate {
+                skip,
+                seen: 0,
                 entered: entered_tx,
                 release: release_rx,
             },
@@ -880,9 +977,20 @@ mod search_disconnect_test_hook {
     }
 
     pub(super) fn on_checkpoint(query: &str, cancel: Option<&SearchCancelFlag>) {
-        let gate = active().lock().unwrap().remove(query);
+        let gate = {
+            let mut map = active().lock().unwrap();
+            match map.get_mut(query) {
+                Some(gate) if gate.seen < gate.skip => {
+                    gate.seen += 1;
+                    None
+                }
+                Some(_) => map.remove(query),
+                None => None,
+            }
+        };
         if let Some(gate) = gate {
-            let _ = gate.entered.send(cancel.cloned());
+            let checkpoint_number = gate.seen + 1;
+            let _ = gate.entered.send((checkpoint_number, cancel.cloned()));
             let _ = gate.release.recv();
         }
     }
@@ -974,6 +1082,22 @@ where
     T: Send + 'static,
     F: FnOnce(&Searcher) -> Result<T, ApiError> + Send + 'static,
 {
+    run_with_prestart(st, |_| Ok(()), move |searcher, ()| f(searcher)).await
+}
+
+/// Shared admission/lease/execution worker. `prestart` runs after a pooled
+/// store lease is acquired but before `ExecutionGuard::start`; a typed
+/// `search_cancelled_before_start` result is counted independently and never
+/// enters started/finished/errored or duration samples. Other prestart errors
+/// still start/finish an errored execution to preserve the existing error
+/// metrics contract; generic callers pass a no-op prestart.
+async fn run_with_prestart<P, T, G, F>(st: &AppState, prestart: G, f: F) -> Result<T, ApiError>
+where
+    P: Send + 'static,
+    T: Send + 'static,
+    G: FnOnce(&Searcher) -> Result<P, ApiError> + Send + 'static,
+    F: FnOnce(&Searcher, P) -> Result<T, ApiError> + Send + 'static,
+{
     let wait = WaitGuard::start(Arc::clone(&st.admission));
     let raw_permit =
         match tokio::time::timeout(st.queue_timeout, st.sem.clone().acquire_owned()).await {
@@ -1013,9 +1137,33 @@ where
             }
         };
         let lease = AdmittedLease::new(searcher, permit);
+        let pre =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prestart(lease.searcher())));
+        let value = match pre {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) if error.code == "search_cancelled_before_start" => {
+                metrics
+                    .search_cancelled_before_start
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(lease);
+                return Err(error);
+            }
+            Ok(Err(error)) => {
+                let execution = ExecutionGuard::start(active, metrics);
+                execution.finish(ExecutionOutcome::Error);
+                drop(lease);
+                return Err(error);
+            }
+            Err(payload) => {
+                let execution = ExecutionGuard::start(active, metrics);
+                execution.finish(ExecutionOutcome::Panic);
+                drop(lease);
+                std::panic::resume_unwind(payload);
+            }
+        };
         let execution = ExecutionGuard::start(active, metrics);
         let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(lease.searcher())));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(lease.searcher(), value)));
         match outcome {
             Ok(Ok(value)) => {
                 execution.finish(ExecutionOutcome::Success);
@@ -1782,7 +1930,7 @@ where
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct V1Search {
     q: String,
     snapshot_id: Option<String>,
@@ -1810,20 +1958,82 @@ async fn v1_search(
     .await
 }
 
+/// Pre-start cooperative cancellation boundary for an admitted search worker.
+/// Structural validation stays before cancellation so invalid pin/limit/query
+/// requests keep their typed 400/409 errors even when the flag is already set.
+/// Planning, posting evaluation and file scanning never start after this cancels;
+/// parse/regex syntax validation is retained for that error precedence. An
+/// already-expired deadline wins over cancellation: return Ok and let the normal
+/// started deadline path produce its exact typed 504 and metrics.
+fn search_early_cancel_precheck(
+    searcher: &Searcher,
+    p: &V1Search,
+    search_deadline: Duration,
+    cancel: &SearchCancelFlag,
+) -> Result<(), ApiError> {
+    #[cfg(test)]
+    search_disconnect_test_hook::on_prestart(&p.q, cancel);
+    if !cancel.is_cancelled() {
+        return Ok(());
+    }
+    check_snapshot(searcher, p.snapshot_id.as_deref())?;
+    let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
+    let offset = paged_offset(p.offset)?;
+    let _want = limit
+        .checked_add(offset)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| ApiError::bad_request("limit + offset overflows usize".into()))?;
+    let query = parse_query(&p.q);
+    validate_full_text_query(&query).map_err(|error| ApiError::from(anyhow::Error::new(error)))?;
+    let deadline = Instant::now().checked_add(search_deadline);
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Ok(());
+    }
+    Err(ApiError::from(anyhow::Error::new(
+        SearchCancelledBeforeStart,
+    )))
+}
+
+/// Cooperative cancellation ownership core for full-text search. The current
+/// HTTP/1 production route intentionally stays unarmed (see `v1_search`); this
+/// entry point is exercised by cfg(test) deterministic tests and is ready for a
+/// transport with an unambiguous stream-reset/cancel signal.
+#[allow(dead_code)]
+async fn v1_search_with_cancel_ownership(
+    st: &AppState,
+    p: V1Search,
+    cancel: SearchCancelFlag,
+) -> Result<Json<Value>, ApiError> {
+    let search_deadline = st.search_deadline;
+    let pre_cancel = cancel.clone();
+    let pre_p = p.clone();
+    run_with_prestart(
+        st,
+        move |s| search_early_cancel_precheck(s, &pre_p, search_deadline, &pre_cancel),
+        move |s, ()| v1_search_in_with_deadline_and_cancel(s, p, search_deadline, Some(&cancel)),
+    )
+    .await
+}
+
 #[cfg(test)]
 async fn v1_search_test_with_cancel_ownership(
     st: &AppState,
     p: V1Search,
 ) -> Result<Json<Value>, ApiError> {
-    let search_deadline = st.search_deadline;
     let cancel = SearchCancelFlag::new();
     let handler_drop_guard = SearchCancelOnDrop::new(cancel.clone());
-    let result = run(st, move |s| {
-        v1_search_in_with_deadline_and_cancel(s, p, search_deadline, Some(&cancel))
-    })
-    .await;
+    let result = v1_search_with_cancel_ownership(st, p, cancel).await;
     drop(handler_drop_guard);
     result
+}
+
+#[cfg(test)]
+async fn v1_search_test_with_cancel_flag(
+    st: &AppState,
+    p: V1Search,
+    cancel: SearchCancelFlag,
+) -> Result<Json<Value>, ApiError> {
+    v1_search_with_cancel_ownership(st, p, cancel).await
 }
 
 #[cfg(test)]
@@ -1880,35 +2090,43 @@ fn full_search_json_with_deadline_and_cancel(
         .and_then(|v| v.checked_add(1))
         .ok_or_else(|| QueryError("limit + offset overflows usize".into()))?;
     let query = parse_query(q);
+    let stop_cause = std::cell::Cell::new(None::<SearchStopCause>);
     let mut checkpoint = || {
         #[cfg(test)]
         search_disconnect_test_hook::on_checkpoint(q, cancel);
-        cancel.is_some_and(|flag| flag.is_cancelled())
-            || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        if stop_cause.get().is_some() {
+            return true;
+        }
+        // Fixed priority at one checkpoint: an already-expired wall deadline
+        // wins over the cancellation flag. The first stop cause is final and
+        // independent errors are never rewritten by a later flag change.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            stop_cause.set(Some(SearchStopCause::Deadline));
+            true
+        } else if cancel.is_some_and(|flag| flag.is_cancelled()) {
+            stop_cause.set(Some(SearchStopCause::Cancelled));
+            true
+        } else {
+            false
+        }
     };
     let out = searcher
         .search_with_checkpoint(&query, want, &mut checkpoint)
-        .map_err(|error| {
-            if cancel.is_some_and(|flag| flag.is_cancelled()) {
-                anyhow::Error::new(SearchCancelled)
-            } else {
-                error
-            }
-        })?;
+        .map_err(|error| map_search_checkpoint_error(stop_cause.get(), error))?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
     for h in out.hits.iter().skip(offset).take(limit) {
-        // Coordinate assembly checks the same per-request cancellation flag
-        // and wall deadline at each retained hit boundary.
-        if cancel.is_some_and(|flag| flag.is_cancelled()) {
-            return Err(SearchCancelled.into());
-        }
+        // Coordinate assembly uses the same fixed deadline-before-cancel
+        // priority and checks at each retained hit boundary.
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(SearchDeadlineExceeded {
                 scanned_files: out.scanned_files,
                 candidate_files: out.candidate_files,
             }
             .into());
+        }
+        if cancel.is_some_and(|flag| flag.is_cancelled()) {
+            return Err(SearchCancelled.into());
         }
         let text = file_text(searcher, &mut cache, &h.path)?;
         let (sl, sc) = byte_to_utf16_position(text, h.start_byte as usize);
@@ -9034,6 +9252,13 @@ impl ApiError {
             message,
         }
     }
+    fn search_cancelled_before_start(message: String) -> Self {
+        Self {
+            status: StatusCode::from_u16(499).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: "search_cancelled_before_start",
+            message,
+        }
+    }
     fn symbol_location_limit_exceeded() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -9082,6 +9307,9 @@ impl From<anyhow::Error> for ApiError {
         // Typed errors first: never guess the status from message text.
         if let Some(q) = e.downcast_ref::<QueryError>() {
             return ApiError::bad_request(q.0.clone());
+        }
+        if let Some(_cancelled) = e.downcast_ref::<SearchCancelledBeforeStart>() {
+            return ApiError::search_cancelled_before_start(e.to_string());
         }
         if let Some(_cancelled) = e.downcast_ref::<SearchCancelled>() {
             return ApiError::search_cancelled(e.to_string());
@@ -11845,14 +12073,16 @@ mod tests {
                 .expect("worker must enter the controlled checkpoint")
         });
         tokio::pin!(entered_task);
-        let cancel_flag = tokio::time::timeout(Duration::from_secs(5), async {
+        let (checkpoint, cancel_flag) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 result = &mut fut => panic!("search completed before checkpoint: {result:?}"),
-                result = &mut entered_task => result.unwrap().expect("hook join"),
+                result = &mut entered_task => result.unwrap(),
             }
         })
         .await
         .expect("worker checkpoint timeout");
+        assert_eq!(checkpoint, 1);
+        let cancel_flag = cancel_flag.expect("test route arms cancel ownership");
         assert!(!cancel_flag.is_cancelled());
         // Deterministic router test: dropping the handler future (as a
         // disconnect-aware transport would) flips ownership; this is NOT the
@@ -11864,6 +12094,7 @@ mod tests {
             h["admission"]["search_cancelled_executions_total"] == 1
                 && h["admission"]["executing_now"] == 0
                 && h["admission"]["in_flight_now"] == 0
+                && h["admission"]["available_permits"] == 1
         })
         .await;
         assert_eq!(health["admission"]["queue_entries_total"], 1);
@@ -11931,7 +12162,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 result = &mut fut1 => panic!("first search completed early: {result:?}"),
-                result = &mut entered_task => result.unwrap().expect("hook join"),
+                result = &mut entered_task => result.unwrap(),
             }
         })
         .await
@@ -11983,6 +12214,7 @@ mod tests {
             h["admission"]["executing_now"] == 0
                 && h["admission"]["in_flight_now"] == 0
                 && h["admission"]["executions_finished_total"] == 1
+                && h["admission"]["available_permits"] == 1
         })
         .await;
         assert_eq!(health["admission"]["queue_cancelled_total"], 1);
@@ -12022,14 +12254,16 @@ mod tests {
                 .expect("gated worker must enter checkpoint")
         });
         tokio::pin!(entered_task);
-        let cancel_flag = tokio::time::timeout(Duration::from_secs(5), async {
+        let (checkpoint, cancel_flag) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 result = &mut fut_drop => panic!("gated search completed early: {result:?}"),
-                result = &mut entered_task => result.unwrap().expect("hook join"),
+                result = &mut entered_task => result.unwrap(),
             }
         })
         .await
         .expect("checkpoint timeout");
+        assert_eq!(checkpoint, 1);
+        let cancel_flag = cancel_flag.expect("test route arms cancel ownership");
 
         let baseline = full_search_json(
             &Searcher::open(root.path(), idx.path()).unwrap(),
@@ -12053,6 +12287,7 @@ mod tests {
                 && h["admission"]["executions_succeeded_total"] == 1
                 && h["admission"]["executing_now"] == 0
                 && h["admission"]["in_flight_now"] == 0
+                && h["admission"]["available_permits"] == 2
         })
         .await;
         assert_eq!(health["admission"]["executions_started_total"], 2);
@@ -12160,7 +12395,7 @@ mod tests {
             &format!("/api/v1/search?q={query}&snapshot_id={snapshot}"),
         )
         .await;
-        let ownership = tokio::task::spawn_blocking(move || {
+        let (_checkpoint, ownership) = tokio::task::spawn_blocking(move || {
             entered_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("real TCP worker must enter checkpoint")
@@ -12189,6 +12424,7 @@ mod tests {
             health = h;
             if health["admission"]["executing_now"] == 0
                 && health["admission"]["in_flight_now"] == 0
+                && health["admission"]["available_permits"] == 1
                 && health["admission"]["executions_finished_total"] == 1
             {
                 break;
@@ -12256,14 +12492,14 @@ mod tests {
                 &format!("/api/v1/test/search-cancel?q={query}&snapshot_id={snapshot}"),
             )
             .await;
-            let ownership = tokio::task::spawn_blocking(move || {
+            let (_checkpoint, ownership) = tokio::task::spawn_blocking(move || {
                 entered_rx
                     .recv_timeout(Duration::from_secs(5))
                     .expect("worker must enter checkpoint")
             })
             .await
-            .unwrap()
-            .expect("test route arms ownership guard");
+            .unwrap();
+            let ownership = ownership.expect("test route arms ownership guard");
             if half_close {
                 // Half-close: client still waits to read a response; transport
                 // FIN handling drops the handler future nonetheless.
@@ -12285,6 +12521,7 @@ mod tests {
                 health = h;
                 if health["admission"]["executing_now"] == 0
                     && health["admission"]["in_flight_now"] == 0
+                    && health["admission"]["available_permits"] == 1
                     && health["admission"]["search_cancelled_executions_total"] == index + 1
                 {
                     break;
@@ -12333,7 +12570,7 @@ mod tests {
             &format!("/api/v1/search?q={query}&snapshot_id={snapshot}"),
         )
         .await;
-        let ownership = tokio::task::spawn_blocking(move || {
+        let (_checkpoint, ownership) = tokio::task::spawn_blocking(move || {
             entered_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("real TCP worker must enter checkpoint")
@@ -12354,6 +12591,7 @@ mod tests {
             health = h;
             if health["admission"]["executing_now"] == 0
                 && health["admission"]["in_flight_now"] == 0
+                && health["admission"]["available_permits"] == 1
                 && health["admission"]["executions_finished_total"] == 1
             {
                 break;
@@ -12414,6 +12652,773 @@ mod tests {
         assert_eq!(health["admission"]["executions_finished_total"], 1);
         assert_eq!(health["admission"]["executions_succeeded_total"], 1);
         assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
         server.abort();
+    }
+
+    fn raw_git_bytes(root: &Path, args: &[&str]) -> Vec<u8> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00+0000")
+            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00+0000")
+            .output()
+            .unwrap_or_else(|error| panic!("git {args:?} failed to start: {error}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn raw_git_text(root: &Path, args: &[&str]) -> String {
+        String::from_utf8(raw_git_bytes(root, args))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    fn write_repo_file(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    /// Raw committed blob bytes read with `git show <commit>:<path>`, never
+    /// from the worktree and never through OpenXref.
+    fn raw_git_blobs(root: &Path, commit: &str) -> Vec<(String, Vec<u8>)> {
+        let ls = raw_git_bytes(root, &["ls-tree", "-r", "-z", commit]);
+        let mut paths = Vec::new();
+        for record in ls.split(|b| *b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let tab = record
+                .iter()
+                .position(|b| *b == b'\t')
+                .expect("ls-tree tab");
+            let meta = std::str::from_utf8(&record[..tab]).unwrap();
+            let kind = meta.split_whitespace().nth(1).unwrap();
+            if kind == "blob" {
+                paths.push(String::from_utf8(record[tab + 1..].to_vec()).unwrap());
+            }
+        }
+        paths.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        paths
+            .into_iter()
+            .map(|path| {
+                let bytes = raw_git_bytes(root, &["show", &format!("{commit}:{path}")]);
+                (path, bytes)
+            })
+            .collect()
+    }
+
+    fn raw_utf16_position(text: &str, byte: usize) -> (u32, u32) {
+        let before = &text[..byte];
+        let line = before.matches('\n').count() as u32;
+        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let character = text[line_start..byte]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        (line, character)
+    }
+
+    /// Independent raw-blob literal/case-sensitive oracle for the real Git
+    /// fixture. Only `\n` starts a new line; never calls production search or
+    /// coordinate helpers.
+    fn raw_blob_needle_hits(blobs: &[(String, Vec<u8>)], needle: &str) -> Vec<Value> {
+        let mut ordered: Vec<(String, u32, u32, Value)> = Vec::new();
+        for (path, bytes) in blobs {
+            let text = String::from_utf8_lossy(bytes);
+            let mut line_starts = vec![0usize];
+            for (offset, byte) in bytes.iter().enumerate() {
+                if *byte == b'\n' {
+                    line_starts.push(offset + 1);
+                }
+            }
+            let mut cursor = 0usize;
+            while let Some(found) = text[cursor..].find(needle) {
+                let start = cursor + found;
+                let end = start + needle.len();
+                let line_idx = line_starts.partition_point(|&offset| offset <= start) - 1;
+                let line_start = line_starts[line_idx];
+                let line_end = line_starts.get(line_idx + 1).copied().unwrap_or(text.len());
+                let line_text = text[line_start..line_end].trim_end_matches(['\n', '\r']);
+                let col = (start - line_start) as u32 + 1;
+                let line_no = line_idx as u32 + 1;
+                let (start_line, start_character) = raw_utf16_position(&text, start);
+                let (end_line, end_character) = raw_utf16_position(&text, end);
+                let relative_start = start - line_start;
+                let relative_end = (end - line_start).min(line_text.len());
+                let highlight_start = line_text[..relative_start].encode_utf16().count() as u32;
+                let highlight_end = line_text[..relative_end].encode_utf16().count() as u32;
+                let (hl_start, hl_end) = if highlight_start < highlight_end {
+                    (Some(highlight_start), Some(highlight_end))
+                } else {
+                    (None, None)
+                };
+                let hit = json!({
+                    "path": path,
+                    "kind": "match",
+                    "text": line_text,
+                    "start_byte": start as u32,
+                    "end_byte": end as u32,
+                    "start_line": start_line,
+                    "start_character": start_character,
+                    "end_line": end_line,
+                    "end_character": end_character,
+                    "highlight_start": hl_start,
+                    "highlight_end": hl_end,
+                });
+                ordered.push((path.clone(), line_no, col, hit));
+                cursor = end;
+            }
+        }
+        ordered.sort_by(|a, b| {
+            a.0.as_bytes()
+                .cmp(b.0.as_bytes())
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+        ordered.into_iter().map(|(_, _, _, hit)| hit).collect()
+    }
+
+    fn raw_blob_lines(blobs: &[(String, Vec<u8>)], path: &str) -> Vec<Value> {
+        let (_, bytes) = blobs
+            .iter()
+            .find(|(candidate, _)| candidate == path)
+            .expect("raw fixture path");
+        String::from_utf8_lossy(bytes)
+            .split('\n')
+            .map(|line| json!(line))
+            .collect()
+    }
+
+    struct RealGitAbFixture {
+        root: tempfile::TempDir,
+        idx: tempfile::TempDir,
+        gen_a: String,
+        gen_b: String,
+        commit_a: String,
+        commit_b: String,
+        blobs_a: Vec<(String, Vec<u8>)>,
+        blobs_b: Vec<(String, Vec<u8>)>,
+    }
+
+    /// Public synthetic real Git A/B fixture: commit A, index generation A,
+    /// commit B, index generation B (CURRENT), then dirty worktree + future
+    /// untracked file. Expectations come from raw committed blobs only.
+    fn build_real_git_ab_fixture() -> RealGitAbFixture {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        let root = tempfile::tempdir().unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        raw_git_bytes(root.path(), &["init", "-q"]);
+        raw_git_bytes(
+            root.path(),
+            &["config", "user.email", "search-cancel@example.invalid"],
+        );
+        raw_git_bytes(root.path(), &["config", "user.name", "Search Cancel Test"]);
+        raw_git_bytes(root.path(), &["config", "core.autocrlf", "false"]);
+        raw_git_bytes(root.path(), &["config", "commit.gpgsign", "false"]);
+
+        write_repo_file(
+            root.path(),
+            "src/000_a.c",
+            "int order_needle_a(void) { return 1; }\nint order_needle_b(void) { return 2; }\n",
+        );
+        write_repo_file(
+            root.path(),
+            "src/010_unicode.c",
+            "// café order_needle_one\nint order_needle_two(void) { return 0; } // é\n",
+        );
+        write_repo_file(
+            root.path(),
+            "src/020_plain.c",
+            "int no_match_here(void) { return 0; }\n",
+        );
+        raw_git_bytes(root.path(), &["add", "-A"]);
+        raw_git_bytes(root.path(), &["commit", "-q", "-m", "A"]);
+        let commit_a = raw_git_text(root.path(), &["rev-parse", "HEAD"]);
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let gen_a = fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let blobs_a = raw_git_blobs(root.path(), &commit_a);
+
+        write_repo_file(
+            root.path(),
+            "src/000_a.c",
+            "int order_needle_a(void) { return 1; }\nint order_needle_b(void) { return 3; }\n// B ONLY order_needle_b_changed\n",
+        );
+        write_repo_file(
+            root.path(),
+            "src/005_b_only.c",
+            "int order_needle_b_only(void) { return 5; }\n",
+        );
+        raw_git_bytes(root.path(), &["add", "-A"]);
+        raw_git_bytes(root.path(), &["commit", "-q", "-m", "B"]);
+        let commit_b = raw_git_text(root.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(commit_a, commit_b);
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let gen_b = fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(gen_a, gen_b);
+        let blobs_b = raw_git_blobs(root.path(), &commit_b);
+
+        // Dirty worktree and future untracked file must never leak from the
+        // immutable generations indexed above.
+        write_repo_file(
+            root.path(),
+            "src/000_a.c",
+            "int dirty_worktree(void) { return 999; } // order_needle_dirty\n",
+        );
+        write_repo_file(
+            root.path(),
+            "src/999_future.c",
+            "int order_needle_future(void) { return 999; }\n",
+        );
+        RealGitAbFixture {
+            root,
+            idx,
+            gen_a,
+            gen_b,
+            commit_a,
+            commit_b,
+            blobs_a,
+            blobs_b,
+        }
+    }
+
+    #[tokio::test]
+    async fn real_git_a_b_raw_blob_oracle_midscan_cancel_and_recovery() {
+        use tower::ServiceExt;
+        let fx = build_real_git_ab_fixture();
+        let oracle_a = raw_blob_needle_hits(&fx.blobs_a, "order_needle");
+        let oracle_b = raw_blob_needle_hits(&fx.blobs_b, "order_needle");
+        assert!(!oracle_a.is_empty(), "A oracle needs non-empty hits");
+        assert!(!oracle_b.is_empty(), "B oracle needs non-empty hits");
+        assert_ne!(oracle_a, oracle_b, "A/B raw blob hits must diverge");
+        assert!(
+            oracle_b.iter().any(|hit| hit["path"] == "src/005_b_only.c"),
+            "B oracle must contain B-only hit"
+        );
+        assert!(
+            !oracle_a.iter().any(|hit| hit["path"] == "src/005_b_only.c"),
+            "A oracle must not contain B-only hit"
+        );
+        let unicode_hit = oracle_b
+            .iter()
+            .find(|hit| hit["path"] == "src/010_unicode.c")
+            .expect("unicode raw blob hit");
+        assert_ne!(
+            unicode_hit["start_byte"].as_u64(),
+            unicode_hit["start_character"].as_u64(),
+            "oracle must exercise byte vs UTF-16 coordinate conversion"
+        );
+
+        // Generation A fixed snapshot: raw blob oracle ordered hits/coords.
+        let pool_a =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_a, 1).unwrap();
+        let app_a = router_with_workers_and_limits(
+            pool_a,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let (status, body_a) = router_response(
+            &app_a,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_a),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body_a}");
+        assert_eq!(body_a["snapshot_id"], fx.gen_a);
+        assert_eq!(body_a["hits"], json!(oracle_a));
+        assert_eq!(body_a["complete"], true);
+        assert_eq!(body_a["truncated"], false);
+        let (status, dirty) = router_response(
+            &app_a,
+            &format!(
+                "/api/v1/search?q=order_needle_dirty&snapshot_id={}",
+                fx.gen_a
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dirty}");
+        assert_eq!(dirty["hits"], json!([]));
+
+        // Generation B (current) fixed snapshot: raw blob oracle parity.
+        let pool_b =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app_b = router_with_workers_and_limits(
+            pool_b,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let (status, body_b) = router_response(
+            &app_b,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body_b}");
+        assert_eq!(body_b["snapshot_id"], fx.gen_b);
+        assert_eq!(body_b["hits"], json!(oracle_b));
+        for marker in ["order_needle_dirty", "order_needle_future"] {
+            let (status, hidden) = router_response(
+                &app_b,
+                &format!("/api/v1/search?q={marker}&snapshot_id={}", fx.gen_b),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{hidden}");
+            assert_eq!(hidden["hits"], json!([]), "{marker} leaked");
+        }
+
+        let (status, baseline_health) = router_response(&app_b, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{baseline_health}");
+        let base_entries = baseline_health["admission"]["queue_entries_total"]
+            .as_u64()
+            .unwrap();
+        let base_acquired = baseline_health["admission"]["queue_acquired_total"]
+            .as_u64()
+            .unwrap();
+        let base_started = baseline_health["admission"]["executions_started_total"]
+            .as_u64()
+            .unwrap();
+        let base_finished = baseline_health["admission"]["executions_finished_total"]
+            .as_u64()
+            .unwrap();
+        let base_succeeded = baseline_health["admission"]["executions_succeeded_total"]
+            .as_u64()
+            .unwrap();
+        let base_errored = baseline_health["admission"]["executions_errored_total"]
+            .as_u64()
+            .unwrap();
+
+        // Deterministic mid-scan cancellation on a non-empty candidate set:
+        // checkpoint #1 is post-planning, #2 is before the first candidate
+        // file, #3 is inside the first verified file before match 1, and #4 is
+        // before match 2 after that file was actually scanned/read and match 1
+        // was collected. Gate at #4 (skip=3), drop the handler future, then
+        // release: the worker stops at this next checkpoint with a running
+        // cancellation, not at a nonexistent-marker first hook.
+        let query = "order_needle";
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install_after(query, 3);
+        let request = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/test/search-cancel?q={query}&snapshot_id={}",
+                fx.gen_b
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut fut = Box::pin(app_b.clone().oneshot(request));
+        let entered_task = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must reach mid-scan checkpoint")
+        });
+        tokio::pin!(entered_task);
+        let (checkpoint, cancel_flag) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut fut => panic!("mid-scan search completed before gate: {result:?}"),
+                result = &mut entered_task => result.unwrap(),
+            }
+        })
+        .await
+        .expect("mid-scan checkpoint timeout");
+        assert_eq!(
+            checkpoint, 4,
+            "must gate after a real candidate was scanned"
+        );
+        let cancel_flag = cancel_flag.expect("armed test route owns cancel flag");
+        assert!(!cancel_flag.is_cancelled());
+        drop(fut);
+        assert!(cancel_flag.is_cancelled());
+        release_tx.send(()).unwrap();
+
+        let health = wait_for_health(&app_b, |h| {
+            h["admission"]["search_cancelled_executions_total"] == 1
+                && h["admission"]["executing_now"] == 0
+                && h["admission"]["in_flight_now"] == 0
+                && h["admission"]["available_permits"] == 1
+        })
+        .await;
+        assert_eq!(health["admission"]["queue_entries_total"], base_entries + 1);
+        assert_eq!(
+            health["admission"]["queue_acquired_total"],
+            base_acquired + 1
+        );
+        assert_eq!(
+            health["admission"]["executions_started_total"],
+            base_started + 1
+        );
+        assert_eq!(
+            health["admission"]["executions_finished_total"],
+            base_finished
+        );
+        assert_eq!(
+            health["admission"]["executions_succeeded_total"],
+            base_succeeded
+        );
+        assert_eq!(
+            health["admission"]["executions_errored_total"],
+            base_errored
+        );
+        assert_eq!(health["admission"]["executions_panicked_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 1);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(health["admission"]["available_permits"], 1);
+        assert_eq!(health["admission"]["waiting_now"], 0);
+
+        // Subsequent file + search requests recover and match the raw blob
+        // oracle for the same fixed B generation.
+        let (status, file) = router_response(
+            &app_b,
+            &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{file}");
+        assert_eq!(file["snapshot_id"], fx.gen_b);
+        assert_eq!(
+            file["lines"],
+            json!(raw_blob_lines(&fx.blobs_b, "src/000_a.c"))
+        );
+        let (status, recovered) = router_response(
+            &app_b,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{recovered}");
+        assert_eq!(recovered["hits"], json!(oracle_b));
+        let health = wait_for_health(&app_b, |h| {
+            h["admission"]["executions_started_total"] == base_started + 3
+                && h["admission"]["executions_finished_total"] == base_finished + 2
+                && h["admission"]["executions_succeeded_total"] == base_succeeded + 2
+                && h["admission"]["in_flight_now"] == 0
+                && h["admission"]["available_permits"] == 1
+        })
+        .await;
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 1);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(health["admission"]["available_permits"], 1);
+        // Commits are real and the dirty/future files remain hidden.
+        assert_eq!(fx.commit_a.len(), 40);
+        assert_eq!(fx.commit_b.len(), 40);
+        assert_eq!(
+            fs::read_to_string(fx.idx.path().join("CURRENT"))
+                .unwrap()
+                .trim(),
+            fx.gen_b
+        );
+        let status_git = raw_git_text(fx.root.path(), &["status", "--porcelain"]);
+        assert!(status_git.contains("src/000_a.c"));
+        assert!(status_git.contains("src/999_future.c"));
+    }
+
+    #[tokio::test]
+    async fn granted_but_not_started_cancel_uses_independent_metric_and_recovers() {
+        use tower::ServiceExt;
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let query = "needle__openxref_prestart_gate__";
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install_prestart(query);
+        let request = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/test/search-cancel?q={query}&snapshot_id={snapshot}"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut fut = Box::pin(app.clone().oneshot(request));
+        let entered_task = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must reach prestart gate after permit granted")
+        });
+        tokio::pin!(entered_task);
+        let cancel_flag = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut fut => panic!("prestart search completed before gate: {result:?}"),
+                result = &mut entered_task => result.unwrap(),
+            }
+        })
+        .await
+        .expect("prestart gate timeout");
+        let cancel_flag = cancel_flag.expect("armed test route owns cancel flag");
+        assert!(!cancel_flag.is_cancelled());
+
+        // Granted (permit/lease admitted) but execution has not started.
+        let (status, health) = router_response(&app, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["admission"]["queue_entries_total"], 1);
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["in_flight_now"], 1);
+        assert_eq!(health["admission"]["available_permits"], 0);
+        assert_eq!(health["admission"]["waiting_now"], 0);
+        assert_eq!(health["admission"]["executing_now"], 0);
+        assert_eq!(health["admission"]["executions_started_total"], 0);
+        assert_eq!(health["admission"]["executions_finished_total"], 0);
+
+        drop(fut);
+        assert!(cancel_flag.is_cancelled());
+        release_tx.send(()).unwrap();
+        let health = wait_for_health(&app, |h| {
+            h["admission"]["search_cancelled_before_start_total"] == 1
+                && h["admission"]["in_flight_now"] == 0
+                && h["admission"]["available_permits"] == 1
+        })
+        .await;
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["executions_never_started_total"], 0);
+        assert_eq!(health["admission"]["executions_started_total"], 0);
+        assert_eq!(health["admission"]["executions_finished_total"], 0);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 0);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["executions_panicked_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            1
+        );
+        assert_eq!(health["admission"]["executing_now"], 0);
+        assert_eq!(health["admission"]["in_flight_now"], 0);
+        assert_eq!(health["admission"]["available_permits"], 1);
+        assert_eq!(health["active_jobs"], 0);
+
+        // The released lease/store and worker slot serve a file + search.
+        let (status, file) = router_response(
+            &app,
+            &format!("/api/v1/file?path=f0.c&snapshot_id={snapshot}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{file}");
+        assert!(file["lines"][0].as_str().unwrap().contains("needle_0"));
+        let (status, recovered) = router_response(
+            &app,
+            &format!("/api/v1/search?q=needle&snapshot_id={snapshot}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{recovered}");
+        assert_eq!(recovered["hits"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn search_cancel_attribution_preserves_validation_deadline_and_running_metrics() {
+        let (root, idx, snapshot) = build_search_fixture();
+        let st = AppState::with_limits(
+            xref_index::search::SearcherPool::open(idx.path(), 1).unwrap(),
+            1,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let search = |q: &str, snapshot_id: Option<String>, cancel: SearchCancelFlag| {
+            let st = Arc::clone(&st);
+            let p = V1Search {
+                q: q.to_string(),
+                snapshot_id,
+                limit: None,
+                offset: None,
+            };
+            async move { v1_search_test_with_cancel_flag(&st, p, cancel).await }
+        };
+
+        // Valid request, already-cancelled flag: admitted/not-started typed error
+        // and independent metric; no execution started/finished/errored.
+        let cancelled = SearchCancelFlag::new();
+        cancelled.cancel();
+        let error = search("needle", Some(snapshot.clone()), cancelled.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::from_u16(499).unwrap());
+        assert_eq!(error.code, "search_cancelled_before_start");
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["executions_started_total"], 0);
+        assert_eq!(health["admission"]["executions_finished_total"], 0);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            1
+        );
+        assert_eq!(health["admission"]["in_flight_now"], 0);
+
+        // Independent structural errors must never be rewritten by the flag.
+        let mut expected_errors = 0u64;
+        for (q, expected_status, expected_code, needle) in [
+            ("sym:needle", 400u16, "bad_request", "sym:"),
+            ("/[/", 400, "bad_request", "unsupported regex"),
+            (
+                "path:a(b needle",
+                400,
+                "bad_request",
+                "invalid path filter regex",
+            ),
+        ] {
+            let error = search(q, Some(snapshot.clone()), cancelled.clone())
+                .await
+                .unwrap_err();
+            expected_errors += 1;
+            assert_eq!(
+                error.status.as_u16(),
+                expected_status,
+                "{q}: {}",
+                error.message
+            );
+            assert_eq!(error.code, expected_code, "{q}");
+            assert!(error.message.contains(needle), "{q}: {}", error.message);
+            let health = v1_health(State(Arc::clone(&st))).await.0;
+            assert_eq!(
+                health["admission"]["executions_started_total"],
+                expected_errors
+            );
+            assert_eq!(
+                health["admission"]["executions_finished_total"],
+                expected_errors
+            );
+            assert_eq!(
+                health["admission"]["executions_errored_total"],
+                expected_errors
+            );
+            assert_eq!(
+                health["admission"]["search_cancelled_before_start_total"],
+                1
+            );
+            assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        }
+        // Wrong pin still wins over cancellation and keeps existing error metrics.
+        let error = search("needle", Some("wrong-pin".into()), cancelled.clone())
+            .await
+            .unwrap_err();
+        expected_errors += 1;
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "snapshot_mismatch");
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(
+            health["admission"]["executions_started_total"],
+            expected_errors
+        );
+        assert_eq!(
+            health["admission"]["executions_finished_total"],
+            expected_errors
+        );
+        assert_eq!(
+            health["admission"]["executions_errored_total"],
+            expected_errors
+        );
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            1
+        );
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+
+        // Already-expired deadline wins over cancellation at the same check and
+        // keeps the existing started/errored 504 contract.
+        let zero_st = AppState::with_limits(
+            xref_index::search::SearcherPool::open(idx.path(), 1).unwrap(),
+            1,
+            Duration::from_secs(5),
+            Duration::ZERO,
+        );
+        let p = V1Search {
+            q: "needle".into(),
+            snapshot_id: Some(snapshot.clone()),
+            limit: None,
+            offset: None,
+        };
+        let error = v1_search_test_with_cancel_flag(&zero_st, p, cancelled.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.code, "search_deadline_exceeded");
+        let health = v1_health(State(Arc::clone(&zero_st))).await.0;
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_errored_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+
+        // Direct core checks: independent QueryError is preserved; expired
+        // deadline (even with flag already true) is never rewritten; a valid
+        // running cancel at a checkpoint maps to the separate running marker.
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let direct_flag = SearchCancelFlag::new();
+        direct_flag.cancel();
+        let error = full_search_json_with_deadline_and_cancel(
+            &searcher,
+            "sym:needle",
+            100,
+            0,
+            None,
+            Some(&direct_flag),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<QueryError>().is_some());
+        assert!(error.downcast_ref::<SearchCancelled>().is_none());
+        assert_eq!(ApiError::from(error).status, StatusCode::BAD_REQUEST);
+
+        let error = full_search_json_with_deadline_and_cancel(
+            &searcher,
+            "needle",
+            100,
+            0,
+            Some(Instant::now()),
+            Some(&direct_flag),
+        )
+        .unwrap_err();
+        let deadline = error
+            .downcast_ref::<SearchDeadlineExceeded>()
+            .expect("deadline-priority stop must stay SearchDeadlineExceeded");
+        assert_eq!(deadline.candidate_files, 5);
+        assert!(error.downcast_ref::<SearchCancelled>().is_none());
+        let mapped = ApiError::from(error);
+        assert_eq!(mapped.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(mapped.code, "search_deadline_exceeded");
+
+        let error = full_search_json_with_deadline_and_cancel(
+            &searcher,
+            "needle",
+            100,
+            0,
+            None,
+            Some(&direct_flag),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<SearchCancelled>().is_some());
+        let mapped = ApiError::from(error);
+        assert_eq!(mapped.status, StatusCode::from_u16(499).unwrap());
+        assert_eq!(mapped.code, "search_cancelled");
     }
 }

@@ -72,6 +72,7 @@
         "executions_errored_total",
         "executions_panicked_total",
         "search_cancelled_executions_total",
+        "search_cancelled_before_start_total",
         "execution_ms_total",
         "execution_ms_max"
       ],
@@ -100,6 +101,7 @@
         "executions_errored_total": { "type": "integer", "minimum": 0 },
         "executions_panicked_total": { "type": "integer", "minimum": 0 },
         "search_cancelled_executions_total": { "type": "integer", "minimum": 0 },
+        "search_cancelled_before_start_total": { "type": "integer", "minimum": 0 },
         "execution_ms_total": { "type": "integer", "minimum": 0 },
         "execution_ms_max": { "type": "integer", "minimum": 0 }
       }

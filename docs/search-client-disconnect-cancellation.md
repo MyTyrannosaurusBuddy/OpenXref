@@ -11,19 +11,34 @@ limitation 保持不绑定 ambiguous FIN drop。**
 - **per-request 取消 ownership**：`crates/xref-server/src/lib.rs`
   - `SearchCancelFlag` 为单请求 `Arc<AtomicBool>` 标记；`SearchCancelOnDrop`
     持有其 clone，仅在 handler future 真正被 drop 时置位（幂等）。
+  - **早期取消边界（已准入/未开始）**：`run_with_prestart` 在取得 pooled
+    lease 后、`ExecutionGuard::start`（`executions_started_total`/执行耗时）
+    之前运行 `search_early_cancel_precheck`。它先保留既有合法 pin/limit/query
+    结构验证（错 pin 409、非法 `sym:`/regex/path filter 400），再按固定优先级
+    检查已过期 deadline（命中则走既有 started 504 路径）；仅当结构合法、
+    deadline 未过期且 cancel flag 已置位时返回 `search_cancelled_before_start`
+    （status 499 仅内部兜底，`search_cancelled_before_start_total += 1`），
+    不启动候选规划/posting/扫描。query 语法解析/编译验证成本保留用于错误优先级。
   - `v1_search_in_with_deadline_and_cancel` / `full_search_json_with_deadline_and_cancel`
     将同一标记接入既有检查点：候选规划完成后（含空候选）、每个候选文件开始前、
     每次 regex match 迭代之间、最终排序后，以及结果坐标组装（`file_text` +
     UTF-8→UTF-16 行/列）的每个保留 hit 边界。
+  - **明确 stop cause 与错误归因**：checkpoint 在首次实际判停时记录
+    `SearchStopCause`（同一 checkpoint 固定优先级：已过期 wall deadline 优先于
+    cancel flag；一旦记录不再被后续 flag 改变重写）。只有该 checkpoint 实际
+    返回 true 且 stop cause 为 `Cancelled` 时，才把该 checkpoint 产生的
+    `SearchDeadlineExceeded` 信号映射为 `SearchCancelled`；未发生 checkpoint
+    判停的独立 `QueryError`/IO/internal 错误原样保留（预置 flag 不会把
+    `sym:needle`/非法 regex 等 bad_request 改写为取消）。结果坐标组装循环沿用
+    同一 deadline-before-cancel 优先级。取消错误内部标记为 `SearchCancelled`
+    （`ApiError` 兼容 envelope `code=search_cancelled`，status 499 仅作内部兜底）。
   - 不调用 `abort` 终止运行中的 `spawn_blocking`；只在下一个实际合作检查点退出。
     候选 posting/单次 regex/单次 sort/单次读取本身不可抢占；若进入这些步骤，只能在
     进入后的下一个检查点退出，不承诺强制抢占或全路径即时终止。
-  - 取消错误内部标记为 `SearchCancelled`（`ApiError` 兼容 envelope `code=
-    search_cancelled`，status 499 仅作内部兜底）；队列/lease 逻辑不变：
-    继续走 #173 的 `AdmittedLease` Drop（先归还 pooled store，再释放 permit/
-    `in_flight_now`），不提前归还连接或 permit；#56 正常 deadline 仍：
-    连接超时/队列等待仍 503 `busy` + `Retry-After: 1`，执行 deadline 仍
-    504 `search_deadline_exceeded`。
+  - 队列/lease 逻辑不变：继续走 #173 的 `AdmittedLease` Drop（先归还 pooled
+    store，再释放 permit/`in_flight_now`），早期取消也走同一 lease 归还顺序，
+    不提前归还连接或 permit；#56 正常 deadline 仍：连接超时/队列等待仍 503
+    `busy` + `Retry-After: 1`，执行 deadline 仍 504 `search_deadline_exceeded`。
 - **计量**：
   - 排队等待期 handler future 被 drop 仍只计入既有 `queue_cancelled_total`
     （以及 wait duration），不启动 blocking work。
@@ -32,8 +47,16 @@ limitation 保持不绑定 ambiguous FIN drop。**
     同步）：不计入 `executions_succeeded_total/errored_total/panicked_total/
     finished_total`，不计 execution duration；正常/正常错误/other route 既有
     metrics 口径不变。仅保存计数与类型，不记录 query/source/path。
-  - `ExecutionGuard` 新增 `Cancelled` 分支仅递增该独立计数并递减
+  - 已准入（`queue_acquired_total` 计入、持有 permit/lease）但执行尚未开始的
+    早期取消单独计入 `AdmissionStats.search_cancelled_before_start_total`
+    （health schema 同步）：不计入 started/finished/succeeded/errored/panicked、
+    不计 execution duration、也不计入 `search_cancelled_executions_total`；
+    早期取消仍递增既有的 `queue_acquired_total` 并释放 `in_flight_now`/permit。
+  - `ExecutionGuard` 新增 `Cancelled` 分支仅递增 running-cancelled 计数并递减
     `active_jobs`；`AdmittedLease` store-before-permit 顺序不变。
+  - prestart 返回错 pin/非法 query 等既有结构错误时，仍启动并结束一个
+    errored execution（保持既有 409/400 的 started/errored/finished metrics 口径）；
+    已过期 deadline 即使 flag 已置位也返回既有 started 504，不进入 early cancel。
 - **测试注入仅 `#[cfg(test)]`**：
   - `search_disconnect_test_hook` 是按唯一测试 query 键控的 checkpoint gate，
     仅测试构建编译，不新增生产 debug endpoint/环境变量开关。
@@ -88,7 +111,8 @@ until a transport with an unambiguous cancel signal is adopted.
    连接生命周期，不混入本票。
 4. 采用上述任一方案后，只需把 transport 的确定性取消信号接到已实现的
    `SearchCancelOnDrop`/`SearchCancelFlag` 与 `/api/v1/search` 路由，并保留
-   `search_cancelled_executions_total` 独立计量；不需要改动搜索算法与 lease 顺序。
+   `search_cancelled_before_start_total` / `search_cancelled_executions_total`
+   独立计量；不需要改动搜索算法与 lease 顺序。
 
 ## 测试覆盖（当前实际）
 
@@ -99,6 +123,28 @@ until a transport with an unambiguous cancel signal is adopted.
   确定性 router/handler future drop（并非真实 TCP 断连证明）→ 下一个 checkpoint
   停止、`search_cancelled_executions_total=1`、success/error/panic/finished 全 0、
   active/in_flight/permits 回收、后续 file/search 正常且与本地 oracle 完全一致。
+- `granted_but_not_started_cancel_uses_independent_metric_and_recovers`：
+  cfg(test) prestart gate 在取得 permit/lease 后、`ExecutionGuard::start` 前
+  阻塞；此时 health 显示 `queue_acquired_total=1`、`in_flight_now=1`、
+  `available_permits=0`、`executing_now=0`、`executions_started_total=0`。
+  drop handler future 后释放 gate → `search_cancelled_before_start_total=1`，
+  started/finished/errored/succeeded/panicked/`search_cancelled_executions_total`
+  全 0，lease/store/permit 回收，后续 file/search 正常。
+- `search_cancel_attribution_preserves_validation_deadline_and_running_metrics`：
+  预置 flag 下 `sym:needle`、非法 regex `/[/`、非法 path filter 仍为 400
+  bad_request（各计 started/errored/finished），wrong pin 仍为 409（计
+  started/errored/finished）；合法请求预置 flag 走 early cancel（不计 started）；
+  已过期 deadline + flag 同时成立仍为 504 `search_deadline_exceeded`（deadline
+  优先）；直接 core 检查证明 `SearchDeadlineExceeded` 不被事后 flag 重写，
+  只有真实 checkpoint 的 cancel stop 映射为 `SearchCancelled`。
+- `real_git_a_b_raw_blob_oracle_midscan_cancel_and_recovery`：公开真实临时
+  Git A/B 两代提交 + dirty/untracked future，独立 raw blob
+  (`git ls-tree`+`git show <commit>:<path>`) oracle 验证 A/B 正常有序
+  hits/byte/UTF-16 坐标（含非 ASCII 前缀与 B-only 命中、A/B 差异、dirty/future
+  不可见）；在 B 代非空候选上 gate 到已扫描第一个候选文件且已收集首个 match
+  后的下一个 checkpoint（checkpoint #4，skip=3）drop handler future → 实际中途
+  取消、started=1/finished=0/errored=0/cancelled=1，随后 file 与 search
+  请求恢复并逐项匹配 raw blob oracle。
 - `search_future_drop_while_queued_counts_only_queue_cancel_and_first_still_succeeds`：
   排队期 future drop → 仅 `queue_cancelled_total=1`、不启动第二个 blocking work；
   第一个 worker 释放后 200 正常完成。
@@ -124,13 +170,16 @@ until a transport with an unambiguous cancel signal is adopted.
   test-route 真实 TCP 诊断）、正常完成（真实 TCP 正控 + `just race` 完成后 drop）、
   deadline（本单测 + `crates/xref-server/tests/search_deadline.rs`）、wrong pin、
   两请求并行只取消一条、取消-成功 race、重复 `cancel()`/guard drop 幂等；
-  granted-permit 到 `spawn_blocking` 之间无 `.await` 边界，future 只可能在排队
-  await 或 join await 被 drop；runtime 在任务真正开始前取消/连接获取失败沿用既有
+  granted-but-not-started（`granted_but_not_started_cancel_uses_independent_metric_and_recovers`）
+  通过 prestart gate 证明已取得 permit/lease 但执行未开始时取消走独立
+  `search_cancelled_before_start_total` 且不计 started/finished/errored；runtime
+  在任务真正开始前取消/连接获取失败沿用既有
   `admission_records_never_started_without_execution_duration_samples` 与
   `cancelled_while_queued_never_starts_blocking_work_and_cleans_gauges`。
 - 既有 #173 lease 顺序 success/error/panic hook、legacy permit-before-store 负控、
   #56 deadline/queue timeout/其他 route 测试继续全部通过；`health-response.schema.json`
-  同步新增 `search_cancelled_executions_total` 字段并保持 `executions_finished_total
+  同步新增 `search_cancelled_executions_total` 与
+  `search_cancelled_before_start_total` 字段并保持 `executions_finished_total
   = succeeded + errored + panicked` 旧口径。
 
 ## 非声明

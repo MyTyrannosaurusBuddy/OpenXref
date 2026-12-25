@@ -137,12 +137,18 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
 - `search_cancelled_executions_total`（#179）：已开始执行的 `GET /api/v1/search`
   在共享取消标记下于下一个实际合作检查点退出、回收 worker/lease/permit 的
   独立计数；不计入 success/error/panic/finished，不冒充 504 或内部错误。
-  排队等待期 future 被 drop 仍只计入既有 `queue_cancelled_total` 且不启动
-  blocking work。当前 `axum::serve`/hyper HTTP/1 transport 在 peer FIN 时
-  无论完整断连还是合法半关闭都会 drop handler future，无法确定区分二者；
-  因此生产 `/api/v1/search` 不把该 ambiguous drop 绑定为取消（保持既有行为），
-  该计数仅在确定性测试 / 未来能明确观察 stream reset 的 transport 触发；
-  typed limitation 与最小 transport 方案见
+  `search_cancelled_before_start_total`（#179）：已准入（取得 permit/lease）
+  但 worker 在开始 heavy search 前观察到取消请求的独立计数；它不增加
+  `executions_started/finished/succeeded/errored/panicked`、不计执行耗时，
+  也不计入 `search_cancelled_executions_total`。早期检查在合法 pin/limit/query
+  结构验证之后进行，因此错 pin 409、非法 query 400 以及已过期 deadline 的
+  504 优先级保持不变；合法请求在验证通过且 deadline 未过期时直接退出，
+  不启动候选规划/posting/扫描。排队等待期 future 被 drop 仍只计入既有
+  `queue_cancelled_total` 且不启动 blocking work。当前 `axum::serve`/hyper
+  HTTP/1 transport 在 peer FIN 时无论完整断连还是合法半关闭都会 drop handler
+  future，无法确定区分二者；因此生产 `/api/v1/search` 不把该 ambiguous drop
+  绑定为取消（保持既有行为），这两个计数仅在确定性测试 / 未来能明确观察
+  stream reset 的 transport 触发；typed limitation 与最小 transport 方案见
   `docs/search-client-disconnect-cancellation.md`。
 - `execution_ms_total/max`：仅统计已结束的真实执行耗时；与排队耗时分开。
   连接获取时间不计入执行耗时，由 `in_flight_now` / `never_started` 反映。

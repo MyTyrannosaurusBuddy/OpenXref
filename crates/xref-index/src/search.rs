@@ -70,6 +70,62 @@ impl std::fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
+/// Validate the structural query errors of full-text search without planning,
+/// posting evaluation or file scanning. Used by a cancellable HTTP boundary to
+/// preserve its existing 400 error precedence before an early cooperative
+/// cancellation check; the error text/kind matches
+/// `Searcher::search_with_checkpoint_metrics` for those structural checks.
+pub fn validate_full_text_query(q: &Query) -> Result<(), QueryError> {
+    if q.symbols().next().is_some() {
+        return Err(QueryError(
+            "sym: is not supported by full-text search; use the symbol endpoint".into(),
+        ));
+    }
+    if q.patterns().next().is_none() {
+        return Err(QueryError(
+            "full-text search requires at least one text pattern; file:/lang:/path: alone is not a text query".into(),
+        ));
+    }
+    for p in q.patterns() {
+        let expr = match p {
+            Pattern::Substring(s) | Pattern::Phrase(s) => regex::escape(s),
+            Pattern::Regex(r) => r.clone(),
+        };
+        RegexBuilder::new(&expr)
+            .case_insensitive(!q.case_sensitive)
+            .multi_line(true)
+            .size_limit(10 * 1024 * 1024)
+            .build()
+            .map_err(|e| QueryError(format!("unsupported regex: {e}")))?;
+    }
+    let mut parts: Vec<Constraint> = Vec::new();
+    for p in q.patterns() {
+        match p {
+            Pattern::Substring(s) | Pattern::Phrase(s) => {
+                if !q.case_sensitive && !s.is_ascii() {
+                    parts.push(Constraint::All);
+                } else {
+                    parts.push(candidate::literal(s.as_bytes()));
+                }
+            }
+            Pattern::Regex(r) => {
+                parts.push(
+                    candidate::for_regex_case(r, q.case_sensitive)
+                        .map_err(|e| QueryError(format!("unsupported regex: {e}")))?,
+                );
+            }
+        }
+    }
+    let _ = Constraint::and(parts);
+    for filter in q.file_filters().chain(q.neg_paths()) {
+        RegexBuilder::new(filter)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| QueryError(format!("invalid path filter regex {filter:?}: {e}")))?;
+    }
+    Ok(())
+}
+
 /// One loaded trigram segment and its generation sequence.
 pub struct LoadedSegment {
     pub seq: u32,
