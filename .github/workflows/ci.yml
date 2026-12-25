@@ -108,6 +108,9 @@ jobs:
       - name: Mixed workload harness tests and smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_mixed_workload.py -v
+      - name: Musl mixed read workload benchmark and verifier negative controls
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_musl_mixed_workload.py -v
       - name: Frozen API workload harness tests and local smoke
         shell: bash
         run: python3 tools/test_bench_frozen_api.py -v
