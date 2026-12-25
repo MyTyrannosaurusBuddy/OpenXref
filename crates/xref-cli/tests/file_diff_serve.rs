@@ -45,6 +45,11 @@ fn init_repo(root: &Path) {
     git(root, &["config", "user.email", "cli-diff@example.test"]);
     git(root, &["config", "user.name", "CLI Diff Test"]);
     git(root, &["config", "core.autocrlf", "false"]);
+    // Keep literal NFC/NFD fixture paths byte-exact on macOS too: with Git's
+    // default precomposeunicode, HEAD would store NFD paths precomposed while
+    // the filesystem walk captures them literally, making the snapshot look
+    // dirty despite a clean commit.
+    git(root, &["config", "core.precomposeunicode", "false"]);
     git(root, &["config", "commit.gpgsign", "false"]);
 }
 
