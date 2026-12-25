@@ -495,6 +495,32 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             r["sdk"]["version"] = "1.26.0"
         self.mutate_and_expect(sdk_version, "sdk_mismatch")
 
+    def test_current_eleven_tool_inventory_accepted_and_historical_ten_kept(self):
+        # Frozen #160 archive remains ten tools and still verifies unchanged.
+        self.assertTrue(V.verify_report(self.report, self.tasks, self.corpus_manifest)["ok"])
+        current = copy.deepcopy(self.report)
+        for side in ("a", "b"):
+            current["sdk"]["session_setup"][side]["tools_listed"] = 11
+            current["sdk"]["session_setup"][side]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
+        self.assertIn(
+            "openxref_file_find",
+            current["sdk"]["session_setup"]["a"]["tool_names"],
+        )
+        result = V.verify_report(current, self.tasks, self.corpus_manifest)
+        self.assertTrue(result["ok"])
+
+        bad = copy.deepcopy(current)
+        bad["sdk"]["session_setup"]["a"]["tools_listed"] = 10
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(bad, self.tasks, self.corpus_manifest)
+        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+
+        bad_names = copy.deepcopy(current)
+        bad_names["sdk"]["session_setup"]["b"]["tool_names"] = list(V.HISTORICAL_TOOL_NAMES)
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(bad_names, self.tasks, self.corpus_manifest)
+        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+
     def test_dirty_binary_or_bad_build_info_rejected(self):
         def dirty(r):
             r["binary"]["build_info"]["dirty"] = True

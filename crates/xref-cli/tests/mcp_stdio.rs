@@ -506,12 +506,20 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
         .as_str()
         .unwrap()
         .contains("openxref_symbols_prefix"));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("openxref_file_find"));
     client.notify("notifications/initialized", json!({}));
     assert_eq!(client.request("ping", json!({}))["result"], json!({}));
 
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10, "only the ten read-only tools are exposed");
+    assert_eq!(
+        tools.len(),
+        11,
+        "only the eleven read-only tools are exposed"
+    );
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -526,6 +534,7 @@ fn mcp_stdio_discovery_file_xref_parity_provenance_errors_and_stdout_purity() {
     assert!(names.contains(&"openxref_symbols_qualified"));
     assert!(names.contains(&"openxref_symbols_location"));
     assert!(names.contains(&"openxref_symbols_prefix"));
+    assert!(names.contains(&"openxref_file_find"));
     assert!(!names
         .iter()
         .any(|name| *name == "search" || *name == "graph"));
@@ -892,7 +901,7 @@ fn mcp_stdio_refs_pages_errors_cursor_ownership_and_generation_parity() {
     client.notify("notifications/initialized", json!({}));
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let refs_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_refs")
@@ -1601,7 +1610,7 @@ fn mcp_stdio_relationships_one_hop_parity_flags_origins_limits_and_errors() {
     let mut client = init_relationship_client(binary, port_a, "mcp-relationships-a");
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_relationships")
@@ -2298,7 +2307,7 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
     let mut client_a = init_relationship_client(binary, port_a, "mcp-context-a");
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let context_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_context")
@@ -3094,7 +3103,7 @@ fn mcp_stdio_search_parity_ab_git_dirty_paging_encoding_filters_and_truncation()
     let mut client_a = init_relationship_client(binary, port_a, "mcp-search-a");
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let search_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_search")
@@ -3829,6 +3838,7 @@ fn mcp_stdio_workspace_discover_pinned_schema_local_validation_encoding_and_type
         "openxref_symbols_qualified",
         "openxref_symbols_location",
         "openxref_symbols_prefix",
+        "openxref_file_find",
     ] {
         assert!(
             instructions.contains(needle),
@@ -3839,7 +3849,11 @@ fn mcp_stdio_workspace_discover_pinned_schema_local_validation_encoding_and_type
 
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10, "only the ten read-only tools are exposed");
+    assert_eq!(
+        tools.len(),
+        11,
+        "only the eleven read-only tools are exposed"
+    );
     let workspace_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_workspace")

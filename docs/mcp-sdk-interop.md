@@ -38,13 +38,16 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
 ## 覆盖内容
 
 - 真实 Git A/B 两代提交与公开合成 C 语料（45 个调用 + 目标定义/头文件 + 注入
-  文本文件）；两 origin（A/B）最小手工 protobuf SCIP 关系 fixture，另在
-  `src/partial.c` 的同一 range 注入 512 个不同 SCIP noise occurrence 触发既有
-  refs evidence budget partial（不修改 fixture 以外的任何行为）。
+  文本文件 + 5200 行 `src/long.txt` + overlap/CRLF/裸 CR/emoji/Unicode/NFC/
+  NFD 路径与字面 `%+`/空格文件）；两 origin（A/B）最小手工 protobuf SCIP 关系
+  fixture，另在 `src/partial.c` 的同一 range 注入 512 个不同 SCIP noise
+  occurrence 触发既有 refs evidence budget partial（不修改 fixture 以外的任何
+  行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十一工具精确
   列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
-  `openxref_symbols_qualified` required/container/name 边界），并计算 schema digest。
+  `openxref_symbols_qualified` required/container/name 边界、`openxref_file_find`
+  required path/needle 与 limit 1..=200 边界），并计算 schema digest。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
@@ -77,14 +80,27 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `openxref_refs`（selected ID），每步恰一次 GET 并与直连 HTTP 对拍；另对
   注入的 `mcp_location_` 前缀验证 container null 保留、identity-only 无
   location 字段，显式选择无可读位置的 `mcp_location_no_readable` 查 location
-  返回 200 no_readable_location 且无 location，不伪造位置）。
+  返回 200 no_readable_location 且无 location，不伪造位置）→ `openxref_file_find`
+  整文件字面查找（#163：固定 pin 下 10 个真实 Git A/B 正例覆盖 5200 行
+  `long_needle` 默认20与 limit=2 K+1 truncated、overlap `aa`、CRLF/bare CR、
+  emoji/Unicode、NFC/NFD 路径与字面 `%+` 精确一次编码；每例单 GET
+  `/api/v1/file/find`、七字段 `response` 与直接 pinned HTTP 及独立 raw git-blob
+  UTF-16/byte oracle 逐项对拍，`text` JSON == `structuredContent`）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
+  当前官方 SDK 会话 proxy 精确计数 A=68、B=9 次请求。
 - 负控：
-  - 缺 pin：9 个读工具（非 workspace discover，含
-    `openxref_symbols_qualified`、`openxref_symbols_location` 与
-    `openxref_symbols_prefix`）本地 `isError=true` typed `400 bad_request`、
-    `retryable=false`、零后端请求；
+  - 缺 pin：10 个读工具（非 workspace discover，含
+    `openxref_symbols_qualified`、`openxref_symbols_location`、
+    `openxref_symbols_prefix` 与 `openxref_file_find`）本地 `isError=true`
+    typed `400 bad_request`、`retryable=false`、零后端请求；
+  - `openxref_file_find` 负例/状态控制（#163）：18 类本地结构错误（缺 pin、
+    空/空白 pin、缺/null/数字 path/needle、limit null/1.5/字符串/bool/数组/
+    对象、未知 extra/budget/cursor 字段）typed `400 bad_request` 零请求；
+    8 类字面/limit 边界（空 path/needle、NUL/CR/LF needle、limit 0/-1/201）
+    各一次 GET 原样转发并与直连 HTTP `400 bad_request` 逐字段一致；缺失文件
+    `404 not_found`；A pin 对 B 且同时携带非法 path/needle/limit 仍保持 pin
+    优先 `409 snapshot_mismatch` + re-pin hint 且无 retry/repin；
   - `openxref_symbols_prefix` 负例/状态控制（#157）：18 类本地结构错误
     （缺/null/数字/bool/数组/对象 prefix、limit null/1.5/1.0/字符串/bool/
     数组/对象/超 u64 整数、未知 extra/path 字段、空/空白 snapshot_id）typed

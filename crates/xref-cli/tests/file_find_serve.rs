@@ -9,10 +9,12 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1231,6 +1233,513 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
         assert!(!search_body["hits"].as_array().unwrap().is_empty());
     }
 
+    // #163 MCP stdio openxref_file_find through a recording proxy: exact one
+    // GET per structurally valid call, literal single encoding, raw 7-field
+    // HTTP parity, UTF-16/byte coordinates, three outcomes (including real
+    // >8 MiB empty/prefix partial budget_exhausted), local structural errors
+    // zero requests, pin-priority 409, dirty-worktree exclusion and 404/409.
+    let proxy_a = RecordingProxy::start(port_a);
+    let mut client_a = McpClient::start(binary, &proxy_a.url());
+    let init_a = client_a.init();
+    let instructions = init_a["result"]["instructions"].as_str().unwrap();
+    for needle in [
+        "openxref_file_find",
+        "GET /api/v1/file/find",
+        "budget_exhausted",
+        "not no-hit or 404",
+        "UTF-16",
+    ] {
+        assert!(instructions.contains(needle), "{needle}: {instructions}");
+    }
+    let listed = client_a.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11);
+    let find_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_file_find")
+        .expect("openxref_file_find tool");
+    assert_eq!(
+        find_tool["inputSchema"]["required"],
+        json!(["snapshot_id", "path", "needle"])
+    );
+    assert_eq!(find_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        find_tool["inputSchema"]["properties"]["path"]["maxLength"],
+        4096
+    );
+    assert_eq!(
+        find_tool["inputSchema"]["properties"]["needle"]["maxLength"],
+        4096
+    );
+    assert_eq!(
+        find_tool["inputSchema"]["properties"]["limit"]["minimum"],
+        1
+    );
+    assert_eq!(
+        find_tool["inputSchema"]["properties"]["limit"]["maximum"],
+        200
+    );
+    assert_eq!(
+        find_tool["inputSchema"]["properties"]["limit"]["default"],
+        20
+    );
+
+    let mcp_long = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/long.txt",
+        "long_needle",
+        None,
+        "mcp long default",
+    );
+    let mcp_long_direct = &mcp_long["result"]["structuredContent"]["response"];
+    assert_eq!(mcp_long_direct["outcome"], "complete");
+    assert_eq!(mcp_long_direct["limit"], 20);
+    assert_eq!(
+        mcp_long_direct["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(entry_tuple)
+            .collect::<Vec<_>>(),
+        long_expected
+    );
+    assert_eq!(
+        mcp_long_direct
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            "entries",
+            "limit",
+            "needle",
+            "outcome",
+            "path",
+            "snapshot_id",
+            "work"
+        ]
+    );
+    for entry in mcp_long_direct["entries"].as_array().unwrap() {
+        assert_eq!(
+            entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                "byte_end",
+                "byte_start",
+                "character",
+                "end_character",
+                "end_line",
+                "line"
+            ]
+        );
+    }
+    assert_eq!(
+        mcp_long_direct["work"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            "algorithm",
+            "bytes_read",
+            "bytes_scanned",
+            "entries_returned",
+            "files_read",
+            "files_scanned",
+            "matches_seen",
+            "scan_budget_bytes"
+        ]
+    );
+
+    let mcp_truncated = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/long.txt",
+        "long_needle",
+        Some(2),
+        "mcp long limit=2",
+    );
+    let trunc = &mcp_truncated["result"]["structuredContent"]["response"];
+    assert_eq!(trunc["outcome"], "truncated");
+    assert_eq!(trunc["limit"], 2);
+    assert_eq!(trunc["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(trunc["work"]["matches_seen"], 3);
+
+    let mcp_overlap = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/overlap.txt",
+        "aa",
+        None,
+        "mcp overlap",
+    );
+    assert_eq!(
+        mcp_overlap["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(entry_tuple)
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 0, 2, 0, 2), (0, 1, 0, 3, 1, 3), (0, 2, 0, 4, 2, 4)]
+    );
+    let mcp_crlf = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/eol_crlf.txt",
+        "target",
+        None,
+        "mcp crlf",
+    );
+    assert_eq!(
+        mcp_crlf["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(entry_tuple)
+            .collect::<Vec<_>>(),
+        oracle_hits(&crlf_blob, "target", 20)
+    );
+    let mcp_bare_cr = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/eol_cr.txt",
+        "target",
+        None,
+        "mcp bare cr",
+    );
+    assert_eq!(
+        mcp_bare_cr["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (
+                entry["line"].as_u64().unwrap(),
+                entry["character"].as_u64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(0, 4), (0, 15)]
+    );
+
+    let before_plus = proxy_a.take_requests();
+    assert!(before_plus.is_empty());
+    let mcp_plus = client_a.call_tool(
+        "openxref_file_find",
+        json!({
+            "snapshot_id": gen_a,
+            "path": "src/unicode.txt",
+            "needle": "%+",
+        }),
+    );
+    let plus_requests = proxy_a.take_requests();
+    assert_eq!(plus_requests.len(), 1);
+    assert!(
+        plus_requests[0].contains("needle=%25%2B"),
+        "literal %+ must be encoded once: {}",
+        plus_requests[0]
+    );
+    assert_mcp_text_matches_structured(&mcp_plus["result"]);
+    let (plus_status, plus_direct) =
+        http_get(port_a, &find_uri(&gen_a, "src/unicode.txt", "%+", None)).unwrap();
+    assert_eq!(plus_status, 200);
+    assert_eq!(
+        mcp_plus["result"]["structuredContent"]["response"],
+        plus_direct
+    );
+    assert_eq!(
+        plus_direct["entries"].as_array().unwrap().len(),
+        2,
+        "literal %+ double-space literal matches both unicode lines"
+    );
+
+    mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        &nfc_path,
+        "nfc path needle",
+        None,
+        "mcp nfc path",
+    );
+    mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        &nfd_path,
+        "nfd path needle",
+        None,
+        "mcp nfd path",
+    );
+    let mcp_nohit = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/nohit.txt",
+        "needle",
+        None,
+        "mcp no-hit",
+    );
+    assert_eq!(
+        mcp_nohit["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert!(
+        mcp_nohit["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let mcp_budget_empty = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "big/over_cut.txt",
+        "zz_not_present",
+        None,
+        "mcp real 8MiB empty partial",
+    );
+    let budget_empty = &mcp_budget_empty["result"]["structuredContent"]["response"];
+    assert_eq!(budget_empty["outcome"], "budget_exhausted");
+    assert!(budget_empty["entries"].as_array().unwrap().is_empty());
+    assert_eq!(budget_empty["work"]["bytes_read"], BUDGET - 1);
+    let mcp_budget_prefix = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "big/over_cut.txt",
+        "prefix_marker",
+        None,
+        "mcp real 8MiB prefix partial",
+    );
+    let budget_prefix = &mcp_budget_prefix["result"]["structuredContent"]["response"];
+    assert_eq!(budget_prefix["outcome"], "budget_exhausted");
+    assert_eq!(budget_prefix["entries"].as_array().unwrap().len(), 1);
+    let mcp_budget_tail = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "big/over_cut.txt",
+        "tail_beyond",
+        None,
+        "mcp real 8MiB tail beyond budget invisible",
+    );
+    let budget_tail = &mcp_budget_tail["result"]["structuredContent"]["response"];
+    assert_eq!(budget_tail["outcome"], "budget_exhausted");
+    assert!(budget_tail["entries"].as_array().unwrap().is_empty());
+
+    // Dirty live worktree after fixed B is invisible through the MCP tool.
+    let mcp_dirty_miss = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/shared.txt",
+        "dirty_live_only",
+        None,
+        "mcp dirty content invisible",
+    );
+    assert_eq!(
+        mcp_dirty_miss["result"]["structuredContent"]["response"]["outcome"],
+        "complete"
+    );
+    assert!(
+        mcp_dirty_miss["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let mcp_dirty_hit = mcp_file_find_success(
+        &mut client_a,
+        &proxy_a,
+        port_a,
+        &gen_a,
+        "src/shared.txt",
+        "shared_token",
+        None,
+        "mcp shared content hit",
+    );
+    assert_eq!(
+        mcp_dirty_hit["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Local structural errors: typed 400 with zero backend requests.
+    let structural_cases = vec![
+        json!({"path": "src/trim.txt", "needle": "needle"}),
+        json!({"snapshot_id": "", "path": "src/trim.txt", "needle": "needle"}),
+        json!({"snapshot_id": " ", "path": "src/trim.txt", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt"}),
+        json!({"snapshot_id": gen_a, "path": null, "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": 7, "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": null}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": 7}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": null}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 1.5}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": "10"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": true}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": []}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": {}}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "extra": true}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "budget": 99999}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "cursor": "x"}),
+    ];
+    for args in &structural_cases {
+        mcp_file_find_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            args.clone(),
+            400,
+            "bad_request",
+            0,
+            "mcp structural local 400",
+        );
+    }
+
+    // Forwarded literal/limit boundary values: exactly one GET each, backend
+    // typed 400 parity (and wrong-pin 409 priority below).
+    let forwarded_cases = vec![
+        json!({"snapshot_id": gen_a, "path": "", "needle": "needle"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": ""}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\u{0000}b"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\nb"}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "a\rb"}),
+        json!({"snapshot_id": gen_a, "path": over_path, "needle": "x"}),
+        json!({"snapshot_id": gen_a, "path": "src/needle_4096.txt", "needle": over_needle}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 0}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": 201}),
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle", "limit": -1}),
+    ];
+    for args in &forwarded_cases {
+        mcp_file_find_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            args.clone(),
+            400,
+            "bad_request",
+            1,
+            "mcp forwarded typed 400",
+        );
+    }
+
+    // Missing/skipped content -> 404; sanitized content unavailability -> 409.
+    for missing in [
+        "src/missing.txt",
+        "src/skip_binary.bin",
+        "src/skip_bad_utf8.txt",
+        "src/dirty_untracked.txt",
+    ] {
+        mcp_file_find_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            json!({"snapshot_id": gen_a, "path": missing, "needle": "needle"}),
+            404,
+            "not_found",
+            1,
+            "mcp missing/skipped 404",
+        );
+    }
+    for probe in ["src/probe_binary.txt", "src/probe_encoding.txt"] {
+        let result = mcp_file_find_error(
+            &mut client_a,
+            &proxy_a,
+            port_a,
+            json!({"snapshot_id": gen_a, "path": probe, "needle": "needle"}),
+            409,
+            "file_content_unavailable",
+            1,
+            "mcp content unavailable 409",
+        );
+        let message = result["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap();
+        assert!(!message.contains("probe"), "{message}");
+        assert!(!message.contains("src/"), "{message}");
+    }
+
+    let _ = client_a.finish();
+
+    // B server: wrong A pin is pin-priority 409 with invalid path/needle/limit
+    // too, exactly one GET, no auto retry/re-pin or response fabrication.
+    let proxy_b = RecordingProxy::start(port_b);
+    let mut client_b = McpClient::start(binary, &proxy_b.url());
+    let _ = client_b.init();
+    let wrong_pin = mcp_file_find_error(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        json!({"snapshot_id": gen_a, "path": "..", "needle": "", "limit": 0}),
+        409,
+        "snapshot_mismatch",
+        1,
+        "mcp wrong pin priority 409",
+    );
+    let hint = wrong_pin["result"]["_meta"]["hint"].as_str().unwrap_or("");
+    assert!(hint.contains("re-pin"), "{wrong_pin}");
+    let wrong_pin_repeat = mcp_file_find_error(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        json!({"snapshot_id": gen_a, "path": "src/trim.txt", "needle": "needle"}),
+        409,
+        "snapshot_mismatch",
+        1,
+        "mcp wrong pin repeat 409",
+    );
+    assert_eq!(wrong_pin_repeat["result"]["_meta"]["http_status"], 409);
+    let mcp_b = mcp_file_find_success(
+        &mut client_b,
+        &proxy_b,
+        port_b,
+        &gen_b,
+        "src/gen_change.txt",
+        "generation_b_token",
+        None,
+        "mcp explicit B pin",
+    );
+    assert_eq!(
+        mcp_b["result"]["structuredContent"]["response"]["snapshot_id"],
+        gen_b
+    );
+    assert_eq!(
+        mcp_b["result"]["structuredContent"]["response"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = client_b.finish();
+    assert_eq!(proxy_b.take_requests().len(), 0);
+
     // No request changed CURRENT or created/switched generations.
     assert_eq!(fs::read(index.join("CURRENT")).unwrap(), current_before);
     let gens_after: BTreeSet<String> = fs::read_dir(index.join("generations"))
@@ -1241,4 +1750,668 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
     assert!(fs::read_to_string(repo.join("src/shared.txt"))
         .unwrap()
         .contains("dirty_live_only"));
+}
+
+// ---------------------------------------------------------------------------
+// #163 MCP stdio raw helper client + recording proxy
+
+struct McpClient {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    rx: mpsc::Receiver<String>,
+    reader: Option<thread::JoinHandle<()>>,
+    stderr: Option<thread::JoinHandle<String>>,
+    seen: Vec<String>,
+    next_id: u64,
+    expected_responses: usize,
+}
+
+impl McpClient {
+    fn start(binary: &str, backend: &str) -> Self {
+        let mut child = Command::new(binary)
+            .args(["mcp", "--backend", backend])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xref mcp");
+        let stdin = child.stdin.take().expect("mcp stdin");
+        let stdout = child.stdout.take().expect("mcp stdout");
+        let stderr = child.stderr.take().expect("mcp stderr");
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = thread::spawn(move || {
+            let mut text = String::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_string(&mut text);
+            text
+        });
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            rx,
+            reader: Some(reader),
+            stderr: Some(stderr),
+            seen: Vec::new(),
+            next_id: 0,
+            expected_responses: 0,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+        });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.expected_responses += 1;
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        writeln!(stdin, "{}", serde_json::to_string(&message).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let line = self
+            .rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("timed out waiting for MCP stdout response");
+        self.seen.push(line.clone());
+        let value: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|error| panic!("MCP stdout line is not JSON: {error}: {line:?}"));
+        assert_eq!(value["jsonrpc"], "2.0", "non JSON-RPC stdout line: {line}");
+        assert_eq!(value["id"], id, "response id mismatch: {line}");
+        value
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        let mut message = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        writeln!(stdin, "{}", serde_json::to_string(&message).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn init(&mut self) -> Value {
+        let init = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-file-find-test", "version": "1.0"}
+            }),
+        );
+        self.notify("notifications/initialized", json!({}));
+        init
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+
+    fn finish(mut self) -> (Vec<String>, String) {
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            panic!("xref mcp did not exit after stdin close");
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        while let Ok(line) = self.rx.try_recv() {
+            self.seen.push(line);
+        }
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        for line in &self.seen {
+            let value: Value = serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("stdout contains non-JSON line {line:?}: {error}"));
+            assert_eq!(value["jsonrpc"], "2.0");
+            assert!(value.get("result").is_some() || value.get("error").is_some());
+        }
+        assert_eq!(self.seen.len(), self.expected_responses);
+        (self.seen, stderr)
+    }
+}
+
+struct RecordingProxy {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RecordingProxy {
+    fn start(target_port: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        client.set_nonblocking(false).ok();
+                        client.set_read_timeout(Some(Duration::from_secs(15))).ok();
+                        client.set_write_timeout(Some(Duration::from_secs(15))).ok();
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let header_end = loop {
+                            match client.read(&mut buf) {
+                                Ok(0) => break None,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+                                        break Some(pos);
+                                    }
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            continue;
+                        };
+                        let request_line = String::from_utf8_lossy(&raw[..header_end])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        thread_requests.lock().unwrap().push(request_line);
+                        let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port))
+                        else {
+                            continue;
+                        };
+                        upstream
+                            .set_read_timeout(Some(Duration::from_secs(15)))
+                            .ok();
+                        upstream
+                            .set_write_timeout(Some(Duration::from_secs(15)))
+                            .ok();
+                        if upstream.write_all(&raw[..header_end + 4]).is_err()
+                            || upstream.flush().is_err()
+                        {
+                            continue;
+                        }
+                        let mut response = Vec::new();
+                        let mut rbuf = [0u8; 8192];
+                        loop {
+                            match upstream.read(&mut rbuf) {
+                                Ok(0) => break,
+                                Ok(n) => response.extend_from_slice(&rbuf[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = client.write_all(&response);
+                        let _ = client.flush();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        let mut guard = self.requests.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl Drop for RecordingProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn percent_decode_once(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+            out.push(u8::from_str_radix(hex, 16).unwrap());
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn parse_captured_get(request_line: &str) -> (String, String, Vec<(String, String)>) {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let (path, query) = target
+        .split_once('?')
+        .map(|(p, q)| (p.to_string(), q.to_string()))
+        .unwrap_or_else(|| (target.clone(), String::new()));
+    let mut pairs = Vec::new();
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            pairs.push((percent_decode_once(k), percent_decode_once(v)));
+        }
+    }
+    (method, path, pairs)
+}
+
+fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn assert_mcp_text_matches_structured(result: &Value) {
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1, "{result}");
+    assert_eq!(content[0]["type"], "text");
+    let text_json: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text_json, result["structuredContent"]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mcp_file_find_success(
+    client: &mut McpClient,
+    proxy: &RecordingProxy,
+    port: u16,
+    pin: &str,
+    path: &str,
+    needle: &str,
+    limit: Option<usize>,
+    label: &str,
+) -> Value {
+    let mut args = json!({"snapshot_id": pin, "path": path, "needle": needle});
+    if let Some(limit) = limit {
+        args["limit"] = json!(limit);
+    }
+    let result = client.call_tool("openxref_file_find", args);
+    let requests = proxy.take_requests();
+    assert_eq!(requests.len(), 1, "{label}: {requests:?}");
+    let (method, req_path, pairs) = parse_captured_get(&requests[0]);
+    assert_eq!(method, "GET", "{label}");
+    assert_eq!(req_path, "/api/v1/file/find", "{label}");
+    assert_eq!(query_value(&pairs, "snapshot_id"), Some(pin), "{label}");
+    assert_eq!(query_value(&pairs, "path"), Some(path), "{label}");
+    assert_eq!(query_value(&pairs, "needle"), Some(needle), "{label}");
+    let limit_text = limit.map(|value| value.to_string());
+    assert_eq!(
+        query_value(&pairs, "limit"),
+        limit_text.as_deref(),
+        "{label}"
+    );
+    let (status, direct) =
+        http_get(port, &find_uri(pin, path, needle, limit_text.as_deref())).unwrap();
+    assert_eq!(status, 200, "{label}: {direct}");
+    let outer = &result["result"];
+    assert_eq!(outer["isError"], false, "{label}: {outer}");
+    assert_mcp_text_matches_structured(outer);
+    let structured = &outer["structuredContent"];
+    assert_eq!(structured["snapshot_id"], pin, "{label}");
+    assert_eq!(
+        structured["requested"],
+        json!({
+            "path": path,
+            "needle": needle,
+            "limit": limit.map(|value| json!(value)).unwrap_or(Value::Null)
+        }),
+        "{label}"
+    );
+    assert_eq!(
+        structured["provenance"],
+        json!({"endpoint": "/api/v1/file/find", "snapshot_id": pin}),
+        "{label}"
+    );
+    assert_eq!(structured["response"], direct, "{label}");
+    assert_eq!(
+        direct.as_object().unwrap().len(),
+        7,
+        "{label}: exact 7 response fields"
+    );
+    assert_eq!(direct["limit"], limit.unwrap_or(20), "{label}");
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mcp_file_find_error(
+    client: &mut McpClient,
+    proxy: &RecordingProxy,
+    port: u16,
+    args: Value,
+    expected_status: u16,
+    expected_code: &str,
+    expected_requests: usize,
+    label: &str,
+) -> Value {
+    let result = client.call_tool("openxref_file_find", args);
+    let requests = proxy.take_requests();
+    assert_eq!(requests.len(), expected_requests, "{label}: {requests:?}");
+    let outer = &result["result"];
+    assert_eq!(outer["isError"], true, "{label}: {outer}");
+    assert_mcp_text_matches_structured(outer);
+    assert!(
+        outer["structuredContent"].get("response").is_none(),
+        "{label}: {outer}"
+    );
+    assert!(
+        outer["structuredContent"].get("entries").is_none(),
+        "{label}: {outer}"
+    );
+    if expected_requests == 1 {
+        let target = requests[0].split_whitespace().nth(1).unwrap();
+        let (status, direct) = http_get(port, target).unwrap();
+        assert_eq!(status, expected_status, "{label}: {direct}");
+        assert_eq!(direct["code"], expected_code, "{label}: {direct}");
+        assert_eq!(outer["structuredContent"], direct, "{label}");
+        assert_eq!(outer["_meta"]["http_status"], expected_status, "{label}");
+        if expected_status == 409 && expected_code == "snapshot_mismatch" {
+            assert!(
+                outer["_meta"]["hint"].as_str().unwrap().contains("re-pin"),
+                "{label}: {outer}"
+            );
+        }
+    } else {
+        assert_eq!(expected_requests, 0, "{label}");
+        assert_eq!(
+            outer["structuredContent"]["code"], expected_code,
+            "{label}: {outer}"
+        );
+        assert_eq!(outer["structuredContent"]["retryable"], false, "{label}");
+        assert_eq!(outer["_meta"]["http_status"], 400, "{label}");
+    }
+    result
+}
+
+struct MockBackend {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockBackend {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let header_end = loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break None,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+                                        break Some(pos);
+                                    }
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            continue;
+                        };
+                        let line = String::from_utf8_lossy(&raw[..header_end])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        thread_requests.lock().unwrap().push(line.clone());
+                        let (_, _, pairs) = parse_captured_get(&line);
+                        let pin = query_value(&pairs, "snapshot_id").unwrap_or("");
+                        let path = query_value(&pairs, "path").unwrap_or("");
+                        let needle = query_value(&pairs, "needle").unwrap_or("");
+                        let (status, reason, body) = match needle {
+                            "needs_auth" => (
+                                401,
+                                "Unauthorized",
+                                json!({"error": "authentication required", "code": "unauthorized", "retryable": false}),
+                            ),
+                            "missing" => (
+                                404,
+                                "Not Found",
+                                json!({"error": "file not found", "code": "not_found", "retryable": false}),
+                            ),
+                            "unavailable" => (
+                                409,
+                                "Conflict",
+                                json!({"error": "file content unavailable", "code": "file_content_unavailable", "retryable": false}),
+                            ),
+                            "boom" => (
+                                500,
+                                "Internal Server Error",
+                                json!({"error": "internal error", "code": "internal", "retryable": false}),
+                            ),
+                            "mismatch" => (
+                                200,
+                                "OK",
+                                json!({
+                                    "snapshot_id": "other-pin",
+                                    "path": path,
+                                    "needle": needle,
+                                    "limit": 20,
+                                    "entries": [],
+                                    "outcome": "complete",
+                                    "work": {
+                                        "algorithm": "single-file-literal-v1",
+                                        "scan_budget_bytes": 8388608,
+                                        "bytes_read": 0,
+                                        "bytes_scanned": 0,
+                                        "files_read": 1,
+                                        "files_scanned": 1,
+                                        "matches_seen": 0,
+                                        "entries_returned": 0
+                                    }
+                                }),
+                            ),
+                            "partial" => (
+                                200,
+                                "OK",
+                                json!({
+                                    "snapshot_id": pin,
+                                    "path": path,
+                                    "needle": needle,
+                                    "limit": 20,
+                                    "entries": [],
+                                    "outcome": "budget_exhausted",
+                                    "work": {
+                                        "algorithm": "single-file-literal-v1",
+                                        "scan_budget_bytes": 8388608,
+                                        "bytes_read": 8388607,
+                                        "bytes_scanned": 8388607,
+                                        "files_read": 1,
+                                        "files_scanned": 1,
+                                        "matches_seen": 0,
+                                        "entries_returned": 0
+                                    }
+                                }),
+                            ),
+                            _ => (
+                                200,
+                                "OK",
+                                json!({
+                                    "snapshot_id": pin,
+                                    "path": path,
+                                    "needle": needle,
+                                    "limit": 20,
+                                    "entries": [{"line": 0, "character": 0, "end_line": 0, "end_character": 1, "byte_start": 0, "byte_end": 1}],
+                                    "outcome": "complete",
+                                    "work": {
+                                        "algorithm": "single-file-literal-v1",
+                                        "scan_budget_bytes": 8388608,
+                                        "bytes_read": 2,
+                                        "bytes_scanned": 2,
+                                        "files_read": 1,
+                                        "files_scanned": 1,
+                                        "matches_seen": 1,
+                                        "entries_returned": 1
+                                    }
+                                }),
+                            ),
+                        };
+                        let body_bytes = serde_json::to_vec(&body).unwrap();
+                        let response = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_bytes.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(&body_bytes);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        let mut guard = self.requests.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl Drop for MockBackend {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn mcp_stdio_file_find_controlled_backend_401_404_409_500_and_budget_partial() {
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mock = MockBackend::start();
+    let mut client = McpClient::start(binary, &mock.url());
+    let _ = client.init();
+    let args = |needle: &str| {
+        json!({
+            "snapshot_id": "mock-pin",
+            "path": "src/mock.c",
+            "needle": needle,
+        })
+    };
+
+    for (needle, status, code) in [
+        ("needs_auth", 401, "unauthorized"),
+        ("missing", 404, "not_found"),
+        ("unavailable", 409, "file_content_unavailable"),
+        ("boom", 500, "internal"),
+    ] {
+        let result = client.call_tool("openxref_file_find", args(needle));
+        let requests = mock.take_requests();
+        assert_eq!(requests.len(), 1, "{needle}: {requests:?}");
+        let outer = &result["result"];
+        assert_eq!(outer["isError"], true, "{needle}: {outer}");
+        assert_mcp_text_matches_structured(outer);
+        assert_eq!(outer["structuredContent"]["code"], code, "{needle}");
+        assert_eq!(outer["_meta"]["http_status"], status, "{needle}");
+        assert!(outer["structuredContent"].get("response").is_none());
+        assert!(outer["structuredContent"].get("entries").is_none());
+    }
+
+    let partial = client.call_tool("openxref_file_find", args("partial"));
+    assert_eq!(mock.take_requests().len(), 1);
+    let outer = &partial["result"];
+    assert_eq!(outer["isError"], false, "{partial}");
+    assert_mcp_text_matches_structured(outer);
+    let response = &outer["structuredContent"]["response"];
+    assert_eq!(response["outcome"], "budget_exhausted");
+    assert!(response["entries"].as_array().unwrap().is_empty());
+    assert_eq!(response["work"]["bytes_read"], 8388607);
+    assert_eq!(response["work"]["files_read"], 1);
+    assert_eq!(
+        outer["structuredContent"]["requested"]["limit"],
+        Value::Null
+    );
+
+    let mismatch = client.call_tool("openxref_file_find", args("mismatch"));
+    assert_eq!(mock.take_requests().len(), 1);
+    let outer = &mismatch["result"];
+    assert_eq!(outer["isError"], true, "{mismatch}");
+    assert_eq!(outer["structuredContent"]["code"], "snapshot_mismatch");
+    assert_eq!(outer["_meta"]["http_status"], 409);
+    assert!(outer["_meta"]["hint"].as_str().unwrap().contains("re-pin"));
+    assert!(outer["structuredContent"].get("response").is_none());
+    let _ = client.finish();
+    assert!(mock.take_requests().is_empty());
 }

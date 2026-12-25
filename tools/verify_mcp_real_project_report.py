@@ -238,7 +238,9 @@ TOOL_NAMES = {
     "openxref_symbols_location",
     "openxref_symbols_prefix",
 }
-EXPECTED_TOOL_NAMES = sorted(TOOL_NAMES)
+HISTORICAL_TOOL_NAMES = sorted(TOOL_NAMES)
+CURRENT_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
+EXPECTED_TOOL_NAMES = CURRENT_TOOL_NAMES
 
 
 class VerifyError(Exception):
@@ -897,7 +899,15 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     setup = require_dict(sdk.get("session_setup"), "sdk_mismatch", "sdk.session_setup")
     for side in ("a", "b"):
         ss = require_dict(setup.get(side), "sdk_mismatch", f"sdk.session_setup.{side}")
-        require(ss.get("tools_listed") == 10 and ss.get("tool_names") == EXPECTED_TOOL_NAMES, "sdk_mismatch", f"sdk.session_setup.{side}: expected ten OpenXref tools", ss.get("tool_names"))
+        listed_tools = ss.get("tools_listed")
+        listed_names = ss.get("tool_names")
+        require(
+            (listed_tools == 10 and listed_names == HISTORICAL_TOOL_NAMES)
+            or (listed_tools == 11 and listed_names == CURRENT_TOOL_NAMES),
+            "sdk_mismatch",
+            f"sdk.session_setup.{side}: expected historical frozen ten (#160/#161 archive) or current eleven OpenXref tools",
+            {"tools_listed": listed_tools, "tool_names": listed_names},
+        )
         require(ss.get("http_requests") == 0 and ss.get("excluded_from_task_metrics") is True, "sdk_mismatch", f"sdk.session_setup.{side}: setup must issue no backend HTTP and be excluded from task metrics")
         for key in ("initialize_protocol_request_bytes", "initialize_protocol_response_bytes", "tools_list_protocol_request_bytes", "tools_list_protocol_response_bytes"):
             require_int(ss.get(key), "sdk_mismatch", f"sdk.session_setup.{side}.{key}", minimum=1)

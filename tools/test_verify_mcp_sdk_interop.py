@@ -449,7 +449,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 10)
+        self.assertEqual(report["tools"]["count"], 11)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -480,6 +480,11 @@ class RealBinarySmokeTest(unittest.TestCase):
             "symbols_prefix_forwarded_limit_400",
             "symbols_prefix_forwarded_literal_400",
             "symbols_prefix_wrong_pin_409",
+            "file_find_utf16_byte_work_oracle",
+            "file_find_local_structural_400",
+            "file_find_forwarded_typed_400",
+            "file_find_missing_404",
+            "file_find_wrong_pin_409",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -527,6 +532,23 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(checks["symbols_prefix_forwarded_limit_400"]["case_count"], 6)
         self.assertEqual(checks["symbols_prefix_forwarded_literal_400"]["case_count"], 3)
         self.assertIs(checks["symbols_prefix_wrong_pin_409"]["pin_priority_with_invalid_prefix_and_limit"], True)
+        self.assertEqual(checks["file_find_utf16_byte_work_oracle"]["cases"], 10)
+        self.assertEqual(checks["file_find_utf16_byte_work_oracle"]["max_lines"], 5200)
+        self.assertIs(checks["file_find_utf16_byte_work_oracle"]["overlap"], True)
+        self.assertIs(checks["file_find_utf16_byte_work_oracle"]["crlf"], True)
+        self.assertIs(checks["file_find_utf16_byte_work_oracle"]["bare_cr"], True)
+        self.assertIs(checks["file_find_utf16_byte_work_oracle"]["emoji_unicode"], True)
+        self.assertIs(checks["file_find_utf16_byte_work_oracle"]["nfc_nfd_paths"], True)
+        self.assertIs(checks["file_find_utf16_byte_work_oracle"]["raw_git_blob_oracle"], True)
+        self.assertEqual(checks["file_find_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["file_find_local_structural_400"]["case_count"], 18)
+        self.assertEqual(checks["file_find_forwarded_typed_400"]["case_count"], 8)
+        self.assertEqual(checks["file_find_missing_404"]["code"], "not_found")
+        self.assertEqual(checks["file_find_missing_404"]["http_status"], 404)
+        self.assertEqual(checks["file_find_wrong_pin_409"]["code"], "snapshot_mismatch")
+        self.assertEqual(checks["file_find_wrong_pin_409"]["http_status"], 409)
+        self.assertIs(checks["file_find_wrong_pin_409"]["pin_priority_with_invalid_path_needle_limit"], True)
+        self.assertIs(checks["file_find_wrong_pin_409"]["hint_mentions_repin"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -534,8 +556,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 49)
-        self.assertEqual(report["proxy_requests"]["b_count"], 8)
+        self.assertEqual(report["proxy_requests"]["a_count"], 68)
+        self.assertEqual(report["proxy_requests"]["b_count"], 9)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())

@@ -1621,13 +1621,14 @@ fn mcp_stdio_symbols_qualified_real_git_ab_proxy_states_and_errors() {
             "openxref_symbols_qualified",
             "openxref_symbols_location",
             "openxref_symbols_prefix",
+            "openxref_file_find",
         ] {
             assert!(instructions.contains(needle), "{needle}: {instructions}");
         }
     }
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_symbols_qualified")

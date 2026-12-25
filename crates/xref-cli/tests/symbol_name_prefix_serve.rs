@@ -1438,6 +1438,7 @@ fn mcp_stdio_symbols_prefix_real_git_ab_proxy_states_errors_and_orphans() {
         "openxref_symbols_qualified",
         "openxref_symbols_location",
         "openxref_symbols_prefix",
+        "openxref_file_find",
         "GET /api/v1/symbols/name-prefix",
         "truncated is not a complete claim",
         "container null preserved",
@@ -1447,7 +1448,7 @@ fn mcp_stdio_symbols_prefix_real_git_ab_proxy_states_errors_and_orphans() {
     }
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_symbols_prefix")
