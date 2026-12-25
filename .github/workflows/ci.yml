@@ -132,6 +132,9 @@ jobs:
       - name: Web reading benchmark verifier and negative controls
         shell: bash
         run: python3 tools/test_bench_web_reading.py -v
+      - name: MCP real-project workflow benchmark verifier and negative controls
+        shell: bash
+        run: python3 tools/test_bench_mcp_real_project.py -v
       - name: Symbol substring recall baseline harness negative controls
         shell: bash
         run: python3 tools/test_bench_symbol_substring_recall.py -v

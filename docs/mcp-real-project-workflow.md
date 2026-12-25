@@ -1,0 +1,289 @@
+# 真实公开工程固定快照 Agent/MCP 阅读工作流基准（#160）
+
+本文件交付一个可复现的**真实公开工程**固定快照 Agent/MCP 阅读工作流对照：
+在 `torvalds/linux` `v6.12` 的七文件 `kernel/sched/` 真实切片（另加同一 pinned
+commit 的真实 `kernel/sched/rt.c` 作为 generation B 数据）上，用官方 MCP Python
+SDK **`mcp==1.27.0`** 的真实 stdio（`mcp.client.stdio.stdio_client` +
+`ClientSession`）调用真实 `xref mcp` → loopback `xref serve --snapshot`，执行
+7 个冻结真实代码阅读任务；再用 direct HTTP 逐请求做等价查证。任务真值来自
+raw pinned Git blob / `git show` 原始字节，不从待测 MCP/HTTP 输出反推。
+
+该基准不改变生产语义/API/索引行为，不使用外部付费 LLM、不访问私有环境，不覆盖
+旧 #76 合成 fixture 报告 `docs/mcp-workflow-benchmark.md` 与既有证据文件。它是
+环境诊断基线，不是生产 SLO，也不声称 LLM 推理质量或 token 消耗。
+
+## 固定公开真实语料与两代隔离
+
+- 上游：`https://github.com/torvalds/linux`，tag `v6.12`，完整 commit
+  `adc218676eef25575469234709c2d87185ca223a`
+- Generation A：`kernel/sched/` 下 7 个真实 tracked 文件（`core.c`、
+  `cpufreq_schedutil.c`、`fair.c`、`pelt.c`、`pelt.h`、`sched-pelt.h`、
+  `sched.h`），合计 **801,013 bytes**，切片 digest
+  `fdcaa89fe26e298babbce094a596b5930b7d0e2f63c63848bfab6e87cc974d06`；逐文件
+  Git blob SHA-1/SHA-256/字节数见 `docs/data/linux-v6.12-sched.manifest.json`。
+- 语言覆盖：仅 C 源文件与 C 头文件（`kernel/sched/*.c`、`*.h`），由 OpenXref
+  内置 L1 tree-sitter C/C++ 解析器产出 heuristic 索引；**无 SCIP/L2 origin**。
+  七文件小切片不是可编译内核，切片外头文件/类型缺失；不声称 AOSP/Soong/全树。
+- Generation B：复用 A 的 7 个完全相同的真实 blob，仅额外加入同一 pinned
+  commit 的真实 `kernel/sched/rt.c`（`71,618 bytes`，SHA-256
+  `7ce06c71ee32631462e305b2055db6add0d31bc278a50f0ab05fa77ed2d1fcb1`，Git
+  blob SHA-1 `172c588de54270be8a402908dc6343681a91ded7`），不修改任何 A blob。
+- `--fetch` 从 raw.githubusercontent.com 按固定 commit 下载全部 8 个真实文件，
+  或 `--corpus DIR` 使用本地已有同 blob 切片；两者均强制校验字节数、SHA-256
+  与 Git blob SHA-1。A 代文件数 7；B 代文件数 8；A/B 分别写入临时本地 Git
+  capture repo（固定 author/committer/date，确定性 capture commit：A
+  `083697f4d2e96898deead20e2d55372846c09530`，B
+  `7dfda1f4e7cc468031a0a034213f091b6146ec5b`），任务真值由
+  `git show <capture_commit>:<path>` 原始行/字节独立校验。
+- 索引 A、B 到同一临时 index 目录（A pin `gen-1798172038233`，B pin
+  `gen-1798172040419`，两代 pin 不同；`snapshot_id` 每次运行按实际索引生成，
+  但每个任务每一步都携带报告记录的显式 `snapshot_id`，验证器逐调用核对）。
+  **索引完成之后**才在 A 的临时 worktree 末尾追加
+  `DIRTY_LIVE_ONLY_MCP_BENCH_51d7` 到 `kernel/sched/fair.c` 并新增未跟踪
+  `kernel/sched/dirty_live_only_mcp_bench.c`，用于 dirty 排除负控（只改临时
+  worktree，不触碰上游/capture blob 或用户源码/索引）。
+- 源文件/文档内容仅当普通数据读取；benchmark 不执行、不评估其中的文本为指令。
+  临时 capture/index/proxy/tee/worktree 全部位于临时目录并在结束时清理，不写入
+  Git；报告只写新文件或 stdout，拒绝覆盖已有文件。
+
+## 产物、SDK 与运行环境
+
+- 机器可读结果：`docs/data/mcp-real-project-linux-v6.12-8dfdec5.results.json`
+  （schema `openxref-mcp-real-project-workflow-benchmark-v1`，333,001 bytes）
+- 冻结任务/真值清单：`tools/real-project-mcp-workflow.tasks.json`
+  （schema `openxref-mcp-real-project-workflow-tasks-v1`，7 个任务）
+- Benchmark：`tools/bench-mcp-real-project.py`
+- Fail-closed 报告验证器：`tools/verify_mcp_real_project_report.py`
+- 验证器/负控与 CLI 边界测试：`tools/test_bench_mcp_real_project.py`（31 tests）
+- 本次归档二进制：`target/release/xref.exe`，version `0.1.0`，build commit
+  `8dfdec541ea0c9253ab2827664d664786cb89afd`，**`dirty=false`**，index format
+  `22`，size `21,292,544` bytes，SHA-256
+  `09e920f14b5c82f1e88e3916f7719de6affdc6965220bace27532b0040d5f171`
+  （由 clean baseline `8dfdec5` worktree 构建；运行报告时仓库 HEAD 为
+  `aac461b72ff3366e0fcfc72d4d7d2625fde369ad`，该字段原样记录在
+  `binary.repo_head`；benchmark 脚本强制拒绝 dirty build-info）
+- 运行环境：`Windows 11 AMD64`，Python `3.12.10`，官方 MCP Python SDK
+  `mcp==1.27.0`（依赖锁 `tools/mcp-sdk-requirements.txt`，SHA-256
+  `ba60b5fd6cb480363e0803fcf4ea3f35a0cc2185d9e55e84962240b6b9cf943b`），
+  真实 stdio 协商 protocol version `2024-11-05`
+- 两个真实 stdio session（A server / B server）均在 session setup 时由 SDK
+  完成 `initialize` 与显式 `tools/list`（确认返回 10 个 OpenXref 工具：
+  `openxref_workspace/file/xref/refs/relationships/context/search/symbols_qualified/symbols_location/symbols_prefix`）。
+  SDK 1.27 在首个成功 `call_tool` 内部会惰性拉取 `tools/list` 缓存 schema，
+  因此脚本显式在 setup 完成并单列 bytes：每个 session `initialize` 请求/响应
+  `154/2,263 B`，`tools/list` 请求/响应 `104/23,189 B`，**0 个 backend HTTP
+  请求**；setup 不计入任何任务的 latency、HTTP 计数或协议 bytes。
+- 1 个丢弃 warmup pass + **3 个 measured warm repeats**（共 21 个任务 repeat），
+  SDK session 在全部任务间复用；A/B 两个真实 `xref serve --snapshot` 使用独立
+  进程和独立 loopback 端口。stdio tee wrapper 是透明二进制中继，仅复制
+  SDK↔`xref mcp` 的 stdio 字节到临时日志用于协议 bytes 计数，不 mock 响应。
+
+## 协议、HTTP 与计时口径
+
+- **真实链路**：`ClientSession.call_tool` → 官方 SDK 真实 stdio（tee 透明中继）
+  → 真实 `xref mcp --backend <recording-proxy>` → 真实 loopback HTTP → 真实
+  `xref serve --snapshot <pin>`。每个 SDK `call_tool` 必须且恰好发出 1 个
+  backend HTTP 请求；验证器按任务冻结路由/状态序列逐条核对 method、`/api/v1/`
+  path、status，任何多请求、重试、preflight 或错误路由都会失败。
+- **HTTP 请求计数与真实 body bytes**：RecordingProxy 位于 `xref mcp` 与
+  `xref serve` 之间，逐请求记录 method/path/status、精确 request body bytes 与
+  response body bytes（不含 HTTP header）。任务 HTTP 总计只统计 SDK 任务调用
+  流量；direct HTTP 等价查证流量（不经 MCP/proxy，直接 request 真实 server）单列
+  在每任务 `metrics.validation_http` 与 aggregate
+  `validation_http_totals_over_repeats`，不计入任务 HTTP 计数/字节与 `task_ms`。
+  本归档每个任务的 direct 校验都镜像该任务全部 HTTP 路由（W7 另有 B server 的
+  3 个），因此 validation 的请求/body 字节与原任务 HTTP 总计恰好相同、分开列账。
+- **MCP 协议 bytes**：tee 日志在每次 `call_tool` 前后字节长度差精确记录 raw stdio
+  request/response bytes（含 JSON-RPC framing），与 HTTP body bytes 完全分开；
+  `initialize`、`tools/list` schema-cache 与进程启动不计入任务（见
+  `sdk.session_setup`）。由于 JSON-RPC request id/progress token 位数随 session
+  内调用序号增长，后续 repeat 的协议 bytes 会多出数个字节（例如 `prefix_...`
+  三次 repeat 的 protocol request bytes 为 `1613/1613/1620`），而 HTTP body
+  bytes 每次 repeat 完全一致；`mcp_protocol_bytes` 随 repeat 逐次累加并在
+  artifact 给出，验证器核对逐调用之和。
+- **effective_data_bytes**：每次工具有效响应数据的紧凑 JSON 字节数，本归档中
+  与对应 HTTP response body 字节相等（例如 `prefix_...` 单 repeat 7,644 B）；
+  它只是字节单位，**不是 token 数**，报告不做任何 token 估算。
+- **latency**：`task_ms` 从任务第一个官方 SDK stdio 工具调用开始到最后一个任务
+  内工具响应完成，**包含官方 SDK/stdio 传输开销**、loopback proxy HTTP 和调用间
+  本地 Python 校验；**排除** direct HTTP 校验、server/capture/index 启动、
+  truth manifest 校验与 warmup。`sum_sdk_call_ms` 是逐次 `call_tool` 计时的和。
+  报告给出 3 个原始样本及 min/median/max 和每次 repeat 跨任务总时；**仅作本机
+  环境诊断基线，不是生产 SLO**。
+- **结果分类**：报告冻结 `correct/partial/missing/extra/unknown` taxonomy。
+  `status=success` 且证据全等的任务记 `result_category=correct`；ambiguity 或
+  declaration/definition 缺口的两个任务记 `partial`；负控确认预期 missing/no-hit/
+  unresolved/absent（W5/W7）；`extra`（虚构命中/定义/额外泄漏）和伪造 `unknown`
+  证据会被验证器拒绝；W4 明确记录语义关系图为 `unknown_l1_only_no_scip_not_claimed`
+  而不是语义结论。
+
+## 冻结 7 个真实阅读任务与结果
+
+单 repeat 字节列取第 0 次 measured repeat（HTTP/effective 字节 3 次一致；协议
+bytes 及重复汇总以 artifact 为准）：
+
+| 任务 id | 真实阅读工作流 | 结果 / 分类 | `task_ms` min / median / max | `sum_sdk_call_ms` min / median / max | 单 repeat calls / HTTP req / HTTP req+resp bytes / protocol req+resp bytes / effective bytes / validation req(A+B) |
+|---|---|---|---:|---:|---|
+| `prefix_location_file_refs_chain` | prefix `sugov_update_single_freq` → 唯一候选手动显式选择（`auto_selected=false`）→ location → file 窗口 → refs `limit=1` 两页分页 → standalone refs `limit=20` vs 合并 context `[file, refs]` | `success` / `l1_heuristic_chain` / `correct` | 52.465 / 53.296 / 95.930 | 47.955 / 48.605 / 91.306 | 7 / 7 / 179+7,644 / 1,613+24,289 / 7,644 / 7+0 |
+| `ambiguous_conditional_definitions` | prefix `update_load_avg` → 两个条件同名定义均显式定位、不自动猜测 → xref `fair.c:5403:1` ambiguous 2 targets | `partial` / `partial_ambiguous_l1` / `partial` | 18.800 / 34.543 / 65.664 | 16.588 / 31.380 / 62.717 | 4 / 4 / 0+3,617 / 674+11,342 / 3,617 / 4+0 |
+| `full_text_search_and_context_batch` | L0 全文字面搜索 `detach_tasks`（7 hits）→ file 窗口 + xref 点分别读取 → 合并 context `[file, xref]` 对比单独响应与 direct POST | `success` / `l0_search_and_context_batch` / `correct` | 50.351 / 65.780 / 70.162 | 47.208 / 62.894 / 67.072 | 4 / 4 / 196+6,163 / 840+16,923 / 6,163 / 4+0 |
+| `stored_relationships_l1_absence` | L1-only 切片对 `sugov_update_single_freq` 查 stored relationships（outgoing, limit 20）→ 诚实记录空/complete/coverage；对比 context relationships item | `success` / `l1_no_scip_stored_relationships_empty` / `correct`（语义范围 `unknown` 不声称） | 44.739 / 47.125 / 48.636 | 42.234 / 45.053 / 46.551 | 3 / 3 / 121+1,046 / 588+4,835 / 1,046 / 3+0 |
+| `no_hit_unresolved_and_prefix_empty` | 负控：全文 no-hit、prefix no-match、COMMENT 位置点 xref unresolved | `success` / `negative_controls_no_hit_unresolved` / `correct`（missing/unresolved 已确认） | 26.381 / 31.677 / 46.888 | 24.588 / 29.922 / 44.685 | 3 / 3 / 0+526 / 580+3,231 / 526 / 3+0 |
+| `declaration_definition_l1_gap` | prefix `__update_load_avg_se` → pelt.c definition 与 pelt.h declaration 显式定位 → 分别 refs → call 点 xref 仅到 declaration、不虚构 definition | `partial` / `partial_declaration_definition_l1_gap` / `partial` | 63.457 / 68.751 / 94.050 | 59.848 / 65.055 / 89.195 | 6 / 6 / 0+3,164 / 997+12,238 / 3,164 / 6+0 |
+| `wrong_pin_dirty_and_generation_isolation` | 错 pin typed 409、无回退无数据；dirty worktree 排除；B 代真实 `rt.c` 隔离与跨代 pin 拒绝；全部 direct HTTP 等价 | `success` / `negative_controls_generation_isolation` / `correct` | 92.075 / 156.032 / 158.419 | 85.737 / 149.408 / 149.646 | 11 / 11 / 0+2,778 / 1,974+10,986 / 2,778 / 8+3 |
+
+- 每次 repeat 跨 7 任务总 `task_ms` 原始样本 `[458.076, 502.097, 425.048]`，
+  min/median/max = **425.048 / 458.076 / 502.097 ms**（仅本机 warm 诊断）。
+- **W1 定位/分页/合并证据**：`sugov_update_single_freq` 选中候选 identity
+  `{name, scheme=l1, kind=function, lang=c, container=null}`（本次索引
+  `symbol_id=1624`），location raw `kernel/sched/cpufreq_schedutil.c` line
+  `391` col `13` → UTF-16 `line0=390, line1=391, start_character=12,
+  end_character=36`，bytes `11439..11463`，原始行文本
+  `static void sugov_update_single_freq(struct update_util_data *hook, u64 time,`
+  SHA-256 `04f28c6b...`；file 窗口 `388..396 / 914` 行，`complete=false,
+  truncated=true`（不冒充整文件）；refs `limit=1` 第 1 页 `complete=false,
+  evidence_complete=true, next_offset=1` 并有 cursor，第 2 页 `complete=true,
+  next_cursor=null, next_offset=null`，逐页汇总 2 条 L1 refs：`line1=445` call
+  bytes `13217..13241` 与 `line1=853` reference bytes `23829..23853`（均与
+  raw blob 行/切片独立核对，仅为 L1 heuristic 证据）；`refs limit=20` 一次返回
+  同两页；context `[file, refs]` 两项 `ok=true`，其 file item 与 standalone
+  `openxref_file`、refs item 与 standalone `openxref_refs`、以及 direct GET
+  refs / POST context 响应逐字段相等。
+- **W2 同名异身份**：prefix `update_load_avg` 返回恰好 2 个精确候选，分别
+  location 到 `kernel/sched/fair.c` raw line `4824` col `20` bytes
+  `133789..133804` 与 raw line `5235` col `20` bytes `146138..146153`，role 均为
+  definition（`#ifdef CONFIG_SMP` 条件定义），显式 `auto_selected=false`；
+  xref `fair.c:5403:1`（0-based line0=5403, character=1）返回
+  `status=ambiguous, primary_symbol_id=null, candidate_count=2`，两 target
+  definition 与上述坐标一致；不自动挑一个定义，判 `partial`。
+- **W3 全文/上下文**：搜索 `detach_tasks` limit 100 返回 7 条真实 L0 文本命中
+  （`complete=true, truncated=false, next_offset=null`），逐 hit path/line/
+  char/UTF-16/highlight/bytes 与 raw blob 字面 oracle 一致，hits SHA-256
+  `b08c1911c141912436b23c8c453ade4e7b0497fdd455d51bb9a75d2adfcdfb13`；xref
+  点 `fair.c:9455:12`（0-based）解析到 `detach_task` definition
+  `fair.c line 9455 start_character=12..23 bytes=261278..261289`（L1 heuristic，
+  `via_reference=false`）；context `[file(6081..6088/13684), xref]` 中 file
+  item/data 与 standalone file、xref item/data 与 standalone xref、以及 direct
+  GET/POST context 响应逐字段相等，`limits.complete=true` 2/2 items。
+- **W4 存储关系空与 L1 边界**：`sugov_update_single_freq` outgoing relationships
+  limit 20 返回 `edges=[]`, `truncated=false`, `complete=true`，
+  `coverage={active_origin:null, by_origin:[], uncovered_snapshot_files:7,
+  scip_origins:[]}`；context relationships item 与 standalone/direct 响应相等；
+  明确记录 `semantic_relationships_scope=unknown_l1_only_no_scip_not_claimed`，
+  不把空 stored edges 当作“无语义边”的证明。
+- **W5 负控**：搜索 `NO_SUCH_LITERAL_LINUX_SCHED_MCP_BENCH_9c4e` → 0 hit
+  `complete=true`；prefix `ZZZ_NO_SUCH_SYMBOL_LINUX_SCHED_MCP_BENCH` → entries
+  `[]` `truncated=false`；`fair.c` line0 0 char 0（SPDX 注释）xref →
+  `status=unresolved, primary_symbol_id=null, targets=[], via_reference=false`；
+  三者 direct HTTP 响应与 SDK 一致。
+- **W6 declaration/definition L1 缺口**：`__update_load_avg_se` 两候选 location：
+  `kernel/sched/pelt.c` raw line `306` col `5` bytes `8663..8683` role
+  `definition`，`kernel/sched/pelt.h` raw line `5` col `5` bytes `115..135` role
+  `declaration`；definition refs `complete=true, references=[]`，declaration refs
+  `complete=true` 恰 1 条 `fair.c line0=4833 line1=4834 chars=2..22
+  bytes=134147..134167 call origins=[l1]`；xref `fair.c:4833:2` 返回
+  `status=resolved, via_reference=true, definition=null`，target 是
+  `pelt.h line0=4 start_character=4..24 bytes=115..135 role=declaration`；
+  不虚构定义，判 `partial`。
+- **W7 错 pin/dirty/另代隔离**：两次错 pin（`openxref_search` 与 `openxref_refs`
+  携 `gen-wrong-pin-mcp-real-project-negative-control`）均 `isError=true`,
+  `code=snapshot_mismatch`, `retryable=false`, `_meta.http_status=409`, hint 含
+  re-pin 提示，无 `response`/`snapshot_id` 数据，direct HTTP 409 body 与 structured
+  error 相等。Dirty worktree 后 pinned A 的 fair tail `13670..13684/13684` 行
+  与捕获上游 blob 完全一致且不含 `DIRTY_LIVE_ONLY_MCP_BENCH_51d7`；标记搜索 0
+  hit；未跟踪 dirty 路径 `openxref_file` 返回 404 `not_found retryable=false`。
+  B 代 `pick_next_rt_entity` 搜索恰 2 hit（`rt.c` start_line 1705/1729 bytes
+  `40649..40668` / `41201..41220`），file 窗口 `1698..1714 / 2995` 行匹配 raw
+  pinned `rt.c`；A 代搜索同一符号 0 hit、A 代读 `rt.c` 404 `not_found`；B pin
+  在 A server、A pin 在 B server 均 409 `snapshot_mismatch`；全部 direct HTTP
+  状态/响应一致。
+
+## 报告验证器与负控测试
+
+`tools/verify_mcp_real_project_report.py` 为 fail-closed 验证器：校验冻结任务
+集合/顺序/truth 与 manifest 一致、每任务每 repeat 状态/分类/`result_category`、
+显式 pin（每个 SDK call 必须带 `snapshot_id` 且属于本次 pin）、per-task
+evidence 与 raw-blob truth、direct HTTP 等价 flag、每次 call 恰好 1 HTTP 请求、
+精确路由与 status 序列、HTTP 请求/body 字节与逐调用之和、MCP protocol 字节与
+effective 字节分离、validation 流量单独核对、SDK session setup 10 工具/0 HTTP、
+SDK 版本 1.27.0/协议版本/依赖锁、clean binary build-info、corpus A/B hash、
+capture dirty 排除标记、context merge 边界、limitations 与 timing
+min/median/max/重复总计/summary。缺失/重复/额外任务、伪造计数、伪造 partial/
+success、错 pin/错证据/错路由/错 status、dirty binary、corpus/B 代 hash 篡改、
+覆盖输出、非法 repeats 等均返回 typed JSON 错误和非零退出码；测试不依赖网络。
+
+已执行（实际输出）：
+
+```text
+$ python tools/test_bench_mcp_real_project.py -v
+Ran 31 tests in 2.207s
+OK
+
+$ python tools/verify_mcp_real_project_report.py --report docs/data/mcp-real-project-linux-v6.12-8dfdec5.results.json
+{
+  "schema": "openxref-mcp-real-project-report-verification-v1",
+  "ok": true,
+  "status": "success",
+  "task_count": 7,
+  "success_tasks": 5,
+  "partial_tasks": 2,
+  "checked_repeats": 21,
+  "pin_a": "gen-1798172038233",
+  "pin_b": "gen-1798172040419",
+  "binary_commit": "8dfdec541ea0c9253ab2827664d664786cb89afd",
+  "binary_dirty": false,
+  "sdk_version": "1.27.0",
+  "corpus_commit": "adc218676eef25575469234709c2d87185ca223a"
+}
+```
+
+回归（仅新增 tools/docs/CI 测试步骤，不改生产 Rust/Web/API 语义）：官方 SDK
+interop 测试 `python tools/test_verify_mcp_sdk_interop.py -v` → 16 tests OK
+(skipped=3)；旧合成 MCP workflow 测试 `python tools/test_bench_mcp_workflow.py
+-v` → 14 tests OK (skipped=1)；#161 Web 基准测试
+`python tools/test_bench_web_reading.py -v` → 23 tests OK。
+
+## 可复跑命令
+
+```bash
+python -m pip install -r tools/mcp-sdk-requirements.txt
+# 必须在干净源码树构建：有未提交/未跟踪文件时 build.rs 会把 binary 标为 dirty=true
+cargo build --release --locked -p xref-cli
+
+python tools/bench-mcp-real-project.py \
+  --binary target/release/xref.exe \
+  --fetch --repeats 3 --warmup 1 \
+  --out docs/data/mcp-real-project-linux-v6.12-8dfdec5.results.json
+
+python tools/verify_mcp_real_project_report.py \
+  --report docs/data/mcp-real-project-linux-v6.12-8dfdec5.results.json
+
+python tools/test_bench_mcp_real_project.py -v
+```
+
+- 输出只允许新文件（`--out PATH` 已存在则拒绝并保留原文件）或 stdout
+  （`--out -`）；临时数据都在临时目录并清理。`--corpus DIR` 可离线复用已校验的
+  8 个真实文件（A 7 个 + `rt.c`）；`--fetch` 需要访问公开 raw.githubusercontent.com。
+- 验证器支持 `--report PATH`（默认读取仓库内任务清单与 corpus manifest），也
+  可显式传 `--tasks` / `--corpus-manifest`；报告重新生成时 pin 与 `task_ms` 会
+  随运行变化，验证器按该次报告内部的 pin/truth/计数关系重新校验。
+
+## 限制与未声称事项
+
+- 七文件真实切片不是完整内核或可编译工程；C 头文件/类型只覆盖切片内文件，L1
+  tree-sitter heuristic 证据（全文 hits、启发式 refs、declaration/definition 拆分）
+  不等同于完整语义引用/定义证明；stored SCIP relationships 为空，语义跨文件关系
+  图为 **unknown**，不声称“无语义边”。W2 与 W6 按证据只判 `partial`，不自动猜测
+  同名定义。
+- 官方 MCP Python SDK 1.27.0 真实 stdio + 本地 loopback recording proxy；无外部
+  付费 LLM、无私有环境、无 AOSP/Soong/全树，不评估 LLM 推理质量；stdio tee 只是
+  透明字节测量中继。延迟包含声明的 SDK/stdio 传输开销，本机 warm repeats 仅作
+  环境诊断，不是生产 SLO。
+- `context` 合并对照只覆盖实际支持的 item kinds：`file`、`refs`、`xref`、
+  `relationships`；**不声称** `openxref_context` 能合并 `openxref_search`、
+  `openxref_symbols_prefix`、`openxref_symbols_qualified`、
+  `openxref_symbols_location`、`openxref_workspace` 等不支持工具。
+- `effective_data_bytes` 是 JSON 字节数而非 token 数，报告不做 token 估算；
+  HTTP header bytes、SDK 进程启动/初始化不算入任务 HTTP body bytes，初始化与
+  `tools/list` 协议 bytes 单列在 `sdk.session_setup`。源文件内容只作为数据，不
+  执行其中看似指令的文本，也不以合成 prompt-injection fixture 代替真实语料。
