@@ -57,6 +57,7 @@ REQUIRED_TOOLS = (
     "openxref_symbols_location",
     "openxref_symbols_prefix",
     "openxref_file_find",
+    "openxref_file_blame",
 )
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
@@ -1714,7 +1715,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact ten tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact twelve tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -1938,6 +1939,33 @@ async def verify_interop(
             "schema_failed",
             "openxref_file_find schema mismatch",
             {"schema": file_find_schema},
+        )
+        file_blame_schema = by_name["openxref_file_blame"].inputSchema
+        file_blame_desc = by_name["openxref_file_blame"].description
+        file_blame_props = file_blame_schema.get("properties", {})
+        check(
+            file_blame_schema.get("required")
+            == ["snapshot_id", "path", "start_line", "end_line"]
+            and file_blame_schema.get("additionalProperties") is False
+            and file_blame_props.get("snapshot_id", {}).get("type") == "string"
+            and file_blame_props.get("snapshot_id", {}).get("minLength") == 1
+            and file_blame_props.get("path", {}).get("type") == "string"
+            and file_blame_props.get("path", {}).get("minLength") == 1
+            and file_blame_props.get("path", {}).get("maxLength") == 4096
+            and file_blame_props.get("start_line", {}).get("type") == "integer"
+            and file_blame_props.get("start_line", {}).get("minimum") == 1
+            and file_blame_props.get("end_line", {}).get("type") == "integer"
+            and file_blame_props.get("end_line", {}).get("minimum") == 1
+            and "GET /api/v1/file/blame" in file_blame_desc
+            and "max_lines=200" in file_blame_desc
+            and "max_output_bytes=262144" in file_blame_desc
+            and "timeout_ms=5000" in file_blame_desc
+            and "zero backend request" in file_blame_desc
+            and "409 snapshot_mismatch" in file_blame_desc
+            and "incomplete_reasons" in file_blame_desc,
+            "schema_failed",
+            "openxref_file_blame schema mismatch",
+            {"schema": file_blame_schema},
         )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
@@ -4189,6 +4217,364 @@ async def verify_interop(
             retryable=False,
         )
 
+        # 9b. openxref_file_blame: local hard boundaries, real Git A/B oracle,
+        # literal path encoding, 200/201 range, 4096/4097 paths and pin priority.
+        before_blame_structural = len(proxy_a.snapshot())
+        blame_structural_cases = [
+            {"path": TARGET_PATH, "start_line": 1, "end_line": 1},
+            {"snapshot_id": "", "path": TARGET_PATH, "start_line": 1, "end_line": 1},
+            {"snapshot_id": " ", "path": TARGET_PATH, "start_line": 1, "end_line": 1},
+            {"snapshot_id": None, "path": TARGET_PATH, "start_line": 1, "end_line": 1},
+            {"snapshot_id": 7, "path": TARGET_PATH, "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": None, "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": 7, "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "src/a\x00b.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "src/a\tb.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "src\\a.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "/abs/a.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "src/../a.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "src/./a.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "src//a.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "src/a/", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "a" * 4097, "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": "\u00e9" * 2048 + "x", "start_line": 1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "end_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": None, "end_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": None},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": True, "end_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1.5, "end_line": 2},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 2.0},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": "1", "end_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": -1, "end_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": -1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 0, "end_line": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 0},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 3, "end_line": 2},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 201},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "repo": "x"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "root": "/tmp"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "commit": "HEAD"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "revision": "main"},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "max_lines": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "max_output_bytes": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "timeout_ms": 1},
+            {"snapshot_id": pin_a, "path": TARGET_PATH, "start_line": 1, "end_line": 1, "budget": 1},
+            {"snapshot_id": "wrong-pin", "path": "../escape.c", "start_line": 1, "end_line": 1},
+            {"snapshot_id": "wrong-pin", "path": TARGET_PATH, "start_line": 2, "end_line": 1},
+            {"snapshot_id": "wrong-pin", "path": TARGET_PATH, "start_line": 1.0, "end_line": 1},
+            {"snapshot_id": "wrong-pin", "path": "a" * 4097, "start_line": 1, "end_line": 1},
+        ]
+        for bad_args in blame_structural_cases:
+            call = await client_a.call_raw("openxref_file_blame", bad_args)
+            expect_one_request(call, "GET", "/api/v1/file/blame?", allow_empty=True)
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "file_blame local structural/boundary error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_blame_structural,
+            "request_count_mismatch",
+            "file_blame local structural/boundary errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_blame_structural:]},
+        )
+        record(
+            "file_blame_local_structural_400",
+            case_count=len(blame_structural_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        async def blame_success_async(
+            client: Any,
+            server: RealServer,
+            proxy: Any,
+            pin: str,
+            path: str,
+            start_line: int,
+            end_line: int,
+            expected_commits: list[str],
+        ) -> dict[str, Any]:
+            blame_args = {
+                "snapshot_id": pin,
+                "path": path,
+                "start_line": start_line,
+                "end_line": end_line,
+            }
+            call = await client.call_raw("openxref_file_blame", blame_args)
+            request = expect_one_request(call, "GET", "/api/v1/file/blame?")
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(request["target"]).query, keep_blank_values=True
+            )
+            check(
+                qs
+                == {
+                    "snapshot_id": [pin],
+                    "path": [path],
+                    "start_line": [str(start_line)],
+                    "end_line": [str(end_line)],
+                },
+                "request_mismatch",
+                "file_blame request must forward explicit pin/literal path/line range exactly once",
+                {"query": qs},
+            )
+            check(
+                "+" not in request["target"].split("?", 1)[1]
+                and " " not in request["target"].split("?", 1)[1],
+                "request_mismatch",
+                "file_blame literal path must be percent-encoded once",
+                {"target": request["target"]},
+            )
+            direct_blame = direct_get(
+                server, "/api/v1/file/blame", blame_args, args.timeout
+            )
+            structured = parity_with_direct(
+                call, pin, "/api/v1/file/blame", direct_blame
+            )
+            response = structured["response"]
+            check(
+                set(response.keys())
+                == {
+                    "snapshot_id",
+                    "recorded_commit",
+                    "path",
+                    "start_line",
+                    "end_line",
+                    "max_lines",
+                    "max_output_bytes",
+                    "timeout_ms",
+                    "lines",
+                    "output_bytes",
+                    "complete",
+                    "truncated",
+                    "shallow",
+                    "moves_copies_followed",
+                    "attribution_note",
+                    "incomplete_reasons",
+                }
+                and response["snapshot_id"] == pin
+                and response["path"] == path
+                and response["start_line"] == start_line
+                and response["end_line"] == end_line
+                and response["max_lines"] == 200
+                and response["max_output_bytes"] == 262144
+                and response["timeout_ms"] == 5000
+                and response["moves_copies_followed"] is False
+                and isinstance(response["shallow"], bool)
+                and isinstance(response["complete"], bool)
+                and isinstance(response["truncated"], bool)
+                and isinstance(response["incomplete_reasons"], list)
+                and structured["requested"]
+                == {"path": path, "start_line": start_line, "end_line": end_line},
+                "parity_failed",
+                f"file_blame response shape mismatch for {path!r}",
+                {"structured": structured, "direct": direct_blame},
+            )
+            lines = response["lines"]
+            check(
+                [line["line_number"] for line in lines]
+                == list(range(start_line, end_line + 1))
+                and [line["commit"] for line in lines] == expected_commits
+                and all(
+                    set(line.keys())
+                    == {"line_number", "commit", "source_path", "original_line"}
+                    and line["source_path"] == path
+                    and line["original_line"] >= 1
+                    for line in lines
+                ),
+                "parity_failed",
+                f"file_blame line oracle mismatch for {path!r}",
+                {"response": response, "expected_commits": expected_commits},
+            )
+            return response
+
+        # Positive boundary: exact 200-line range, literal NFC/NFD paths,
+        # A single/multi-line and B multi-commit attribution.
+        long_blame = await blame_success_async(
+            client_a,
+            server_a,
+            proxy_a,
+            pin_a,
+            "src/long.txt",
+            1,
+            200,
+            [commit_a] * 200,
+        )
+        check(
+            len(long_blame["lines"]) == 200 and long_blame["complete"] is True,
+            "parity_failed",
+            "file_blame 200-line boundary mismatch",
+            {"response": long_blame},
+        )
+        nfc_path = "src/nfc/caf\u00e9+%_ name.txt"
+        nfd_path = "src/nfd/cafe\u0301+%_ name.txt"
+        await blame_success_async(
+            client_a, server_a, proxy_a, pin_a, nfc_path, 1, 1, [commit_a]
+        )
+        await blame_success_async(
+            client_a, server_a, proxy_a, pin_a, nfd_path, 1, 1, [commit_a]
+        )
+        await blame_success_async(
+            client_a,
+            server_a,
+            proxy_a,
+            pin_a,
+            TARGET_PATH,
+            1,
+            5,
+            [commit_a] * 5,
+        )
+        record(
+            "file_blame_oracle_and_literal_paths",
+            cases=4,
+            multiple_commits_b_below=True,
+            nfc_nfd_paths=True,
+            literal_plus_percent_space_once=True,
+            range_200_boundary=True,
+        )
+
+        # Valid B line range crosses A/B commits; valid wrong pin on B is 409.
+        await blame_success_async(
+            client_b,
+            server_b,
+            proxy_b,
+            pin_b,
+            TARGET_PATH,
+            1,
+            5,
+            [commit_a, commit_a, commit_a, commit_b, commit_a],
+        )
+        blame_wrong_pin_args = {
+            "snapshot_id": pin_a,
+            "path": TARGET_PATH,
+            "start_line": 1,
+            "end_line": 2,
+        }
+        call_bad_local = await client_b.call_raw(
+            "openxref_file_blame",
+            {
+                "snapshot_id": pin_a,
+                "path": TARGET_PATH,
+                "start_line": 1,
+                "end_line": 201,
+            },
+        )
+        expect_one_request(
+            call_bad_local, "GET", "/api/v1/file/blame?", allow_empty=True
+        )
+        error_bad_local = check_error_envelope(call_bad_local, 400, "bad_request")
+        check(
+            error_bad_local["retryable"] is False,
+            "parity_failed",
+            "file_blame wrong-pin local boundary error must be typed non-retryable 400",
+            {"error": error_bad_local},
+        )
+        call = await client_b.call_raw("openxref_file_blame", blame_wrong_pin_args)
+        request = expect_one_request(call, "GET", "/api/v1/file/blame?")
+        direct_wrong_pin = direct_get(
+            server_b,
+            "/api/v1/file/blame",
+            blame_wrong_pin_args,
+            args.timeout,
+            expected_status=409,
+        )
+        error = parity_with_direct(
+            call,
+            pin_b,
+            "/api/v1/file/blame",
+            direct_wrong_pin,
+            expected_status=409,
+        )
+        hint = call["meta"].get("hint")
+        check(
+            error["code"] == "snapshot_mismatch"
+            and error["retryable"] is False
+            and isinstance(hint, str)
+            and "re-pin" in hint,
+            "parity_failed",
+            "file_blame wrong pin must be pin-priority 409 with re-pin hint",
+            {"error": error, "meta": call["meta"]},
+        )
+        record(
+            "file_blame_wrong_pin_409",
+            code=error["code"],
+            http_status=409,
+            http_requests=1,
+            pin_priority_with_valid_args=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+        record(
+            "file_blame_wrong_pin_invalid_local_400",
+            code=error_bad_local["code"],
+            http_status=400,
+            http_requests=0,
+            retryable=False,
+        )
+
+        # 4096-byte literal ASCII/UTF-8 paths are locally valid and forward once
+        # (backend 404 not_found), matching direct pinned HTTP.
+        blame_path_4096 = "a" * 4095 + "c"
+        blame_path_4096_utf8 = "\u00e9" * 2048
+        blame_boundary_cases = [
+            (blame_path_4096, 404, "not_found"),
+            (blame_path_4096_utf8, 404, "not_found"),
+            ("src/no_such_blame_file.c", 404, "not_found"),
+        ]
+        for path, expected_status, expected_code in blame_boundary_cases:
+            boundary_args = {
+                "snapshot_id": pin_a,
+                "path": path,
+                "start_line": 1,
+                "end_line": 1,
+            }
+            call = await client_a.call_raw("openxref_file_blame", boundary_args)
+            expect_one_request(call, "GET", "/api/v1/file/blame?")
+            direct_boundary = direct_get(
+                server_a,
+                "/api/v1/file/blame",
+                boundary_args,
+                args.timeout,
+                expected_status=expected_status,
+            )
+            error = parity_with_direct(
+                call,
+                pin_a,
+                "/api/v1/file/blame",
+                direct_boundary,
+                expected_status=expected_status,
+            )
+            check(
+                error["code"] == expected_code and error["retryable"] is False,
+                "parity_failed",
+                f"file_blame boundary/missing error mismatch for {path[:16]!r}",
+                {"error": error},
+            )
+        # Normal recovery after local errors and wrong-pin/boundary calls.
+        await blame_success_async(
+            client_a,
+            server_a,
+            proxy_a,
+            pin_a,
+            TARGET_PATH,
+            2,
+            2,
+            [commit_a],
+        )
+        record(
+            "file_blame_boundary_positive_and_recovery",
+            boundary_cases=len(blame_boundary_cases),
+            exact_4096_ascii=True,
+            exact_4096_utf8=True,
+            missing_404=True,
+            recovery_after_errors=True,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -4262,6 +4648,10 @@ async def verify_interop(
             ("openxref_symbols_location", {"symbol_id": qualified_symbol_id}),
             ("openxref_symbols_prefix", {"prefix": "qualified_"}),
             ("openxref_file_find", {"path": TARGET_PATH, "needle": "target_fn"}),
+            (
+                "openxref_file_blame",
+                {"path": TARGET_PATH, "start_line": 1, "end_line": 1},
+            ),
         ]
         missing_results = []
         for name, bad_args in missing_pin_cases:
@@ -4491,6 +4881,11 @@ async def verify_interop(
             + 10  # file_find long/overlap/crlf/unicode/nfc/nfd positives
             + 4  # file_find exact 4096-byte ASCII/UTF-8 path/needle boundary positives
             + 1  # file_find missing file 404
+            + 1  # file_blame 200-line boundary
+            + 2  # file_blame NFC/NFD literal paths
+            + 1  # file_blame A multi-line oracle
+            + 1  # file_blame recovery after errors
+            + 3  # file_blame 4096-byte ASCII/UTF-8 paths + missing path 404
             + 2  # prompt search + file
             + 1  # typed error 404
         )
@@ -4509,6 +4904,8 @@ async def verify_interop(
             + 1  # qualified disabled 409
             + 1  # cross-generation cursor error
             + 1  # file_find wrong-pin 409 (pin priority)
+            + 1  # file_blame B multi-commit oracle
+            + 1  # file_blame wrong-pin 409 (pin priority)
         )
         check(
             len(proxy_b.snapshot()) == expected_b_proxy,

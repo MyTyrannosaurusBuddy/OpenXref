@@ -69,8 +69,9 @@ raw pinned Git blob / `git show` 原始字节，不从待测 MCP/HTTP 输出反�
 - 两个真实 stdio session（A server / B server）均在 session setup 时由 SDK
   完成 `initialize` 与显式 `tools/list`（历史 #160 归档冻结记录为 10 个工具：
   `openxref_workspace/file/xref/refs/relationships/context/search/symbols_qualified/symbols_location/symbols_prefix`；
-  #163 起当前工具发现为 11 个，增加 `openxref_file_find`，冻结任务/取样/历史
-  归档不改写，verifier 明确区分历史十工具与当前十一工具）。
+  #163 基线 `73e9e06` 为 11 个（增加 `openxref_file_find`），#165 起当前工具
+  发现为 12 个（增加 `openxref_file_blame`），冻结任务/取样/历史归档不改写，
+  verifier 明确区分历史十工具、`73e9e06` 十一工具与当前十二工具）。
   SDK 1.27 在首个成功 `call_tool` 内部会惰性拉取 `tools/list` 缓存 schema，
   因此脚本显式在 setup 完成并单列 bytes：每个 session `initialize` 请求/响应
   `154/2,263 B`，`tools/list` 请求/响应 `104/23,189 B`，**0 个 backend HTTP
@@ -295,14 +296,15 @@ python tools/test_bench_mcp_real_project.py -v
 - `context` 合并对照只覆盖实际支持的 item kinds：`file`、`refs`、`xref`、
   `relationships`；**不声称** `openxref_context` 能合并 `openxref_search`、
   `openxref_symbols_prefix`、`openxref_symbols_qualified`、
-  `openxref_symbols_location`、`openxref_file_find`、`openxref_workspace` 等
-  不支持工具。
+  `openxref_symbols_location`、`openxref_file_find`、`openxref_file_blame`、
+  `openxref_workspace` 等不支持工具。
 - 历史 #160/#161 归档与冻结任务/取样保持十工具记录；当前执行器工具发现已更新
-  为十一工具（新增只读 `openxref_file_find`）。验证器强制同一固定 binary 的
-  A/B 两个 session 使用完全相同的 exact inventory，并按 binary build commit
-  绑定：已知历史基线 `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史
-  十工具，其它当前 clean binary 必须为当前十一工具；A/B 混合或旧基线改十一
-  均拒绝，历史归档原样通过。
+  为十二工具（新增只读 `openxref_file_find` 与 `openxref_file_blame`）。
+  验证器强制同一固定 binary 的 A/B 两个 session 使用完全相同的 exact
+  inventory，并按 binary build commit 绑定：已知历史基线
+  `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史十工具，#163 基线
+  `73e9e06fa19fde53fbd1777d44d1c625278e2452` 必须为十一工具，其它当前 clean
+  binary 必须为当前十二工具；A/B 混合或任一档位错配均拒绝，历史归档原样通过。
 - `effective_data_bytes` 是 JSON 字节数而非 token 数，报告不做 token 估算；
   HTTP header bytes、SDK 进程启动/初始化不算入任务 HTTP body bytes，初始化与
   `tools/list` 协议 bytes 单列在 `sdk.session_setup`。源文件内容只作为数据，不

@@ -449,7 +449,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 11)
+        self.assertEqual(report["tools"]["count"], 12)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -486,6 +486,11 @@ class RealBinarySmokeTest(unittest.TestCase):
             "file_find_missing_404",
             "file_find_wrong_pin_409",
             "file_find_wrong_pin_invalid_local_400",
+            "file_blame_local_structural_400",
+            "file_blame_oracle_and_literal_paths",
+            "file_blame_wrong_pin_409",
+            "file_blame_wrong_pin_invalid_local_400",
+            "file_blame_boundary_positive_and_recovery",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -555,6 +560,26 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(checks["file_find_wrong_pin_invalid_local_400"]["http_status"], 400)
         self.assertEqual(checks["file_find_wrong_pin_invalid_local_400"]["http_requests"], 0)
         self.assertIs(checks["file_find_wrong_pin_invalid_local_400"]["retryable"], False)
+        self.assertEqual(checks["file_blame_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["file_blame_local_structural_400"]["case_count"], 45)
+        self.assertIs(checks["file_blame_local_structural_400"]["retryable"], False)
+        self.assertEqual(checks["file_blame_oracle_and_literal_paths"]["cases"], 4)
+        self.assertIs(checks["file_blame_oracle_and_literal_paths"]["multiple_commits_b_below"], True)
+        self.assertIs(checks["file_blame_oracle_and_literal_paths"]["nfc_nfd_paths"], True)
+        self.assertIs(checks["file_blame_oracle_and_literal_paths"]["literal_plus_percent_space_once"], True)
+        self.assertIs(checks["file_blame_oracle_and_literal_paths"]["range_200_boundary"], True)
+        self.assertEqual(checks["file_blame_wrong_pin_409"]["code"], "snapshot_mismatch")
+        self.assertEqual(checks["file_blame_wrong_pin_409"]["http_status"], 409)
+        self.assertIs(checks["file_blame_wrong_pin_409"]["pin_priority_with_valid_args"], True)
+        self.assertIs(checks["file_blame_wrong_pin_409"]["hint_mentions_repin"], True)
+        self.assertEqual(checks["file_blame_wrong_pin_invalid_local_400"]["code"], "bad_request")
+        self.assertEqual(checks["file_blame_wrong_pin_invalid_local_400"]["http_status"], 400)
+        self.assertEqual(checks["file_blame_wrong_pin_invalid_local_400"]["http_requests"], 0)
+        self.assertIs(checks["file_blame_wrong_pin_invalid_local_400"]["retryable"], False)
+        self.assertEqual(checks["file_blame_boundary_positive_and_recovery"]["boundary_cases"], 3)
+        self.assertIs(checks["file_blame_boundary_positive_and_recovery"]["exact_4096_ascii"], True)
+        self.assertIs(checks["file_blame_boundary_positive_and_recovery"]["exact_4096_utf8"], True)
+        self.assertIs(checks["file_blame_boundary_positive_and_recovery"]["recovery_after_errors"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -562,8 +587,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 64)
-        self.assertEqual(report["proxy_requests"]["b_count"], 9)
+        self.assertEqual(report["proxy_requests"]["a_count"], 72)
+        self.assertEqual(report["proxy_requests"]["b_count"], 11)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())

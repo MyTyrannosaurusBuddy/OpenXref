@@ -1554,7 +1554,7 @@ fn mcp_stdio_symbols_location_real_git_ab_proxy_states_and_errors() {
     }
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_symbols_location")

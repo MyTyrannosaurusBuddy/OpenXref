@@ -495,57 +495,81 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             r["sdk"]["version"] = "1.26.0"
         self.mutate_and_expect(sdk_version, "sdk_mismatch")
 
-    def test_current_eleven_tool_inventory_accepted_and_historical_ten_kept(self):
-        # Frozen #160 archive remains ten tools and its baseline commit still
-        # verifies unchanged.
-        self.assertTrue(V.verify_report(self.report, self.tasks, self.corpus_manifest)["ok"])
+    def test_inventory_profiles_bound_to_exact_commits_and_mixed_rejected(self):
+        # Frozen #160/#161 baseline archive remains ten tools at exact 8dfdec5.
+        base = V.verify_report(self.report, self.tasks, self.corpus_manifest)
+        self.assertTrue(base["ok"])
+        self.assertEqual(len(V.HISTORICAL_TOOL_NAMES), 10)
+        self.assertEqual(len(V.ELEVEN_TOOL_NAMES), 11)
+        self.assertEqual(len(V.CURRENT_TOOL_NAMES), 12)
+
+        # Exact #163 baseline 73e9e06 accepts only the exact eleven-tool set.
+        eleven = copy.deepcopy(self.report)
+        eleven["binary"]["build_info"]["commit"] = V.ELEVEN_TOOL_BASELINE_COMMIT
+        for side in ("a", "b"):
+            eleven["sdk"]["session_setup"][side]["tools_listed"] = 11
+            eleven["sdk"]["session_setup"][side]["tool_names"] = list(V.ELEVEN_TOOL_NAMES)
+        self.assertTrue(V.verify_report(eleven, self.tasks, self.corpus_manifest)["ok"])
+
+        # Every other clean commit is the current twelve-tool profile.
         current = copy.deepcopy(self.report)
-        current["binary"]["build_info"]["commit"] = "965867907dee132075185b109e048aa58b2f3830"
+        current["binary"]["build_info"]["commit"] = "b0b2ba0970a7eea96e37296beffa5b8044267a26"
         for side in ("a", "b"):
-            current["sdk"]["session_setup"][side]["tools_listed"] = 11
+            current["sdk"]["session_setup"][side]["tools_listed"] = 12
             current["sdk"]["session_setup"][side]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
-        self.assertIn(
-            "openxref_file_find",
-            current["sdk"]["session_setup"]["a"]["tool_names"],
-        )
-        result = V.verify_report(current, self.tasks, self.corpus_manifest)
-        self.assertTrue(result["ok"])
+        names = current["sdk"]["session_setup"]["a"]["tool_names"]
+        self.assertIn("openxref_file_find", names)
+        self.assertIn("openxref_file_blame", names)
+        self.assertTrue(V.verify_report(current, self.tasks, self.corpus_manifest)["ok"])
 
-        # Old baseline commit archive relabelled as both-eleven must fail.
-        old_eleven = copy.deepcopy(self.report)
-        for side in ("a", "b"):
-            old_eleven["sdk"]["session_setup"][side]["tools_listed"] = 11
-            old_eleven["sdk"]["session_setup"][side]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
-        with self.assertRaises(V.VerifyError) as ctx:
-            V.verify_report(old_eleven, self.tasks, self.corpus_manifest)
-        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+        def expect(name: str, mutate):
+            changed = copy.deepcopy(self.report)
+            mutate(changed)
+            with self.assertRaises(V.VerifyError) as ctx:
+                V.verify_report(changed, self.tasks, self.corpus_manifest)
+            self.assertEqual(ctx.exception.code, "sdk_mismatch", f"{name}: {ctx.exception.message}")
 
-        # A/B mixed inventory (A eleven, B historical ten) must fail even when
-        # each side individually matched one of the old allowed sets.
-        mixed = copy.deepcopy(self.report)
-        mixed["sdk"]["session_setup"]["a"]["tools_listed"] = 11
-        mixed["sdk"]["session_setup"]["a"]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
-        with self.assertRaises(V.VerifyError) as ctx:
-            V.verify_report(mixed, self.tasks, self.corpus_manifest)
-        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+        def set_inventory(report, commit, count, names):
+            report["binary"]["build_info"]["commit"] = commit
+            for side in ("a", "b"):
+                report["sdk"]["session_setup"][side]["tools_listed"] = count
+                report["sdk"]["session_setup"][side]["tool_names"] = list(names)
 
-        # Fresh current binary dropping openxref_file_find on only one session
-        # must fail (A ten, B eleven).
-        current_drop_one = copy.deepcopy(current)
-        current_drop_one["sdk"]["session_setup"]["a"]["tools_listed"] = 10
-        current_drop_one["sdk"]["session_setup"]["a"]["tool_names"] = list(V.HISTORICAL_TOOL_NAMES)
-        with self.assertRaises(V.VerifyError) as ctx:
-            V.verify_report(current_drop_one, self.tasks, self.corpus_manifest)
-        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+        # Old 8dfdec5 baseline cannot claim eleven or twelve tools.
+        expect("old baseline as eleven", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 11, V.ELEVEN_TOOL_NAMES))
+        expect("old baseline as twelve", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 12, V.CURRENT_TOOL_NAMES))
 
-        # Fresh current binary with both sides historical ten must also fail.
-        current_both_old = copy.deepcopy(current)
-        for side in ("a", "b"):
-            current_both_old["sdk"]["session_setup"][side]["tools_listed"] = 10
-            current_both_old["sdk"]["session_setup"][side]["tool_names"] = list(V.HISTORICAL_TOOL_NAMES)
-        with self.assertRaises(V.VerifyError) as ctx:
-            V.verify_report(current_both_old, self.tasks, self.corpus_manifest)
-        self.assertEqual(ctx.exception.code, "sdk_mismatch")
+        # 73e9e06 baseline cannot claim twelve (extra blame) or ten.
+        expect("73e9e06 as twelve", lambda r: set_inventory(r, V.ELEVEN_TOOL_BASELINE_COMMIT, 12, V.CURRENT_TOOL_NAMES))
+        expect("73e9e06 as ten", lambda r: set_inventory(r, V.ELEVEN_TOOL_BASELINE_COMMIT, 10, V.HISTORICAL_TOOL_NAMES))
+
+        # Current commit cannot claim eleven or ten, nor mix A/B inventories.
+        current_commit = "b0b2ba0970a7eea96e37296beffa5b8044267a26"
+        expect("current as eleven", lambda r: set_inventory(r, current_commit, 11, V.ELEVEN_TOOL_NAMES))
+        expect("current as ten", lambda r: set_inventory(r, current_commit, 10, V.HISTORICAL_TOOL_NAMES))
+
+        def mixed_ab(report):
+            set_inventory(report, current_commit, 12, V.CURRENT_TOOL_NAMES)
+            report["sdk"]["session_setup"]["a"]["tools_listed"] = 11
+            report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.ELEVEN_TOOL_NAMES)
+
+        expect("current mixed A11/B12", mixed_ab)
+
+        def mixed_old_current(report):
+            report["binary"]["build_info"]["commit"] = V.ELEVEN_TOOL_BASELINE_COMMIT
+            report["sdk"]["session_setup"]["a"]["tools_listed"] = 11
+            report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.ELEVEN_TOOL_NAMES)
+            report["sdk"]["session_setup"]["b"]["tools_listed"] = 12
+            report["sdk"]["session_setup"]["b"]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
+
+        expect("73e9e06 mixed A11/B12", mixed_old_current)
+
+        def current_drop_blame_one(report):
+            set_inventory(report, current_commit, 12, V.CURRENT_TOOL_NAMES)
+            report["sdk"]["session_setup"]["a"]["tools_listed"] = 11
+            report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.ELEVEN_TOOL_NAMES)
+
+        expect("current drop blame on A only", current_drop_blame_one)
 
     def test_dirty_binary_or_bad_build_info_rejected(self):
         def dirty(r):

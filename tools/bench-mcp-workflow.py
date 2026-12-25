@@ -722,6 +722,7 @@ class McpClient:
             "openxref_symbols_location",
             "openxref_symbols_prefix",
             "openxref_file_find",
+            "openxref_file_blame",
         }
         if names != expected_tools:
             raise WorkflowError(

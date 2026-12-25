@@ -247,3 +247,16 @@ cargo test -p xref-index --lib history
   `config --get-regexp ^blame\.` 白名单（拒绝调用方任意 pattern/赋值）、
   C-quoted 非 ASCII `filename` 解码、`source_path` 不归一化、截断 porcelain
   解析与 EOF 行数解析。
+
+## MCP 只读适配（#165）
+
+`openxref_file_blame` 是既有 `GET /api/v1/file/blame` 的薄只读 MCP adapter
+（不修改本文件所述的库/HTTP 语义）：固定显式 pin、literal normalized
+repo-relative path、1-based 闭区间 `start_line/end_line`（严格正整数且区间
+≤200 行）；所有结构与边界错误本地 typed 400 零后端请求，仅合法范围内请求发
+一次 GET，保留后端 pin-priority 409/404/409/500 typed 错误与完整 16 字段
+响应（`recorded_commit`、`lines[]` 的 `line_number/commit/source_path/
+original_line`、`output_bytes`、`complete/truncated/shallow`、
+`moves_copies_followed`、`attribution_note`、`incomplete_reasons` 等）。
+真实验证见 `crates/xref-cli/tests/file_blame_serve.rs` 与
+`tools/verify_mcp_sdk_interop.py`。

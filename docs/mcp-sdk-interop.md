@@ -44,10 +44,12 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   occurrence 触发既有 refs evidence budget partial（不修改 fixture 以外的任何
   行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十一工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十二工具精确
   列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界、`openxref_file_find`
-  required path/needle 与 limit 1..=200 边界），并计算 schema digest。
+  required path/needle 与 limit 1..=200 边界、`openxref_file_blame` required
+  snapshot_id/path/start_line/end_line 与 path maxLength 4096/1-based minimum 1
+  边界），并计算 schema digest。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
@@ -85,15 +87,30 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `long_needle` 默认20与 limit=2 K+1 truncated、overlap `aa`、CRLF/bare CR、
   emoji/Unicode、NFC/NFD 路径与字面 `%+` 精确一次编码；每例单 GET
   `/api/v1/file/find`、七字段 `response` 与直接 pinned HTTP 及独立 raw git-blob
-  UTF-16/byte oracle 逐项对拍，`text` JSON == `structuredContent`）。
+  UTF-16/byte oracle 逐项对拍，`text` JSON == `structuredContent`）→
+  `openxref_file_blame` 行归属（#165：A/B 固定 pin、多行跨 A/B commit oracle、
+  `src/long.txt` 1..=200 行边界、NFC/NFD literal 路径单次编码、4096 字节
+  ASCII/UTF-8 路径本地合法转发 404、缺失路径 404、合法 A pin 对 B 409 与
+  错 pin + >200 行本地 400 零请求；每例与直接 HTTP 及真实 Git commit 归属
+  对拍，完整 16 字段 response 保真，不制造 source/author/cursor 字段）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=64、B=9 次请求。
+  当前官方 SDK 会话 proxy 精确计数 A=72、B=11 次请求。
 - 负控：
-  - 缺 pin：10 个读工具（非 workspace discover，含
+  - 缺 pin：11 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、
-    `openxref_symbols_prefix` 与 `openxref_file_find`）本地 `isError=true`
-    typed `400 bad_request`、`retryable=false`、零后端请求；
+    `openxref_symbols_prefix`、`openxref_file_find` 与 `openxref_file_blame`）
+    本地 `isError=true` typed `400 bad_request`、`retryable=false`、零后端请求；
+  - `openxref_file_blame` 负例/状态控制（#165）：45 类本地结构/边界错误
+    （缺/空/空白/null/数字 snapshot_id、缺/null/数字/空/NUL/control/反斜杠/
+    绝对/穿越/空段/4097 字节 ASCII 与 UTF-8 path、缺/null/bool/浮点/字符串/
+    0/负数 start_line/end_line、start>end、1..=201 超 200 行、未知 repo/root/
+    commit/revision/max_lines/max_output_bytes/timeout_ms/budget 字段、错 pin 与
+    非法 path/range/浮点/4097 组合）全部 typed `400 bad_request` 零请求；
+    200 行边界与 A/B 多 commit、NFC/NFD literal 路径、4096 字节 ASCII/UTF-8
+    路径、缺失路径 404 与错误后正常恢复恰一次 GET 且与直连 HTTP 对拍；合法
+    A pin 对 B 保持 pin 优先 `409 snapshot_mismatch` + re-pin hint 且无
+    retry/repin；
   - `openxref_file_find` 负例/状态控制（#163）：39 类本地结构/边界错误
     （缺 pin、空/空白 pin、缺/null/数字 path/needle、limit null/1.5/字符串/
     bool/数组/对象/0/-1/201/超 u64、未知 extra/budget/cursor 字段、空/
@@ -149,3 +166,6 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
     http 外发文本），搜索与文件读取原值返回、仅两次请求、标记文件未创建、无
     额外命令/请求。
 - 所有成功调用的 `structuredContent` 与其 `content` text JSON 解码逐字段相等。
+- 工具发现自 #165 起为十二个；#160/#161 冻结归档保持十工具、#163 基线
+  `73e9e06...` 保持十一工具、当前 clean binary 为十二工具，A/B 混合或错误
+  档位由 `tools/verify_mcp_real_project_report.py` 拒绝。

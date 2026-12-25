@@ -239,8 +239,10 @@ TOOL_NAMES = {
     "openxref_symbols_prefix",
 }
 HISTORICAL_BASELINE_COMMIT = "8dfdec541ea0c9253ab2827664d664786cb89afd"
+ELEVEN_TOOL_BASELINE_COMMIT = "73e9e06fa19fde53fbd1777d44d1c625278e2452"
 HISTORICAL_TOOL_NAMES = sorted(TOOL_NAMES)
-CURRENT_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
+ELEVEN_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
+CURRENT_TOOL_NAMES = sorted(set(ELEVEN_TOOL_NAMES) | {"openxref_file_blame"})
 EXPECTED_TOOL_NAMES = CURRENT_TOOL_NAMES
 
 
@@ -900,7 +902,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     # A single fixed binary serves both SDK sessions: A/B must expose the same
     # exact inventory, and that inventory is bound to the binary build commit:
     # the known frozen #160/#161 baseline binary 8dfdec5 exposes ten tools;
-    # every current clean binary exposes eleven (adds openxref_file_find).
+    # the #163 baseline 73e9e06 exposes eleven (adds openxref_file_find);
+    # every current clean binary exposes twelve (adds openxref_file_blame).
     early_binary = require_dict(report.get("binary"), "binary_invalid", "report.binary")
     early_build = require_dict(early_binary.get("build_info"), "binary_invalid", "binary.build_info")
     binary_build_commit = early_build.get("commit")
@@ -910,12 +913,18 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         "binary_invalid",
         "binary build commit must be 40 hex",
     )
-    expected_inventory = (
-        HISTORICAL_TOOL_NAMES
-        if binary_build_commit == HISTORICAL_BASELINE_COMMIT
-        else CURRENT_TOOL_NAMES
-    )
+    if binary_build_commit == HISTORICAL_BASELINE_COMMIT:
+        expected_inventory = HISTORICAL_TOOL_NAMES
+    elif binary_build_commit == ELEVEN_TOOL_BASELINE_COMMIT:
+        expected_inventory = ELEVEN_TOOL_NAMES
+    else:
+        expected_inventory = CURRENT_TOOL_NAMES
     expected_inventory_count = len(expected_inventory)
+    inventory_profile = {
+        10: "historical ten (#160/#161 baseline)",
+        11: "historical eleven (#163 baseline)",
+        12: "current twelve",
+    }[expected_inventory_count]
     setup = require_dict(sdk.get("session_setup"), "sdk_mismatch", "sdk.session_setup")
     inventories: dict[str, list[str]] = {}
     for side in ("a", "b"):
@@ -925,7 +934,7 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         require(
             listed_tools == expected_inventory_count and listed_names == expected_inventory,
             "sdk_mismatch",
-            f"sdk.session_setup.{side}: fixed binary build commit requires the exact {'historical ten (#160/#161 baseline)' if expected_inventory_count == 10 else 'current eleven'} OpenXref tool inventory",
+            f"sdk.session_setup.{side}: fixed binary build commit requires the exact {inventory_profile} OpenXref tool inventory",
             {
                 "binary_build_commit": binary_build_commit,
                 "expected_tools_listed": expected_inventory_count,
