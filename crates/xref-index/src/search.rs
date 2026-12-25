@@ -607,6 +607,12 @@ pub struct SearchOutcome {
 /// constrained candidate set, and at least one non-ASCII source file).
 /// `files_matched` counts files whose full query verified, and `hits_returned`
 /// is the number of hits in the returned outcome.
+///
+/// `line_table_builds` counts actual line-table constructions performed for
+/// hit collection (#175): at most one per verified file that enters
+/// collection, zero for no-hit candidates and for lookahead candidates probed
+/// after the global limit was reached. It is populated only on this opt-in
+/// instrumented path; the default search path never updates it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchPhaseMetrics {
     pub regex_compile_ns: u64,
@@ -635,6 +641,7 @@ pub struct SearchPhaseMetrics {
     pub scanned_files: usize,
     pub content_read_files: usize,
     pub content_read_bytes: usize,
+    pub line_table_builds: usize,
     pub files_matched: usize,
     pub hits_returned: usize,
     pub non_ascii_files: usize,
@@ -1333,7 +1340,6 @@ impl Searcher {
                 continue;
             };
             let text = String::from_utf8_lossy(bytes);
-            let line_starts = line_starts(bytes);
             if let Some(m) = metrics.as_deref_mut() {
                 m.content_read_files += 1;
                 m.content_read_bytes = m.content_read_bytes.saturating_add(bytes.len());
@@ -1361,6 +1367,14 @@ impl Searcher {
                 continue;
             }
             let collect_start = metrics.as_ref().map(|_| Instant::now());
+            // Only verified files that actually enter hit collection need
+            // line starts; no-hit files and post-limit lookahead probes build
+            // no line table at all (#175). This work is now accounted in
+            // `hit_collect_ns` rather than `content_read_ns`.
+            let line_starts = line_starts(bytes);
+            if let Some(m) = metrics.as_deref_mut() {
+                m.line_table_builds += 1;
+            }
             files_matched.insert(id);
 
             // Collect and sort all hits of this file before applying the
@@ -2514,7 +2528,30 @@ fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+#[cfg(test)]
+mod line_table_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTUAL_BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        ACTUAL_BUILDS.with(|count| count.set(0));
+    }
+
+    pub(super) fn count() -> usize {
+        ACTUAL_BUILDS.with(|count| count.get())
+    }
+
+    pub(super) fn record_build() {
+        ACTUAL_BUILDS.with(|count| count.set(count.get() + 1));
+    }
+}
+
 fn line_starts(bytes: &[u8]) -> Vec<usize> {
+    #[cfg(test)]
+    line_table_probe::record_build();
     let mut v = vec![0usize];
     for (i, b) in bytes.iter().enumerate() {
         if *b == b'\n' {
@@ -2762,6 +2799,128 @@ mod tests {
     fn line_starts_are_correct() {
         let ls = line_starts(b"ab\ncd\n");
         assert_eq!(ls, vec![0, 3, 6]);
+    }
+
+    #[test]
+    fn line_table_builds_are_deferred_and_count_actual_calls() {
+        use crate::pipeline::{build_index, IndexOptions};
+
+        fn build(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Searcher) {
+            let root = tempfile::tempdir().unwrap();
+            let idx = tempfile::tempdir().unwrap();
+            for (name, content) in files {
+                std::fs::write(root.path().join(name), content).unwrap();
+            }
+            build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+            let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+            (root, idx, searcher)
+        }
+
+        // Exact old code placement (pre-#175) as a repeatable negative control:
+        // every content-read candidate built a line table immediately, before
+        // verification or the post-limit lookahead check.
+        fn legacy_unconditional_builds(contents: &[&str]) -> usize {
+            line_table_probe::reset();
+            for content in contents {
+                let _ = line_starts(content.as_bytes());
+            }
+            line_table_probe::count()
+        }
+
+        // No-hit query: all three short-query full-scan candidates are read
+        // and verified as misses; zero line tables are built.
+        let contents = ["zz\n", "xx\n", "xx\n"];
+        let (_root, _idx, searcher) = build(&[
+            ("a.txt", contents[0]),
+            ("b.txt", contents[1]),
+            ("c.txt", contents[2]),
+        ]);
+        line_table_probe::reset();
+        let query = xref_search::parse_query("qq");
+        let (outcome, metrics) = searcher.search_with_phase_metrics(&query, 10).unwrap();
+        let actual_builds = line_table_probe::count();
+        assert!(outcome.hits.is_empty());
+        assert!(outcome.full_scan);
+        assert_eq!(metrics.scanned_files, 3);
+        assert_eq!(metrics.content_read_files, 3);
+        assert_eq!(metrics.files_matched, 0);
+        assert_eq!(metrics.line_table_builds, 0);
+        assert_eq!(
+            actual_builds, 0,
+            "no-hit candidates must build no line table"
+        );
+        assert_eq!(legacy_unconditional_builds(&contents), 3);
+        assert!(
+            metrics.line_table_builds < legacy_unconditional_builds(&contents),
+            "legacy negative control must exceed deferred builds"
+        );
+
+        // Limit reached with further miss candidates: only the single file
+        // entering collection builds a line table; post-limit lookahead
+        // candidates do not.
+        let limit_contents = ["zz\n", "xx\n", "xx\n"];
+        let (_root, _idx, searcher) = build(&[
+            ("a.txt", limit_contents[0]),
+            ("b.txt", limit_contents[1]),
+            ("c.txt", limit_contents[2]),
+        ]);
+        line_table_probe::reset();
+        let query = xref_search::parse_query("zz");
+        let (outcome, metrics) = searcher.search_with_phase_metrics(&query, 1).unwrap();
+        let actual_builds = line_table_probe::count();
+        assert_eq!(outcome.hits.len(), 1);
+        assert!(!outcome.truncated);
+        assert_eq!(metrics.scanned_files, 3);
+        assert_eq!(metrics.content_read_files, 3);
+        assert_eq!(metrics.files_matched, 1);
+        assert_eq!(metrics.line_table_builds, 1);
+        assert_eq!(actual_builds, 1);
+        assert_eq!(legacy_unconditional_builds(&limit_contents), 3);
+
+        // Limit reached and the lookahead candidate matches: the probe marks
+        // truncation before collection and builds no line table.
+        let trunc_contents = ["zz\n", "zz\n", "xx\n"];
+        let (_root, _idx, searcher) = build(&[
+            ("a.txt", trunc_contents[0]),
+            ("b.txt", trunc_contents[1]),
+            ("c.txt", trunc_contents[2]),
+        ]);
+        line_table_probe::reset();
+        let (outcome, metrics) = searcher.search_with_phase_metrics(&query, 1).unwrap();
+        let actual_builds = line_table_probe::count();
+        assert_eq!(outcome.hits.len(), 1);
+        assert!(outcome.truncated);
+        assert_eq!(metrics.scanned_files, 2);
+        assert_eq!(metrics.content_read_files, 2);
+        assert_eq!(metrics.files_matched, 1);
+        assert_eq!(metrics.line_table_builds, 1);
+        assert_eq!(actual_builds, 1);
+        // Both content-read files (the collected hit and the matching
+        // post-limit lookahead probe) built a table in the old unconditional
+        // placement.
+        assert_eq!(legacy_unconditional_builds(&trunc_contents[..2]), 2);
+
+        // Dense hits across files: one build per collected file, never more
+        // than once even when a single file contributes multiple hits.
+        let (_root, _idx, searcher) =
+            build(&[("a.txt", "zz\nzz\n"), ("b.txt", "zz\n"), ("c.txt", "xx\n")]);
+        line_table_probe::reset();
+        let (outcome, metrics) = searcher.search_with_phase_metrics(&query, 10).unwrap();
+        let actual_builds = line_table_probe::count();
+        assert_eq!(outcome.hits.len(), 3);
+        assert_eq!(metrics.files_matched, 2);
+        assert_eq!(metrics.line_table_builds, 2);
+        assert_eq!(actual_builds, 2);
+        let plain = searcher.search(&query, 10).unwrap();
+        assert_eq!(plain, outcome);
+
+        // Normal non-instrumented path builds the same tables (actual hook)
+        // while not exposing metrics, proving the counter tracks real calls
+        // rather than only metrics bookkeeping.
+        line_table_probe::reset();
+        let normal = searcher.search(&query, 10).unwrap();
+        assert_eq!(normal, outcome);
+        assert_eq!(line_table_probe::count(), 2);
     }
 
     #[test]
