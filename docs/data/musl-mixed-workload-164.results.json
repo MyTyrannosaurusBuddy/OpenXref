@@ -7,7 +7,9 @@
     "code_commit": "2c658d05d2aef609acf6c93ad8f0c3abb22d72b3",
     "version": "0.1.0",
     "index_format": 22,
-    "dirty": "false"
+    "dirty": "false",
+    "binary_sha256": "4ed2ba82fab62abbfe10022d1e705a542800af1ed73f4bd81fb4352e4bd63239",
+    "static_musl": true
   },
   "environment": {
     "os_family": "Linux",
@@ -483,6 +485,8 @@
           "heavy_window_end_ms": 558.363,
           "heavy_requests": 32,
           "heavy_overlapping_light_count": 32,
+          "heavy_light_overlapping_pairs": 239,
+          "light_events_overlapped_by_heavy_count": 32,
           "heavy_started_during_light_count": 31,
           "heavy_completed_during_light_count": 31,
           "actual_overlap": true
@@ -495,6 +499,8 @@
           "heavy_window_end_ms": 533.579,
           "heavy_requests": 32,
           "heavy_overlapping_light_count": 32,
+          "heavy_light_overlapping_pairs": 240,
+          "light_events_overlapped_by_heavy_count": 32,
           "heavy_started_during_light_count": 31,
           "heavy_completed_during_light_count": 31,
           "actual_overlap": true
@@ -507,6 +513,8 @@
           "heavy_window_end_ms": 521.18,
           "heavy_requests": 32,
           "heavy_overlapping_light_count": 32,
+          "heavy_light_overlapping_pairs": 240,
+          "light_events_overlapped_by_heavy_count": 32,
           "heavy_started_during_light_count": 31,
           "heavy_completed_during_light_count": 31,
           "actual_overlap": true
@@ -514,7 +522,9 @@
       ],
       "all_mixed_repeats_actual_overlap": true,
       "total_heavy_overlapping_light": 96,
-      "total_heavy_completed_during_light": 93
+      "total_heavy_completed_during_light": 93,
+      "total_heavy_light_overlapping_pairs": 719,
+      "total_light_events_overlapped_by_heavy": 96
     },
     "events": {
       "light_alone": [
@@ -6965,7 +6975,8 @@
     "wrong_pin_control_ok": true,
     "cross_generation_isolation_ok": null,
     "artifact_identity_unchanged": true,
-    "artifact_identity_checked": true
+    "artifact_identity_checked": true,
+    "reader_matches_source_artifact": true
   },
   "resources": {
     "sampled": true,
@@ -6985,7 +6996,8 @@
     "wrong_pin_control_ok": true,
     "artifact_identity_ok": true,
     "cross_generation_isolation_ok": null,
-    "redaction_self_check_ok": true
+    "redaction_self_check_ok": true,
+    "reader_matches_source_artifact": true
   },
   "redaction": {
     "self_check_ok": true,
@@ -7047,5 +7059,11 @@
     "ok": true,
     "disk_free_bytes": 2630480146432,
     "mem_available_kb": 400615304
+  },
+  "snapshot_aggregate": {
+    "files": 103033,
+    "symbols": 2866954,
+    "refs": 19139032,
+    "mounts": 3
   }
 }

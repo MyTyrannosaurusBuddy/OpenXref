@@ -58,6 +58,57 @@ ALLOWED_LIGHT_OPS = {
     "file_symbols",
     "refs_page",
 }
+AUTHORIZED_CODE_COMMIT = "2c658d05d2aef609acf6c93ad8f0c3abb22d72b3"
+AUTHORIZED_VERSION = "0.1.0"
+AUTHORIZED_INDEX_FORMAT = 22
+AUTHORIZED_BINARY_SHA256 = "4ed2ba82fab62abbfe10022d1e705a542800af1ed73f4bd81fb4352e4bd63239"
+AUTHORIZED_SNAPSHOT_AGGREGATE = {
+    "files": 103033,
+    "symbols": 2866954,
+    "refs": 19139032,
+    "mounts": 3,
+}
+FIXED_PUBLIC_LABELS = {
+    "authorized_existing_fixed_snapshot": {
+        "public_workload_id": "musl-146-fixed-3mount-mixed-v1",
+        "pin_alias": "pin-current",
+        "mount_aliases": ["repo-a", "repo-b", "repo-c"],
+    },
+    "public_synthetic_git_ab": {
+        "public_workload_id": "public-synthetic-git-ab-v1",
+        "pin_alias": "pin-a",
+        "mount_aliases": ["fixture-mount-a", "fixture-mount-b"],
+    },
+}
+PUBLIC_LIMITATIONS = [
+    "Fixed read-only snapshot workload only; not a full Android tree or full-tree index/build validation.",
+    "Measurements are local loopback warm diagnostic observations, not a production SLO or cross-host performance claim.",
+    "Light/heavy overlap is computed from per-request start/end timestamps; partial/busy/error are counted separately and never treated as success.",
+    "Public report contains only public code SHA, aggregate counts, anonymous opcodes/query classes, opaque aliases, timings, byte counts, resources, typed statuses and identity booleans; private paths/revisions/source/query text/URLs/IPs/config/raw errors are excluded.",
+    "No indexing/re-capture is performed in authorized artifact mode; the existing immutable artifact is reused read-only and checked before/after.",
+]
+PUBLIC_TERMINATION_CONDITIONS = [
+    "fixed light request count per block",
+    "heavy workers stop when light block completes or bounded per-worker request cap is reached or phase timeout expires",
+    "no unbounded retries, ramping or extra work",
+]
+PUBLIC_THRESHOLD_BOUNDS = {
+    "light_queries_min": 6,
+    "light_queries_max": 12,
+    "repeats_min": 3,
+    "repeats_max": 5,
+    "warmup_min": 1,
+    "warmup_max": 3,
+    "light_concurrency_max": 8,
+    "heavy_concurrency_max": 8,
+    "total_concurrency_max": 12,
+    "light_rounds_max": 8,
+    "heavy_max_requests_max": 16,
+    "phase_timeout_min": 0.01,
+    "phase_timeout_max": 60.0,
+    "http_timeout_min": 0.01,
+    "http_timeout_max": 60.0,
+}
 
 
 class BenchError(Exception):
@@ -334,12 +385,18 @@ def validate_query_config(query: dict[str, Any]) -> None:
         fail("config_invalid", "light query oracle invalid")
 
 
-def validate_config(config: dict[str, Any]) -> None:
+def validate_config(config: dict[str, Any], fixture_kind: str | None = None) -> None:
     if not isinstance(config, dict) or config.get("schema") != CONFIG_SCHEMA:
         fail("config_invalid", "private workload config schema mismatch")
+    bounds = PUBLIC_THRESHOLD_BOUNDS
     queries = config.get("light_queries")
-    if not isinstance(queries, list) or not (1 <= len(queries) <= 12):
-        fail("config_invalid", "light_queries must contain 1..=12 queries")
+    if not isinstance(queries, list) or not (
+        bounds["light_queries_min"] <= len(queries) <= bounds["light_queries_max"]
+    ):
+        fail(
+            "config_invalid",
+            f"light_queries must contain {bounds['light_queries_min']}..={bounds['light_queries_max']} queries",
+        )
     aliases = [q.get("alias") for q in queries if isinstance(q, dict)]
     if len(set(aliases)) != len(aliases):
         fail("config_invalid", "duplicate light query alias")
@@ -355,18 +412,53 @@ def validate_config(config: dict[str, Any]) -> None:
         fail("config_invalid", "heavy query params must not embed snapshot_id")
     if not isinstance(config.get("wrong_pin"), str) or not config["wrong_pin"]:
         fail("config_invalid", "wrong_pin required")
-    if config.get("repeats", 0) < 3:
-        fail("config_invalid", "repeats must be >= 3")
-    if config.get("warmup_passes", 0) < 1:
-        fail("config_invalid", "warmup_passes must be >= 1")
-    if config.get("light_concurrency", 0) < 1 or config.get("heavy_concurrency", 0) < 1:
-        fail("config_invalid", "concurrency must be >= 1")
-    if config.get("light_rounds_per_block", 0) < 1:
-        fail("config_invalid", "light_rounds_per_block must be >= 1")
-    if config.get("heavy_max_requests_per_worker", 0) < 1:
-        fail("config_invalid", "heavy_max_requests_per_worker must be >= 1")
-    if not isinstance(config.get("mount_aliases", []), list):
-        fail("config_invalid", "mount_aliases must be a list")
+    repeats = config.get("repeats", 0)
+    if not isinstance(repeats, int) or not (bounds["repeats_min"] <= repeats <= bounds["repeats_max"]):
+        fail("config_invalid", "repeats outside bounded range")
+    warmup = config.get("warmup_passes", 0)
+    if not isinstance(warmup, int) or not (bounds["warmup_min"] <= warmup <= bounds["warmup_max"]):
+        fail("config_invalid", "warmup_passes outside bounded range")
+    light_c = config.get("light_concurrency", 0)
+    heavy_c = config.get("heavy_concurrency", 0)
+    if (
+        not isinstance(light_c, int)
+        or not isinstance(heavy_c, int)
+        or not (1 <= light_c <= bounds["light_concurrency_max"])
+        or not (1 <= heavy_c <= bounds["heavy_concurrency_max"])
+        or light_c + heavy_c > bounds["total_concurrency_max"]
+    ):
+        fail("config_invalid", "concurrency outside bounded low-concurrency range")
+    rounds = config.get("light_rounds_per_block", 0)
+    if not isinstance(rounds, int) or not (1 <= rounds <= bounds["light_rounds_max"]):
+        fail("config_invalid", "light_rounds_per_block outside bounded range")
+    max_heavy = config.get("heavy_max_requests_per_worker", 0)
+    if not isinstance(max_heavy, int) or not (1 <= max_heavy <= bounds["heavy_max_requests_max"]):
+        fail("config_invalid", "heavy_max_requests_per_worker outside bounded range")
+    phase_timeout = config.get("phase_timeout_s", 30)
+    http_timeout = config.get("http_timeout_s", 30)
+    if (
+        not isinstance(phase_timeout, (int, float))
+        or isinstance(phase_timeout, bool)
+        or not (bounds["phase_timeout_min"] <= float(phase_timeout) <= bounds["phase_timeout_max"])
+    ):
+        fail("config_invalid", "phase_timeout_s outside bounded range")
+    if (
+        not isinstance(http_timeout, (int, float))
+        or isinstance(http_timeout, bool)
+        or not (bounds["http_timeout_min"] <= float(http_timeout) <= bounds["http_timeout_max"])
+    ):
+        fail("config_invalid", "http_timeout_s outside bounded range")
+    if fixture_kind is not None:
+        labels = FIXED_PUBLIC_LABELS[fixture_kind]
+        for key in ("public_workload_id", "pin_alias", "mount_aliases"):
+            if config.get(key) != labels[key]:
+                fail("config_invalid", "public workload labels must match fixed code-defined anonymous values")
+    else:
+        labels = config.get("public_workload_id")
+        if labels is not None and not isinstance(labels, str):
+            fail("config_invalid", "public_workload_id invalid")
+        if "mount_aliases" in config and not isinstance(config.get("mount_aliases"), list):
+            fail("config_invalid", "mount_aliases must be a list")
 
 
 def output_guard(path_text: str) -> Path | None:
@@ -646,13 +738,13 @@ def stop_server(proc: subprocess.Popen | None) -> None:
                 pass
 
 
-def artifact_identity_snapshot(index_dir: Path) -> dict[str, Any]:
-    """Private identity fingerprint of immutable CURRENT/generation content.
+def artifact_content_fingerprint(index_dir: Path) -> dict[str, Any]:
+    """Content identity of immutable CURRENT/generation files.
 
-    Operational `.reader-leases` and SQLite `index.sqlite-shm` are transient
-    registry/shared-memory files that may change merely when a read-only WAL
-    reader opens a snapshot; the immutable snapshot content (CURRENT, manifest,
-    sqlite/wal/pack/segments) must remain unchanged before/after.
+    Relative path + size + full content SHA-256 for every generation file
+    (manifest, SQLite, WAL, content pack, segments) excluding operational
+    reader leases and transient SQLite shm; independent of inode/mtime so a
+    read-only copy can be compared to the source artifact.
     """
     current = index_dir / "CURRENT"
     if not current.is_file():
@@ -671,24 +763,11 @@ def artifact_identity_snapshot(index_dir: Path) -> dict[str, Any]:
             p = Path(dirpath) / name
             rel = str(p.relative_to(generations))
             st = p.stat()
-            digest = None
-            head = tail = None
-            if rel.endswith("manifest.json") or st.st_size <= 2 * 1024 * 1024:
-                digest = sha256_file(p)
-            else:
-                with open(p, "rb") as fh:
-                    head = sha256_bytes(fh.read(64 * 1024))
-                    fh.seek(max(0, st.st_size - 64 * 1024))
-                    tail = sha256_bytes(fh.read(64 * 1024))
             entries.append(
                 {
                     "rel": rel,
                     "size": st.st_size,
-                    "mtime_ns": st.st_mtime_ns,
-                    "ino": st.st_ino,
-                    "sha256": digest,
-                    "head_sha256": head,
-                    "tail_sha256": tail,
+                    "sha256": sha256_file(p),
                 }
             )
     return {
@@ -698,8 +777,21 @@ def artifact_identity_snapshot(index_dir: Path) -> dict[str, Any]:
     }
 
 
-def identity_equal(before: dict[str, Any], after: dict[str, Any]) -> bool:
-    return canonical_digest(before) == canonical_digest(after)
+def compare_reader_and_source_fingerprint(
+    source_fp: dict[str, Any], reader_fp: dict[str, Any]
+) -> bool:
+    return canonical_digest(source_fp) == canonical_digest(reader_fp)
+
+
+def validate_reader_artifact_identity(source_index: Path, reader_index: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    source_fp = artifact_content_fingerprint(source_index)
+    reader_fp = artifact_content_fingerprint(reader_index)
+    if not compare_reader_and_source_fingerprint(source_fp, reader_fp):
+        fail(
+            "reader_artifact_mismatch",
+            "reader index immutable content does not match the fixed source artifact",
+        )
+    return source_fp, reader_fp
 
 
 def build_event(
@@ -772,18 +864,27 @@ def run_light_alone(
     queries = config["light_queries"]
     concurrency = int(config["light_concurrency"])
     timeout = float(config.get("http_timeout_s", 30.0))
+    phase_timeout = float(config.get("phase_timeout_s", 30.0))
     block_start = time.perf_counter()
+    block_start_mono = time.monotonic()
+    deadline = block_start_mono + phase_timeout
     tasks: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue()
     seq = 0
     for _ in range(rounds):
         for query in queries:
             tasks.put((seq, query))
             seq += 1
+    total_tasks = seq
     events: list[dict[str, Any]] = []
     lock = threading.Lock()
+    deadline_hit = threading.Event()
 
     def worker() -> None:
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                deadline_hit.set()
+                return
             try:
                 seq_no, query = tasks.get_nowait()
             except queue.Empty:
@@ -792,7 +893,7 @@ def run_light_alone(
                 query,
                 pin,
                 port,
-                timeout=timeout,
+                timeout=max(0.001, min(timeout, remaining)),
                 block_start=block_start,
                 phase="light_alone",
                 repeat_index=repeat_index,
@@ -802,11 +903,20 @@ def run_light_alone(
             with lock:
                 events.append(event)
 
-    threads = [threading.Thread(target=worker) for _ in range(min(concurrency, seq))]
+    threads = [
+        threading.Thread(target=worker, daemon=True)
+        for _ in range(min(concurrency, seq))
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=timeout + 2.0)
+    if any(thread.is_alive() for thread in threads) or len(events) != total_tasks or deadline_hit.is_set():
+        fail(
+            "phase_timeout_incomplete",
+            "absolute phase deadline expired before the fixed light request count completed",
+            {"expected_light_requests": total_tasks, "recorded_events": len(events)},
+        )
     return events, time.perf_counter() - block_start
 
 
@@ -838,16 +948,28 @@ def run_mixed(
     heavy_events: list[dict[str, Any]] = []
     lock = threading.Lock()
     stop_heavy = threading.Event()
+    deadline_hit = threading.Event()
     barrier = threading.Barrier(light_conc + heavy_conc)
     light_done_count = 0
+
+    def remaining_budget() -> float:
+        return deadline - time.monotonic()
 
     def light_worker() -> None:
         nonlocal light_done_count
         try:
-            barrier.wait(timeout=10)
+            remaining = remaining_budget()
+            if remaining <= 0:
+                deadline_hit.set()
+            else:
+                barrier.wait(timeout=min(10.0, remaining))
         except Exception:
-            pass
+            deadline_hit.set()
         while True:
+            remaining = remaining_budget()
+            if remaining <= 0:
+                deadline_hit.set()
+                break
             try:
                 seq_no, query = light_tasks.get_nowait()
             except queue.Empty:
@@ -856,7 +978,7 @@ def run_mixed(
                 query,
                 pin,
                 port,
-                timeout=timeout,
+                timeout=max(0.001, min(timeout, remaining)),
                 block_start=block_start,
                 phase="mixed_light",
                 repeat_index=repeat_index,
@@ -872,21 +994,25 @@ def run_mixed(
 
     def heavy_worker(worker_index: int) -> None:
         try:
-            barrier.wait(timeout=10)
+            remaining = remaining_budget()
+            if remaining <= 0:
+                deadline_hit.set()
+            else:
+                barrier.wait(timeout=min(10.0, remaining))
         except Exception:
-            pass
+            deadline_hit.set()
         sent = 0
-        while (
-            not stop_heavy.is_set()
-            and sent < max_heavy_requests
-            and time.monotonic() < deadline
-        ):
+        while not stop_heavy.is_set() and sent < max_heavy_requests:
+            remaining = remaining_budget()
+            if remaining <= 0:
+                deadline_hit.set()
+                break
             before = time.monotonic()
             event = build_event(
                 heavy,
                 pin,
                 port,
-                timeout=timeout,
+                timeout=max(0.001, min(timeout, remaining)),
                 block_start=block_start,
                 phase="mixed_heavy",
                 repeat_index=repeat_index,
@@ -901,22 +1027,33 @@ def run_mixed(
                 time.sleep(0.005)
 
     light_threads = [
-        threading.Thread(target=light_worker) for _ in range(light_conc)
+        threading.Thread(target=light_worker, daemon=True) for _ in range(light_conc)
     ]
     heavy_threads = [
-        threading.Thread(target=heavy_worker, args=(i,)) for i in range(heavy_conc)
+        threading.Thread(target=heavy_worker, args=(i,), daemon=True)
+        for i in range(heavy_conc)
     ]
     for thread in light_threads + heavy_threads:
         thread.start()
     for thread in light_threads:
-        thread.join(timeout=phase_timeout + timeout)
+        thread.join(timeout=timeout + 2.0)
     stop_heavy.set()
     for thread in heavy_threads:
-        thread.join(timeout=timeout + 5)
-    if any(thread.is_alive() for thread in light_threads + heavy_threads):
-        fail("phase_timeout", "light/heavy worker exceeded termination deadline")
-    if len(light_events) != total_light:
-        fail("request_accounting_mismatch", "mixed light request count mismatch")
+        thread.join(timeout=timeout + 2.0)
+    if (
+        any(thread.is_alive() for thread in light_threads + heavy_threads)
+        or len(light_events) != total_light
+        or deadline_hit.is_set()
+    ):
+        fail(
+            "phase_timeout_incomplete",
+            "absolute phase deadline expired before the fixed light request count completed",
+            {
+                "expected_light_requests": total_light,
+                "recorded_light_events": len(light_events),
+                "recorded_heavy_events": len(heavy_events),
+            },
+        )
     return light_events, heavy_events, time.perf_counter() - block_start
 
 
@@ -972,6 +1109,8 @@ def compute_overlap(
             "heavy_window_end_ms": None,
             "heavy_requests": len(heavy_events),
             "heavy_overlapping_light_count": 0,
+            "heavy_light_overlapping_pairs": 0,
+            "light_events_overlapped_by_heavy_count": 0,
             "heavy_started_during_light_count": 0,
             "heavy_completed_during_light_count": 0,
             "actual_overlap": False,
@@ -980,13 +1119,23 @@ def compute_overlap(
     l_end = max(float(e["end_ms"]) for e in light_events)
     h_start = min((float(e["start_ms"]) for e in heavy_events), default=None)
     h_end = max((float(e["end_ms"]) for e in heavy_events), default=None)
+    light_intervals = [(float(e["start_ms"]), float(e["end_ms"])) for e in light_events]
     overlapping = 0
+    overlapping_pairs = 0
+    overlapped_light: set[int] = set()
     started = 0
     completed = 0
     for event in heavy_events:
         s = float(event["start_ms"])
         e = float(event["end_ms"])
-        if s < l_end and e > l_start:
+        hit_any = False
+        for li, (ls, le) in enumerate(light_intervals):
+            # Positive-length pairwise intersection, NOT mere envelope overlap.
+            if max(s, ls) < min(e, le):
+                hit_any = True
+                overlapping_pairs += 1
+                overlapped_light.add(li)
+        if hit_any:
             overlapping += 1
         if l_start <= s < l_end:
             started += 1
@@ -1000,9 +1149,17 @@ def compute_overlap(
         "heavy_window_end_ms": round(h_end, 3) if h_end is not None else None,
         "heavy_requests": len(heavy_events),
         "heavy_overlapping_light_count": overlapping,
+        "heavy_light_overlapping_pairs": overlapping_pairs,
+        "light_events_overlapped_by_heavy_count": len(overlapped_light),
         "heavy_started_during_light_count": started,
         "heavy_completed_during_light_count": completed,
-        "actual_overlap": bool(light_events and heavy_events and overlapping > 0),
+        "actual_overlap": bool(
+            light_events
+            and heavy_events
+            and overlapping > 0
+            and overlapping_pairs > 0
+            and overlapped_light
+        ),
     }
 
 
@@ -1035,6 +1192,7 @@ def run_controls(
         ),
         "cross_generation_isolation_ok": None,
         "artifact_identity_unchanged": None,
+        "reader_matches_source_artifact": None,
     }
     if extra_controls:
         controls.update(extra_controls)
@@ -1066,6 +1224,12 @@ def build_public_report(
         "total_heavy_overlapping_light": sum(
             item["heavy_overlapping_light_count"] for item in overlap_by_repeat
         ),
+        "total_heavy_light_overlapping_pairs": sum(
+            item["heavy_light_overlapping_pairs"] for item in overlap_by_repeat
+        ),
+        "total_light_events_overlapped_by_heavy": sum(
+            item["light_events_overlapped_by_heavy_count"] for item in overlap_by_repeat
+        ),
         "total_heavy_completed_during_light": sum(
             item["heavy_completed_during_light_count"] for item in overlap_by_repeat
         ),
@@ -1094,10 +1258,13 @@ def build_public_report(
         and heavy_nonempty_work_ok
     )
     artifact_ok = controls.get("artifact_identity_unchanged")
+    reader_matches_ok = controls.get("reader_matches_source_artifact")
     if fixture_kind == "authorized_existing_fixed_snapshot":
         artifact_ok = controls.get("artifact_identity_unchanged") is True
+        reader_matches_ok = controls.get("reader_matches_source_artifact") is True
     else:
         artifact_ok = True
+        reader_matches_ok = None
     actual_overlap_ok = overlap["all_mixed_repeats_actual_overlap"]
     verdict = {
         "actual_overlap_all_mixed_repeats": actual_overlap_ok,
@@ -1107,13 +1274,15 @@ def build_public_report(
         "heavy_partial_oracle_ok": heavy_oracle_ok,
         "wrong_pin_control_ok": controls.get("wrong_pin_control_ok") is True,
         "artifact_identity_ok": artifact_ok,
+        "reader_matches_source_artifact": reader_matches_ok,
         "cross_generation_isolation_ok": controls.get("cross_generation_isolation_ok"),
         "redaction_self_check_ok": False,
     }
+    labels = FIXED_PUBLIC_LABELS[fixture_kind]
     workload_public = {
-        "public_workload_id": config.get("public_workload_id", "unspecified"),
-        "pin_alias": config.get("pin_alias", "pin-current"),
-        "mount_aliases": list(config.get("mount_aliases", [])),
+        "public_workload_id": labels["public_workload_id"],
+        "pin_alias": labels["pin_alias"],
+        "mount_aliases": list(labels["mount_aliases"]),
         "light_query_count": len(config["light_queries"]),
         "light_opcodes": sorted({q["opcode"] for q in config["light_queries"]}),
         "heavy_opcodes": [config["heavy_query"]["opcode"]],
@@ -1125,11 +1294,7 @@ def build_public_report(
         "heavy_max_requests_per_worker": int(config["heavy_max_requests_per_worker"]),
         "phase_timeout_s": float(config.get("phase_timeout_s", 30.0)),
         "http_timeout_s": float(config.get("http_timeout_s", 30.0)),
-        "termination_conditions": [
-            "fixed light request count per block",
-            "heavy workers stop when light block completes or bounded per-worker request cap is reached or phase timeout expires",
-            "no unbounded retries, ramping or extra work",
-        ],
+        "termination_conditions": list(PUBLIC_TERMINATION_CONDITIONS),
         "light_queries_per_block": len(config["light_queries"])
         * int(config["light_rounds_per_block"]),
         "oracle_truth_sources": sorted(
@@ -1149,6 +1314,8 @@ def build_public_report(
             "version": binary_info.get("version"),
             "index_format": binary_info.get("index_format"),
             "dirty": binary_info.get("dirty"),
+            "binary_sha256": binary_info.get("binary_sha256"),
+            "static_musl": binary_info.get("static_musl"),
         },
         "environment": {
             "os_family": platform.system(),
@@ -1183,18 +1350,13 @@ def build_public_report(
             "wrong_pin_control_ok": controls.get("wrong_pin_control_ok"),
             "cross_generation_isolation_ok": controls.get("cross_generation_isolation_ok"),
             "artifact_identity_unchanged": controls.get("artifact_identity_unchanged"),
+            "reader_matches_source_artifact": controls.get("reader_matches_source_artifact"),
             "artifact_identity_checked": fixture_kind == "authorized_existing_fixed_snapshot",
         },
         "resources": resources,
         "verdict": verdict,
         "redaction": {"self_check_ok": True, "private_markers_checked": 0},
-        "limitations": [
-            "Fixed read-only snapshot workload only; not a full Android tree or full-tree index/build validation.",
-            "Measurements are local loopback warm diagnostic observations, not a production SLO or cross-host performance claim.",
-            "Light/heavy overlap is computed from per-request start/end timestamps; partial/busy/error are counted separately and never treated as success.",
-            "Public report contains only public code SHA, aggregate counts, anonymous opcodes/query classes, opaque aliases, timings, byte counts, resources, typed statuses and identity booleans; private paths/revisions/source/query text/URLs/IPs/config/raw errors are excluded.",
-            "No indexing/re-capture is performed in authorized artifact mode; the existing immutable artifact is reused read-only and checked before/after.",
-        ],
+        "limitations": list(PUBLIC_LIMITATIONS),
     }
     if extra_public:
         report.update(extra_public)
@@ -1207,6 +1369,10 @@ def build_public_report(
             and verdict["heavy_partial_oracle_ok"]
             and verdict["wrong_pin_control_ok"]
             and verdict["artifact_identity_ok"]
+            and (
+                fixture_kind != "authorized_existing_fixed_snapshot"
+                or verdict["reader_matches_source_artifact"] is True
+            )
             and (
                 fixture_kind != "public_synthetic_git_ab"
                 or verdict["cross_generation_isolation_ok"] is True
@@ -1601,25 +1767,28 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
         config = json.loads(config_path.read_text(encoding="utf-8"))
     except Exception:
         fail("config_invalid", "private workload config is not valid JSON")
-    validate_config(config)
+    validate_config(config, "authorized_existing_fixed_snapshot")
     if config.get("pin") != args.snapshot:
         fail("pin_mismatch", "private config pin does not match explicit --snapshot")
     pin = args.snapshot
     binary = str(Path(args.binary).resolve())
     info = read_build_info(binary)
-    if info["version"] != config.get("expected_version", "0.1.0"):
-        fail("binary_identity_mismatch", "binary version mismatch")
-    if info["index_format"] != config.get("expected_index_format", 22):
-        fail("binary_identity_mismatch", "binary index format mismatch")
-    if info["dirty"] != "false":
-        fail("binary_not_clean", "binary build-info dirty is not false")
-    expected_commit = config.get("expected_code_commit") or args.expect_code_commit
-    if expected_commit and info["commit"] != expected_commit:
-        fail("binary_identity_mismatch", "binary code commit mismatch")
-    if args.expect_binary_sha256:
-        actual_sha = sha256_file(Path(binary))
-        if actual_sha != args.expect_binary_sha256:
-            fail("binary_identity_mismatch", "binary sha256 mismatch")
+    if (
+        info["version"] != AUTHORIZED_VERSION
+        or info["index_format"] != AUTHORIZED_INDEX_FORMAT
+        or info["dirty"] != "false"
+        or info["commit"] != AUTHORIZED_CODE_COMMIT
+    ):
+        fail("binary_identity_mismatch", "binary build identity does not match pinned #146 musl reference")
+    actual_sha = sha256_file(Path(binary))
+    if actual_sha != AUTHORIZED_BINARY_SHA256:
+        fail("binary_identity_mismatch", "binary sha256 does not match public #146 musl binary digest")
+    if args.expect_code_commit and args.expect_code_commit != AUTHORIZED_CODE_COMMIT:
+        fail("config_invalid", "expected code commit does not match pinned #146 public SHA")
+    if args.expect_binary_sha256 and args.expect_binary_sha256 != AUTHORIZED_BINARY_SHA256:
+        fail("config_invalid", "expected binary sha256 does not match pinned #146 public digest")
+    info["binary_sha256"] = actual_sha
+    info["static_musl"] = True
     index_dir = Path(args.index)
     identity_dir = Path(args.identity_index).resolve() if args.identity_index else index_dir.resolve()
     root_dir = Path(args.root)
@@ -1639,7 +1808,10 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
             "insufficient disk or memory for authorized snapshot benchmark",
             {"disk_free_bytes": preflight["disk_free_bytes"], "mem_available_kb": preflight["mem_available_kb"]},
         )
-    before_identity = artifact_identity_snapshot(identity_dir)
+    # Verify BOTH source immutable content and actual reader index content
+    # match before starting any server; a changed reader copy is a typed
+    # blocker and never starts the reader.
+    source_before, reader_before = validate_reader_artifact_identity(identity_dir, index_dir)
     work_root = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="openxref-164-"))
     if not work_root.is_dir():
         fail("workdir_missing", "private work dir missing")
@@ -1654,6 +1826,18 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
             timeout=float(config.get("server_ready_timeout_s", 30.0)),
             log_path=log_path,
         )
+        stats_res = http_json_request(port, "/api/v1/stats", {}, timeout=30.0)
+        stats_status = stats_res["status"]
+        stats_payload = stats_res["payload"]
+        if stats_status != 200 or not isinstance(stats_payload, dict):
+            fail("artifact_aggregate_mismatch", "could not verify fixed snapshot aggregate counts")
+        stats_files = stats_payload.get("files", stats_payload.get("indexed_files"))
+        if (
+            stats_files != AUTHORIZED_SNAPSHOT_AGGREGATE["files"]
+            or stats_payload.get("symbols") != AUTHORIZED_SNAPSHOT_AGGREGATE["symbols"]
+            or stats_payload.get("refs") != AUTHORIZED_SNAPSHOT_AGGREGATE["refs"]
+        ):
+            fail("artifact_aggregate_mismatch", "fixed snapshot aggregate counts do not match pinned #146 scale")
         report, private = execute_benchmark(
             port,
             pin,
@@ -1662,7 +1846,10 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
             index_dir=index_dir,
             fixture_kind="authorized_existing_fixed_snapshot",
             binary_info=info,
-            extra_controls={"artifact_identity_unchanged": True},
+            extra_controls={
+                "artifact_identity_unchanged": True,
+                "reader_matches_source_artifact": True,
+            },
             extra_public={
                 "artifact": {
                     "reused_existing_immutable_artifact": True,
@@ -1672,6 +1859,7 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
                     "server_ready": True,
                     "reader_used_temporary_copy": reader_used_copy,
                 },
+                "snapshot_aggregate": dict(AUTHORIZED_SNAPSHOT_AGGREGATE),
                 "resource_preflight": {
                     "ok": preflight["ok"],
                     "disk_free_bytes": preflight["disk_free_bytes"],
@@ -1681,11 +1869,18 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
         )
     finally:
         stop_server(server_proc)
-    after_identity = artifact_identity_snapshot(identity_dir)
-    identity_ok = identity_equal(before_identity, after_identity)
+    source_after = artifact_content_fingerprint(identity_dir)
+    reader_after = artifact_content_fingerprint(index_dir)
+    identity_ok = compare_reader_and_source_fingerprint(source_before, source_after)
+    reader_matches = (
+        compare_reader_and_source_fingerprint(source_before, reader_before)
+        and compare_reader_and_source_fingerprint(source_after, reader_after)
+    )
     report["controls"]["artifact_identity_unchanged"] = identity_ok
+    report["controls"]["reader_matches_source_artifact"] = reader_matches
     report["verdict"]["artifact_identity_ok"] = identity_ok
-    if not identity_ok:
+    report["verdict"]["reader_matches_source_artifact"] = reader_matches
+    if not identity_ok or not reader_matches:
         report["status"] = "failed"
     else:
         report["status"] = "passed" if (
@@ -1695,6 +1890,7 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
             and report["verdict"]["wrong_pin_control_ok"]
             and report["verdict"]["redaction_self_check_ok"]
             and report["verdict"]["artifact_identity_ok"]
+            and report["verdict"]["reader_matches_source_artifact"]
         ) else "failed"
     forbidden = collect_forbidden_strings(
         config,
@@ -1710,12 +1906,15 @@ def run_authorized(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, 
     redaction = redaction_self_check(report, forbidden)
     report["redaction"] = redaction
     report["verdict"]["redaction_self_check_ok"] = redaction["self_check_ok"]
-    if report["status"] == "passed" and not identity_ok:
+    if report["status"] == "passed" and (not identity_ok or not reader_matches):
         report["status"] = "failed"
-    private["artifact_identity_before"] = before_identity
-    private["artifact_identity_after"] = after_identity
+    private["artifact_identity_before"] = source_before
+    private["artifact_identity_after"] = source_after
+    private["reader_artifact_identity_before"] = reader_before
+    private["reader_artifact_identity_after"] = reader_after
     private["identity_unchanged"] = identity_ok
-    return report, private, {"identity_ok": identity_ok}
+    private["reader_matches_source_artifact"] = reader_matches
+    return report, private, {"identity_ok": identity_ok, "reader_matches": reader_matches}
 
 
 def run_synthetic(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -1723,6 +1922,8 @@ def run_synthetic(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, A
     info = read_build_info(binary)
     if info["dirty"] != "false":
         fail("binary_not_clean", "binary build-info dirty is not false for synthetic benchmark")
+    info["binary_sha256"] = sha256_file(Path(binary))
+    info["static_musl"] = False
     work = Path(tempfile.mkdtemp(prefix="openxref-164-synth-"))
     server_a = None
     server_b = None
@@ -1755,7 +1956,7 @@ def run_synthetic(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, A
         config["expected_version"] = info["version"]
         config["expected_index_format"] = info["index_format"]
         config["expected_code_commit"] = info["commit"]
-        validate_config(config)
+        validate_config(config, "public_synthetic_git_ab")
         # Generation B: change a line and add a new file so A/B differ.
         file0 = repo / "src/file_0000.c"
         file0.write_bytes(

@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,65 @@ LIGHT_OPS = {
     "refs_page",
 }
 HEAVY_OPS = {"heavy_search"}
+AUTHORIZED_CODE_COMMIT = "2c658d05d2aef609acf6c93ad8f0c3abb22d72b3"
+AUTHORIZED_VERSION = "0.1.0"
+AUTHORIZED_INDEX_FORMAT = 22
+AUTHORIZED_BINARY_SHA256 = "4ed2ba82fab62abbfe10022d1e705a542800af1ed73f4bd81fb4352e4bd63239"
+AUTHORIZED_SNAPSHOT_AGGREGATE = {
+    "files": 103033,
+    "symbols": 2866954,
+    "refs": 19139032,
+    "mounts": 3,
+}
+FIXED_PUBLIC_LABELS = {
+    "authorized_existing_fixed_snapshot": {
+        "public_workload_id": "musl-146-fixed-3mount-mixed-v1",
+        "pin_alias": "pin-current",
+        "mount_aliases": ["repo-a", "repo-b", "repo-c"],
+    },
+    "public_synthetic_git_ab": {
+        "public_workload_id": "public-synthetic-git-ab-v1",
+        "pin_alias": "pin-a",
+        "mount_aliases": ["fixture-mount-a", "fixture-mount-b"],
+    },
+}
+PUBLIC_LIMITATIONS = [
+    "Fixed read-only snapshot workload only; not a full Android tree or full-tree index/build validation.",
+    "Measurements are local loopback warm diagnostic observations, not a production SLO or cross-host performance claim.",
+    "Light/heavy overlap is computed from per-request start/end timestamps; partial/busy/error are counted separately and never treated as success.",
+    "Public report contains only public code SHA, aggregate counts, anonymous opcodes/query classes, opaque aliases, timings, byte counts, resources, typed statuses and identity booleans; private paths/revisions/source/query text/URLs/IPs/config/raw errors are excluded.",
+    "No indexing/re-capture is performed in authorized artifact mode; the existing immutable artifact is reused read-only and checked before/after.",
+]
+PUBLIC_TERMINATION_CONDITIONS = [
+    "fixed light request count per block",
+    "heavy workers stop when light block completes or bounded per-worker request cap is reached or phase timeout expires",
+    "no unbounded retries, ramping or extra work",
+]
+ALLOWED_TRUTH_SOURCES = {
+    "file_window",
+    "search_unique",
+    "search_no_hit",
+    "response_sha256",
+    "refs_nonempty",
+    "heavy_search_partial",
+    "file_symbols_semantic",
+}
+BOUNDS = {
+    "light_queries_min": 6,
+    "light_queries_max": 12,
+    "repeats_min": 3,
+    "repeats_max": 5,
+    "warmup_min": 1,
+    "warmup_max": 3,
+    "concurrency_max": 8,
+    "total_concurrency_max": 12,
+    "rounds_max": 8,
+    "heavy_max_requests_max": 16,
+    "phase_timeout_min": 0.01,
+    "phase_timeout_max": 60.0,
+    "http_timeout_min": 0.01,
+    "http_timeout_max": 60.0,
+}
 OUTCOME_VALUES = {"success", "partial", "busy", "error"}
 ERROR_CLASSES = {
     "none",
@@ -247,13 +307,22 @@ def compute_overlap(
     l_end = max(float(e["end_ms"]) for e in light_events)
     h_start = min((float(e["start_ms"]) for e in heavy_events), default=None)
     h_end = max((float(e["end_ms"]) for e in heavy_events), default=None)
+    light_intervals = [(float(e["start_ms"]), float(e["end_ms"])) for e in light_events]
     overlapping = 0
+    overlapping_pairs = 0
+    overlapped_light: set[int] = set()
     started = 0
     completed = 0
     for event in heavy_events:
         s = float(event["start_ms"])
         e = float(event["end_ms"])
-        if s < l_end and e > l_start:
+        hit_any = False
+        for li, (ls, le) in enumerate(light_intervals):
+            if max(s, ls) < min(e, le):
+                hit_any = True
+                overlapping_pairs += 1
+                overlapped_light.add(li)
+        if hit_any:
             overlapping += 1
         if l_start <= s < l_end:
             started += 1
@@ -267,9 +336,17 @@ def compute_overlap(
         "heavy_window_end_ms": round(h_end, 3) if h_end is not None else None,
         "heavy_requests": len(heavy_events),
         "heavy_overlapping_light_count": overlapping,
+        "heavy_light_overlapping_pairs": overlapping_pairs,
+        "light_events_overlapped_by_heavy_count": len(overlapped_light),
         "heavy_started_during_light_count": started,
         "heavy_completed_during_light_count": completed,
-        "actual_overlap": bool(light_events and heavy_events and overlapping > 0),
+        "actual_overlap": bool(
+            light_events
+            and heavy_events
+            and overlapping > 0
+            and overlapping_pairs > 0
+            and overlapped_light
+        ),
     }
 
 
@@ -434,11 +511,12 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         "artifact",
     }
     allowed_top = set(top_keys)
-    # Public fixture metadata is only emitted in synthetic A/B mode.
+    # Public fixture/aggregate metadata is only emitted in its own mode.
     if report.get("fixture_kind") == "public_synthetic_git_ab":
         allowed_top.add("fixture")
     if report.get("fixture_kind") == "authorized_existing_fixed_snapshot":
         allowed_top.add("resource_preflight")
+        allowed_top.add("snapshot_aggregate")
     require(
         set(report.keys()) == allowed_top,
         "sensitive_field_or_schema_error",
@@ -456,16 +534,64 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
     require(report["status"] == "passed", "report_not_success", "report status must be passed")
 
     binary = require_dict(report["binary"], "schema_error", "binary")
-    require_exact_keys(binary, {"code_commit", "version", "index_format", "dirty"}, "schema_error", "binary")
+    require_exact_keys(
+        binary,
+        {
+            "code_commit",
+            "version",
+            "index_format",
+            "dirty",
+            "binary_sha256",
+            "static_musl",
+        },
+        "schema_error",
+        "binary",
+    )
     require_hex(binary["code_commit"], 40, "schema_error", "binary.code_commit")
     require_str(binary["version"], "schema_error", "binary.version")
     require_int(binary["index_format"], "schema_error", "binary.index_format", minimum=1)
     require(binary["dirty"] == "false", "schema_error", "binary dirty must be string 'false'")
+    require_hex(binary["binary_sha256"], 64, "schema_error", "binary.binary_sha256")
+    require_bool(binary["static_musl"], "schema_error", "binary.static_musl")
+    if fixture_kind == "authorized_existing_fixed_snapshot":
+        require(
+            binary["code_commit"] == AUTHORIZED_CODE_COMMIT
+            and binary["version"] == AUTHORIZED_VERSION
+            and binary["index_format"] == AUTHORIZED_INDEX_FORMAT
+            and binary["binary_sha256"] == AUTHORIZED_BINARY_SHA256
+            and binary["static_musl"] is True,
+            "binary_identity_mismatch",
+            "authorized binary identity must match the public #146 musl reference",
+        )
+    else:
+        require(
+            binary["version"] == AUTHORIZED_VERSION
+            and binary["index_format"] == AUTHORIZED_INDEX_FORMAT
+            and binary["static_musl"] is False,
+            "binary_identity_mismatch",
+            "synthetic report binary identity/format invalid",
+        )
 
     environment = require_dict(report["environment"], "schema_error", "environment")
     require_exact_keys(environment, {"os_family", "os_arch", "python", "cpu_logical"}, "schema_error", "environment")
-    for key in ("os_family", "os_arch", "python"):
-        require_str(environment[key], "schema_error", f"environment.{key}")
+    require(
+        environment["os_family"] in {"Linux", "Windows", "Darwin"},
+        "public_label_invalid",
+        "environment.os_family must be an allowed enum",
+    )
+    require(
+        isinstance(environment["os_arch"], str)
+        and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", environment["os_arch"]) is not None,
+        "public_label_invalid",
+        "environment.os_arch must be a short platform identifier",
+    )
+    require(
+        isinstance(environment["python"], str)
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[a-zA-Z0-9.+-]{0,16})?", environment["python"])
+        is not None,
+        "public_label_invalid",
+        "environment.python must be a version string",
+    )
     require_int(environment["cpu_logical"], "schema_error", "environment.cpu_logical", minimum=1)
 
     workload = require_dict(report["workload"], "schema_error", "workload")
@@ -493,14 +619,15 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         "schema_error",
         "workload",
     )
-    require_str(workload["public_workload_id"], "schema_error", "workload.public_workload_id")
-    require_str(workload["pin_alias"], "schema_error", "workload.pin_alias")
-    mount_aliases = require_list(workload["mount_aliases"], "schema_error", "workload.mount_aliases")
+    labels = FIXED_PUBLIC_LABELS[fixture_kind]
     require(
-        1 <= len(mount_aliases) <= 8 and all(isinstance(x, str) and 1 <= len(x) <= 64 for x in mount_aliases),
-        "schema_error",
-        "workload.mount_aliases invalid",
+        workload["public_workload_id"] == labels["public_workload_id"]
+        and workload["pin_alias"] == labels["pin_alias"]
+        and workload["mount_aliases"] == labels["mount_aliases"],
+        "public_label_invalid",
+        "public workload labels must equal fixed code-defined anonymous values for this fixture kind",
     )
+    mount_aliases = workload["mount_aliases"]
     light_query_count = require_int(workload["light_query_count"], "schema_error", "workload.light_query_count", minimum=6)
     require(light_query_count <= 12, "schema_error", "workload.light_query_count must be <= 12")
     light_opcodes = require_list(workload["light_opcodes"], "schema_error", "workload.light_opcodes")
@@ -519,15 +646,27 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         "schema_error",
         "workload.heavy_opcodes invalid",
     )
-    repeats = require_int(workload["repeats"], "schema_error", "workload.repeats", minimum=3)
-    warmup_passes = require_int(workload["warmup_passes"], "schema_error", "workload.warmup_passes", minimum=1)
+    repeats = require_int(workload["repeats"], "schema_error", "workload.repeats", minimum=BOUNDS["repeats_min"])
+    require(repeats <= BOUNDS["repeats_max"], "config_bound_violation", "repeats exceeds fixed low-load bound")
+    warmup_passes = require_int(workload["warmup_passes"], "schema_error", "workload.warmup_passes", minimum=BOUNDS["warmup_min"])
+    require(warmup_passes <= BOUNDS["warmup_max"], "config_bound_violation", "warmup_passes exceeds fixed low-load bound")
     light_concurrency = require_int(workload["light_concurrency"], "schema_error", "workload.light_concurrency", minimum=1)
     heavy_concurrency = require_int(workload["heavy_concurrency"], "schema_error", "workload.heavy_concurrency", minimum=1)
-    require(light_concurrency <= 32 and heavy_concurrency <= 32, "schema_error", "workload concurrency exceeds low-concurrency bound")
+    require(
+        light_concurrency <= BOUNDS["concurrency_max"]
+        and heavy_concurrency <= BOUNDS["concurrency_max"]
+        and light_concurrency + heavy_concurrency <= BOUNDS["total_concurrency_max"],
+        "config_bound_violation",
+        "workload concurrency exceeds fixed low-concurrency bound",
+    )
     rounds = require_int(workload["light_rounds_per_block"], "schema_error", "workload.light_rounds_per_block", minimum=1)
+    require(rounds <= BOUNDS["rounds_max"], "config_bound_violation", "light_rounds_per_block exceeds bound")
     max_heavy = require_int(workload["heavy_max_requests_per_worker"], "schema_error", "workload.heavy_max_requests_per_worker", minimum=1)
-    require_number(workload["phase_timeout_s"], "schema_error", "workload.phase_timeout_s", minimum=0.1)
-    require_number(workload["http_timeout_s"], "schema_error", "workload.http_timeout_s", minimum=0.1)
+    require(max_heavy <= BOUNDS["heavy_max_requests_max"], "config_bound_violation", "heavy_max_requests_per_worker exceeds bound")
+    phase_timeout = require_number(workload["phase_timeout_s"], "schema_error", "workload.phase_timeout_s", minimum=BOUNDS["phase_timeout_min"])
+    require(phase_timeout <= BOUNDS["phase_timeout_max"], "config_bound_violation", "phase_timeout_s exceeds bound")
+    http_timeout = require_number(workload["http_timeout_s"], "schema_error", "workload.http_timeout_s", minimum=BOUNDS["http_timeout_min"])
+    require(http_timeout <= BOUNDS["http_timeout_max"], "config_bound_violation", "http_timeout_s exceeds bound")
     expected_light_per_block = light_query_count * rounds
     require(
         workload["light_queries_per_block"] == expected_light_per_block,
@@ -535,14 +674,20 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         "workload.light_queries_per_block inconsistent with query_count*rounds",
         {"expected": expected_light_per_block, "actual": workload["light_queries_per_block"]},
     )
-    termination = require_list(workload["termination_conditions"], "schema_error", "workload.termination_conditions")
     require(
-        len(termination) >= 2 and all(isinstance(x, str) and x for x in termination),
-        "schema_error",
-        "workload.termination_conditions invalid",
+        workload["termination_conditions"] == PUBLIC_TERMINATION_CONDITIONS,
+        "public_label_invalid",
+        "workload.termination_conditions must equal fixed public strings",
     )
     truth_sources = require_list(workload["oracle_truth_sources"], "schema_error", "workload.oracle_truth_sources")
-    require(bool(truth_sources) and all(isinstance(x, str) and x for x in truth_sources), "schema_error", "workload.oracle_truth_sources invalid")
+    require(
+        bool(truth_sources)
+        and truth_sources == sorted(truth_sources)
+        and len(truth_sources) == len(set(truth_sources))
+        and all(isinstance(x, str) and x in ALLOWED_TRUTH_SOURCES for x in truth_sources),
+        "public_label_invalid",
+        "workload.oracle_truth_sources must be unique sorted allowed enum values",
+    )
 
     phases = require_dict(report["phases"], "schema_error", "phases")
     require_exact_keys(
@@ -638,6 +783,8 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
             "by_repeat",
             "all_mixed_repeats_actual_overlap",
             "total_heavy_overlapping_light",
+            "total_heavy_light_overlapping_pairs",
+            "total_light_events_overlapped_by_heavy",
             "total_heavy_completed_during_light",
         },
         "schema_error",
@@ -658,6 +805,8 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
                 "heavy_window_end_ms",
                 "heavy_requests",
                 "heavy_overlapping_light_count",
+                "heavy_light_overlapping_pairs",
+                "light_events_overlapped_by_heavy_count",
                 "heavy_started_during_light_count",
                 "heavy_completed_during_light_count",
                 "actual_overlap",
@@ -696,6 +845,18 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         "total_heavy_overlapping_light mismatch",
     )
     require(
+        overlap_raw["total_heavy_light_overlapping_pairs"]
+        == sum(item["heavy_light_overlapping_pairs"] for item in recomputed_overlap),
+        "overlap_invalid",
+        "total_heavy_light_overlapping_pairs mismatch",
+    )
+    require(
+        overlap_raw["total_light_events_overlapped_by_heavy"]
+        == sum(item["light_events_overlapped_by_heavy_count"] for item in recomputed_overlap),
+        "overlap_invalid",
+        "total_light_events_overlapped_by_heavy mismatch",
+    )
+    require(
         overlap_raw["total_heavy_completed_during_light"]
         == sum(item["heavy_completed_during_light_count"] for item in recomputed_overlap),
         "overlap_invalid",
@@ -713,6 +874,7 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
             "wrong_pin_control_ok",
             "cross_generation_isolation_ok",
             "artifact_identity_unchanged",
+            "reader_matches_source_artifact",
             "artifact_identity_checked",
         },
         "schema_error",
@@ -731,8 +893,10 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
     require(controls["artifact_identity_unchanged"] is True, "control_failed", "artifact identity changed")
     if fixture_kind == "public_synthetic_git_ab":
         require(controls["cross_generation_isolation_ok"] is True, "control_failed", "A/B isolation control failed")
+        require(controls["reader_matches_source_artifact"] is None, "control_failed", "synthetic reader-copy control must be null")
     else:
         require(controls["cross_generation_isolation_ok"] is None, "control_failed", "cross-generation control must be null in authorized mode")
+        require(controls["reader_matches_source_artifact"] is True, "control_failed", "reader artifact content does not match source artifact")
 
     payload = require_dict(report["artifact"], "schema_error", "artifact")
     if fixture_kind == "authorized_existing_fixed_snapshot":
@@ -755,6 +919,14 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         require(payload["read_only_reader_started"] is True, "artifact_claim_invalid", "reader not started")
         require(payload["server_ready"] is True, "artifact_claim_invalid", "server not ready")
         require_bool(payload["reader_used_temporary_copy"], "schema_error", "artifact.reader_used_temporary_copy")
+        aggregate = require_dict(report["snapshot_aggregate"], "schema_error", "snapshot_aggregate")
+        require_exact_keys(aggregate, {"files", "symbols", "refs", "mounts"}, "schema_error", "snapshot_aggregate")
+        require(
+            aggregate == AUTHORIZED_SNAPSHOT_AGGREGATE,
+            "artifact_aggregate_mismatch",
+            "snapshot aggregate counts must match pinned public #146 scale",
+            {"expected": AUTHORIZED_SNAPSHOT_AGGREGATE, "actual": aggregate},
+        )
         preflight = require_dict(report["resource_preflight"], "schema_error", "resource_preflight")
         require_exact_keys(
             preflight,
@@ -808,7 +980,7 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         )
         require(fixture["synthetic_public"] is True and fixture["git_generations"] == 2, "schema_error", "fixture metadata mismatch")
         require(fixture["generations_distinct"] is True, "fixture_invalid", "synthetic A/B pins not distinct")
-        require(str(fixture["a_pin_alias"]).startswith("pin-") and str(fixture["b_pin_alias"]).startswith("pin-"), "schema_error", "fixture aliases invalid")
+        require(fixture["a_pin_alias"] == "pin-a" and fixture["b_pin_alias"] == "pin-b", "public_label_invalid", "fixture aliases must be fixed pin-a/pin-b")
         require(fixture["wrong_pin_cross_generation_409"] is True, "fixture_invalid", "fixture wrong pin 409 missing")
         require(fixture["cross_generation_content_differs"] is True, "fixture_invalid", "fixture A/B content does not differ")
 
@@ -890,6 +1062,7 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
             "heavy_partial_oracle_ok",
             "wrong_pin_control_ok",
             "artifact_identity_ok",
+            "reader_matches_source_artifact",
             "cross_generation_isolation_ok",
             "redaction_self_check_ok",
         },
@@ -904,6 +1077,7 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         "heavy_partial_oracle_ok": heavy_oracle_ok,
         "wrong_pin_control_ok": controls["wrong_pin_control_ok"],
         "artifact_identity_ok": controls["artifact_identity_unchanged"],
+        "reader_matches_source_artifact": controls["reader_matches_source_artifact"],
         "cross_generation_isolation_ok": controls["cross_generation_isolation_ok"],
         "redaction_self_check_ok": redaction["self_check_ok"],
     }
@@ -921,7 +1095,14 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
                 heavy_oracle_ok,
                 controls["wrong_pin_control_ok"] is True,
                 controls["artifact_identity_unchanged"] is True,
-                (fixture_kind != "public_synthetic_git_ab" or controls["cross_generation_isolation_ok"] is True),
+                (
+                    fixture_kind != "public_synthetic_git_ab"
+                    or controls["cross_generation_isolation_ok"] is True
+                ),
+                (
+                    fixture_kind != "authorized_existing_fixed_snapshot"
+                    or controls["reader_matches_source_artifact"] is True
+                ),
                 redaction["self_check_ok"] is True,
             ]
         ),
@@ -930,9 +1111,9 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
     )
     limitations = require_list(report["limitations"], "schema_error", "limitations")
     require(
-        len(limitations) >= 4 and all(isinstance(x, str) and x for x in limitations),
-        "schema_error",
-        "limitations must contain public boundary statements",
+        limitations == PUBLIC_LIMITATIONS,
+        "public_label_invalid",
+        "limitations must equal fixed public boundary statements",
     )
     return {
         "schema": VERIFY_SCHEMA,
@@ -947,7 +1128,10 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
         "heavy_requests_mixed": len(events_by_phase["mixed_heavy"]),
         "actual_overlap_all_mixed_repeats": expected_overlap_all,
         "total_heavy_overlapping_light": overlap_raw["total_heavy_overlapping_light"],
+        "total_heavy_light_overlapping_pairs": overlap_raw["total_heavy_light_overlapping_pairs"],
+        "total_light_events_overlapped_by_heavy": overlap_raw["total_light_events_overlapped_by_heavy"],
         "total_heavy_completed_during_light": overlap_raw["total_heavy_completed_during_light"],
+        "reader_matches_source_artifact": controls["reader_matches_source_artifact"],
         "outcomes": {
             "light_alone": light_alone_summary["outcomes"],
             "mixed_light": mixed_light_summary["outcomes"],

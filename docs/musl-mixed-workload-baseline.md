@@ -14,24 +14,36 @@ worker/admission 默认值或资源限制，也不做部署或正式 SLO 验收�
   code commit `2c658d05d2aef609acf6c93ad8f0c3abb22d72b3`、version `0.1.0`、
   index format `22`、`dirty=false`，binary SHA-256
   `4ed2ba82fab62abbfe10022d1e705a542800af1ed73f4bd81fb4352e4bd63239`
-  （与 #146 公开 provenance 相同；`--expect-code-commit` /
-  `--expect-binary-sha256` 实测匹配）。
+  （与 #146 公开 provenance 相同；runner 以代码固定常量校验 build commit /
+  version / format22 / `dirty=false` / binary digest，verifier 同规则拒绝
+  全零 commit、format 1 或改 binary digest；公开归档含
+  `binary.static_musl=true` 与 `snapshot_aggregate={files:103033,symbols:2866964,refs:19139032,mounts:3}`
+  并绑定 #146 公开聚合规模）。
 - 为满足“原 artifact/`CURRENT`/快照目录不变”，独立 loopback `xref serve`
   reader 从既有 immutable artifact 的**临时只读副本**读取（未重新索引或
   capture；该次 reader 不写原目录运行期文件）；公开报告如实记录
-  `artifact.reader_used_temporary_copy=true`。原 artifact 的 immutable 内容
-  （`CURRENT`、generation `manifest.json`、`index.sqlite`/WAL/内容 pack/
-  segments 的 size/mtime/inode 与大数据头尾哈希）在运行前后比对为
-  `artifact_identity_unchanged=true`；`.reader-leases` 与 SQLite
-  `index.sqlite-shm` 是库读进程运行期 transient registry/shared-memory，明确
-  不计入 immutable identity 检查；未触碰既有服务/端口/配置/sysctl。
+  `artifact.reader_used_temporary_copy=true`。Runner 对原 artifact 与 reader
+  实际使用副本的 immutable 内容分别计算**相对路径 + size + 完整 SHA-256**
+  指纹（`CURRENT`、manifest、SQLite、WAL、内容 pack、segments；排除
+  `.reader-leases` 与 SQLite `index.sqlite-shm` transient 文件，不依赖
+  inode/mtime），启动前要求 reader 指纹 == 原 artifact 指纹（不匹配即 typed
+  `reader_artifact_mismatch`，不启动 server），运行后分别复核原 artifact
+  前后内容不变与 reader 内容仍与原件一致；两个独立布尔
+  `controls.artifact_identity_unchanged=true`（原件前后不变）与
+  `controls.reader_matches_source_artifact=true`（reader 内容 == 原件）均
+  由 verifier 强制要求；未触碰既有服务/端口/配置/sysctl。
 - 不修改生产代码、索引格式、worker 数、admission 或资源限制；无新功能部署。
 
 ## 冻结 workload 与私有真值
 
 私有 workload 配置在授权环境本地定义并在测量前冻结，公共报告只暴露匿名
 opcode/query class、聚合计数/字节/时延/资源与 opaque aliases，不含真实路径、
-revision、源码、query/token 文本、pin、URL/IP、配置或原始错误：
+revision、源码、query/token 文本、pin、URL/IP、配置或原始错误。公开字符串
+由代码固定：authorized 仅允许 `public_workload_id=musl-146-fixed-3mount-mixed-v1`、
+`pin_alias=pin-current`、`mount_aliases=[repo-a,repo-b,repo-c]`（按序）；
+synthetic 仅允许其固定匿名值；caller 把这些字段改为任何 sentinel/真实路径
+都会在本地 `config_invalid` 拒绝且不打印 marker，其他公共字符串均为 enum/
+固定格式/固定 limitations；verifier 同规则拒绝：
 
 - 12 个 light 读查询：`6 file_window`（三 mount 各 2 个已知 committed
   window）、`2 search_unique`（固定快照唯一文本精确命中）、`2 file_symbols`、
@@ -59,11 +71,19 @@ revision、源码、query/token 文本、pin、URL/IP、配置或原始错误：
   **8 requests**（每块最多 32、总上限 96），当 light 块完成、达到 per-worker
   上限或 phase timeout（30s）任一条件即停止；不重试、不追加工作、不无限拉高
   负载。实测每 mixed repeat 均 32 个 heavy 请求，3 repeats 共 96。
-- HTTP timeout 30s；单次 phase timeout 30s；本地 loopback 隔离；资源预检
-  disk free `2,630,480,146,432 B`、MemAvailable `400,615,304 KB`、256
-  logical CPUs；worker 默认配置/资源限额未改。
+- HTTP timeout 30s；**统一 absolute phase deadline 30s 同时约束 light 与
+  heavy worker**：截止后不再发送新请求，已在途请求以剩余预算为 timeout并有界
+  join/cleanup；固定 light 请求计数未完成时 typed `phase_timeout_incomplete`
+  失败，绝不输出成功报告；配置在起线程前本地限制 6–12 queries、repeats
+  3–5、warmup 1–3、light/heavy concurrency<=8 且总和<=12、rounds<=8、
+  heavy per-worker cap<=16、phase/http timeout<=60s（不大量起线程后再拒绝）。
+- 本地 loopback 隔离；资源预检 disk free `2,630,480,146,432 B`、
+  MemAvailable `400,615,304 KB`、256 logical CPUs；worker 默认配置/资源限额
+  未改。
 - 公开报告 schema：`openxref-musl-mixed-read-workload-v1`；
-  归档：`docs/data/musl-mixed-workload-164.results.json`（202,404 B）；
+  归档：`docs/data/musl-mixed-workload-164.results.json`（203,134 B；保留
+  #164 已实跑事件/计时/字节数字，仅补齐 P1/P2-1/P2-2 所需公开元数据与 pairwise
+  重算字段，未重跑私有大规模负载）；
   严格 fail-closed verifier：`tools/verify_musl_mixed_report.py`。
 
 ## 实际结果（授权环境，脱敏聚合）
@@ -86,11 +106,16 @@ success**（partial/busy/error 均为 0，oracle 全部通过）；`mixed_heavy`
 `306.590/368.662/368.662`。`mixed_heavy` `heavy_search` 96 请求
 `58.216/84.646/102.229`。
 
-- **真实重叠（时间戳统计）**：3 个 mixed repeats 的 light 窗口分别
-  `1049.753 / 1002.727 / 995.222 ms`；每 repeat heavy 32 请求且
-  **32/32 与 light 时间区间实际重叠**，31/32 在 light 窗口内完成（首请求与
-  light 几乎同起、窗口后 1 条收尾）；总 `heavy_overlapping_light=96`、
-  `heavy_completed_during_light=93`，`actual_overlap=true` 全部 3 轮。
+- **真实重叠（pairwise 正长度时间交集，非包络）**：3 个 mixed repeats 的
+  light 包络窗口分别 `1049.753 / 1002.727 / 995.222 ms`（仅作描述指标）；
+  每 repeat heavy 32 请求且 **32/32 与至少一条实际 light 事件区间正长度
+  相交**（pairwise 对数分别为 `239 / 240 / 240`，共 `719` 对；被 heavy
+  实际相交覆盖的 light 事件 32/32 每轮、共 `96`），31/32 在 light 包络
+  窗口内完成（首请求与 light 几乎同起、窗口后 1 条收尾）；总
+  `heavy_overlapping_light=96`、`heavy_completed_during_light=93`，
+  `actual_overlap=true` 全部 3 轮。Verifier 从 per-request public events 独立
+  按事件对/interval union 重算 pairwise 交集与计数；把 heavy 放入 light 事件
+  间空档只保留包络相交的构造会被 `no_actual_overlap` 拒绝。
 - **资源观测**：`xref serve` 进程 RSS start `242,936 KB`、peak `514,852 KB`、
   end `510,088 KB`；CPU ticks delta `3,012`（`/proc` 采样）；系统
   MemAvailable 最小 `400,430,204 KB`、磁盘可用最小
@@ -119,21 +144,33 @@ python3 tools/bench-musl-mixed-workload.py --fixture synthetic \
 python3 tools/verify_musl_mixed_report.py --report /tmp/musl-mixed-synthetic-public.json
 ```
 
-`tools/test_bench_musl_mixed_workload.py` 共 **14 tests**（含真实 release CLI
-公共合成 A/B smoke）：生成/verifier 公共 schema、真实时间戳重叠正控、
-fake overlap（把 heavy 事件移出 light 窗口并伪造 overlap 聚合）拒绝、
-light/heavy 计数交换与 summary/latency/by-opcode 篡改拒绝、partial/error
-误作 success、verdict 篡改、未知/敏感字段泄漏拒绝、输出路径既有文件/
-dangling symlink 拒绝、缺 artifact typed 失败零索引、配置边界（repeats<3、
-warmup=0、空/超限 queries）等负控。CI package job 运行同一测试命令。
+`tools/test_bench_musl_mixed_workload.py` 共 **19 tests**（含真实 release CLI
+公共合成 A/B smoke）：生成/verifier 公共 schema 与固定匿名标签、真实 pairwise
+时间区间重叠正控、fake overlap（heavy 移出 light 窗口 + 只保留包络相交但
+pairwise=0 的中间空档构造 + pairwise 计数篡改）拒绝、light/heavy 计数交换与
+summary/latency/by-opcode 篡改拒绝、partial/error 误作 success、verdict 篡改、
+未知/敏感字段泄漏拒绝、P1 sentinel 进入 public_workload_id/pin_alias/
+mount_aliases/params 时 typed 拒绝且 stdout/stderr/report 无 marker、输出
+路径既有文件/dangling symlink 拒绝、artifact 指纹 good/changed copy 正负控
+（manifest/SQLite/WAL/pack/segment 任一篡改 typed `reader_artifact_mismatch`
+且 server 不启动；transient shm/lease 变化不影响）、authorized 归档
+binary commit/sha/static_musl/aggregate/reader_matches/labels/limitations/
+config bounds 篡改拒绝、slow-loopback absolute deadline 负控（light alone 与
+mixed 均 typed `phase_timeout_incomplete` 且截止后不发新请求）、配置边界
+（queries 6–12、repeats/warmup/concurrency/rounds/timeout 上限）与缺 artifact
+typed 失败零索引。CI package job 运行同一测试命令。
 
 ## 授权环境复跑命令（占位符；真实路径/私有配置不进入公仓）
 
 ```bash
 # 须在原已授权环境只读复用既有 #146 artifact；不重新 capture/index。
-# 1) 私有冻结 workload 配置只在授权环境本地保存（不提交）
+# 1) 私有冻结 workload 配置只在授权环境本地保存（不提交；public_workload_id/
+#    pin_alias/mount_aliases 必须是代码固定匿名值，否则本地 config_invalid）
 #    --identity-index 指向既有 immutable artifact；--index 可为既有 artifact 的
-#    临时只读副本（推荐，避免原目录 reader lease/shm 变动）；--snapshot 为固定 pin。
+#    临时只读副本（推荐）；runner 以相对路径+size+完整 SHA-256 校验 reader
+#    immutable 内容与原 artifact 一致（不匹配 typed reader_artifact_mismatch
+#    不启动）并在运行后独立报告 artifact_identity_unchanged /
+#    reader_matches_source_artifact；--snapshot 为固定 pin。
 # 2) 公共脱敏报告写到新路径（拒绝覆盖既有文件/symlink）
 python3 tools/bench-musl-mixed-workload.py --fixture authorized \
   --binary <existing-clean-musl-xref> \
