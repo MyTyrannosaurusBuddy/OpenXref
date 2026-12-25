@@ -4342,4 +4342,50 @@ mod tests {
         );
         let _ = server.join();
     }
+
+    #[test]
+    fn backend_response_read_allows_slow_legal_response_within_wall_budget() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let body = br#"{"snapshot_id":"gen-ok","lines":[{"line_number":1,"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source_path":"src/ok.c","original_line":1}]}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_owned = body.to_vec();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_millis(120));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_owned.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.flush();
+                let mid = body_owned.len() / 2;
+                let _ = stream.write_all(&body_owned[..mid]);
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(80));
+                let _ = stream.write_all(&body_owned[mid..]);
+                let _ = stream.flush();
+            }
+        });
+        let backend = Backend {
+            authority: format!("127.0.0.1:{port}"),
+            addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+        };
+        let started = Instant::now();
+        let (status, response_body) =
+            match backend.request_raw("GET", "/api/v1/file/blame", None, 1024 * 1024) {
+                Ok(result) => result,
+                Err(_) => panic!("slow legal response within 30s wall budget must complete"),
+            };
+        let elapsed = started.elapsed();
+        assert_eq!(status, 200);
+        assert_eq!(response_body, body);
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "positive control should actually observe a slow response, got {elapsed:?}"
+        );
+        let _ = server.join();
+    }
 }
