@@ -532,6 +532,94 @@ async fn file_history_pages_disabled_opt_in_capabilities_and_strict_query_encodi
 }
 
 #[tokio::test]
+async fn file_history_pages_pin_compare_keeps_raw_pin_byte_literal_and_priority() {
+    let fx = fixture();
+
+    // Wrong/padded non-empty pins are compared byte-literally and rejected
+    // before root/Git access: configure a non-Git authorized root, where the
+    // exact valid pin would instead reach root validation.
+    let non_git_root = fx.index.parent().unwrap().join("non-git-root");
+    fs::create_dir_all(&non_git_root).unwrap();
+    let (root_app, snap) = app_with_pages(
+        &fx.index,
+        Some(&fx.generation),
+        Some(non_git_root),
+        enabled_pages(),
+    );
+    assert_eq!(snap, fx.generation);
+    for wrapped in [
+        format!(" {snap}"),
+        format!("{snap} "),
+        format!(" {snap} "),
+        format!("\t{snap}\t"),
+        format!("\u{00a0}{snap}\u{00a0}"),
+        fx.commits[0].clone(),
+    ] {
+        for path in [TARGET, "src/missing.c"] {
+            let uri = format!(
+                "/api/v1/file/history/pages?snapshot_id={}&path={}&page_size=1",
+                query_encode(&wrapped),
+                query_encode(path)
+            );
+            let (status, error) = get(&root_app, &uri).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{wrapped:?} {path}: {error}");
+            assert_eq!(error["code"], "snapshot_mismatch", "{wrapped:?} {path}");
+            assert_eq!(error["retryable"], false);
+            assert!(error.get("entries").is_none());
+        }
+    }
+    for blank in ["", " ", "\t", "\u{00a0}"] {
+        let uri = format!(
+            "/api/v1/file/history/pages?snapshot_id={}&path={}&page_size=1",
+            query_encode(blank),
+            query_encode(TARGET)
+        );
+        let (status, error) = get(&root_app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {error}");
+        assert_eq!(error["code"], "bad_request");
+    }
+    let (status, error) = get(&root_app, &initial_uri(&snap, TARGET, Some(1))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "history_repository_unavailable");
+
+    // With a valid root and max_active_sessions=1, wrong/padded pins must not
+    // reserve capacity or open a session: the next exact valid initial page
+    // succeeds, and only then is the single slot occupied.
+    let options = FileHistoryPagesOptions {
+        max_active_sessions: 1,
+        ..Default::default()
+    };
+    let (capacity_app, cap_snap) = app_with_pages(
+        &fx.index,
+        Some(&fx.generation),
+        Some(fx.repo.clone()),
+        Some(options),
+    );
+    assert_eq!(cap_snap, fx.generation);
+    for wrapped in [
+        format!(" {cap_snap}"),
+        format!("{cap_snap} "),
+        format!("\t{cap_snap}\t"),
+    ] {
+        let uri = format!(
+            "/api/v1/file/history/pages?snapshot_id={}&path={}&page_size=1",
+            query_encode(&wrapped),
+            query_encode(TARGET)
+        );
+        let (status, error) = get(&capacity_app, &uri).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{wrapped:?}: {error}");
+        assert_eq!(error["code"], "snapshot_mismatch");
+    }
+    let (status, first) = get(&capacity_app, &initial_uri(&cap_snap, TARGET, Some(1))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["snapshot_id"], cap_snap);
+    assert_eq!(first["has_next"], true);
+    let (status, error) = get(&capacity_app, &initial_uri(&cap_snap, TARGET, Some(1))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{error}");
+    assert_eq!(error["code"], "file_history_pages_capacity_reached");
+}
+
+#[tokio::test]
 async fn file_history_pages_match_library_oracle_for_single_and_multi_pages_and_original_pin() {
     let fx = fixture();
     let (app, snap) = app_with_pages(

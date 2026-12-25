@@ -435,12 +435,12 @@ class RealBinarySmokeTest(unittest.TestCase):
                 "--timeout",
                 "60",
                 "--overall-timeout",
-                "180",
+                "300",
             ],
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=220,
+            timeout=340,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
@@ -449,7 +449,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 15)
+        self.assertEqual(report["tools"]["count"], 16)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -510,6 +510,14 @@ class RealBinarySmokeTest(unittest.TestCase):
             "directory_history_wrong_pin_wrapped_existing_missing_409",
             "directory_history_wrong_pin_invalid_local_400",
             "directory_history_boundary_positive_and_recovery",
+            "file_history_pages_local_structural_400",
+            "file_history_pages_oracle_and_pagination",
+            "file_history_pages_token_lifecycle",
+            "file_history_pages_wrong_pin_409",
+            "file_history_pages_wrong_pin_wrapped_existing_missing_409",
+            "file_history_pages_wrong_pin_invalid_local_400",
+            "file_history_pages_disabled_409",
+            "file_history_pages_boundary_positive_and_recovery",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -724,6 +732,60 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["missing_404"], True)
         self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["non_tree_regular_file_404"], True)
         self.assertIs(checks["directory_history_boundary_positive_and_recovery"]["recovery_after_errors"], True)
+        self.assertEqual(checks["file_history_pages_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["file_history_pages_local_structural_400"]["bad_request_case_count"], 73)
+        self.assertEqual(checks["file_history_pages_local_structural_400"]["invalid_page_token_case_count"], 10)
+        self.assertIs(checks["file_history_pages_local_structural_400"]["retryable"], False)
+        self.assertEqual(checks["file_history_pages_oracle_and_pagination"]["cases"], 3)
+        self.assertIs(checks["file_history_pages_oracle_and_pagination"]["full_18_fields"], True)
+        self.assertEqual(checks["file_history_pages_oracle_and_pagination"]["fixed_max_commits_scanned"], 256)
+        self.assertEqual(checks["file_history_pages_oracle_and_pagination"]["fixed_max_output_bytes"], 262144)
+        self.assertIs(checks["file_history_pages_oracle_and_pagination"]["default_page_size_20"], True)
+        self.assertEqual(checks["file_history_pages_oracle_and_pagination"]["page_size_1_pages"], 5)
+        self.assertIs(checks["file_history_pages_oracle_and_pagination"]["terminal_next_page_token_null"], True)
+        self.assertIs(checks["file_history_pages_oracle_and_pagination"]["chinese_space_plus_percent_literal"], True)
+        self.assertIs(checks["file_history_pages_oracle_and_pagination"]["literal_plus_percent_space_once"], True)
+        self.assertIs(checks["file_history_pages_oracle_and_pagination"]["raw_git_oracle"], True)
+        self.assertIs(checks["file_history_pages_oracle_and_pagination"]["direct_http_parity"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["tampered_token_mismatch"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["malformed_token_400_invalid_page_token"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["cross_route_dhp1_mismatch"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["replay_consumed_conflict"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["replay_does_not_consume_next"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["winning_token_advances_after_replay"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["terminal_replay_410_unavailable"], True)
+        self.assertIs(checks["file_history_pages_token_lifecycle"]["tokens_not_recorded"], True)
+        self.assertEqual(checks["file_history_pages_wrong_pin_409"]["code"], "snapshot_mismatch")
+        self.assertEqual(checks["file_history_pages_wrong_pin_409"]["http_status"], 409)
+        self.assertEqual(checks["file_history_pages_wrong_pin_409"]["case_count"], 2)
+        self.assertIs(checks["file_history_pages_wrong_pin_409"]["pin_priority_with_valid_args"], True)
+        self.assertIs(checks["file_history_pages_wrong_pin_409"]["hint_mentions_repin"], True)
+        self.assertIs(checks["file_history_pages_wrong_pin_409"]["automatic_retry_or_repin"], False)
+        self.assertEqual(
+            checks["file_history_pages_wrong_pin_wrapped_existing_missing_409"]["case_count"], 10
+        )
+        self.assertEqual(
+            checks["file_history_pages_wrong_pin_wrapped_existing_missing_409"]["http_status"], 409
+        )
+        self.assertIs(
+            checks["file_history_pages_wrong_pin_wrapped_existing_missing_409"]["pin_priority_before_git"],
+            True,
+        )
+        self.assertEqual(checks["file_history_pages_wrong_pin_invalid_local_400"]["code"], "bad_request")
+        self.assertEqual(checks["file_history_pages_wrong_pin_invalid_local_400"]["http_status"], 400)
+        self.assertEqual(checks["file_history_pages_wrong_pin_invalid_local_400"]["http_requests"], 0)
+        self.assertIs(checks["file_history_pages_wrong_pin_invalid_local_400"]["retryable"], False)
+        self.assertEqual(checks["file_history_pages_disabled_409"]["code"], "file_history_pages_unavailable")
+        self.assertEqual(checks["file_history_pages_disabled_409"]["http_status"], 409)
+        self.assertEqual(checks["file_history_pages_disabled_409"]["http_requests"], 1)
+        self.assertIs(checks["file_history_pages_disabled_409"]["distinct_from_snapshot_mismatch"], True)
+        self.assertIs(checks["file_history_pages_disabled_409"]["never_empty_page"], True)
+        self.assertEqual(checks["file_history_pages_boundary_positive_and_recovery"]["boundary_cases"], 4)
+        self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["exact_4096_ascii"], True)
+        self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["exact_4096_utf8"], True)
+        self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["missing_404"], True)
+        self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["whitespace_only_path_literal"], True)
+        self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["recovery_after_errors"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -731,12 +793,12 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 104)
-        self.assertEqual(report["proxy_requests"]["b_count"], 78)
+        self.assertEqual(report["proxy_requests"]["a_count"], 105)
+        self.assertEqual(report["proxy_requests"]["b_count"], 107)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())
-        args = argparse.Namespace(binary=binary, timeout=60.0, overall_timeout=180.0)
+        args = argparse.Namespace(binary=binary, timeout=60.0, overall_timeout=300.0)
         report = M.build_report_preamble(args)
         real_remove = M.remove_tree_with_retry
         with mock.patch.object(M, "remove_tree_with_retry", return_value=False):

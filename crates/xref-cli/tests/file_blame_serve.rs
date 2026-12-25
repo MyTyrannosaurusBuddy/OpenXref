@@ -833,7 +833,7 @@ fn cli_serve_file_blame_real_git_ab_tcp_mcp_oracle_and_boundaries() {
     let _init_b = client_b.init();
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_file_blame")

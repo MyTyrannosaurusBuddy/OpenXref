@@ -649,7 +649,61 @@ output cap、shallow、缺对象、dirty/legacy/非 Git/partial clone/无 root�
 4096/4097 ASCII/CJK、本地非法零 GET、单 GET 恢复、padded/wrong pin + 缺目录
 `GIT_TRACE` 零增长与正确 pin 缺目录/正控增长）；官方 SDK 1.27.0 真 stdio/proxy
 与直接 HTTP/独立 raw Git oracle 对拍在 `tools/verify_mcp_sdk_interop.py`
-（15 工具，A/B proxy 精确 104/78 请求）。
+（当时 15 工具，A/B proxy 精确 104/78 请求）。
+
+## MCP 只读适配（#176）
+
+`openxref_file_history_pages` 是 #84 `GET /api/v1/file/history/pages` 的薄只读
+分页 MCP adapter（默认仍禁用，必须显式
+`xref serve --file-history-pages --bind loopback`；未启用时透传 typed 409
+`file_history_pages_unavailable`，绝不空页/404/空成功）。两种严格互斥且
+`additionalProperties=false` 的 shape：
+
+- 首次（无 `page_token`）：required 原始非空 `snapshot_id` + literal normalized
+  repo-relative `path`（非空、≤4096 UTF-8 字节、无 control/NUL/反斜杠/绝对/
+  `.`/`..`/空段；纯空格 path 是合法 literal，仅空 path 非法；NFC/NFD/中文/
+  空格/`+`/`%`/colon 按原值一次 percent/form 编码），可选严格整数
+  `page_size` 1..=100（默认 20；省略时不发送 query 参数），无 `limit`/
+  `cursor`/预算/root/repo/commit/revision 或任意 Git 参数覆盖；
+- 续页：仅 required 原始非空 opaque `page_token`，不可附加
+  `snapshot_id`/`path`/`page_size`；不 trim/解码/改写/解析 MAC/猜 token；
+  空/纯空白/错类型 token 本地 typed 400 `invalid_page_token` 零 GET。
+
+混合/多字段/未知/错误类型/空或纯空白 pin、非法 path（含错 pin + 非法 path）、
+`page_size` 0/101/负数/浮点/字符串/null/bool/数组/对象/超 u64 均本地 typed
+400 `bad_request` 零 GET；仅结构合法请求恰一次固定 GET，无 capability 预检、
+隐式补 pin、trim/normalize、自动分页/重试、re-pin、fetch/checkout 或 fallback。
+服务端 `file_history_pages.rs` 同步窄修：仅 `trim().is_empty()` 判断空白必填
+400，原始非空 pin 不再 trim 地参与精确比较；padded/wrong pin 在 root/Git/
+容量/会话前返回 typed 409 `snapshot_mismatch` + re-pin hint，不打开会话或消耗
+容量。429/409/410/400/404/500 等既有 typed 错误原样透传。200 响应完整 18
+字段逐字段透出（`snapshot_id`/`recorded_commit`/`path`/`page_size`/
+`max_commits_scanned`/`max_output_bytes`/`entries` 原顺序含 merge parents/
+`commits_scanned`/`output_bytes`/`has_next`/`range_exhausted`/`complete`/
+`truncated`/`shallow`/`renames_followed=false`/`rename_boundary_note`/
+`incomplete_reasons`/`next_page_token`）；非终态返回 opaque token、终态
+`next_page_token=null` 原样保留；empty/partial/shallow/has_next 与 scan/output
+cap 不压平成 complete/404。`structuredContent` 首次为 `{snapshot_id, requested:
+{path,page_size}, provenance, response}`（省略 page_size 时 `requested` 为 null，
+响应为服务端实际 20）；续页为 `{snapshot_id:<server response snapshot_id>,
+requested:{page_token}, provenance, response}`，不解析 token 或接受新 pin。
+测试：`crates/xref-server/tests/file_history_pages.rs` 新增 raw pin 精确比较、
+root/Git 优先与容量不消耗用例（共 9 项）；
+`crates/xref-cli/tests/mcp_file_history_pages_serve.rs` 6 项真实临时 Git A/B/C
++ 后续 D/CURRENT/dirty + merge/literal Unicode/空格/`+`/`%`/NFC/NFD/纯空格
+literal path、独立 raw Git entries oracle、page_size 1/2/100/default 20 拼接、
+18 字段直连 HTTP 对拍与终态 null、token 单次消费/两独立 MCP session 并发至多
+1 成功/重放/终态/重启/实际 dhp1 跨 route/篡改/非空 padding 不误入不消费、
+`GIT_TRACE` 错/padded pin 零增长与正确 pin 缺文件正控增长、4096/4097 ASCII/
+CJK 与本地非法零 GET、真实 262144 output cap partial/shallow/缺对象、
+低容量+注入时钟 TTL+低 scan/output 测试 router 边界（明确生产默认 32 会话/
+300000ms/1800000ms/256/262144）以及仅覆盖 500/401/畸形 200 的明确标注受控
+mock。官方 SDK 1.27.0 真实 A/B 16 工具、70 checks、proxy 精确 105/107 请求
+（A server 未启用验证 409 `file_history_pages_unavailable`，B server 启用
+`--file-history-pages` 验证默认 20/page_size 1 五页/100/字面路径/raw Git
+oracle/直连 HTTP/73 类 bad_request + 10 类 invalid_page_token 本地零请求/
+token 生命周期/2+10 例错与 padded pin/4096/4097/纯空格 path 与恢复），覆盖
+`tools/verify_mcp_sdk_interop.py`。
 
 ## 测试与复现
 

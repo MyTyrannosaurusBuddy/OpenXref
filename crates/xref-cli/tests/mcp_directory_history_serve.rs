@@ -1058,7 +1058,7 @@ fn mcp_stdio_directory_history_real_git_abc_oracle_literal_paths_and_current_iso
     }
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_directory_history")

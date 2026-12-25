@@ -726,6 +726,7 @@ class McpClient:
             "openxref_file_history",
             "openxref_file_diff",
             "openxref_directory_history",
+            "openxref_file_history_pages",
         }
         if names != expected_tools:
             raise WorkflowError(

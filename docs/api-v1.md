@@ -1184,6 +1184,10 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
 
 **固定 pin、预算与只读**：
 
+- **非空 `snapshot_id` 精确逐字节比较（#176 窄修）**：仅以
+  `trim().is_empty()` 判断空白必填 400；原始非空 pin 不再 trim 地用于 loaded
+  snapshot 精确比较与 `check_snapshot`，空白包裹/错 pin 在 root/Git 访问、容量
+  预留与会话创建前返回 typed `409 snapshot_mismatch`，不会打开会话或消耗容量。
 - 首次请求在已加载 generation 的 immutable manifest `source_revision`
   （clean/git/完整 commit）与规范化 literal path 上打开 #83
   `FileHistorySession`；会话由 `open` 一次性绑定 canonical 绝对 repo 根、固定
@@ -4350,7 +4354,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   回退 `2024-11-05`；不支持的方法返回 JSON-RPC `-32601`，解析失败 `-32700`，
   非法 request `-32600`，未知工具/非法 params `-32602`。不实现 resources/prompts/
   远程 transport。
-- 仅暴露十五个工具（`tools/list` 只返回这十五个；均标注 `readOnlyHint=true`、
+- 仅暴露十六个工具（`tools/list` 只返回这十六个；均标注 `readOnlyHint=true`、
   `destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`）：
   - `openxref_workspace`（#135）：唯一允许显式不带 pin 的发现工具，必填
     `mode`（JSON Schema `enum=["discover","pinned"]`，缺省/未知/非字符串本地
@@ -4697,18 +4701,22 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     关闭/communicate 顺序修正，mcp/proxy/server/workdir 各自兜底；仅 cleanup
     确认后输出成功且 exit 0，清理失败输出 typed failure、exit 非零且仍清除
     临时目录；正负回归 `tools/test_verify_mcp_file_find_linux_fair.py`）。
-    工具发现当前为十五；
+    工具发现当前为十六；
     #160/#161 冻结任务/取样/历史归档保持十工具记录不改写，verifier 强制同一
     fixed binary 的 A/B session 使用同一 exact inventory 并绑定 build commit
     （已知历史基线 `8dfdec5...`=十工具、`73e9e06...`=十一工具、
     `2ebdf92...`=十二工具、`904bed80...`=十三工具（#167 实现提交
     `c52a390...` 同档保留）、`d9ad404...`=十四工具（#170 实现提交
-    `cf28c0f...` 同档保留）、其它当前 clean binary=十五工具；A/B 混合、旧
-    基线改十一/十二/十三/十四/十五、`73e9e06` 改十二/十三/十四/十五/十、`2ebdf92`
-    改十一/十三/十四/十五/十、十三档改十四/十五/十二或伪装旧档、十四档改
-    十五/十三或替换 `openxref_file_diff`、当前改十四/十三/十二/十一/十或单边丢
+    `cf28c0f...` 同档保留）、`27f9d019...`=十五工具（#174 实现提交的实际
+    15 工具报告同档保留）、其它当前 clean binary=十六工具；A/B 混合、旧
+    基线改十一/十二/十三/十四/十五/十六、`73e9e06` 改十二/十三/十四/十五/
+    十六/十、`2ebdf92` 改十一/十三/十四/十五/十六/十、十三档改十四/十五/
+    十六/十二或伪装旧档、十四档改十五/十六/十三或替换 `openxref_file_diff`、
+    十五档改十六/十四或替换 `openxref_directory_history`、当前改十四/十三/
+    十二/十一/十/十五或单边丢
     `openxref_file_find`/`openxref_file_blame`/`openxref_file_history`/
-    `openxref_file_diff`/`openxref_directory_history` 均拒绝）。
+    `openxref_file_diff`/`openxref_directory_history`/
+    `openxref_file_history_pages` 均拒绝）。
   - **#165 `openxref_file_blame`**：薄映射已验收 #78
     `GET /api/v1/file/blame`，只读固定快照单文件 1-based 闭区间行归属。
     必填显式非空 `snapshot_id`、literal normalized repo-relative `path`
@@ -4886,16 +4894,84 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     官方 SDK 1.27.0 真 stdio/proxy 与直接 HTTP/独立 raw Git oracle 对拍覆盖
     `tools/verify_mcp_sdk_interop.py`（A/B 共 5 个正例路径含中文空格 `+%[1]`
     NFC/NFD 目录、54 类本地非法零请求、20 例 padded pin 409、4096/4097 与恢复）。
-  - 除 `openxref_workspace` 的显式 `mode=discover` 以及 `openxref_file_diff`
+  - **#176 `openxref_file_history_pages`**：薄映射已验收 #84
+    `GET /api/v1/file/history/pages`，只读固定快照单文件历史**显式分页**；不引入
+    MCP 会话缓存、自动翻页/重试/re-pin 或新 Git 工作，不改 directory history
+    pages。两种严格互斥 shape 且两支均 `additionalProperties=false`：
+    1) 首次（无 `page_token`）required 显式 raw 非空 `snapshot_id` + literal
+       normalized repo-relative `path`（非空、≤4096 UTF-8 字节、无 control/NUL/
+       反斜杠/绝对/`.`/`..`/空段；**纯空格 path 是合法 literal**，仅空 path
+       非法；NFC/NFD/中文/空格/`+`/`%`/colon 原样编码一次），可选严格整数
+       `page_size` 1..=100（默认 20；省略时不发送该 query 参数，由服务端默认
+       20 生效；`0`/`101`/负数/浮点/字符串/null/bool/数组/对象/超 u64 均本地
+       400 零 GET）；schema 仅 `snapshot_id`/`path`/`page_size`；
+    2) 续页**仅 required `page_token`**（raw 非空 opaque 字符串），不可附加
+       `snapshot_id`/`path`/`page_size`；token 按服务端原始绑定 snapshot/path/
+       position，不 trim/解码/改写/解析 MAC/猜 token；合法非空 opaque token
+       （含目录 `dhp1:` 混用、篡改、未知/过期）恰一次编码原样交后端处理；
+       空/纯空白/错类型 token 本地 typed `400 invalid_page_token` 零 GET。
+    混合字段、多字段/未知字段（repo/root/commit/revision/limit/cursor/
+    max_commits_scanned/max_output_bytes/budget/offset/next_page_token 等）、
+    缺 required、错误类型、空/纯空白 pin、非法/超长 path、`page_size` 越界或
+    错类型、非法 path+错 pin 等全部本地 typed `400 bad_request` 零 GET。
+    仅结构合法请求恰一次固定 GET：无 capability 预检、隐式补 pin、trim/
+    normalize、自动分页/重试、re-pin、预算/root/repo/commit/revision/limit/
+    cursor 覆盖、fetch/checkout 或 fallback。固定服务端会话预算
+    `max_commits_scanned=256`/`max_output_bytes=262144`（服务端构造可更严格并
+    原样反映），`page_size` 首请求确定后会话固定，不暴露覆盖。首次非空 padded/
+    wrong pin 由后端精确逐字节比较，在 root/Git/容量/会话前返回 typed `409
+    snapshot_mismatch` + re-pin hint（不 trim 成匹配、不 404、不打开会话或消耗
+    容量）；服务端 `crates/xref-server/src/file_history_pages.rs` 同步窄修仅
+    `trim().is_empty()` 判空白必填 400，原始非空 pin 不再 trim 地参与精确比较。
+    保留后端 typed `409 file_history_pages_unavailable`（默认禁用，未传
+    `--file-history-pages --bind loopback` 时绝不空页/404）、`429
+    file_history_pages_capacity_reached`、`409 file_history_page_mismatch`/
+    `file_history_page_conflict`、`410 file_history_page_unavailable`、`400
+    invalid_page_token`、`404 not_found`、`409 history_object_missing`/
+    `snapshot_revision_unavailable`/`history_repository_*` 与 `500` 原样透传，
+    不重试/不回落/不自动 re-pin。200 响应全部 18 字段逐字段保真：`snapshot_id`、
+    `recorded_commit`、`path`、`page_size`、`max_commits_scanned`、
+    `max_output_bytes`、`entries[]`（原顺序，仅 `commit`/`parents`/`author_name`/
+    `author_email`/`author_time`/`committer_time`/`subject`）、累计
+    `commits_scanned`/`output_bytes`、`has_next`/`range_exhausted`/
+    `complete`/`truncated`/`shallow`、`renames_followed=false`、
+    `rename_boundary_note`、`incomplete_reasons[]` 与 `next_page_token`（非终态
+    原样返回 opaque token，终态 `null`）；空/partial/shallow/has_next 与
+    scan/output cap 绝不压平成 complete 或 404，token 单次消费服务端绑定，
+    终态/失败/过期/重启旧 token 410 不误入或消费。`structuredContent` 首次为
+    `{snapshot_id, requested:{path,page_size}, provenance:{endpoint:"/api/v1/file/
+    history/pages",snapshot_id}, response}`（未传 page_size 时
+    `requested.page_size=null`，响应仍为服务端实际 20）；续页为
+    `{snapshot_id:<server response snapshot_id>, requested:{page_token},
+    provenance:{endpoint, snapshot_id:<server response snapshot_id>}, response}`
+    （无 `limits` 字段；续页本地不解析 token、不用新 pin 覆盖，顶层
+    `snapshot_id` 仅来自校验后的后端绑定响应）。`text` JSON ==
+    `structuredContent`。真实临时 Git A/B/C+后续 D/CURRENT/dirty、merge
+    多 parent、literal Unicode/空格/`+`/`%`/NFC/NFD、独立 raw Git entries
+    oracle、多页拼接（page_size 1/2/100 与默认 20）、单次 GET 与恢复、token
+    单次消费/两独立 MCP session 并发同位置至多 1 成功/重放/terminal/重启/
+    dhp1 跨 route/篡改不误入不消费、padded/wrong pin 精确比较 + `GIT_TRACE`
+    零增长负控与正确 pin 缺文件/正控、4096/4097 ASCII/CJK、纯空格 literal
+    path、18 字段直连 HTTP 对拍、真实 262144 output cap/shallow/缺对象，
+    以及低容量/短 TTL/低 scan/output 上限测试 router 确定性与明确标注的受控
+    mock 仅覆盖 500/401/畸形 200 shape 测试在
+    `crates/xref-cli/tests/mcp_file_history_pages_serve.rs`；服务端窄修测试在
+    `crates/xref-server/tests/file_history_pages.rs`；官方 SDK 1.27.0
+    真 stdio/proxy 正/负例对拍覆盖 `tools/verify_mcp_sdk_interop.py`。
+  - 除 `openxref_workspace` 的显式 `mode=discover`、`openxref_file_diff`
     的显式双 pin 例外（`old_snapshot_id` + `new_snapshot_id`，绝不接收/填充
-    单 `snapshot_id`）外，每次工具调用要求非空
-    显式 `snapshot_id`（`openxref_workspace mode=pinned` 同样要求非空），适配器
+    单 `snapshot_id`）以及 `openxref_file_history_pages` 的续页例外（仅
+    `page_token`，不接收/填充 `snapshot_id`/`path`/`page_size`）外，每次工具
+    调用要求非空显式 `snapshot_id`（`openxref_workspace mode=pinned` 同样
+    要求非空），适配器
     将其原样传给对应 GET endpoint 或固定 POST context body；缺 pin/空 pin/
     未知 item shape/非法 search limit/workspace 缺 mode 或冲突/未知字段在调用
     后端前返回 typed `400 bad_request`，旧 pin 原样返回后端
     `409 snapshot_mismatch`，绝不静默换代；收到 200 响应后还校验
     `response.snapshot_id == requested snapshot_id`，不一致返回 typed
-    `snapshot_mismatch`。context 请求超过既有 256 KiB 上限在本地返回同样的
+    `snapshot_mismatch`（`openxref_file_history_pages` 续页无本地 pin，不解析
+    token 猜 pin，但校验后端响应 identity 字段为合法非空字符串并原样使用）。
+    context 请求超过既有 256 KiB 上限在本地返回同样的
     typed `413 request_too_large`（不打开后端连接、不拆批、不读 item）。
   - 不提供 spans/旧 symbols/files/tree/graph、AST search 或通用 URL/method/
     POST/命令工具，不新增或修改 HTTP route/求值器，不读取源码执行，不提供任意
@@ -4918,6 +4994,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
       `path,needle,limit`，file_blame 为 `path,start_line,end_line`，
       file_history 为 `path,limit`，file_diff 为
       `old_snapshot_id,new_snapshot_id,path`，directory_history 为 `path`，
+      file_history_pages 首次为 `path,page_size`（省略时 `page_size:null`，
+      响应为服务端实际值）、续页为 `page_token`，
       xref 为
       `path,line,character,origin`，refs 为 `symbol_id,limit,offset,cursor,origin`
       （exact_path 模式另含 `exact_path` 且 `offset:null`），
@@ -4927,7 +5005,10 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     - `provenance`：`{endpoint:"/api/v1/workspace"|"/api/v1/file"|"/api/v1/xref"|
       "/api/v1/refs"|"/api/v1/relationships"|"/api/v1/context"|
       "/api/v1/search"|"/api/v1/file/find"|"/api/v1/file/blame"|
-      "/api/v1/file/history"|"/api/v1/directory/history", snapshot_id}`；
+      "/api/v1/file/history"|"/api/v1/directory/history"|
+      "/api/v1/file/history/pages", snapshot_id}`；
+      `openxref_file_history_pages` 续页的 `snapshot_id` 取校验后的后端绑定
+      `response.snapshot_id`（本地不解析 token 或使用新 pin）；
       `openxref_file_diff` 为
       `{endpoint:"/api/v1/file/diff", old_snapshot_id, new_snapshot_id}`（顶层
       同样为两个 pin，无单一 `snapshot_id`）；
@@ -4947,11 +5028,15 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
       `{complete,truncated,returned_hits,next_offset,candidate_files,
       scanned_files,full_scan}`；`openxref_workspace`、
       `openxref_file_find`、`openxref_file_blame`、`openxref_file_history`、
-      `openxref_file_diff` 与 `openxref_directory_history` 无 `limits` 字段
+      `openxref_file_diff`、`openxref_directory_history` 与
+      `openxref_file_history_pages` 无 `limits` 字段
       （file_find 保留原始 `response.outcome`/`work`；file_blame 保留原始
       `response.complete/truncated/shallow/incomplete_reasons` 及固定预算
       字段；file_history 保留原始 `response.complete/truncated/shallow/
-      incomplete_reasons`/`rename_boundary_note` 及固定预算字段；file_diff
+      incomplete_reasons`/`rename_boundary_note` 及固定预算字段；
+      file_history_pages 保留原始 18 字段含 page_size/next_page_token/
+      has_next/range_exhausted/complete/truncated/shallow/incomplete_reasons
+      与服务端预算字段；file_diff
       保留原始 20 字段含 hunks/line_count/complete/truncated/shallow/
       diff_note/incomplete_reasons 与固定预算字段）；
     - `response`：后端 HTTP v1 响应 JSON 的逐字段原样对象（可与直接
@@ -4959,7 +5044,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
       `/api/v1/relationships`/`POST /api/v1/context`/`GET /api/v1/search`/
       `GET /api/v1/file/find`/`GET /api/v1/file/blame`/
       `GET /api/v1/file/history`/`GET /api/v1/file/diff`/
-      `GET /api/v1/directory/history` 对拍；不增删字段）。
+      `GET /api/v1/directory/history`/`GET /api/v1/file/history/pages`
+      对拍；不增删字段）。
   - 失败：仍返回 MCP tool result（`isError:true`），`structuredContent` 为对应
     v1 typed error envelope（`{error,code,retryable}`），`content.text` 为同一
     JSON；缺 pin/非法参数为本地 `400 bad_request`，后端 400/404/409/503 等错误
@@ -4978,7 +5064,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   `xref mcp` 子进程经 pipes 完成 stdio 会话，逐字段对比对应 v1 JSON、证明
   stdout 每行均为 JSON-RPC 响应（含错误/畸形输入时无日志污染）、覆盖 UTF-16、
   no-hit、404、缺 pin、旧 pin 在后端换 generation 后的 409 + re-pin 提示、
-  discovery 当前仅十五个工具（workspace/file/xref/refs/relationships/context/search/symbols_qualified/symbols_location/symbols_prefix/file_find/file_blame/file_history/file_diff/directory_history；#160/#161 冻结任务/取样/历史归档仍保留十工具记录）
+  discovery 当前仅十六个工具（workspace/file/xref/refs/relationships/context/search/symbols_qualified/symbols_location/symbols_prefix/file_find/file_blame/file_history/file_diff/directory_history/file_history_pages；#160/#161 冻结任务/取样/历史归档仍保留十工具记录）
   和非 loopback backend 启动拒绝。relationships 额外覆盖真实 Git A/B + 两 origin
   SCIP 单跳
   fixture 的 MCP/同 pin HTTP 逐字段对拍（incoming/outgoing、raw spelling、四个
@@ -5026,7 +5112,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     所选 mount 且未选 mount 的 `/file` 404/`/search` 0 hits；旧 legacy manifest
     去掉 modern provenance 后 discover 原样透传 `unknown`/`null`（不伪造
     commit/不读 live Git）且与直接 HTTP 一致；
-  - mock 受控 TCP backend：tools/list 十五工具 schema、discover 仅一次无 query
+  - mock 受控 TCP backend：tools/list 十六工具 schema、discover 仅一次无 query
     GET、pinned 特殊 pin 精确一次编码、discover 拒绝任何 snapshot_id（含
     null/空）、缺/未知/冲突字段本地 typed 400 零请求、pinned 错 pin 409/
     200 错 snapshot_id 409/no retry/带 re-pin hint、503 busy/32 MiB GET 上限

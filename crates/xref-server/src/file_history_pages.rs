@@ -499,8 +499,11 @@ async fn open_file_history_page(
     store: &Arc<FileHistoryPageStore>,
     p: V1FileHistoryPages,
 ) -> Result<Json<Value>, ApiError> {
-    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
-    if snapshot_id.is_empty() {
+    // Keep the supplied non-blank pin byte-literal for exact snapshot
+    // identity: trimming must never turn a wrong whitespace-wrapped pin into
+    // a match, open a session or consume capacity.
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "snapshot_id is required for /api/v1/file/history/pages and must be non-empty"
                 .to_string(),
