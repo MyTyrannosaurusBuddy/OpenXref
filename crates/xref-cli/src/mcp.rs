@@ -11,7 +11,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -163,10 +163,28 @@ impl Backend {
         body: Option<&[u8]>,
         max_response_bytes: usize,
     ) -> std::result::Result<(u16, Vec<u8>), BackendCallError> {
+        self.request_raw_until(
+            method,
+            target,
+            body,
+            max_response_bytes,
+            Instant::now() + BACKEND_IO_TIMEOUT,
+        )
+    }
+
+    fn request_raw_until(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&[u8]>,
+        max_response_bytes: usize,
+        deadline: Instant,
+    ) -> std::result::Result<(u16, Vec<u8>), BackendCallError> {
         let mut last_error = None;
         let mut stream = None;
         for addr in &self.addrs {
-            match TcpStream::connect_timeout(addr, BACKEND_CONNECT_TIMEOUT) {
+            let remaining = remaining_backend_budget(deadline)?;
+            match TcpStream::connect_timeout(addr, remaining.min(BACKEND_CONNECT_TIMEOUT)) {
                 Ok(connected) => {
                     stream = Some(connected);
                     break;
@@ -182,12 +200,6 @@ impl Backend {
                     .unwrap_or_else(|| "no loopback address".to_string())
             ))
         })?;
-        stream
-            .set_read_timeout(Some(BACKEND_IO_TIMEOUT))
-            .map_err(|error| BackendCallError::Transport(error.to_string()))?;
-        stream
-            .set_write_timeout(Some(BACKEND_IO_TIMEOUT))
-            .map_err(|error| BackendCallError::Transport(error.to_string()))?;
         let mut request = format!(
             "{method} {target} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\n",
             self.authority
@@ -197,14 +209,14 @@ impl Backend {
             request.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         request.push_str("Connection: close\r\n\r\n");
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|error| BackendCallError::Transport(error.to_string()))?;
+        write_all_with_deadline(&mut stream, request.as_bytes(), deadline)?;
         if let Some(body) = body {
-            stream
-                .write_all(body)
-                .map_err(|error| BackendCallError::Transport(error.to_string()))?;
+            write_all_with_deadline(&mut stream, body, deadline)?;
         }
+        let remaining = remaining_backend_budget(deadline)?;
+        stream
+            .set_write_timeout(Some(remaining))
+            .map_err(|error| BackendCallError::Transport(error.to_string()))?;
         stream
             .flush()
             .map_err(|error| BackendCallError::Transport(error.to_string()))?;
@@ -212,6 +224,10 @@ impl Backend {
         let mut raw = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
+            let remaining = remaining_backend_budget(deadline)?;
+            stream
+                .set_read_timeout(Some(remaining))
+                .map_err(|error| BackendCallError::Transport(error.to_string()))?;
             let read = stream
                 .read(&mut buf)
                 .map_err(|error| BackendCallError::Transport(error.to_string()))?;
@@ -245,6 +261,40 @@ impl Backend {
         }
         parse_http_response(&raw, max_response_bytes)
     }
+}
+
+fn remaining_backend_budget(deadline: Instant) -> std::result::Result<Duration, BackendCallError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(BackendCallError::Transport(
+            "backend request wall deadline exceeded".to_string(),
+        ));
+    }
+    Ok(remaining)
+}
+
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+) -> std::result::Result<(), BackendCallError> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let remaining = remaining_backend_budget(deadline)?;
+        stream
+            .set_write_timeout(Some(remaining))
+            .map_err(|error| BackendCallError::Transport(error.to_string()))?;
+        let written = stream
+            .write(&data[offset..])
+            .map_err(|error| BackendCallError::Transport(error.to_string()))?;
+        if written == 0 {
+            return Err(BackendCallError::Transport(
+                "backend request write returned zero bytes".to_string(),
+            ));
+        }
+        offset += written;
+    }
+    Ok(())
 }
 
 fn resolve_loopback_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
@@ -4249,5 +4299,47 @@ mod tests {
             DEFAULT_PROTOCOL_VERSION
         );
         assert_eq!(negotiate_protocol_version(None), DEFAULT_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn backend_response_read_enforces_absolute_wall_deadline_against_trickle() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999999\r\n\r\n",
+                );
+                for _ in 0..30 {
+                    if stream.write_all(b"   ").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+        let backend = Backend {
+            authority: format!("127.0.0.1:{port}"),
+            addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+        };
+        let started = Instant::now();
+        let result = backend.request_raw_until(
+            "GET",
+            "/api/v1/file/blame",
+            None,
+            1024 * 1024,
+            Instant::now() + Duration::from_millis(180),
+        );
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "trickle response must hit wall deadline");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "absolute wall deadline exceeded: {elapsed:?}"
+        );
+        let _ = server.join();
     }
 }

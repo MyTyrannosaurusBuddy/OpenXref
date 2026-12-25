@@ -4719,8 +4719,10 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     snapshot_mismatch=409 等），`code=snapshot_mismatch` 时 `_meta.hint` 明确
     提示 `re-pin to the currently loaded snapshot_id`。
 - 限额/边界：后端既有范围/行数/response 限额不变，适配器不提高上限、不额外
-  缓存、不改分页/候选语义；适配器自身 loopback 连接超时 5s、读写超时 30s、
-  GET 响应上限 32 MiB；`openxref_context` 额外在读取前把响应上限收紧到
+  缓存、不改分页/候选语义；适配器自身 loopback 连接超时 5s、**整条请求使用
+  单一绝对 wall deadline 30s**（连接/写入/响应 header 与 body 每次 I/O 前按剩余
+  预算重算，trickle body 也到点截止关闭，不再使用可被持续短间隔字节重置的
+  per-read idle timeout）、GET 响应上限 32 MiB；`openxref_context` 额外在读取前把响应上限收紧到
   2 MiB，并在本地对超过既有 256 KiB 上限的请求返回 typed `413
   request_too_large`（不打开连接/不拆批），避免未读 body 的提前关闭竞态；
   仅支持本地 stdio 客户端，不提供 TCP/HTTP MCP transport。
