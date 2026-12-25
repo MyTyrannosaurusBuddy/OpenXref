@@ -86,6 +86,38 @@ SCHEMA_VERSION = 1
 KIND = "public-environment-diagnostic"
 PRIVATE_SCHEMA = "openxref-android17-search-phase-attribution-private-evidence-v1"
 
+# Exact historical digest of the archived #171 report's generating script
+# (LF-normalized). Accepted only for the legacy authorized archived report;
+# all other reports must bind the current LF-normalized script SHA-256.
+LEGACY_TOOL_SHA256 = "60ed731249796029c8572a1e9e1cc70c4247476b269bf356f59d74a3903b220f"
+REFERENCE_169_RELATIVE = "docs/data/android17-search-ab-169.results.json"
+REFERENCE_169_SHA256 = "feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b"
+SOURCE_171_RELATIVE = "docs/data/android17-search-phase-attribution-171.results.json"
+SOURCE_171_SHA256 = "39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c"
+FROZEN_REFERENCE_169_PATH = HERE.parent / "docs" / "data" / "android17-search-ab-169.results.json"
+FROZEN_SOURCE_171_PATH = HERE.parent / "docs" / "data" / "android17-search-phase-attribution-171.results.json"
+
+GROUP_DELTAS_SCHEMA = "openxref-android17-search-phase-attribution-group-deltas-v1"
+GROUP_DELTAS_SCHEMA_VERSION = 1
+GROUP_DELTAS_KIND = "public-derived-diagnostic"
+GROUP_DELTAS_RELATIVE = "docs/data/android17-search-phase-attribution-171.group-deltas.json"
+GROUP_DELTAS_METHOD = (
+    "Matched baseline/candidate events from the archived #171 public report on "
+    "(class, group, slot, repeat); delta = candidate - baseline in nanoseconds. "
+    "baseline_p50_ns/candidate_p50_ns use the archived summary integer median "
+    "convention; paired_median_delta_ns is the exact median of pair deltas "
+    "(arithmetic mean of the two middle values for even pair counts, which may "
+    "be a half-nanosecond .5 value); positive delta means candidate is higher "
+    "(slower/larger). Descriptive matched-pair observations only, not an "
+    "independent-sample significance test."
+)
+GROUP_DELTAS_LIMITATIONS = [
+    "Derived public report computed only from the archived #171 public report events; the original archived report/events and frozen #169 archive are not rewritten and no private workload was rerun.",
+    "Matched pairs are keyed by (class, group, slot, repeat) with delta = candidate - baseline nanoseconds; positive delta means the candidate value is higher (slower/larger).",
+    "Per-group paired medians, p50s and direction counts are descriptive same-host warm single-process diagnostic observations only; no independent-sample significance, causal, cross-host or SLO claim is made.",
+    "This derived report contains only public anonymous classes/groups/slots, aggregate timings/deltas, public file SHA-256 bindings and fixed text; no private query/source/path/pin/digest/URL/IP/raw-error data is included.",
+]
+
 PROBE_SCHEMA = B166.PROBE_SCHEMA
 PROBE_SCHEMA_VERSION = B166.PROBE_SCHEMA_VERSION
 PHASE_FIELDS = tuple(B166.PHASE_FIELDS)
@@ -358,6 +390,51 @@ AUTHORIZED_ARTIFACT_KEYS = {
     "reference_counts_matched",
 }
 SNAPSHOT_KEYS = {"files", "symbols", "refs", "mounts"}
+GROUP_DELTAS_TOP_KEYS = {
+    "schema",
+    "schema_version",
+    "tool",
+    "tool_sha256",
+    "kind",
+    "source_report",
+    "reference_report",
+    "method",
+    "descriptive_only",
+    "unit",
+    "by_class",
+    "limitations",
+}
+GROUP_DELTA_SOURCE_KEYS = {
+    "file",
+    "sha256",
+    "schema",
+    "schema_version",
+    "events",
+    "tool_sha256",
+}
+GROUP_DELTA_REFERENCE_KEYS = {"file", "sha256"}
+GROUP_DELTA_CLASS_KEYS = {"pairs_total", "groups"}
+GROUP_DELTA_GROUP_KEYS = {"pairs", "metrics"}
+GROUP_DELTA_METRICS_KEYS = {
+    "wall_ns",
+    "normal_wall_ns",
+    "residual_ns",
+    "phase_sum_ns",
+    "phase_ns",
+}
+GROUP_DELTA_METRIC_NAMES = ("wall_ns", "normal_wall_ns", "residual_ns", "phase_sum_ns")
+GROUP_DELTA_PAIR_METRIC_KEYS = {
+    "baseline_p50_ns",
+    "candidate_p50_ns",
+    "delta_p50_ns",
+    "ratio_p50",
+    "paired_median_delta_ns",
+    "min_pair_delta_ns",
+    "max_pair_delta_ns",
+    "delta_positive_pairs",
+    "delta_negative_pairs",
+    "delta_zero_pairs",
+}
 SYNTHETIC_FIXTURE_KEYS = {
     "synthetic_public",
     "files",
@@ -1134,14 +1211,19 @@ def validate_authorized_workload(config: Any, snapshot: str) -> list[dict[str, A
     return result
 
 
-def load_reference_counts(reference_path: str) -> dict[tuple[str, str, int], dict[str, Any]]:
-    if not reference_path:
-        fail("reference_report_missing", "authorized mode requires --reference-report")
+def _load_verified_reference_169(reference_path: str | Path) -> dict[str, Any]:
     path = Path(reference_path)
     if not path.is_file():
         fail("reference_report_missing", "#169 reference report file missing")
     try:
-        reference = json.loads(path.read_text(encoding="utf-8"))
+        data = path.read_bytes()
+    except OSError:
+        fail("reference_report_missing", "#169 reference report file missing")
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != REFERENCE_169_SHA256:
+        fail("reference_report_invalid", "#169 reference report SHA-256 does not match frozen archive hash")
+    try:
+        reference = json.loads(data.decode("utf-8"))
     except Exception:
         fail("reference_report_invalid", "#169 reference report is not valid JSON")
     try:
@@ -1155,6 +1237,13 @@ def load_reference_counts(reference_path: str) -> dict[tuple[str, str, int], dic
     for key in ("public_workload_id", "pin_alias", "mount_aliases"):
         if workload.get(key) != labels[key]:
             fail("reference_report_invalid", "#169 reference report workload labels mismatch")
+    return reference
+
+
+def load_reference_counts(reference_path: str) -> dict[tuple[str, str, int], dict[str, Any]]:
+    if not reference_path:
+        fail("reference_report_missing", "authorized mode requires --reference-report")
+    reference = _load_verified_reference_169(reference_path)
     events = reference.get("events", [])
     expected: dict[tuple[str, str, int], dict[str, Any]] = {}
     fields = (
@@ -1285,8 +1374,16 @@ def _authorized_oracle_check(
         fail("oracle_mismatch", "authorized frozen complete search scanned_files must equal candidate_files")
     if counters["content_read_files"] > counters["scanned_files"]:
         fail("oracle_mismatch", "authorized probe content_read_files exceeds scanned_files")
+    if counters["content_read_files"] != counters["scanned_files"]:
+        fail("oracle_mismatch", "authorized complete search content_read_files must equal scanned_files")
+    if counters["content_read_files"] != ref["scanned_files"]:
+        fail("reference_counts_mismatch", "probe content_read_files differs from #169 frozen reference")
     if counters["content_read_files"] == 0 and counters["content_read_bytes"] != 0:
         fail("oracle_mismatch", "authorized probe zero content_read_files with non-zero bytes")
+    if counters["content_read_files"] > 0 and counters["content_read_bytes"] <= 0:
+        fail("oracle_mismatch", "authorized probe content_read_bytes must be positive for read files")
+    if counters["non_ascii_superset_applied"] is not True:
+        fail("oracle_mismatch", "authorized frozen search must apply non-ASCII superset")
     if counters["candidate_files"] > int(snapshot_aggregate["files"]):
         fail("oracle_mismatch", "authorized probe candidate_files exceeds snapshot files")
     if counters["non_ascii_files"] > int(snapshot_aggregate["files"]):
@@ -1614,6 +1711,106 @@ def build_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
         "by_class": by_class,
     }
     return summary
+
+
+def _exact_median_ns(values: list[int]) -> int | float:
+    ordered = sorted(int(v) for v in values)
+    if not ordered:
+        fail("report_consistency_violation", "no paired delta samples")
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return int(ordered[middle])
+    total = ordered[middle - 1] + ordered[middle]
+    if total % 2 == 0:
+        return int(total // 2)
+    return total / 2
+
+
+def _pair_metric_stats(base_values: list[int], cand_values: list[int]) -> dict[str, Any]:
+    if len(base_values) != len(cand_values) or not base_values:
+        fail("report_consistency_violation", "matched pair sample counts invalid")
+    base_p50 = int(B166.median_int(base_values))
+    cand_p50 = int(B166.median_int(cand_values))
+    deltas = [int(c) - int(b) for b, c in zip(base_values, cand_values)]
+    return {
+        "baseline_p50_ns": base_p50,
+        "candidate_p50_ns": cand_p50,
+        "delta_p50_ns": cand_p50 - base_p50,
+        "ratio_p50": round(cand_p50 / base_p50, 6) if base_p50 > 0 else None,
+        "paired_median_delta_ns": _exact_median_ns(deltas),
+        "min_pair_delta_ns": min(deltas),
+        "max_pair_delta_ns": max(deltas),
+        "delta_positive_pairs": sum(1 for delta in deltas if delta > 0),
+        "delta_negative_pairs": sum(1 for delta in deltas if delta < 0),
+        "delta_zero_pairs": sum(1 for delta in deltas if delta == 0),
+    }
+
+
+def build_group_deltas_report(source_report: dict[str, Any]) -> dict[str, Any]:
+    events = source_report.get("events") if isinstance(source_report, dict) else None
+    if not isinstance(events, list):
+        fail("report_consistency_violation", "source report events missing for group matched deltas")
+    by_class: dict[str, Any] = {}
+    for cls in SELECTED_CLASSES:
+        expected_keys = {
+            (slot, repeat)
+            for slot in range(CLASS_COUNTS[cls])
+            for repeat in range(MEASURED_REPEATS)
+        }
+        groups_obj: dict[str, Any] = {}
+        for group in range(GROUPS):
+            base_map: dict[tuple[int, int], dict[str, Any]] = {}
+            cand_map: dict[tuple[int, int], dict[str, Any]] = {}
+            for event in events:
+                if event.get("class") != cls or event.get("group") != group:
+                    continue
+                key = (int(event.get("slot", -1)), int(event.get("repeat", -1)))
+                if event.get("side") == "baseline":
+                    base_map[key] = event
+                elif event.get("side") == "candidate":
+                    cand_map[key] = event
+            if set(base_map) != expected_keys or set(cand_map) != expected_keys:
+                fail("report_consistency_violation", "source report lacks matched baseline/candidate pairs")
+            pairs = [(base_map[key], cand_map[key]) for key in sorted(expected_keys)]
+            metrics: dict[str, Any] = {}
+            for name in GROUP_DELTA_METRIC_NAMES:
+                metrics[name] = _pair_metric_stats(
+                    [int(b[name]) for b, _ in pairs],
+                    [int(c[name]) for _, c in pairs],
+                )
+            metrics["phase_ns"] = {
+                field: _pair_metric_stats(
+                    [int(b["phase_ns"][field]) for b, _ in pairs],
+                    [int(c["phase_ns"][field]) for _, c in pairs],
+                )
+                for field in PHASE_FIELDS
+            }
+            groups_obj[str(group)] = {"pairs": len(pairs), "metrics": metrics}
+        by_class[cls] = {
+            "pairs_total": CLASS_COUNTS[cls] * MEASURED_REPEATS * GROUPS,
+            "groups": groups_obj,
+        }
+    return {
+        "schema": GROUP_DELTAS_SCHEMA,
+        "schema_version": GROUP_DELTAS_SCHEMA_VERSION,
+        "tool": TOOL,
+        "tool_sha256": current_tool_sha256(),
+        "kind": GROUP_DELTAS_KIND,
+        "source_report": {
+            "file": SOURCE_171_RELATIVE,
+            "sha256": SOURCE_171_SHA256,
+            "schema": source_report.get("schema"),
+            "schema_version": source_report.get("schema_version"),
+            "events": len(events),
+            "tool_sha256": source_report.get("tool_sha256"),
+        },
+        "reference_report": {"file": REFERENCE_169_RELATIVE, "sha256": REFERENCE_169_SHA256},
+        "method": GROUP_DELTAS_METHOD,
+        "descriptive_only": True,
+        "unit": "nanoseconds",
+        "by_class": by_class,
+        "limitations": list(GROUP_DELTAS_LIMITATIONS),
+    }
 
 
 def phase_tolerance_ns(wall_ns: int) -> int:
@@ -2354,7 +2551,89 @@ def _check_class_event_constraints(event: dict[str, Any], fixture_kind: str, sna
         _req(snapshot_aggregate is not None and counts["non_ascii_files"] <= snapshot_aggregate["files"], "report_consistency_violation", "frozen search non_ascii_files exceeds snapshot files")
 
 
-def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
+def _check_authorized_reference_event(
+    event: dict[str, Any],
+    reference_counts: dict[tuple[str, str, int], dict[str, Any]],
+    expected_non_ascii_files: int,
+) -> None:
+    key = (event["side"], event["class"], event["slot"])
+    _req(
+        key in reference_counts,
+        "report_consistency_violation",
+        "authorized event side/class/slot missing from frozen #169 reference",
+    )
+    ref = reference_counts[key]
+    counts = event["counts"]
+    outcome = event["outcome"]
+    _req(
+        counts["candidate_files"] == ref["candidate_files"],
+        "report_consistency_violation",
+        "authorized event candidate_files differs from frozen #169 reference",
+    )
+    _req(
+        counts["scanned_files"] == ref["scanned_files"],
+        "report_consistency_violation",
+        "authorized event scanned_files differs from frozen #169 reference",
+    )
+    _req(
+        counts["full_scan"] is ref["full_scan"] and outcome["full_scan"] is ref["full_scan"],
+        "report_consistency_violation",
+        "authorized event full_scan differs from frozen #169 reference",
+    )
+    _req(
+        counts["truncated"] is ref["response_truncated"]
+        and outcome["truncated"] is ref["response_truncated"],
+        "report_consistency_violation",
+        "authorized event truncated differs from frozen #169 reference",
+    )
+    _req(
+        outcome["complete"] is ref["response_complete"],
+        "report_consistency_violation",
+        "authorized event complete differs from frozen #169 reference",
+    )
+    _req(
+        counts["hits_returned"] == ref["result_count"]
+        and outcome["hits_returned"] == ref["result_count"],
+        "report_consistency_violation",
+        "authorized event result count differs from frozen #169 reference",
+    )
+    # Probe v2 read_files semantics for the frozen readable complete searches:
+    # every candidate file is scanned and its captured content is read; these
+    # absolute counts are bound to the frozen #169 per side/class/slot counts
+    # (rejecting symmetric/paired forgeries that only preserve side parity).
+    _req(
+        counts["candidate_files"] == counts["scanned_files"] == counts["content_read_files"],
+        "report_consistency_violation",
+        "authorized selected-class read_files semantics require candidate_files == scanned_files == content_read_files",
+    )
+    _req(
+        counts["content_read_files"] == ref["scanned_files"] == ref["candidate_files"],
+        "report_consistency_violation",
+        "authorized content_read_files differs from frozen #169 candidate/scanned counts",
+    )
+    _req(
+        counts["content_read_files"] > 0 and counts["content_read_bytes"] > 0,
+        "report_consistency_violation",
+        "authorized selected-class read files require positive content_read_files and content_read_bytes",
+    )
+    _req(
+        counts["non_ascii_files"] == expected_non_ascii_files,
+        "report_consistency_violation",
+        "authorized non_ascii_files differs from frozen #169 observed snapshot count",
+    )
+    _req(
+        counts["non_ascii_superset_applied"] is True,
+        "report_consistency_violation",
+        "authorized frozen search must apply non-ASCII superset",
+    )
+
+
+def validate_public_report(
+    report: Any,
+    *,
+    require_passed: bool = True,
+    reference_report_path: str | Path | None = None,
+) -> None:
     if not isinstance(report, dict):
         _verify_fail("report_schema_invalid", "report must be an object")
     _req(report.get("schema") == SCHEMA, "report_schema_invalid", "schema mismatch")
@@ -2370,7 +2649,14 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
     _req(report["schema_version"] == SCHEMA_VERSION and _is_int(report["schema_version"]), "report_schema_invalid", "schema_version mismatch")
     _req(report["tool"] == TOOL, "report_schema_invalid", "tool mismatch")
     _hex64(report["tool_sha256"], "report.tool_sha256")
-    _req(report["tool_sha256"] == current_tool_sha256(), "report_consistency_violation", "tool_sha256 does not match current script digest")
+    accepted_tool_shas = {current_tool_sha256()}
+    if fixture_kind == "authorized_existing_fixed_snapshot":
+        accepted_tool_shas.add(LEGACY_TOOL_SHA256)
+    _req(
+        report["tool_sha256"] in accepted_tool_shas,
+        "report_consistency_violation",
+        "tool_sha256 does not match an accepted exact script digest",
+    )
     _req(report["kind"] == KIND, "report_schema_invalid", "kind mismatch")
     _req(report["status"] in ("passed", "failed"), "report_schema_invalid", "status invalid")
     baseline_ok = _check_binary(report["baseline"], "baseline", fixture_kind)
@@ -2480,6 +2766,18 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
                     _check_class_event_constraints(event, fixture_kind, snapshot_aggregate)
                     cursor += 1
     _req(cursor == len(events), "report_consistency_violation", "events cursor mismatch")
+
+    if fixture_kind == "authorized_existing_fixed_snapshot":
+        ref_path = reference_report_path if reference_report_path is not None else FROZEN_REFERENCE_169_PATH
+        reference_counts = load_reference_counts(str(ref_path))
+        # Frozen #169 selected-class observations are case-insensitive superset
+        # searches over the same snapshot; the minimum per-slot candidate count
+        # (8184) fixes the observed snapshot non-ASCII file count.
+        expected_non_ascii_files = min(
+            int(ref["candidate_files"]) for ref in reference_counts.values()
+        )
+        for event in events:
+            _check_authorized_reference_event(event, reference_counts, expected_non_ascii_files)
 
     # Per side/class/slot deterministic counts/outcome and paired parity.
     by_slot: dict[tuple[str, str, int], tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -2621,6 +2919,177 @@ def validate_public_report(report: Any, *, require_passed: bool = True) -> None:
         _req(report["status"] == "passed" and measurement_valid, "report_not_passed", "report status is not passed")
 
 
+def _validate_pair_metric_object(obj: Any, context: str) -> None:
+    _exact_keys(obj, GROUP_DELTA_PAIR_METRIC_KEYS, context)
+    for key in (
+        "baseline_p50_ns",
+        "candidate_p50_ns",
+        "delta_p50_ns",
+        "min_pair_delta_ns",
+        "max_pair_delta_ns",
+    ):
+        _req(_is_int(obj[key]), "report_schema_invalid", f"{context}.{key} must be integer ns")
+    for key in ("delta_positive_pairs", "delta_negative_pairs", "delta_zero_pairs"):
+        _nonneg_int(obj[key], f"{context}.{key}")
+    median = obj["paired_median_delta_ns"]
+    _req(
+        isinstance(median, (int, float))
+        and not isinstance(median, bool)
+        and math.isfinite(float(median)),
+        "report_schema_invalid",
+        f"{context}.paired_median_delta_ns invalid",
+    )
+    ratio = obj["ratio_p50"]
+    _req(
+        ratio is None
+        or (
+            isinstance(ratio, (int, float))
+            and not isinstance(ratio, bool)
+            and math.isfinite(float(ratio))
+        ),
+        "report_schema_invalid",
+        f"{context}.ratio_p50 invalid",
+    )
+
+
+def validate_group_deltas_report(
+    report: Any,
+    *,
+    archive_path: str | Path | None = None,
+    reference_report_path: str | Path | None = None,
+) -> None:
+    if not isinstance(report, dict):
+        _verify_fail("report_schema_invalid", "group deltas report must be an object")
+    _exact_keys(report, GROUP_DELTAS_TOP_KEYS, "group_deltas")
+    _req(report["schema"] == GROUP_DELTAS_SCHEMA, "report_schema_invalid", "group deltas schema mismatch")
+    _req(
+        report["schema_version"] == GROUP_DELTAS_SCHEMA_VERSION
+        and _is_int(report["schema_version"]),
+        "report_schema_invalid",
+        "group deltas schema_version mismatch",
+    )
+    _req(report["tool"] == TOOL, "report_schema_invalid", "group deltas tool mismatch")
+    _hex64(report["tool_sha256"], "group_deltas.tool_sha256")
+    _req(
+        report["tool_sha256"] == current_tool_sha256(),
+        "report_consistency_violation",
+        "group deltas tool_sha256 does not match current script digest",
+    )
+    _req(report["kind"] == GROUP_DELTAS_KIND, "report_schema_invalid", "group deltas kind mismatch")
+    _req(
+        report["descriptive_only"] is True and report["unit"] == "nanoseconds",
+        "report_consistency_violation",
+        "group deltas descriptive_only/unit mismatch",
+    )
+    _req(report["method"] == GROUP_DELTAS_METHOD, "report_consistency_violation", "group deltas method mismatch")
+    _req(report["limitations"] == GROUP_DELTAS_LIMITATIONS, "report_consistency_violation", "group deltas limitations mismatch")
+
+    source_path = Path(archive_path) if archive_path is not None else FROZEN_SOURCE_171_PATH
+    if not source_path.is_file():
+        fail("reference_report_missing", "archived #171 source report file missing")
+    try:
+        source_data = source_path.read_bytes()
+    except OSError:
+        fail("reference_report_missing", "archived #171 source report file missing")
+    actual_source_sha = hashlib.sha256(source_data).hexdigest()
+    _req(
+        actual_source_sha == SOURCE_171_SHA256,
+        "report_consistency_violation",
+        "archived #171 source report SHA-256 does not match frozen archive hash",
+    )
+    try:
+        source_report = json.loads(source_data.decode("utf-8"))
+    except Exception:
+        fail("report_schema_invalid", "archived #171 source report is not valid JSON")
+    validate_public_report(
+        source_report,
+        require_passed=True,
+        reference_report_path=reference_report_path,
+    )
+    _req(
+        source_report.get("tool_sha256") == LEGACY_TOOL_SHA256,
+        "report_consistency_violation",
+        "archived #171 source report legacy tool_sha256 mismatch",
+    )
+
+    ref_path = Path(reference_report_path) if reference_report_path is not None else FROZEN_REFERENCE_169_PATH
+    if not ref_path.is_file():
+        fail("reference_report_missing", "#169 reference report file missing")
+    try:
+        ref_data = ref_path.read_bytes()
+    except OSError:
+        fail("reference_report_missing", "#169 reference report file missing")
+    _req(
+        hashlib.sha256(ref_data).hexdigest() == REFERENCE_169_SHA256,
+        "reference_report_invalid",
+        "#169 reference report SHA-256 does not match frozen archive hash",
+    )
+    load_reference_counts(str(ref_path))
+
+    source_binding = report["source_report"]
+    _exact_keys(source_binding, GROUP_DELTA_SOURCE_KEYS, "group_deltas.source_report")
+    _req(source_binding["file"] == SOURCE_171_RELATIVE, "report_consistency_violation", "source_report.file mismatch")
+    _req(source_binding["sha256"] == SOURCE_171_SHA256, "report_consistency_violation", "source_report.sha256 mismatch")
+    _req(source_binding["schema"] == SCHEMA, "report_consistency_violation", "source_report.schema mismatch")
+    _req(
+        source_binding["schema_version"] == SCHEMA_VERSION and _is_int(source_binding["schema_version"]),
+        "report_consistency_violation",
+        "source_report.schema_version mismatch",
+    )
+    _req(
+        source_binding["events"] == len(source_report["events"]) and _is_int(source_binding["events"]),
+        "report_consistency_violation",
+        "source_report.events mismatch",
+    )
+    _req(
+        source_binding["tool_sha256"] == LEGACY_TOOL_SHA256,
+        "report_consistency_violation",
+        "source_report.tool_sha256 mismatch",
+    )
+    reference_binding = report["reference_report"]
+    _exact_keys(reference_binding, GROUP_DELTA_REFERENCE_KEYS, "group_deltas.reference_report")
+    _req(reference_binding["file"] == REFERENCE_169_RELATIVE, "report_consistency_violation", "reference_report.file mismatch")
+    _req(reference_binding["sha256"] == REFERENCE_169_SHA256, "report_consistency_violation", "reference_report.sha256 mismatch")
+
+    by_class = report["by_class"]
+    _exact_keys(by_class, set(SELECTED_CLASSES), "group_deltas.by_class")
+    for cls in SELECTED_CLASSES:
+        class_obj = by_class[cls]
+        _exact_keys(class_obj, GROUP_DELTA_CLASS_KEYS, f"group_deltas.by_class.{cls}")
+        _req(_is_int(class_obj["pairs_total"]), "report_schema_invalid", "group deltas pairs_total must be integer")
+        groups_obj = class_obj["groups"]
+        _exact_keys(groups_obj, {str(g) for g in range(GROUPS)}, f"group_deltas.by_class.{cls}.groups")
+        for group in range(GROUPS):
+            group_obj = groups_obj[str(group)]
+            _exact_keys(group_obj, GROUP_DELTA_GROUP_KEYS, f"group_deltas.by_class.{cls}.groups.{group}")
+            _req(_is_int(group_obj["pairs"]), "report_schema_invalid", "group deltas pairs must be integer")
+            metrics = group_obj["metrics"]
+            _exact_keys(metrics, GROUP_DELTA_METRICS_KEYS, f"group_deltas.by_class.{cls}.groups.{group}.metrics")
+            for name in GROUP_DELTA_METRIC_NAMES:
+                _validate_pair_metric_object(
+                    metrics[name],
+                    f"group_deltas.by_class.{cls}.groups.{group}.metrics.{name}",
+                )
+            phase_metrics = metrics["phase_ns"]
+            _exact_keys(
+                phase_metrics,
+                set(PHASE_FIELDS),
+                f"group_deltas.by_class.{cls}.groups.{group}.metrics.phase_ns",
+            )
+            for field in PHASE_FIELDS:
+                _validate_pair_metric_object(
+                    phase_metrics[field],
+                    f"group_deltas.by_class.{cls}.groups.{group}.metrics.phase_ns.{field}",
+                )
+
+    expected = build_group_deltas_report(source_report)
+    _req(
+        report == expected,
+        "report_consistency_violation",
+        "group deltas report differs from recomputed archived #171 events",
+    )
+
+
 def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
     if not args.out:
         fail("bad_arguments", "--out is required")
@@ -2657,6 +3126,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expect-candidate-probe-sha256", default=None)
     parser.add_argument("--synthetic-size", type=int, default=DEFAULT_SYNTHETIC_FILES)
     parser.add_argument("--verify-report", default="")
+    parser.add_argument("--verify-group-deltas", default="")
     return parser.parse_args(argv)
 
 
@@ -2708,6 +3178,24 @@ def main(argv: list[str] | None = None) -> int:
                 "fixture_kind": report["fixture_kind"],
                 "status": report["status"],
                 "events": len(report["events"]),
+            }
+            sys.stdout.write(json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+            return 0
+        if args.verify_group_deltas:
+            path = Path(args.verify_group_deltas)
+            try:
+                derived = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                fail("report_schema_invalid", "group deltas report is not valid JSON")
+            validate_group_deltas_report(derived)
+            payload = {
+                "ok": True,
+                "schema": derived["schema"],
+                "source_report_sha256": derived["source_report"]["sha256"],
+                "reference_report_sha256": derived["reference_report"]["sha256"],
+                "classes": len(derived["by_class"]),
+                "groups": GROUPS,
+                "pairs": sum(int(c["pairs_total"]) for c in derived["by_class"].values()),
             }
             sys.stdout.write(json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
             return 0

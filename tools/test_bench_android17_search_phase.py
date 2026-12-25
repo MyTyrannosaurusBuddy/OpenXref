@@ -1350,6 +1350,246 @@ class SearchPhaseAttributionTests(unittest.TestCase):
         with self.assertRaises(B.BenchError):
             B.validate_public_report(bad, require_passed=True)
 
+    def test_offline_verifier_binds_frozen_169_and_exact_legacy_digest(self) -> None:
+        archived_path = HERE.parent / "docs" / "data" / "android17-search-phase-attribution-171.results.json"
+        reference_path = HERE.parent / "docs" / "data" / "android17-search-ab-169.results.json"
+        archived_bytes = archived_path.read_bytes()
+        self.assertEqual(hashlib.sha256(archived_bytes).hexdigest(), B.SOURCE_171_SHA256)
+        self.assertEqual(
+            hashlib.sha256(reference_path.read_bytes()).hexdigest(),
+            B.REFERENCE_169_SHA256,
+        )
+        original = json.loads(archived_bytes.decode("utf-8"))
+        self.assertEqual(original["tool_sha256"], B.LEGACY_TOOL_SHA256)
+        B.validate_public_report(original, require_passed=True)
+        verify = subprocess.run(
+            [sys.executable, str(BENCH), "--verify-report", str(archived_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        payload = json.loads(verify.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["events"], 54)
+        self.assertEqual(payload["fixture_kind"], "authorized_existing_fixed_snapshot")
+
+        def expect_reject(report: dict, label: str, *, ref_path=None) -> B.BenchError:
+            with self.assertRaises(B.BenchError, msg=label) as ctx:
+                B.validate_public_report(
+                    report, require_passed=True, reference_report_path=ref_path
+                )
+            return ctx.exception
+
+        # Symmetric +1 forgery of all 18 search_no_hit events with rebuilt summaries/status.
+        bad = copy.deepcopy(original)
+        for event in bad["events"]:
+            if event["class"] == "search_no_hit":
+                for field in ("candidate_files", "scanned_files", "content_read_files"):
+                    event["counts"][field] += 1
+        rederive_report(bad)
+        err = expect_reject(bad, "symmetric +1 no-hit forgery")
+        self.assertEqual(err.code, "report_consistency_violation")
+
+        # Per-slot/per-side absolute count mismatch with rebuilt summaries/status.
+        for side, cls, slot, delta in (
+            ("baseline", "search_unique", 0, 1),
+            ("candidate", "search_unique", 1, -1),
+            ("baseline", "search_no_hit", 0, 1),
+        ):
+            bad = copy.deepcopy(original)
+            for event in bad["events"]:
+                if event["side"] == side and event["class"] == cls and event["slot"] == slot:
+                    for field in ("candidate_files", "scanned_files", "content_read_files"):
+                        event["counts"][field] += delta
+            rederive_report(bad)
+            expect_reject(bad, f"per slot/side count mismatch {side}:{cls}:{slot}")
+
+        # Read_files semantics: content_read_files must equal candidate/scanned and #169 counts.
+        bad = copy.deepcopy(original)
+        for event in bad["events"]:
+            if event["class"] == "search_unique" and event["slot"] == 0:
+                event["counts"]["content_read_files"] -= 1
+        rederive_report(bad)
+        err = expect_reject(bad, "content_read_files != scanned_files")
+        self.assertIn("read_files", err.message)
+        bad = copy.deepcopy(original)
+        for event in bad["events"]:
+            if event["class"] == "search_unique" and event["slot"] == 0:
+                event["counts"]["content_read_bytes"] = 0
+        rederive_report(bad)
+        err = expect_reject(bad, "content_read_bytes zero with read files")
+        self.assertIn("content_read_bytes", err.message)
+        bad = copy.deepcopy(original)
+        for event in bad["events"]:
+            event["counts"]["non_ascii_files"] = 8183
+        rederive_report(bad)
+        err = expect_reject(bad, "non_ascii_files mismatch")
+        self.assertIn("non_ascii_files", err.message)
+        bad = copy.deepcopy(original)
+        for event in bad["events"]:
+            event["counts"]["non_ascii_superset_applied"] = False
+        rederive_report(bad)
+        expect_reject(bad, "non_ascii_superset_applied false")
+
+        # Wrong/zero/unknown/loose legacy tool digest all rejected; exact legacy accepted above.
+        for label, digest in (
+            ("zero digest", "0" * 64),
+            ("unknown digest", "a" * 64),
+            ("loose legacy digest", B.LEGACY_TOOL_SHA256[:-1] + ("1" if B.LEGACY_TOOL_SHA256[-1] != "1" else "2")),
+            ("uppercase legacy digest", B.LEGACY_TOOL_SHA256.upper()),
+        ):
+            bad = copy.deepcopy(original)
+            bad["tool_sha256"] = digest
+            expect_reject(bad, label)
+        # Exact legacy digest is not accepted for a synthetic report.
+        bad = copy.deepcopy(self.report)
+        bad["tool_sha256"] = B.LEGACY_TOOL_SHA256
+        expect_reject(bad, "legacy digest on synthetic report")
+
+        # Wrong #169 archive hash with semantically identical JSON bytes rejected.
+        with tempfile.TemporaryDirectory(prefix="openxref-171-refhash-") as tmp:
+            tampered_ref = Path(tmp) / "tampered-169.json"
+            tampered_ref.write_text(
+                json.dumps(json.loads(reference_path.read_text(encoding="utf-8")), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(
+                hashlib.sha256(tampered_ref.read_bytes()).hexdigest(),
+                B.REFERENCE_169_SHA256,
+            )
+            with self.assertRaises(B.BenchError) as ctx:
+                B.load_reference_counts(str(tampered_ref))
+            self.assertEqual(ctx.exception.code, "reference_report_invalid")
+            err = expect_reject(
+                copy.deepcopy(original),
+                "wrong #169 archive explicit path",
+                ref_path=tampered_ref,
+            )
+            self.assertEqual(err.code, "reference_report_invalid")
+            with mock.patch.object(B, "FROZEN_REFERENCE_169_PATH", tampered_ref):
+                err = expect_reject(copy.deepcopy(original), "wrong #169 archive default path")
+                self.assertEqual(err.code, "reference_report_invalid")
+
+        # Synthetic verification does not need the #169 archive.
+        with mock.patch.object(B, "FROZEN_REFERENCE_169_PATH", Path("missing-169-archive.json")):
+            B.validate_public_report(self.report, require_passed=True)
+
+    def test_group_deltas_derived_report_and_tamper_controls(self) -> None:
+        derived_path = (
+            HERE.parent
+            / "docs"
+            / "data"
+            / "android17-search-phase-attribution-171.group-deltas.json"
+        )
+        self.assertTrue(derived_path.is_file())
+        derived = json.loads(derived_path.read_text(encoding="utf-8"))
+        B.validate_group_deltas_report(derived)
+        self.assertEqual(derived["schema"], B.GROUP_DELTAS_SCHEMA)
+        self.assertEqual(derived["tool_sha256"], B.current_tool_sha256())
+        self.assertEqual(derived["source_report"]["sha256"], B.SOURCE_171_SHA256)
+        self.assertEqual(derived["source_report"]["tool_sha256"], B.LEGACY_TOOL_SHA256)
+        self.assertEqual(derived["reference_report"]["sha256"], B.REFERENCE_169_SHA256)
+        self.assertEqual(derived["source_report"]["events"], 54)
+        unique_groups = derived["by_class"]["search_unique"]["groups"]
+        nohit_groups = derived["by_class"]["search_no_hit"]["groups"]
+        self.assertEqual(derived["by_class"]["search_unique"]["pairs_total"], 18)
+        self.assertEqual(derived["by_class"]["search_no_hit"]["pairs_total"], 9)
+        self.assertEqual(
+            [unique_groups[str(g)]["metrics"]["wall_ns"]["paired_median_delta_ns"] for g in range(3)],
+            [6131238.5, 11731944, 7178655.5],
+        )
+        self.assertEqual(
+            [nohit_groups[str(g)]["metrics"]["wall_ns"]["paired_median_delta_ns"] for g in range(3)],
+            [10983114, 6876272, 10351186],
+        )
+        self.assertEqual(
+            [
+                unique_groups[str(g)]["metrics"]["phase_ns"]["candidate_order_ns"]["paired_median_delta_ns"]
+                for g in range(3)
+            ],
+            [-8630490, -8339678.5, -8455880],
+        )
+        self.assertEqual(
+            [
+                nohit_groups[str(g)]["metrics"]["phase_ns"]["content_read_ns"]["paired_median_delta_ns"]
+                for g in range(3)
+            ],
+            [18894298, 15610354, 18335164],
+        )
+        self.assertEqual(
+            sum(
+                unique_groups[str(g)]["metrics"]["wall_ns"]["delta_positive_pairs"]
+                for g in range(3)
+            ),
+            18,
+        )
+        self.assertEqual(
+            sum(
+                nohit_groups[str(g)]["metrics"]["wall_ns"]["delta_positive_pairs"]
+                for g in range(3)
+            ),
+            9,
+        )
+        verify = subprocess.run(
+            [sys.executable, str(BENCH), "--verify-group-deltas", str(derived_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        payload = json.loads(verify.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["source_report_sha256"], B.SOURCE_171_SHA256)
+        self.assertEqual(payload["reference_report_sha256"], B.REFERENCE_169_SHA256)
+        self.assertEqual(payload["pairs"], 27)
+
+        def expect_reject(report: dict, label: str, **kwargs) -> B.BenchError:
+            with self.assertRaises(B.BenchError, msg=label) as ctx:
+                B.validate_group_deltas_report(report, **kwargs)
+            return ctx.exception
+
+        for label, mutate in (
+            ("derived delta", lambda d: d["by_class"]["search_unique"]["groups"]["0"]["metrics"]["wall_ns"].update({"paired_median_delta_ns": 1})),
+            ("derived ceiling", lambda d: d["by_class"]["search_no_hit"]["groups"]["1"]["metrics"]["phase_ns"]["content_read_ns"].update({"delta_positive_pairs": 0})),
+            ("derived source binding", lambda d: d["source_report"].update({"sha256": "0" * 64})),
+            ("derived reference binding", lambda d: d["reference_report"].update({"sha256": "0" * 64})),
+            ("derived tool legacy", lambda d: d.update({"tool_sha256": B.LEGACY_TOOL_SHA256})),
+            ("derived tool zero", lambda d: d.update({"tool_sha256": "0" * 64})),
+            ("derived method", lambda d: d.update({"method": "changed"})),
+            ("derived limitations", lambda d: d.update({"limitations": ["changed"]})),
+            ("derived extra top", lambda d: d.update({"extra": 1})),
+            ("derived extra metric", lambda d: d["by_class"]["search_unique"]["groups"]["0"]["metrics"]["wall_ns"].update({"extra": 1})),
+            ("derived extra phase", lambda d: d["by_class"]["search_unique"]["groups"]["0"]["metrics"]["phase_ns"].update({"extra": {"x": 1}})),
+            ("derived descriptive false", lambda d: d.update({"descriptive_only": False})),
+        ):
+            bad = copy.deepcopy(derived)
+            mutate(bad)
+            expect_reject(bad, label)
+
+        archived_path = HERE.parent / "docs" / "data" / "android17-search-phase-attribution-171.results.json"
+        reference_path = HERE.parent / "docs" / "data" / "android17-search-ab-169.results.json"
+        with tempfile.TemporaryDirectory(prefix="openxref-171-derived-") as tmp:
+            root = Path(tmp)
+            tampered_source = root / "tampered-171.json"
+            tampered_source.write_text(
+                json.dumps(json.loads(archived_path.read_text(encoding="utf-8")), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            err = expect_reject(copy.deepcopy(derived), "derived wrong archived source hash", archive_path=tampered_source)
+            self.assertEqual(err.code, "report_consistency_violation")
+            tampered_ref = root / "tampered-169.json"
+            tampered_ref.write_text(
+                json.dumps(json.loads(reference_path.read_text(encoding="utf-8")), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            err = expect_reject(copy.deepcopy(derived), "derived wrong #169 archive hash", reference_report_path=tampered_ref)
+            self.assertEqual(err.code, "reference_report_invalid")
+
     def test_authorized_flow_simulated_layout_reference_and_private_evidence(self) -> None:
         with tempfile.TemporaryDirectory(prefix="openxref-171-auth-") as tmp:
             root = Path(tmp)

@@ -9,7 +9,9 @@ exact clean 基线 `85401c079bacf82361c4d5d51829add8220a500b` 与候选
 计数与 normal/metric wall。**不要求改善，不做优化实现、混合读、重新
 capture/index、服务部署/配置/资源限制修改，也不修改任何生产 Rust 代码。**
 公开新增独立脱敏报告（由父会话在授权环境实跑后写入树外新文件再归档），
-不改写 #164/#166/#168/#169 既有报告、归档或 harness。
+另新增只由原公开报告 events 派生的 per-group matched deltas 报告
+`docs/data/android17-search-phase-attribution-171.group-deltas.json`；均不改写
+#164/#166/#168/#169 既有报告、归档或 harness，也不改写原 #171 归档报告 bytes。
 
 ## 方法与固定参数
 
@@ -17,7 +19,31 @@ capture/index、服务部署/配置/资源限制修改，也不修改任何生�
 - **严格 verifier**：同一脚本 `--verify-report <path>` 调用
   `validate_public_report(report, require_passed=True)`，只接受当前 schema
   `openxref-android17-search-phase-attribution-v1`（version 1），不兼容旧
-  archive；`tool_sha256` 绑定当前脚本 LF-normalized SHA-256（全零/任意值拒绝）。
+  schema；已归档的原 #171 报告通过精确历史 tool digest 兼容。
+  `tool_sha256` 必须精确等于当前脚本 LF-normalized SHA-256；对已归档的
+  authorized 原报告额外只接受精确历史 digest
+  `60ed731249796029c8572a1e9e1cc70c4247476b269bf356f59d74a3903b220f`
+  （不做前缀/大小写/namespace 宽松匹配；零值、未知值、改一位、大小写变化
+  均拒绝，synthetic 报告也不接受该 legacy digest）。
+  - **离线 #169 绑定**：authorized 报告验收要求本地冻结 #169 归档文件
+    `docs/data/android17-search-ab-169.results.json` 的 SHA-256 精确等于
+    `feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b`，
+    并直接读取该归档 events，按 side/class/slot 派生固定参考 counts
+    （`search_unique` slot0 `8187`、slot1 `8194`、`search_no_hit` slot0
+    `8184`，两侧一致）与 `full_scan=false` / `result_count` /
+    `response_complete=true` / `response_truncated=false`，逐事件与 #171
+    绝对计数核对；同时校验 probe read_files 语义：
+    `candidate_files == scanned_files == content_read_files` 且等于 #169
+    观测 counts、`content_read_bytes > 0`、`non_ascii_files == 8184`（由
+    #169 所选搜索冻结观测派生）且 `non_ascii_superset_applied=true`。
+    因此双侧对称/逐 slot/逐 side 的伪造即使重算 summaries/controls 也会被
+    拒；synthetic 模式仍仅用独立 public fixture oracle，不依赖 #169 reference。
+  - **派生 matched deltas 验收**：`--verify-group-deltas <path>` 调用
+    `validate_group_deltas_report(derived)`，先核对原 #171 归档报告
+    SHA-256 精确为 `39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c`
+    且通过上述原报告验收、核对 #169 归档 SHA-256，再从原归档 54 events
+    独立重算全部 per-group matched deltas 与绑定字段并逐项比对；任何数值、
+    绑定 SHA、tool digest、allowlist 或固定文本篡改均拒绝。
 - **两种模式**：
   - `synthetic`：公开确定性 Git 小 fixture（默认 12 文件、seed `171171`、
     non-ASCII ratio `0.25`，含 3 个 non-ASCII 文件与 Kelvin `U+212A` 标记），
@@ -49,12 +75,17 @@ capture/index、服务部署/配置/资源限制修改，也不修改任何生�
     `full_scan=false`、`candidate_files>0`、`scanned_files==candidate_files`、
     `search_unique` result_count=1 / `search_no_hit` result_count=0。
   - 必须提供 `--reference-report <#169 public report>`（缺失 typed
-    `reference_report_missing`）。用 #169 既有 `validate_public_report`
-    （支持其归档 v1 legacy tool digest 与当前 v2 校验及冻结 class 约束）复核，
-    再从该公开报告 events 推导每 side/class/slot 的
+    `reference_report_missing`）。要求该文件 SHA-256 精确等于冻结 #169 归档
+    `feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b`
+    （否则 typed `reference_report_invalid`），再用 #169 既有
+    `validate_public_report`（支持其归档 v1 legacy tool digest 与当前 v2 校验及
+    冻结 class 约束）复核，并从该公开报告 events 推导每 side/class/slot 的
     `candidate_files/scanned_files/full_scan/result_count/response_complete/
     response_truncated`，逐次与 probe 实测计数核对（不一致 typed
-    `reference_counts_mismatch`）。公开报告本身不含 reference 私有信息。
+    `reference_counts_mismatch`）；probe 实测还要求完整搜索
+    `content_read_files == scanned_files == candidate_files == #169 counts`、
+    `content_read_bytes > 0` 且 `non_ascii_superset_applied=true`。公开报告
+    本身不含 reference 私有信息。
   - 必须为两侧提供 `openxref-build-provenance-v1` JSON（不公开、留授权环境），
     字段严格为 `schema/code_commit/version/index_format/dirty/target/profile/
     cargo_locked/binary_sha256/rustc_version`；要求 `target=x86_64-unknown-linux-musl`、
@@ -218,14 +249,49 @@ capture/index、服务部署/配置/资源限制修改，也不修改任何生�
   `no_wal_shm_current_created`。
 - verifier 从公开 events 独立重算并逐项比对：phase sum/residual/容差、
   counts/outcome 一致性、authorized frozen 与 synthetic 独立 oracle 计数
-  约束、side/class/slot 跨 group 确定性、baseline/candidate 成对 parity、
-  schedule 顺序、全部 summary/by_group/comparison/observer overhead/parity/
-  controls、mode flags、tool SHA、固定 limitations 与 redaction 字段；
-  任何未知 key/非固定字符串/隐私 sentinel/旧 schema 一律拒绝。
+  约束、authorized 对冻结 #169 归档 SHA-256 与逐 side/class/slot 绝对
+  candidate/scanned/content_read/full_scan/result/complete/truncated counts
+  的绑定及 read_files/`non_ascii_files` 语义、side/class/slot 跨 group
+  确定性、baseline/candidate 成对 parity、schedule 顺序、全部
+  summary/by_group/comparison/observer overhead/parity/controls、mode flags、
+  exact tool SHA（含仅 archived authorized 允许的精确 legacy digest）、固定
+  limitations 与 redaction 字段；任何未知 key/非固定字符串/隐私 sentinel/
+  旧 schema 一律拒绝。
+
+## 派生 per-group matched deltas 报告（`openxref-android17-search-phase-attribution-group-deltas-v1`）
+
+为满足票面 per-group matched deltas 验收且不重写原测量归档，新增公开派生
+文件 `docs/data/android17-search-phase-attribution-171.group-deltas.json`：
+
+- **严格绑定**：顶层仅固定 allowlist key：
+  `schema/schema_version/tool/tool_sha256/kind/source_report/reference_report/
+  method/descriptive_only/unit/by_class/limitations`；`source_report` 绑定原
+  #171 归档文件名、精确 SHA-256
+  `39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c`、
+  原 schema/version、54 events 与原 legacy tool digest
+  `60ed731249796029c8572a1e9e1cc70c4247476b269bf356f59d74a3903b220f`；
+  `reference_report` 绑定 #169 归档文件名与精确 SHA-256
+  `feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b`；
+  `tool_sha256` 为当前脚本 LF-normalized SHA-256（变更脚本后需重生成派生文件）。
+- **配对定义**：把原归档 54 events 按 `(class, group, slot, repeat)` 配成
+  baseline/candidate 对（`search_unique` 每 group 6 对、3 group 共 18 对；
+  `search_no_hit` 每 group 3 对、3 group 共 9 对，合计 27 对）；
+  `delta = candidate - baseline`（ns，正值为 candidate 更高/更慢）。
+  每个 class/group 输出 `wall_ns`、`normal_wall_ns`、`residual_ns`、
+  `phase_sum_ns` 与 9 个 `phase_ns[field]` 的：两侧 p50（沿用归档 summary
+  的整数 median 约定）、`delta_p50_ns`、ratio、配对 delta 的精确中位数
+  `paired_median_delta_ns`（偶数对为中间两值算术平均，可能为精确 `.5` ns）、
+  min/max 与正/负/零方向对数。全部为**描述性配对观测，不作独立样本
+  显著性/因果/SLO 结论**。
+- **独立验证**：`--verify-group-deltas <path>` 先校验本地原 #171 归档文件
+  bytes SHA-256 精确匹配并调用完整原报告 verifier（含 #169 绑定），再核对
+  #169 文件 SHA-256，并从原归档 events 重算全部 by_class/groups/metrics
+  结构与数值、固定 method/limitations；任何额外 key、篡改 delta、错误绑定
+  SHA、错误 tool digest 或固定文本改动均拒绝。
 
 ## 公开 Git fixture 与负控
 
-`tools/test_bench_android17_search_phase.py` 共 **12 tests**，只使用本地既有
+`tools/test_bench_android17_search_phase.py` 共 **14 tests**，只使用本地既有
 release `xref`（`XREF_BIN` 或 `target/release/xref.exe`）与 clean
 `search_phase_probe`（`XREF_PROBE_BIN` 或
 `target/release/examples/search_phase_probe.exe`），不运行 cargo、不访问
@@ -268,6 +334,25 @@ release `xref`（`XREF_BIN` 或 `target/release/xref.exe`）与 clean
   重算 summaries（仍被直接 frozen 约束/oracle 拒绝）、normal parity false
   重算仍拒绝、隐私 sentinel 在顶层/嵌套 key/limitations/environment/version
   均拒绝且错误不回显。
+- 离线 #169/legacy digest 负控：原归档 `--verify-report` rc0/ok=true；
+  `search_no_hit` 全 18 events 的 `candidate_files/scanned_files/
+  content_read_files` 对称 +1（8184→8185）并重算 summaries/status 仍被拒；
+  逐 slot/逐 side count 偏移、`content_read_files != scanned_files`、
+  `content_read_bytes=0`、`non_ascii_files` 偏离 8184、
+  `non_ascii_superset_applied=false` 均被拒；零值/未知值/改一位 legacy
+  digest/大写 legacy digest 与 synthetic 使用 legacy digest 均被拒，仅原归档
+  精确 legacy digest 通过；#169 归档换成语义相同但字节不同文件（错误 SHA）
+  在显式与默认路径均 typed 拒绝；synthetic 验证在 #169 路径缺失时仍通过。
+- 派生 matched deltas 负控：new 派生文件通过 `--verify-group-deltas`
+  （rc0/ok=true，绑定原 #171 归档与 #169 SHA、27 对）；核验 unique metric
+  wall 三组配对中位 `+6,131,238.5/+11,731,944/+7,178,655.5 ns`
+  （6/6、6/6、6/6 对 candidate 慢，共 18/18）、no-hit
+  `+10,983,114/+6,876,272/+10,351,186 ns`（3/3 每组，共 9/9）、unique
+  candidate_order `-8,630,490/-8,339,678.5/-8,455,880 ns`、no-hit
+  content_read `+18,894,298/+15,610,354/+18,335,164 ns`；篡改任一 delta、
+  方向计数、原归档/#169 绑定 SHA、tool digest（legacy/零值）、method、
+  limitations、descriptive flag、额外顶层/嵌套 key、错误原归档或 #169
+  文件 SHA 均 rejected。
 - 缺失输入：缺 probe / 缺 reference / 缺 config 均 typed 错误且零输出；
   synthetic 尺寸范围、`--baseline-binary` 别名、错误输出路径先于测量拒绝；
   相对 probe 路径先解析为绝对路径再执行并绑定身份（不依赖 PATH 查找）。
@@ -278,7 +363,13 @@ release `xref`（`XREF_BIN` 或 `target/release/xref.exe`）与 clean
 XREF_BIN=$PWD/target/release/xref.exe \
 XREF_PROBE_BIN=$PWD/target/release/examples/search_phase_probe.exe \
 python tools/test_bench_android17_search_phase.py -v
-# -> Ran 12 tests in ~17s, OK（无 cargo 构建；未访问私有数据）
+# -> Ran 14 tests in ~25s, OK（无 cargo 构建；未访问私有数据）
+python tools/bench-android17-search-phase.py \
+  --verify-report docs/data/android17-search-phase-attribution-171.results.json
+# -> ok=true, fixture_kind=authorized_existing_fixed_snapshot, status=passed, events=54
+python tools/bench-android17-search-phase.py \
+  --verify-group-deltas docs/data/android17-search-phase-attribution-171.group-deltas.json
+# -> ok=true, classes=2, groups=3, pairs=27
 ```
 
 ## 复跑命令（占位符不进入公仓）
@@ -439,6 +530,35 @@ SHA-256 `39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c`），
     这是单机 warm in-process 聚合观测，不构成因果或 SLO 结论；public
     report 不补造 `#166` probe v2 没有的 `#168` candidate_order 专属 work
     字段，排序差异只通过既有 `candidate_order_ns` 观察到。
+- **per-group matched deltas（派生报告，2026-12-25 由原归档 54 events 重算，不重跑私有 workload）**：
+  原 #171 归档报告 bytes 保持不变；新派生报告
+  `docs/data/android17-search-phase-attribution-171.group-deltas.json`
+  绑定原归档 SHA-256
+  `39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c` 与
+  #169 归档 SHA-256
+  `feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b`，
+  配对键为 `(class, group, slot, repeat)`、`delta = candidate - baseline`
+  ns（正值为 candidate 更高/更慢；`unique` 每组 6 对/共 18，`no_hit` 每组
+  3 对/共 9）。配对中位 delta（单位 ms，由 JSON 精确 ns 换算并四舍五入；
+  JSON 保留精确 ns，个别偶数对中位为 `.5` ns）：
+
+  | class | group | pairs | metric wall | normal wall | candidate_order | content_read | wall 正值对/慢 |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | `search_unique` | 0 | 6 | +6.131 | +6.256 | -8.630 | +14.998 | 6/6 |
+  | `search_unique` | 1 | 6 | +11.732 | +11.366 | -8.340 | +19.793 | 6/6 |
+  | `search_unique` | 2 | 6 | +7.179 | +5.916 | -8.456 | +15.647 | 6/6 |
+  | `search_no_hit` | 0 | 3 | +10.983 | +9.587 | -8.351 | +18.894 | 3/3 |
+  | `search_no_hit` | 1 | 3 | +6.876 | +2.618 | -8.565 | +15.610 | 3/3 |
+  | `search_no_hit` | 2 | 3 | +10.351 | +6.246 | -8.345 | +18.335 | 3/3 |
+
+  `search_unique` metric wall 三组配对中位数分别精确为
+  `+6,131,238.5/+11,731,944/+7,178,655.5 ns`（18/18 对 candidate 慢）；
+  `search_no_hit` 为 `+10,983,114/+6,876,272/+10,351,186 ns`（9/9 对慢）；
+  `search_unique` candidate_order 为
+  `-8,630,490/-8,339,678.5/-8,455,880 ns`；`search_no_hit` content_read 为
+  `+18,894,298/+15,610,354/+18,335,164 ns`。全部是同一归档数据的描述性配对
+  差异，**不作独立样本显著性/因果/SLO 推断**；normal wall 在 unique group2
+  有 1/6 对为负但仍以中位/方向计数如实给出。
 - **控制/隐私**：`controls` 全部 12 项为 true（含
   `binary_identity_ok`, `probe_identity_bound`, `probe_schema_v2_ok`,
   `normal_instrumented_parity_ok`, `oracle_all_ok`, `result_parity_ok`,
@@ -464,5 +584,8 @@ SHA-256 `39bb192148854c023b05d7a6ff6b3c7ee9c4ee0d989581a668acc0a905af3f5c`），
   非阈值。
 - probe schema v2 无 #168 candidate_order 专属 work 字段，两侧均不报告；
   synthetic fixture 规模不代表私有 AOSP/授权快照。
+- 派生 per-group matched deltas 仅由原归档公开 events 重算，是描述性配对
+  观测，不构成独立样本显著性、因果或跨主机推断；原 #171/#169 归档 bytes
+  未改写，未重新运行私有 workload。
 - 公开报告不含私有 repo/revision/query/path/source/coords/pin/digest/URL/
   IP/raw response/error/环境坐标；私有 evidence 仅留授权环境本地，不入 Git。
