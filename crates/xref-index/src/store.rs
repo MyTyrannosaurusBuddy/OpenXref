@@ -1391,6 +1391,30 @@ impl Store {
         })
     }
 
+    /// Opt-in truly non-writing immutable read-only connection
+    /// (`mode=ro&immutable=1` + `PRAGMA query_only=ON`). Used only by the
+    /// diagnostic probe path so opening a fixed published generation never
+    /// creates `index.sqlite-wal`/`index.sqlite-shm` in the read-only index
+    /// tree. Default production `Store::open` behavior is unchanged.
+    pub fn open_immutable(path: &Path) -> Result<Self> {
+        let db_path = canonical_database_path(path)?;
+        let uri = crate::symbol_trigram_offline::immutable_sqlite_uri(&db_path)
+            .map_err(|error| anyhow::anyhow!("build immutable SQLite URI: {error}"))?;
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&uri, flags)
+            .with_context(|| format!("open immutable {}", db_path.display()))?;
+        conn.execute_batch("PRAGMA query_only=ON;")
+            .with_context(|| format!("set query_only on immutable {}", db_path.display()))?;
+        Ok(Self {
+            conn,
+            db_path,
+            read_only: true,
+            include_index: OnceLock::new(),
+        })
+    }
+
     /// Open a copied/staged index database for writing.
     pub fn open_rw(path: &Path) -> Result<Self> {
         // Lock the real database file path at open time; later CWD changes

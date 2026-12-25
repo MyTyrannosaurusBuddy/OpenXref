@@ -745,7 +745,7 @@ fn percent_encode_sqlite_uri_path(path: &str) -> String {
     encoded
 }
 
-fn immutable_sqlite_uri(database_path: &Path) -> Result<String, OfflineTrigramError> {
+pub(crate) fn immutable_sqlite_uri(database_path: &Path) -> Result<String, OfflineTrigramError> {
     let text = database_path
         .to_str()
         .ok_or_else(|| OfflineTrigramError::Storage {

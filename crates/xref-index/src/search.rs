@@ -347,7 +347,7 @@ impl Drop for PooledSearcher {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub path: String,
     /// 1-based line (display).
@@ -498,7 +498,7 @@ pub struct AstCandidatePlan {
     pub degraded_reason: Option<AstPlanDegradedReason>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchOutcome {
     pub hits: Vec<SearchHit>,
     pub files_matched: usize,
@@ -509,6 +509,41 @@ pub struct SearchOutcome {
     pub full_scan: bool,
     /// True when the query could not be fully evaluated (e.g. unsupported regex).
     pub degraded: bool,
+}
+
+/// Opt-in diagnostic phase accounting for one in-process full-text search.
+/// Not emitted by HTTP/CLI and not used by the default search path. Phases are
+/// sequential non-overlapping elapsed-time buckets around existing work; sum
+/// may differ from outer search wall time due to checkpoint/observer overhead.
+/// Counters are semantic work counts, not times:
+/// `candidate_files >= scanned_files >= content_read_files`, where path/lang
+/// filters run between candidate and scanned, and content availability is
+/// checked between scanned and content-read. `content_read_bytes` is the sum
+/// of bytes read for `content_read_files`. `non_ascii_superset_applied` records
+/// whether the case-insensitive non-ASCII superset policy was applied to a
+/// constrained (non-full-scan) candidate set. `files_matched` counts files
+/// whose full query verified, and `hits_returned` is the number of hits in the
+/// returned outcome.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchPhaseMetrics {
+    pub compile_ns: u64,
+    pub candidate_plan_ns: u64,
+    pub candidate_order_ns: u64,
+    pub candidate_filter_ns: u64,
+    pub content_read_ns: u64,
+    pub verify_match_ns: u64,
+    pub hit_collect_ns: u64,
+    pub final_sort_ns: u64,
+    pub candidate_files: usize,
+    pub scanned_files: usize,
+    pub content_read_files: usize,
+    pub content_read_bytes: usize,
+    pub files_matched: usize,
+    pub hits_returned: usize,
+    pub non_ascii_files: usize,
+    pub non_ascii_superset_applied: bool,
+    pub full_scan: bool,
+    pub truncated: bool,
 }
 
 impl Searcher {
@@ -524,6 +559,17 @@ impl Searcher {
     pub fn open_generation(_root: &Path, index_dir: &Path, generation: &str) -> Result<Self> {
         let snapshot = load_generation(index_dir, generation)?;
         let store = Store::open(&snapshot.sqlite_path)?;
+        Self::from_snapshot(snapshot, store).map_err(Into::into)
+    }
+
+    /// Opt-in diagnostic searcher over one explicitly pinned generation using
+    /// a truly non-writing immutable read-only SQLite connection
+    /// (`mode=ro&immutable=1`). Opening and querying never create WAL/SHM
+    /// sidecars in the index tree, never read or change CURRENT, and never
+    /// alter default production `open_generation` behavior.
+    pub fn open_generation_immutable(index_dir: &Path, generation: &str) -> Result<Self> {
+        let snapshot = load_generation_with_store(index_dir, generation, true)?;
+        let store = Store::open_immutable(&snapshot.sqlite_path)?;
         Self::from_snapshot(snapshot, store).map_err(Into::into)
     }
 
@@ -573,6 +619,14 @@ pub fn load_snapshot(index_dir: &Path) -> Result<Arc<SnapshotData>> {
 /// CURRENT; missing, corrupt or incompatible generations fail explicitly so a
 /// caller can never silently fall back to another generation.
 pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<SnapshotData>> {
+    load_generation_with_store(index_dir, generation, false)
+}
+
+fn load_generation_with_store(
+    index_dir: &Path,
+    generation: &str,
+    immutable_store: bool,
+) -> Result<Arc<SnapshotData>> {
     validate_generation_id(generation)?;
     let gen_dir = index_dir.join("generations").join(generation);
     let manifest_path = gen_dir.join("manifest.json");
@@ -661,7 +715,11 @@ pub fn load_generation(index_dir: &Path, generation: &str) -> Result<Arc<Snapsho
     // change must never make this snapshot point at another index directory.
     let sqlite_path = fs::canonicalize(&sqlite_path_raw)
         .with_context(|| format!("canonicalize generation '{generation}' index.sqlite"))?;
-    let store = Store::open(&sqlite_path)?;
+    let store = if immutable_store {
+        Store::open_immutable(&sqlite_path)?
+    } else {
+        Store::open(&sqlite_path)?
+    };
     let fmt: u32 = store
         .get_meta("format")?
         .and_then(|s| s.parse().ok())
@@ -906,6 +964,39 @@ impl Searcher {
         limit: usize,
         check_deadline: &mut dyn FnMut() -> bool,
     ) -> Result<SearchOutcome> {
+        self.search_with_checkpoint_metrics(q, limit, check_deadline, None)
+    }
+
+    /// Opt-in diagnostic variant returning phase durations/counters without
+    /// changing search semantics, ordering, limits or default/HTTP behavior.
+    pub fn search_with_phase_metrics(
+        &self,
+        q: &Query,
+        limit: usize,
+    ) -> Result<(SearchOutcome, SearchPhaseMetrics)> {
+        let mut metrics = SearchPhaseMetrics::default();
+        let mut check_deadline = || false;
+        let outcome =
+            self.search_with_checkpoint_metrics(q, limit, &mut check_deadline, Some(&mut metrics))?;
+        Ok((outcome, metrics))
+    }
+
+    fn search_with_checkpoint_metrics(
+        &self,
+        q: &Query,
+        limit: usize,
+        check_deadline: &mut dyn FnMut() -> bool,
+        mut metrics: Option<&mut SearchPhaseMetrics>,
+    ) -> Result<SearchOutcome> {
+        macro_rules! add_phase_ns {
+            ($field:ident, $start:expr) => {
+                if let (Some(start), Some(m)) = ($start, metrics.as_deref_mut()) {
+                    m.$field = m
+                        .$field
+                        .saturating_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                }
+            };
+        }
         if q.symbols().next().is_some() {
             return Err(QueryError(
                 "sym: is not supported by full-text search; use the symbol endpoint".into(),
@@ -918,6 +1009,7 @@ impl Searcher {
             )
             .into());
         }
+        let compile_start = metrics.as_ref().map(|_| Instant::now());
         // 1. Compile patterns. Unsupported regex dialects are an error: we
         //    never silently change the query's semantics.
         let mut compiled: Vec<Regex> = Vec::new();
@@ -935,8 +1027,11 @@ impl Searcher {
             compiled.push(re);
         }
         if compiled.is_empty() {
+            add_phase_ns!(compile_ns, compile_start);
             return Ok(SearchOutcome::default());
         }
+        add_phase_ns!(compile_ns, compile_start);
+        let plan_start = metrics.as_ref().map(|_| Instant::now());
 
         // 2. Conservative trigram constraint from the HIR of every pattern.
         let mut parts: Vec<Constraint> = Vec::new();
@@ -981,6 +1076,13 @@ impl Searcher {
             .as_ref()
             .map(|s| s.len())
             .unwrap_or(self.snapshot.files.len());
+        if let Some(m) = metrics.as_deref_mut() {
+            m.non_ascii_files = self.snapshot.files.values().filter(|f| !f.is_ascii).count();
+            m.non_ascii_superset_applied = !q.case_sensitive && candidate.is_some();
+            m.candidate_files = candidate_files;
+            m.full_scan = full_scan;
+        }
+        add_phase_ns!(candidate_plan_ns, plan_start);
         // Also checkpoint after candidate planning: a query with an empty
         // candidate set must not return a successful empty result after the
         // deadline has expired.
@@ -992,6 +1094,7 @@ impl Searcher {
             .into());
         }
 
+        let order_start = metrics.as_ref().map(|_| Instant::now());
         // 3. File-level filters.
         let file_res: Vec<Regex> = q
             .file_filters()
@@ -1024,6 +1127,7 @@ impl Searcher {
             pa.cmp(pb).then(a.cmp(b))
         });
 
+        add_phase_ns!(candidate_order_ns, order_start);
         // 4. Exact evaluation: a file must match the complete query (every
         //    pattern) before any hit is collected.
         let mut hits: Vec<SearchHit> = Vec::new();
@@ -1040,10 +1144,13 @@ impl Searcher {
                 }
                 .into());
             }
+            let filter_start = metrics.as_ref().map(|_| Instant::now());
             let Some(meta) = self.snapshot.files.get(&id) else {
+                add_phase_ns!(candidate_filter_ns, filter_start);
                 continue;
             };
             if !file_res.is_empty() && !file_res.iter().all(|re| re.is_match(&meta.path)) {
+                add_phase_ns!(candidate_filter_ns, filter_start);
                 continue;
             }
             if !langs.is_empty()
@@ -1051,22 +1158,35 @@ impl Searcher {
                     .iter()
                     .any(|filter| lang_filter_matches(filter, &meta.lang))
             {
+                add_phase_ns!(candidate_filter_ns, filter_start);
                 continue;
             }
             if neg_res.iter().any(|re| re.is_match(&meta.path)) {
+                add_phase_ns!(candidate_filter_ns, filter_start);
                 continue;
             }
+            add_phase_ns!(candidate_filter_ns, filter_start);
             scanned += 1;
+            let content_start = metrics.as_ref().map(|_| Instant::now());
             let Some(bytes) = self.content_bytes(meta) else {
+                add_phase_ns!(content_read_ns, content_start);
                 continue;
             };
             let text = String::from_utf8_lossy(bytes);
             let line_starts = line_starts(bytes);
+            if let Some(m) = metrics.as_deref_mut() {
+                m.content_read_files += 1;
+                m.content_read_bytes = m.content_read_bytes.saturating_add(bytes.len());
+            }
+            add_phase_ns!(content_read_ns, content_start);
 
             // Already at the limit: probe one more candidate to distinguish
             // "exactly limit" from "more matches were dropped".
             if hits.len() >= limit {
-                if compiled.iter().all(|re| re.is_match(&text)) {
+                let verify_start = metrics.as_ref().map(|_| Instant::now());
+                let matched = compiled.iter().all(|re| re.is_match(&text));
+                add_phase_ns!(verify_match_ns, verify_start);
+                if matched {
                     truncated = true;
                     break 'files;
                 }
@@ -1074,9 +1194,13 @@ impl Searcher {
             }
 
             // Verify the full query first (implicit AND over all patterns).
-            if !compiled.iter().all(|re| re.is_match(&text)) {
+            let verify_start = metrics.as_ref().map(|_| Instant::now());
+            let verified = compiled.iter().all(|re| re.is_match(&text));
+            add_phase_ns!(verify_match_ns, verify_start);
+            if !verified {
                 continue;
             }
+            let collect_start = metrics.as_ref().map(|_| Instant::now());
             files_matched.insert(id);
 
             // Collect and sort all hits of this file before applying the
@@ -1138,22 +1262,30 @@ impl Searcher {
                 truncated = true;
             }
             file_hits.sort_by(|a, b| a.line.cmp(&b.line).then(a.col.cmp(&b.col)));
+            let mut hit_limit_hit = false;
             for h in file_hits {
                 if hits.len() >= limit {
                     truncated = true;
-                    break 'files;
+                    hit_limit_hit = true;
+                    break;
                 }
                 hits.push(h);
+            }
+            add_phase_ns!(hit_collect_ns, collect_start);
+            if hit_limit_hit {
+                break 'files;
             }
         }
 
         // Group deterministically: path, then line.
+        let sort_start = metrics.as_ref().map(|_| Instant::now());
         hits.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)
                 .then(a.line.cmp(&b.line))
                 .then(a.col.cmp(&b.col))
         });
+        add_phase_ns!(final_sort_ns, sort_start);
         if check_deadline() {
             return Err(SearchDeadlineExceeded {
                 scanned_files: scanned,
@@ -1162,7 +1294,7 @@ impl Searcher {
             .into());
         }
 
-        Ok(SearchOutcome {
+        let outcome = SearchOutcome {
             hits,
             files_matched: files_matched.len(),
             candidate_files,
@@ -1170,7 +1302,16 @@ impl Searcher {
             truncated,
             full_scan,
             degraded: false,
-        })
+        };
+        if let Some(m) = metrics {
+            m.candidate_files = outcome.candidate_files;
+            m.scanned_files = outcome.scanned_files;
+            m.files_matched = outcome.files_matched;
+            m.hits_returned = outcome.hits.len();
+            m.truncated = outcome.truncated;
+            m.full_scan = outcome.full_scan;
+        }
+        Ok(outcome)
     }
 
     /// Plan conservative file candidates for an opt-in `QueryAst` v1 using

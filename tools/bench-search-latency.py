@@ -1,0 +1,1882 @@
+#!/usr/bin/env python3
+"""Public reproducible full-text search single-query latency attribution (#166).
+
+This is an opt-in environment diagnostic harness. It builds a deterministic
+public synthetic Git fixture with a fixed seed and controllable ASCII/non-ASCII
+ratio (including Kelvin U+212A), indexes it with a clean `xref index` run, runs
+a frozen small query set with >=3 measured repeats after warmup, gathers the
+in-process opt-in phase breakdown through `search_phase_probe` when available,
+and validates every observed hit/order/coordinate/completeness/counter against
+an independent raw Git blob oracle.
+
+It does not modify production search/HTTP/index semantics or budgets, does not
+read private corpora or #164 artifacts, and never overwrites an output file.
+The public JSON report is strict allowlisted; it contains no private paths,
+revisions or queries. It is an environment diagnostic, not an SLO and cannot
+explain #164, private corpora or AOSP behavior.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import ctypes
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+TOOL = "tools/bench-search-latency.py"
+SCHEMA = "openxref-search-latency-attribution-v1"
+SCHEMA_VERSION = 1
+DEFAULT_SEED = 166166
+DEFAULT_NON_ASCII_RATIO = 0.25
+DEFAULT_SIZES = (10000, 100000)
+DEFAULT_REPEATS = 5
+DEFAULT_WARMUP = 1
+MIN_REPEATS = 3
+MAX_REPEATS = 50
+MIN_WARMUP = 1
+MAX_WARMUP = 10
+MAX_FILES = 200000
+PER_FILE_MATCH_CAP = 500
+MAX_SIZES = 4
+EST_BYTES_PER_FILE = 512
+EST_MEMORY_PER_FILE = 2048
+MIN_FREE_DISK_BYTES = 64 * 1024 * 1024
+MIN_FREE_MEMORY_BYTES = 64 * 1024 * 1024
+KELVIN_SIGN = "\u212a"
+
+COMMON_MARKER = "COMMON166TOKEN"
+UNIQUE_MARKER = "ZQX166UNIQUEMARKER"
+LITERAL_DOT_MARKER = "LIT166A.B"
+LITERAL_AXB_MARKER = "LIT166AXB"
+SHORT_MARKER = "Q7"
+DENSE_MARKER = "CAPDENSE166"
+KELVIN_MARKER = "\u212a" + "elvin166marker"
+
+PHASE_FIELDS = (
+    "compile_ns",
+    "candidate_plan_ns",
+    "candidate_order_ns",
+    "candidate_filter_ns",
+    "content_read_ns",
+    "verify_match_ns",
+    "hit_collect_ns",
+    "final_sort_ns",
+)
+
+COUNTER_FIELDS = (
+    "candidate_files",
+    "scanned_files",
+    "content_read_files",
+    "content_read_bytes",
+    "files_matched",
+    "hits_returned",
+    "non_ascii_files",
+    "non_ascii_superset_applied",
+    "full_scan",
+    "truncated",
+)
+
+# Frozen small query set. `text` is a literal substring pattern (the oracle
+# uses the literal itself, escaping regex metacharacters, matching the search
+# parser). Query strings in the report are represented only by stable id and
+# category, never by raw text.
+FROZEN_QUERIES: list[dict[str, Any]] = [
+    {
+        "id": "unique_case_insensitive",
+        "category": "unique_hit_case_insensitive",
+        "text": "zqx166uniquemarker",
+        "case_sensitive": False,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "unique_case_sensitive",
+        "category": "unique_hit_case_sensitive",
+        "text": UNIQUE_MARKER,
+        "case_sensitive": True,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "case_sensitive_no_hit",
+        "category": "case_sensitive_no_hit",
+        "text": "zqx166uniquemarker",
+        "case_sensitive": True,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "absent_no_hit",
+        "category": "absent_no_hit",
+        "text": "no_such_166token",
+        "case_sensitive": False,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "short_full_scan",
+        "category": "short_full_scan",
+        "text": "q7",
+        "case_sensitive": False,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "high_frequency_limit",
+        "category": "high_frequency_limited",
+        "text": "common166token",
+        "case_sensitive": False,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "per_file_cap",
+        "category": "per_file_cap_partial",
+        "text": "capdense166",
+        "case_sensitive": False,
+        "path_regex": None,
+        # The CLI JSON route caps limit at 200; the fixture still has >500
+        # matches in one file, so this query exercises per-file cap + partial
+        # paging in both probe and CLI-fallback modes.
+        "limit": 200,
+    },
+    {
+        "id": "path_filter",
+        "category": "optional_path_filter",
+        "text": "common166token",
+        "case_sensitive": False,
+        "path_regex": "^src/alpha/",
+        "limit": 7,
+    },
+    {
+        "id": "unicode_kelvin_positive",
+        "category": "unicode_casefold_kelvin_positive",
+        "text": "kelvin166marker",
+        "case_sensitive": False,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "unicode_kelvin_case_sensitive_no_hit",
+        "category": "unicode_casefold_kelvin_case_sensitive_no_hit",
+        "text": "kelvin166marker",
+        "case_sensitive": True,
+        "path_regex": None,
+        "limit": 20,
+    },
+    {
+        "id": "literal_dot_negative_control",
+        "category": "literal_dot_specificity_control",
+        "text": "lit166a.b",
+        "case_sensitive": False,
+        "path_regex": None,
+        "limit": 20,
+    },
+]
+
+LIMITATIONS = [
+    "Environment diagnostic only; not a latency SLO, production guarantee, or capacity plan.",
+    "Public synthetic fixture with fixed seed; cannot explain or attribute the #164 musl aggregate, private corpora, or AOSP/Android17 production behavior.",
+    "Warm in-process observations on one host; no cache drop, no concurrency, and phase breakdown depends on the opt-in probe example being available.",
+    "Phase timers are sequential non-overlapping elapsed buckets around existing search work; the sum may be below outer wall time due to untimed checkpoints/observer overhead and is checked not to exceed wall time (never double-counted).",
+    "CLI fallback wall time includes per-invocation process startup and snapshot load; it is not comparable to in-process probe phase breakdown.",
+    "Public report allowlist contains only public synthetic identifiers, aggregate counts/bytes/timings, fixed query classes and synthetic hit coordinates; no private paths, revisions or queries are included.",
+    "Attribution status is insufficient_to_attribute unless all oracle/counter/phase/no-double-count checks pass with probe phase counters; even then it describes only this public synthetic environment diagnostic.",
+]
+
+PHASE_BOUNDARIES = {
+    "ordering": list(PHASE_FIELDS),
+    "non_overlapping_sequential": True,
+    "double_counted": False,
+    "note": (
+        "Each phase is a sequential non-overlapping elapsed bucket around "
+        "existing search work: compile -> candidate_plan -> candidate_order "
+        "(filter compile + deterministic id order) -> per-candidate "
+        "candidate_filter -> content_read -> verify -> hit_collect -> "
+        "final_sort. Counters are semantic counts, not time. Untimed "
+        "checkpoints/observer overhead can make the phase sum smaller than "
+        "outer wall time; every measured run is checked for sum(phases) <= wall."
+    ),
+}
+
+# Strict public report structural allowlist.
+TOP_KEYS = {
+    "schema",
+    "schema_version",
+    "kind",
+    "binary",
+    "environment",
+    "parameters",
+    "sizes",
+    "attribution",
+    "phase_boundaries",
+    "limitations",
+    "controls",
+}
+BINARY_KEYS = {"name", "sha256", "build_info"}
+BUILD_INFO_KEYS = {"version", "commit", "dirty", "index_format"}
+ENVIRONMENT_KEYS = {
+    "platform",
+    "system",
+    "machine",
+    "cpu_count",
+    "ram_total_kb",
+    "available_memory_bytes",
+    "disk_free_bytes",
+    "python",
+    "timing_method",
+}
+PARAMETER_KEYS = {
+    "sizes",
+    "seed",
+    "non_ascii_ratio",
+    "repeats",
+    "warmup",
+    "probe_available",
+    "query_ids",
+}
+SIZE_KEYS = {"files", "fixture", "index", "queries", "controls"}
+FIXTURE_KEYS = {"files", "bytes", "non_ascii_files", "seed", "non_ascii_ratio"}
+INDEX_KEYS = {
+    "indexed_files",
+    "skipped_files",
+    "symbols",
+    "refs",
+    "index_files",
+    "index_bytes",
+    "format",
+}
+SIZE_CONTROL_KEYS = {
+    "oracle_passed",
+    "phase_no_double_count",
+    "counters_consistent",
+}
+QUERY_KEYS = {
+    "id",
+    "category",
+    "limit",
+    "timing_method",
+    "repeats",
+    "warmup",
+    "wall_ns",
+    "phase_ns",
+    "phase_sum_ns",
+    "counters",
+    "outcome",
+    "oracle",
+    "hits",
+}
+WALL_KEYS = {"p50", "p95", "max", "min", "samples_ns"}
+COUNTER_KEYS = set(COUNTER_FIELDS)
+OUTCOME_KEYS = {"complete", "truncated", "next_offset", "hits_returned"}
+ORACLE_KEYS = {
+    "passed",
+    "hit_count",
+    "order_and_coords",
+    "complete_truncated_next_offset",
+    "counters_and_flags",
+    "expected_complete",
+    "expected_truncated",
+    "expected_next_offset",
+}
+HIT_KEYS = {
+    "path",
+    "line",
+    "col",
+    "start_byte",
+    "end_byte",
+    "start_line",
+    "start_character",
+    "end_line",
+    "end_character",
+    "text",
+    "kind",
+    "highlight_start",
+    "highlight_end",
+}
+# Free-form snippet text is validated internally against the oracle but not
+# copied into the public report (report uses a strict coordinate allowlist).
+PUBLIC_HIT_KEYS = HIT_KEYS - {"text"}
+ATTRIBUTION_KEYS = {"status", "reasons", "explains_164", "scope"}
+PHASE_BOUNDARY_KEYS = {
+    "ordering",
+    "non_overlapping_sequential",
+    "double_counted",
+    "note",
+}
+TOP_CONTROL_KEYS = {
+    "oracle_passed",
+    "phase_no_double_count",
+    "counters_consistent",
+}
+FORBIDDEN_KEYS = {
+    "query",
+    "query_text",
+    "raw_query",
+    "root",
+    "repo",
+    "repo_path",
+    "index_path",
+    "work_dir",
+    "revision",
+    "git_revision",
+    "git_commit",
+    "private",
+    "private_path",
+    "absolute_path",
+    "raw_output",
+    "stderr",
+    "stdout",
+}
+
+
+class BenchError(Exception):
+    """Typed harness failure with a stable code."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# Backward-friendly alias used by some harness tests.
+HarnessError = BenchError
+
+
+def fail(code: str, message: str) -> None:
+    raise BenchError(code, message)
+
+
+def parse_sizes(text: str) -> list[int]:
+    raw = str(text).strip()
+    if not raw:
+        fail("bad_arguments", "--sizes must be a comma-separated list of positive integers")
+    sizes: list[int] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or not re.fullmatch(r"[0-9]+", token):
+            fail("bad_arguments", "--sizes must contain positive decimal integers")
+        value = int(token)
+        if value <= 0:
+            fail("bad_arguments", "--sizes entries must be positive")
+        if value > MAX_FILES:
+            fail(
+                "insufficient_resources",
+                f"size {value} exceeds supported maximum {MAX_FILES}",
+            )
+        if value in sizes:
+            fail("bad_arguments", "--sizes entries must be distinct")
+        sizes.append(value)
+    if not (1 <= len(sizes) <= MAX_SIZES):
+        fail("bad_arguments", f"--sizes supports 1..={MAX_SIZES} entries")
+    return sizes
+
+
+def query_string(spec: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if spec["case_sensitive"]:
+        parts.append("case:yes")
+    if spec.get("path_regex"):
+        parts.append("file:" + spec["path_regex"])
+    parts.append(spec["text"])
+    return " ".join(parts)
+
+
+def fixture_path(index: int) -> str:
+    bucket = ("alpha", "beta", "gamma")[index % 3]
+    return f"src/{bucket}/file_{index:06d}.c"
+
+
+def non_ascii_target(size: int, ratio: float) -> int:
+    if not math.isfinite(ratio) or ratio < 0.0 or ratio > 1.0:
+        fail("bad_arguments", "--non-ascii-ratio must be in [0, 1]")
+    return max(0, min(size, int(round(size * ratio))))
+
+
+def fixture_file_content(index: int, size: int, seed: int, kelvin_index: int, non_ascii: bool) -> str:
+    path = fixture_path(index)
+    digest = hashlib.sha256(f"{seed}:{size}:{path}".encode("utf-8")).hexdigest()
+    lines = [
+        f"/* public synthetic fixture {path} seed {seed} */",
+        f"const int common_marker_166 = {COMMON_MARKER};",
+        f"static int value_{index}(void) {{",
+        f"    return 0x{digest[:8]}; /* {digest[8:24]} */",
+        "}",
+    ]
+    if index == 0:
+        lines.append(f'const char *unique_166 = "{UNIQUE_MARKER}";')
+    if index == 1:
+        lines.append(f'const char *literal_dot = "{LITERAL_DOT_MARKER}";')
+    if index == 2:
+        lines.append(f'const char *literal_axb = "{LITERAL_AXB_MARKER}";')
+    if index % 5 == 0:
+        lines.append(f"const int short_marker_{SHORT_MARKER} = {index};")
+    if non_ascii:
+        lines.append(f'const char *unicode_note_{index} = "公开合成非ASCII";')
+    if index == kelvin_index:
+        lines.append(f'const char *kelvin_marker = "{KELVIN_MARKER}";')
+    if index == size - 1:
+        for line_no in range(510):
+            lines.append(
+                f"const int dense_line_{line_no:03d} = {DENSE_MARKER};"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def generate_fixture(root: Path, size: int, seed: int, non_ascii_ratio: float) -> dict[str, Any]:
+    """Create deterministic fixture files and return public aggregate metadata."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    n_non_ascii = non_ascii_target(size, non_ascii_ratio)
+    kelvin_index = n_non_ascii - 1 if n_non_ascii > 0 else -1
+    total_bytes = 0
+    digest = hashlib.sha256()
+    for index in range(size):
+        rel = fixture_path(index)
+        content = fixture_file_content(
+            index,
+            size,
+            seed,
+            kelvin_index,
+            index < n_non_ascii,
+        )
+        data = content.encode("utf-8")
+        total_bytes += len(data)
+        digest.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return {
+        "root": str(root),
+        "files": size,
+        "bytes": total_bytes,
+        "non_ascii_files": n_non_ascii,
+        "seed": seed,
+        "non_ascii_ratio": non_ascii_ratio,
+        "content_digest_sha256": digest.hexdigest(),
+    }
+
+
+def public_fixture_info(info: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "files": int(info["files"]),
+        "bytes": int(info["bytes"]),
+        "non_ascii_files": int(info["non_ascii_files"]),
+        "seed": int(info["seed"]),
+        "non_ascii_ratio": float(info["non_ascii_ratio"]),
+    }
+
+
+def run_capture(
+    cmd: list[Any],
+    *,
+    cwd: Path | str | None = None,
+    timeout: int = 120,
+    env: dict[str, str] | None = None,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            [str(part) for part in cmd],
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        fail("command_timeout", f"command timed out after {timeout}s")
+    except OSError as exc:
+        fail("command_failed", f"failed to execute command: {type(exc).__name__}")
+
+
+def run_checked(
+    cmd: list[Any],
+    *,
+    cwd: Path | str | None = None,
+    timeout: int = 120,
+    env: dict[str, str] | None = None,
+    input_bytes: bytes | None = None,
+    code: str = "command_failed",
+) -> subprocess.CompletedProcess[bytes]:
+    result = run_capture(cmd, cwd=cwd, timeout=timeout, env=env, input_bytes=input_bytes)
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace")[-1000:]
+        stdout = result.stdout.decode("utf-8", errors="replace")[-1000:]
+        fail(
+            code,
+            f"command failed ({result.returncode}): {Path(str(cmd[0])).name}; "
+            f"stdout={stdout!r} stderr={stderr!r}",
+        )
+    return result
+
+
+def git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env["LC_ALL"] = "C"
+    env["GIT_AUTHOR_DATE"] = "2000-01-01T00:00:00+0000"
+    env["GIT_COMMITTER_DATE"] = "2000-01-01T00:00:00+0000"
+    return env
+
+
+def create_git_fixture(root: Path) -> None:
+    root = Path(root)
+    env = git_env()
+    run_checked(["git", "-c", "init.defaultBranch=main", "init", "-q"], cwd=root, env=env, code="fixture_failed")
+    run_checked(["git", "-C", root, "config", "user.name", "public-fixture"], env=env, code="fixture_failed")
+    run_checked(["git", "-C", root, "config", "user.email", "fixture@example.invalid"], env=env, code="fixture_failed")
+    run_checked(["git", "-C", root, "add", "-A"], env=env, code="fixture_failed")
+    run_checked(
+        ["git", "-C", root, "commit", "-q", "-m", "public synthetic search latency fixture"],
+        env=env,
+        code="fixture_failed",
+    )
+
+
+def read_git_blobs(repo: Path) -> list[tuple[str, bytes]]:
+    """Read raw blob bytes from Git objects (never the working tree)."""
+    repo = Path(repo)
+    tree = run_capture(
+        ["git", "-C", repo, "ls-tree", "-r", "-z", "HEAD"],
+        timeout=300,
+        env=git_env(),
+    )
+    if tree.returncode != 0:
+        fail("oracle_failed", "git ls-tree failed while reading raw oracle blobs")
+    entries: list[tuple[str, str]] = []
+    for record in tree.stdout.split(b"\0"):
+        if not record:
+            continue
+        try:
+            meta, raw_path = record.split(b"\t", 1)
+            _mode, kind, oid = meta.split()
+        except ValueError:
+            fail("oracle_failed", "malformed git ls-tree record")
+        if kind != b"blob":
+            continue
+        try:
+            path = raw_path.decode("utf-8")
+            entries.append((path, oid.decode("ascii")))
+        except UnicodeDecodeError:
+            fail("oracle_failed", "non-UTF-8 path in synthetic fixture repository")
+    if not entries:
+        fail("oracle_failed", "synthetic fixture repository has no blobs")
+    request = ("\n".join(oid for _, oid in entries) + "\n").encode("ascii")
+    batch = run_capture(
+        ["git", "-C", repo, "cat-file", "--batch"],
+        timeout=600,
+        env=git_env(),
+        input_bytes=request,
+    )
+    if batch.returncode != 0:
+        fail("oracle_failed", "git cat-file --batch failed while reading raw oracle blobs")
+    data = batch.stdout
+    pos = 0
+    blobs: list[tuple[str, bytes]] = []
+    for path, expected_oid in entries:
+        newline = data.find(b"\n", pos)
+        if newline < 0:
+            fail("oracle_failed", "truncated git cat-file header")
+        header = data[pos:newline].decode("ascii", errors="replace").split()
+        pos = newline + 1
+        if len(header) != 3 or header[0] != expected_oid or header[1] != "blob":
+            fail("oracle_failed", "unexpected git cat-file header")
+        try:
+            size = int(header[2])
+        except ValueError:
+            fail("oracle_failed", "invalid git cat-file blob size")
+        if size < 0 or pos + size > len(data):
+            fail("oracle_failed", "truncated git cat-file blob payload")
+        payload = data[pos : pos + size]
+        pos += size
+        if data[pos : pos + 1] != b"\n":
+            fail("oracle_failed", "missing git cat-file payload newline")
+        pos += 1
+        blobs.append((path, payload))
+    blobs.sort(key=lambda item: item[0].encode("utf-8"))
+    return blobs
+
+
+def page_envelope(limit: int, truncated: bool, hits_len: int, retained_total: int | None = None) -> dict[str, Any]:
+    """Derive complete/truncated/next_offset for a single search(limit) call."""
+    complete = not truncated
+    if truncated and retained_total is not None:
+        next_offset = hits_len if retained_total > limit and hits_len == limit else None
+    else:
+        next_offset = hits_len if truncated and hits_len == limit else None
+    return {
+        "complete": complete,
+        "truncated": truncated,
+        "next_offset": next_offset,
+        "hits_returned": hits_len,
+    }
+
+
+def utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def build_oracle(spec: dict[str, Any], blobs: list[tuple[str, bytes]]) -> dict[str, Any]:
+    """Independent raw Git blob oracle for one frozen literal query spec."""
+    flags = 0 if spec["case_sensitive"] else re.IGNORECASE
+    pattern = re.compile(re.escape(spec["text"]), flags)
+    path_re = (
+        re.compile(spec["path_regex"], re.IGNORECASE)
+        if spec.get("path_regex")
+        else None
+    )
+    all_hits: list[dict[str, Any]] = []
+    cap_truncated = False
+    for path, raw in blobs:
+        if path_re is not None and path_re.search(path) is None:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            fail("oracle_failed", "non-UTF-8 blob in synthetic fixture")
+        char_matches: list[tuple[int, int]] = []
+        for match in pattern.finditer(text):
+            if len(char_matches) >= PER_FILE_MATCH_CAP:
+                cap_truncated = True
+                break
+            char_matches.append((match.start(), match.end()))
+        if not char_matches:
+            continue
+        for start_char, end_char in char_matches:
+            prefix = text[:start_char]
+            line0 = prefix.count("\n")
+            line_start_char = prefix.rfind("\n") + 1
+            start_byte = len(prefix.encode("utf-8"))
+            line_start_byte = len(text[:line_start_char].encode("utf-8"))
+            end_byte = len(text[:end_char].encode("utf-8"))
+            line_end_char = text.find("\n", start_char)
+            if line_end_char < 0:
+                line_end_char = len(text)
+            line_text = text[line_start_char:line_end_char].rstrip("\r\n")
+            line_end_byte = line_start_byte + len(line_text.encode("utf-8"))
+            match_end_in_line = min(end_byte, line_end_byte) - line_start_byte
+            match_end_in_line = max(0, min(match_end_in_line, len(line_text.encode("utf-8"))))
+            # Decode the exact UTF-8 prefix of the line up to the match end.
+            line_bytes = line_text.encode("utf-8")
+            try:
+                line_prefix = line_bytes[:match_end_in_line].decode("utf-8")
+            except UnicodeDecodeError:
+                line_prefix = line_text
+            end_prefix = text[:end_char]
+            end_line0 = end_prefix.count("\n")
+            end_line_start_char = end_prefix.rfind("\n") + 1
+            all_hits.append(
+                {
+                    "path": path,
+                    "line": line0 + 1,
+                    "col": start_byte - line_start_byte + 1,
+                    "start_byte": start_byte,
+                    "end_byte": end_byte,
+                    "start_line": line0,
+                    "start_character": utf16_len(text[line_start_char:start_char]),
+                    "end_line": end_line0,
+                    "end_character": utf16_len(text[end_line_start_char:end_char]),
+                    "text": line_text,
+                    "kind": "match",
+                    "highlight_start": utf16_len(text[line_start_char:start_char]),
+                    "highlight_end": utf16_len(line_prefix),
+                }
+            )
+    all_hits.sort(key=lambda hit: (hit["path"].encode("utf-8"), hit["line"], hit["col"]))
+    limit = int(spec["limit"])
+    expected_hits = all_hits[:limit]
+    retained_total = len(all_hits)
+    truncated = bool(cap_truncated or retained_total > limit)
+    next_offset = (
+        len(expected_hits)
+        if truncated and retained_total > limit
+        else None
+    )
+    literal_bytes = spec["text"].encode("utf-8")
+    full_scan = len(literal_bytes) < 3 or (
+        not spec["case_sensitive"] and not spec["text"].isascii()
+    )
+    non_ascii_superset = (not spec["case_sensitive"]) and (not full_scan)
+    return {
+        "hits": expected_hits,
+        "retained_total": retained_total,
+        "cap_truncated": cap_truncated,
+        "truncated": truncated,
+        "complete": not truncated,
+        "next_offset": next_offset,
+        "files_matched": len({hit["path"] for hit in expected_hits}),
+        "full_scan": full_scan,
+        "non_ascii_superset_applied": non_ascii_superset,
+        "hit_count": len(expected_hits),
+    }
+
+
+def phase_sum(phase_ns: dict[str, int]) -> int:
+    return sum(int(phase_ns[field]) for field in PHASE_FIELDS)
+
+
+def validate_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        fail("oracle_mismatch", f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def validate_phase_run(run: dict[str, Any], limit: int) -> None:
+    """Validate one probe run's phase/counter invariants and no double counting."""
+    if not isinstance(run, dict):
+        fail("oracle_mismatch", "probe run must be an object")
+    wall_ns = validate_int(run.get("wall_ns"), "wall_ns")
+    phase = run.get("phase_ns")
+    if not isinstance(phase, dict) or set(phase.keys()) != set(PHASE_FIELDS):
+        fail("oracle_mismatch", "phase_ns must contain exactly the eight phase fields")
+    for field in PHASE_FIELDS:
+        validate_int(phase[field], field)
+    total_phase = phase_sum(phase)
+    # Timers are sequential and nested inside outer wall; allow tiny timer
+    # rounding/jitter, but reject overlapping/double-counted phase sums.
+    tolerance = max(1_000, wall_ns // 1000)
+    if total_phase > wall_ns + tolerance:
+        fail(
+            "phase_counters_inconsistent",
+            f"phase sum {total_phase} ns exceeds wall {wall_ns} ns",
+        )
+    counts = run.get("counts")
+    if not isinstance(counts, dict) or set(counts.keys()) != set(COUNTER_FIELDS):
+        fail("oracle_mismatch", "counts must contain exactly the counter fields")
+    for field in (
+        "candidate_files",
+        "scanned_files",
+        "content_read_files",
+        "content_read_bytes",
+        "files_matched",
+        "hits_returned",
+        "non_ascii_files",
+    ):
+        validate_int(counts[field], field)
+    for field in (
+        "non_ascii_superset_applied",
+        "full_scan",
+        "truncated",
+    ):
+        if not isinstance(counts[field], bool):
+            fail("oracle_mismatch", f"{field} must be boolean")
+    if counts["scanned_files"] > counts["candidate_files"]:
+        fail("phase_counters_inconsistent", "scanned_files exceeds candidate_files")
+    if counts["content_read_files"] > counts["scanned_files"]:
+        fail("phase_counters_inconsistent", "content_read_files exceeds scanned_files")
+    if counts["files_matched"] > counts["scanned_files"]:
+        fail("phase_counters_inconsistent", "files_matched exceeds scanned_files")
+    if counts["hits_returned"] > limit and counts["truncated"] is False:
+        fail("phase_counters_inconsistent", "hits_returned exceeds limit without truncation")
+    outcome = run.get("outcome")
+    if not isinstance(outcome, dict):
+        fail("oracle_mismatch", "probe run outcome must be an object")
+    for field in ("candidate_files", "scanned_files", "files_matched", "hits_returned"):
+        if field in outcome and outcome[field] != counts[field]:
+            fail("phase_counters_inconsistent", f"outcome {field} disagrees with counts")
+    for field in ("full_scan", "truncated"):
+        if field in outcome and outcome[field] != counts[field]:
+            fail("phase_counters_inconsistent", f"outcome {field} disagrees with counts")
+
+
+def validate_probe_phase_counters(observation: dict[str, Any], limit: int) -> bool:
+    runs = observation.get("runs")
+    if not isinstance(runs, list) or not runs:
+        fail("oracle_mismatch", "probe observation has no measured runs")
+    for run in runs:
+        validate_phase_run(run, limit)
+    return True
+
+
+def normalize_probe_hit(hit: dict[str, Any]) -> dict[str, Any]:
+    out = {}
+    for key in HIT_KEYS:
+        out[key] = hit.get(key)
+    return out
+
+
+def normalize_cli_hit(hit: dict[str, Any]) -> dict[str, Any]:
+    out = {}
+    for key in HIT_KEYS:
+        out[key] = hit.get(key)
+    for key in ("line", "col"):
+        if key not in hit:
+            out[key] = None
+    return out
+
+
+def run_probe_query(
+    probe: Path,
+    index_dir: Path,
+    snapshot: str,
+    spec: dict[str, Any],
+    *,
+    repeats: int,
+    warmups: int,
+    timeout: int = 300,
+) -> dict[str, Any]:
+    result = run_capture(
+        [
+            probe,
+            "--index",
+            index_dir,
+            "--snapshot",
+            snapshot,
+            "--query",
+            query_string(spec),
+            "--limit",
+            str(spec["limit"]),
+            "--repeats",
+            str(repeats),
+            "--warmup",
+            str(warmups),
+        ],
+        timeout=timeout,
+        env=git_env(),
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace")[-500:]
+        fail("probe_failed", f"search_phase_probe failed ({result.returncode}): {stderr!r}")
+    try:
+        payload = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        fail("probe_failed", "search_phase_probe did not emit valid JSON")
+    if payload.get("kind") != "openxref-search-phase-probe":
+        fail("probe_failed", "unexpected probe kind")
+    if payload.get("limit") != spec["limit"] or payload.get("repeats") != repeats:
+        fail("probe_failed", "probe echoed mismatched limit/repeats")
+    runs = payload.get("runs")
+    if not isinstance(runs, list) or len(runs) != repeats:
+        fail("probe_failed", "probe emitted wrong number of measured runs")
+    counters = payload.get("counts")
+    if not isinstance(counters, dict) or set(counters.keys()) != set(COUNTER_FIELDS):
+        fail("probe_failed", "probe counts schema mismatch")
+    outcome = payload.get("outcome")
+    if not isinstance(outcome, dict):
+        fail("probe_failed", "probe outcome schema mismatch")
+    hits = payload.get("hits")
+    if not isinstance(hits, list):
+        fail("probe_failed", "probe hits schema mismatch")
+    runs_normalized: list[dict[str, Any]] = []
+    for run in runs:
+        runs_normalized.append(run)
+    observation = {
+        "timing_method": "probe_in_process",
+        "phase_ns": {
+            field: int(median_int([int(run["phase_ns"][field]) for run in runs_normalized]))
+            for field in PHASE_FIELDS
+        },
+        "phase_sum_ns": sum(
+            int(median_int([int(run["phase_ns"][field]) for run in runs_normalized]))
+            for field in PHASE_FIELDS
+        ),
+        "wall_samples_ns": [int(run["wall_ns"]) for run in runs_normalized],
+        "runs": runs_normalized,
+        "counters": dict(counters),
+        "outcome": page_envelope(
+            int(spec["limit"]),
+            bool(outcome["truncated"]),
+            len(hits),
+        ),
+        "hits": [normalize_probe_hit(hit) for hit in hits],
+        "probe_outcome": outcome,
+    }
+    # Validate every measured run, including no-double-count sum <= wall.
+    validate_probe_phase_counters(observation, int(spec["limit"]))
+    if (
+        payload["outcome"].get("hits_returned") != len(hits)
+        or counters.get("hits_returned") != len(hits)
+    ):
+        fail("probe_failed", "probe hits count disagrees with outcome/counts")
+    if counters.get("full_scan") != outcome.get("full_scan") or counters.get(
+        "truncated"
+    ) != outcome.get("truncated"):
+        fail("probe_failed", "probe counts flags disagree with outcome")
+    return observation
+
+
+def parse_cli_search_json(stdout: bytes) -> dict[str, Any]:
+    text = stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        fail("cli_failed", "CLI search emitted empty JSON")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            payload = json.loads(text.splitlines()[-1])
+        except (ValueError, json.JSONDecodeError):
+            fail("cli_failed", "CLI search did not emit valid JSON")
+    if not isinstance(payload, dict) or "hits" not in payload:
+        fail("cli_failed", "CLI search JSON missing hits")
+    return payload
+
+
+def run_cli_query(
+    binary: Path,
+    index_dir: Path,
+    snapshot: str,
+    spec: dict[str, Any],
+    *,
+    repeats: int,
+    warmups: int,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    query = query_string(spec)
+    # The CLI takes query as positional words; pass the frozen query string as
+    # one positional argument after `--` so no token is parsed as an option.
+    base_cmd = [
+        binary,
+        "search",
+        "--json",
+        "--index",
+        index_dir,
+        "--snapshot",
+        snapshot,
+        "--limit",
+        str(spec["limit"]),
+        "--offset",
+        "0",
+        "--",
+        query,
+    ]
+
+    def one_call() -> tuple[dict[str, Any], int]:
+        started = time.perf_counter_ns()
+        result = run_capture(base_cmd, timeout=timeout, env=git_env())
+        elapsed = time.perf_counter_ns() - started
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace")[-500:]
+            fail("cli_failed", f"CLI search failed ({result.returncode}): {stderr!r}")
+        return parse_cli_search_json(result.stdout), elapsed
+
+    for _ in range(warmups):
+        one_call()
+    payloads: list[dict[str, Any]] = []
+    wall_samples: list[int] = []
+    for _ in range(repeats):
+        payload, elapsed = one_call()
+        payloads.append(payload)
+        wall_samples.append(int(elapsed))
+    first = payloads[0]
+    canonical_hits = first["hits"]
+    for payload in payloads[1:]:
+        if payload["hits"] != canonical_hits:
+            fail("cli_failed", "CLI search returned non-deterministic hits across repeats")
+        if payload.get("complete") != first.get("complete"):
+            fail("cli_failed", "CLI search returned non-deterministic completeness")
+    complete = bool(first.get("complete"))
+    truncated = not complete
+    hits = [normalize_cli_hit(hit) for hit in canonical_hits]
+    limit = int(spec["limit"])
+    counters = {
+        "candidate_files": first.get("candidate_files"),
+        "scanned_files": first.get("scanned_files"),
+        "content_read_files": None,
+        "content_read_bytes": None,
+        "files_matched": None,
+        "hits_returned": len(hits),
+        "non_ascii_files": None,
+        "non_ascii_superset_applied": None,
+        "full_scan": bool(first.get("full_scan")),
+        "truncated": truncated,
+    }
+    return {
+        "timing_method": "cli_process_wall",
+        "phase_ns": None,
+        "phase_sum_ns": None,
+        "wall_samples_ns": wall_samples,
+        "runs": None,
+        "counters": counters,
+        "outcome": {
+            "complete": complete,
+            "truncated": truncated,
+            "next_offset": first.get("next_offset"),
+            "hits_returned": len(hits),
+        },
+        "hits": hits,
+    }
+
+
+HIT_COMPARE_FIELDS = (
+    "path",
+    "start_byte",
+    "end_byte",
+    "start_line",
+    "start_character",
+    "end_line",
+    "end_character",
+    "text",
+    "kind",
+    "highlight_start",
+    "highlight_end",
+)
+
+
+def validate_query_observation(
+    spec: dict[str, Any],
+    observation: dict[str, Any],
+    expected: dict[str, Any],
+    fixture_info: dict[str, Any],
+    blobs: list[tuple[str, bytes]],
+) -> dict[str, Any]:
+    """Validate one observation exactly against the independent raw Git oracle."""
+    limit = int(spec["limit"])
+    file_count = int(fixture_info["files"])
+    total_bytes = int(fixture_info["bytes"])
+    observed_hits = observation["hits"]
+    expected_hits = expected["hits"]
+    if not isinstance(observed_hits, list):
+        fail("oracle_mismatch", f"{spec['id']}: hits must be a list")
+    if len(observed_hits) != len(expected_hits):
+        fail(
+            "oracle_mismatch",
+            f"{spec['id']}: hit count {len(observed_hits)} != oracle {len(expected_hits)}",
+        )
+    if observation["outcome"]["hits_returned"] != len(observed_hits):
+        fail("oracle_mismatch", f"{spec['id']}: outcome hits_returned mismatch")
+    # Exact order, hit fields and coordinates (not just a prefix).
+    for index, (observed, oracle_hit) in enumerate(zip(observed_hits, expected_hits)):
+        for field in HIT_COMPARE_FIELDS:
+            if observed.get(field) != oracle_hit[field]:
+                fail(
+                    "oracle_mismatch",
+                    f"{spec['id']}: hit {index} field {field} differs from oracle",
+                )
+        for field in ("line", "col"):
+            if observed.get(field) is not None and observed.get(field) != oracle_hit[field]:
+                fail(
+                    "oracle_mismatch",
+                    f"{spec['id']}: hit {index} field {field} differs from oracle",
+                )
+            if observation["timing_method"] == "probe_in_process" and observed.get(field) is None:
+                fail("oracle_mismatch", f"{spec['id']}: probe hit missing {field}")
+
+    outcome = observation["outcome"]
+    if bool(outcome["complete"]) != bool(expected["complete"]):
+        fail("oracle_mismatch", f"{spec['id']}: complete differs from oracle")
+    if bool(outcome["truncated"]) != bool(expected["truncated"]):
+        fail("oracle_mismatch", f"{spec['id']}: truncated differs from oracle")
+    if outcome["next_offset"] != expected["next_offset"]:
+        fail("oracle_mismatch", f"{spec['id']}: next_offset differs from oracle")
+
+    counters = observation["counters"]
+    if counters.get("hits_returned") != len(expected_hits):
+        fail("oracle_mismatch", f"{spec['id']}: hits_returned differs from oracle")
+    if counters.get("full_scan") is None or bool(counters["full_scan"]) != bool(expected["full_scan"]):
+        fail("oracle_mismatch", f"{spec['id']}: full_scan differs from oracle")
+
+    candidate = counters.get("candidate_files")
+    scanned = counters.get("scanned_files")
+    if candidate is not None:
+        validate_int(candidate, "candidate_files")
+        if candidate > file_count:
+            fail("oracle_mismatch", f"{spec['id']}: candidate_files exceeds file count")
+        if expected["full_scan"] and candidate != file_count:
+            fail("oracle_mismatch", f"{spec['id']}: full scan must have all candidates")
+    if scanned is not None:
+        validate_int(scanned, "scanned_files")
+        if candidate is not None and scanned > candidate:
+            fail("oracle_mismatch", f"{spec['id']}: scanned_files exceeds candidate_files")
+    hit_paths = {hit["path"] for hit in expected_hits}
+    hit_bytes = 0
+    blob_sizes = {path: len(raw) for path, raw in blobs}
+    for path in hit_paths:
+        hit_bytes += blob_sizes.get(path, 0)
+    if candidate is not None and candidate < len(hit_paths):
+        fail("oracle_mismatch", f"{spec['id']}: candidate_files below matching hit files")
+    if scanned is not None and scanned < len(hit_paths):
+        fail("oracle_mismatch", f"{spec['id']}: scanned_files below matching hit files")
+    files_matched = counters.get("files_matched")
+    if files_matched is not None:
+        if files_matched != expected["files_matched"]:
+            fail("oracle_mismatch", f"{spec['id']}: files_matched differs from oracle")
+    content_files = counters.get("content_read_files")
+    content_bytes = counters.get("content_read_bytes")
+    if content_files is not None:
+        validate_int(content_files, "content_read_files")
+        if scanned is not None and content_files > scanned:
+            fail("oracle_mismatch", f"{spec['id']}: content_read_files exceeds scanned_files")
+        if content_files < len(hit_paths):
+            fail("oracle_mismatch", f"{spec['id']}: content_read_files below hit files")
+    if content_bytes is not None:
+        validate_int(content_bytes, "content_read_bytes")
+        if content_bytes > total_bytes:
+            fail("oracle_mismatch", f"{spec['id']}: content_read_bytes exceeds fixture bytes")
+        if content_bytes < hit_bytes:
+            fail("oracle_mismatch", f"{spec['id']}: content_read_bytes below hit file bytes")
+    non_ascii_files = counters.get("non_ascii_files")
+    if non_ascii_files is not None:
+        if non_ascii_files != int(fixture_info["non_ascii_files"]):
+            fail("oracle_mismatch", f"{spec['id']}: non_ascii_files differs from fixture")
+    non_ascii_applied = counters.get("non_ascii_superset_applied")
+    if non_ascii_applied is not None:
+        if bool(non_ascii_applied) != bool(expected["non_ascii_superset_applied"]):
+            fail("oracle_mismatch", f"{spec['id']}: non_ascii_superset_applied differs from oracle")
+        if non_ascii_applied and candidate is not None:
+            if candidate < int(fixture_info["non_ascii_files"]):
+                fail(
+                    "oracle_mismatch",
+                    f"{spec['id']}: non-ASCII superset omitted non-ASCII files",
+                )
+    if bool(counters.get("truncated")) != bool(expected["truncated"]):
+        fail("oracle_mismatch", f"{spec['id']}: counter truncated differs from oracle")
+
+    # Phase counters are additionally validated per run when present.
+    if observation["timing_method"] == "probe_in_process":
+        validate_probe_phase_counters(observation, limit)
+        for run in observation["runs"]:
+            if run["counts"]["hits_returned"] != len(expected_hits):
+                fail("oracle_mismatch", f"{spec['id']}: run hits_returned differs from oracle")
+
+    return {
+        "passed": True,
+        "hit_count": len(observed_hits),
+        "order_and_coords": True,
+        "complete_truncated_next_offset": True,
+        "counters_and_flags": True,
+        "expected_complete": bool(expected["complete"]),
+        "expected_truncated": bool(expected["truncated"]),
+        "expected_next_offset": expected["next_offset"],
+    }
+
+
+def median_int(values: list[int]) -> int:
+    ordered = sorted(int(value) for value in values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) // 2
+
+
+def percentile_nearest_rank(values: list[int], percent: int) -> int:
+    ordered = sorted(int(value) for value in values)
+    if not ordered:
+        fail("oracle_mismatch", "no wall samples")
+    rank = max(1, math.ceil(percent / 100.0 * len(ordered)))
+    return ordered[min(rank, len(ordered)) - 1]
+
+
+def wall_stats(samples: list[int]) -> dict[str, Any]:
+    if len(samples) < MIN_REPEATS:
+        fail("oracle_mismatch", "fewer than three measured wall samples")
+    return {
+        "p50": median_int(samples),
+        "p95": percentile_nearest_rank(samples, 95),
+        "max": max(int(value) for value in samples),
+        "min": min(int(value) for value in samples),
+        "samples_ns": [int(value) for value in samples],
+    }
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def dir_stats(path: Path) -> tuple[int, int]:
+    files = 0
+    total = 0
+    for entry in Path(path).rglob("*"):
+        if entry.is_file():
+            files += 1
+            try:
+                total += entry.stat().st_size
+            except OSError:
+                pass
+    return files, total
+
+
+def get_build_info(binary: Path) -> dict[str, Any]:
+    result = run_capture([binary, "build-info"], timeout=30, env=git_env())
+    if result.returncode != 0:
+        fail("binary_invalid", "xref build-info failed")
+    info: dict[str, str] = {}
+    text = result.stdout.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            info[key] = value.strip()
+    for key in ("version", "commit", "dirty", "index_format"):
+        if key not in info or not info[key]:
+            fail("binary_invalid", f"xref build-info missing {key!r}")
+    try:
+        index_format = int(info["index_format"])
+    except ValueError:
+        fail("binary_invalid", "xref build-info index_format is not an integer")
+    return {
+        "version": info["version"],
+        "commit": info["commit"],
+        "dirty": info["dirty"],
+        "index_format": index_format,
+    }
+
+
+def available_memory_bytes() -> int | None:
+    try:
+        if platform.system() == "Linux":
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+        if platform.system() == "Windows":
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullAvailPhys)
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_AVPHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return int(pages * page_size)
+    except (OSError, ValueError, AttributeError, ctypes.ArgumentError):
+        return None
+    return None
+
+
+def ram_total_kb() -> int | None:
+    try:
+        if platform.system() == "Linux":
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1])
+        if platform.system() == "Windows":
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullTotalPhys // 1024)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def estimate_required_disk_bytes(sizes: list[int], non_ascii_ratio: float) -> int:
+    per_file = EST_BYTES_PER_FILE + int(EST_BYTES_PER_FILE * non_ascii_ratio)
+    raw = sum(size * per_file + PER_FILE_MATCH_CAP * 40 for size in sizes)
+    return max(MIN_FREE_DISK_BYTES, raw * 4 + 32 * 1024 * 1024)
+
+
+def estimate_required_memory_bytes(sizes: list[int]) -> int:
+    return max(MIN_FREE_MEMORY_BYTES, max(sizes) * EST_MEMORY_PER_FILE + 64 * 1024 * 1024)
+
+
+def check_resources(sizes: list[int], non_ascii_ratio: float, path: Path | str, *, available_memory: int | None = None, disk_free: int | None = None) -> dict[str, Any]:
+    for size in sizes:
+        if size <= 0 or size > MAX_FILES:
+            fail("insufficient_resources", f"size {size} outside supported 1..={MAX_FILES}")
+    required_disk = estimate_required_disk_bytes(sizes, non_ascii_ratio)
+    required_mem = estimate_required_memory_bytes(sizes)
+    if disk_free is None:
+        try:
+            usage = shutil.disk_usage(str(path))
+            disk_free = usage.free
+        except OSError:
+            fail("insufficient_disk", "unable to inspect free disk space for fixture/index")
+    if disk_free < required_disk:
+        fail(
+            "insufficient_disk",
+            f"free disk {disk_free} bytes below required estimate {required_disk} bytes",
+        )
+    if available_memory is None:
+        available_memory = available_memory_bytes()
+    if available_memory is not None and available_memory < required_mem:
+        fail(
+            "insufficient_memory",
+            f"available memory {available_memory} bytes below required estimate {required_mem} bytes",
+        )
+    return {
+        "required_disk_bytes": required_disk,
+        "disk_free_bytes": int(disk_free),
+        "required_memory_bytes": required_mem,
+        "available_memory_bytes": available_memory,
+    }
+
+
+def is_windows_reserved_name(name: str) -> bool:
+    if not name:
+        return True
+    trimmed = name.rstrip(" .")
+    if not trimmed:
+        return True
+    stem = trimmed.split(".", 1)[0].upper()
+    if stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}:
+        return True
+    if re.fullmatch(r"COM[1-9]", stem) or re.fullmatch(r"LPT[1-9]", stem):
+        return True
+    # Superscript digit variants are also reserved on Windows.
+    if re.fullmatch(r"COM[¹²³]", stem) or re.fullmatch(r"LPT[¹²³]", stem):
+        return True
+    return False
+
+
+def output_guard(path_text: str) -> Path | None:
+    if path_text == "-":
+        return None
+    if not isinstance(path_text, str) or not path_text:
+        fail("bad_arguments", "--out must be '-' or a file path")
+    raw_path = Path(path_text)
+    if str(raw_path) in ("", "."):
+        fail("output_path_unsafe", "refusing invalid output path")
+    if raw_path.name == "" or raw_path.name in (".", ".."):
+        fail("output_path_unsafe", "refusing invalid output leaf")
+    # Reserved Windows device names are rejected even on non-Windows hosts.
+    for part in raw_path.parts:
+        if part not in ("/", "\\") and is_windows_reserved_name(part):
+            fail("output_reserved_name", "refusing reserved Windows device file name")
+    # Refuse an existing leaf (file, directory, symlink or dangling symlink)
+    # and any symlink in an existing ancestor path.
+    try:
+        if os.path.lexists(str(raw_path)):
+            if os.path.islink(str(raw_path)):
+                fail("output_symlink", "refusing symlink output path (including dangling symlink)")
+            fail("output_exists", "refusing to overwrite an existing output path")
+    except OSError:
+        fail("output_path_unsafe", "unable to inspect output path")
+    if raw_path.is_symlink():
+        fail("output_symlink", "refusing symlink output path (including dangling symlink)")
+    # Walk existing ancestors; reject symlink components.
+    probe = raw_path.absolute()
+    current = Path(probe.anchor) if probe.anchor else Path()
+    for part in probe.parts[len(current.parts) if current.anchor else 0 :]:
+        current = current / part
+        try:
+            if os.path.islink(str(current)):
+                fail("output_symlink", "refusing output path with symlink component")
+            if current.exists() and current != probe and not current.is_dir():
+                fail("output_parent_missing", "output ancestor is not a directory")
+        except OSError:
+            fail("output_path_unsafe", "unable to inspect output path")
+    if not raw_path.parent.is_dir():
+        fail("output_parent_missing", "output parent directory does not exist")
+    return raw_path
+
+
+def write_json_new(path: Path | None, obj: Any) -> None:
+    data = json.dumps(obj, ensure_ascii=True, indent=2) + "\n"
+    if path is None:
+        sys.stdout.write(data)
+        sys.stdout.flush()
+        return
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        fail("output_exists", "refusing to overwrite an existing output path")
+    except FileNotFoundError:
+        fail("output_parent_missing", "output parent directory does not exist")
+    except OSError:
+        fail("output_path_unsafe", "unable to create output file")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(data)
+
+
+def _check_keys(value: Any, expected: set[str], context: str) -> None:
+    if not isinstance(value, dict):
+        fail("report_allowlist_violation", f"{context} must be an object")
+    keys = set(value.keys())
+    if keys != expected:
+        extra = sorted(keys - expected)
+        missing = sorted(expected - keys)
+        fail(
+            "report_allowlist_violation",
+            f"{context} keys mismatch (extra={extra}, missing={missing})",
+        )
+    for key in keys:
+        if key in FORBIDDEN_KEYS:
+            fail("report_allowlist_violation", f"{context} contains forbidden key {key!r}")
+
+
+def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[str, ...] = ()) -> None:
+    """Strict recursive allowlist and leak check for the public report."""
+    _check_keys(report, TOP_KEYS, "report")
+    if report["schema"] != SCHEMA or report["schema_version"] != SCHEMA_VERSION:
+        fail("report_allowlist_violation", "report schema identity mismatch")
+    if report["kind"] != "public-environment-diagnostic":
+        fail("report_allowlist_violation", "report kind mismatch")
+    _check_keys(report["binary"], BINARY_KEYS, "binary")
+    _check_keys(report["binary"]["build_info"], BUILD_INFO_KEYS, "binary.build_info")
+    _check_keys(report["environment"], ENVIRONMENT_KEYS, "environment")
+    _check_keys(report["parameters"], PARAMETER_KEYS, "parameters")
+    _check_keys(report["attribution"], ATTRIBUTION_KEYS, "attribution")
+    _check_keys(report["phase_boundaries"], PHASE_BOUNDARY_KEYS, "phase_boundaries")
+    _check_keys(report["controls"], TOP_CONTROL_KEYS, "controls")
+    if report["attribution"]["status"] not in (
+        "insufficient_to_attribute",
+        "counters_support_environment_diagnostic_attribution",
+    ):
+        fail("report_allowlist_violation", "invalid attribution status")
+    if report["attribution"]["explains_164"] is not False:
+        fail("report_allowlist_violation", "attribution must not claim to explain #164")
+    if not isinstance(report["limitations"], list) or not report["limitations"]:
+        fail("report_allowlist_violation", "limitations must be a non-empty list")
+    if not all(isinstance(item, str) for item in report["limitations"]):
+        fail("report_allowlist_violation", "limitations entries must be strings")
+    if report["phase_boundaries"]["double_counted"] is not False:
+        fail("report_allowlist_violation", "phase boundaries must state no double counting")
+    if report["phase_boundaries"]["non_overlapping_sequential"] is not True:
+        fail("report_allowlist_violation", "phase boundaries must state sequential non-overlap")
+    if list(report["phase_boundaries"]["ordering"]) != list(PHASE_FIELDS):
+        fail("report_allowlist_violation", "phase boundary ordering mismatch")
+    if not isinstance(report["sizes"], list) or not report["sizes"]:
+        fail("report_allowlist_violation", "sizes must be a non-empty list")
+    for size_entry in report["sizes"]:
+        _check_keys(size_entry, SIZE_KEYS, "size")
+        _check_keys(size_entry["fixture"], FIXTURE_KEYS, "size.fixture")
+        _check_keys(size_entry["index"], INDEX_KEYS, "size.index")
+        _check_keys(size_entry["controls"], SIZE_CONTROL_KEYS, "size.controls")
+        if not isinstance(size_entry["queries"], list) or not size_entry["queries"]:
+            fail("report_allowlist_violation", "size.queries must be non-empty")
+        for query in size_entry["queries"]:
+            _check_keys(query, QUERY_KEYS, "query")
+            _check_keys(query["wall_ns"], WALL_KEYS, "query.wall_ns")
+            if query["phase_ns"] is not None:
+                _check_keys(query["phase_ns"], set(PHASE_FIELDS), "query.phase_ns")
+            _check_keys(query["counters"], COUNTER_KEYS, "query.counters")
+            _check_keys(query["outcome"], OUTCOME_KEYS, "query.outcome")
+            _check_keys(query["oracle"], ORACLE_KEYS, "query.oracle")
+            if not isinstance(query["hits"], list):
+                fail("report_allowlist_violation", "query.hits must be a list")
+            for hit in query["hits"]:
+                _check_keys(hit, PUBLIC_HIT_KEYS, "query.hits[]")
+    # Recursively reject forbidden keys anywhere (including nested objects
+    # that are not specifically schema-checked above).
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if str(key) in FORBIDDEN_KEYS:
+                    fail("report_allowlist_violation", f"forbidden key {key!r}")
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(report)
+    if forbidden_substrings:
+        serialized = json.dumps(report, ensure_ascii=False, sort_keys=True)
+        leaked = [marker for marker in forbidden_substrings if marker and marker in serialized]
+        if leaked:
+            fail(
+                "report_allowlist_violation",
+                f"public report contains {len(leaked)} forbidden path/private marker(s)",
+            )
+
+
+def resolve_probe(binary: Path, explicit: str | None) -> Path | None:
+    if explicit:
+        candidate = Path(explicit)
+        if not candidate.is_file():
+            fail("probe_failed", "explicit --probe path does not exist")
+        return candidate
+    env_probe = os.environ.get("XREF_PHASE_PROBE", "")
+    if env_probe:
+        candidate = Path(env_probe)
+        if not candidate.is_file():
+            fail("probe_failed", "XREF_PHASE_PROBE path does not exist")
+        return candidate
+    suffix = ".exe" if os.name == "nt" else ""
+    candidates = [
+        binary.resolve().parent / "examples" / f"search_phase_probe{suffix}",
+        binary.resolve().parent / "examples" / "search_phase_probe",
+    ]
+    repo_root = Path(__file__).resolve().parent.parent
+    for profile in ("release", "debug"):
+        candidates.append(
+            repo_root / "target" / profile / "examples" / f"search_phase_probe{suffix}"
+        )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def collect_resources(path: Path) -> dict[str, Any]:
+    memory = available_memory_bytes()
+    try:
+        disk_free = shutil.disk_usage(str(path)).free
+    except OSError:
+        disk_free = None
+    return {
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "ram_total_kb": ram_total_kb(),
+        "available_memory_bytes": memory,
+        "disk_free_bytes": disk_free,
+        "python": sys.version.split()[0],
+    }
+
+
+def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    sizes = parse_sizes(args.sizes) if isinstance(args.sizes, str) else list(args.sizes)
+    # Validate parameters before any filesystem work.
+    if not isinstance(args.seed, int) or args.seed <= 0:
+        fail("bad_arguments", "--seed must be a positive integer")
+    if (
+        not isinstance(args.non_ascii_ratio, (int, float))
+        or isinstance(args.non_ascii_ratio, bool)
+        or not math.isfinite(float(args.non_ascii_ratio))
+        or not (0.0 <= float(args.non_ascii_ratio) <= 1.0)
+    ):
+        fail("bad_arguments", "--non-ascii-ratio must be in [0, 1]")
+    if not isinstance(args.repeats, int) or not (MIN_REPEATS <= args.repeats <= MAX_REPEATS):
+        fail("bad_arguments", f"--repeats must be in {MIN_REPEATS}..={MAX_REPEATS}")
+    if not isinstance(args.warmup, int) or not (MIN_WARMUP <= args.warmup <= MAX_WARMUP):
+        fail("bad_arguments", f"--warmup must be in {MIN_WARMUP}..={MAX_WARMUP}")
+    output_path = output_guard(args.out)
+
+    binary = Path(args.binary)
+    if not binary.is_file():
+        fail("binary_not_found", "xref binary not found")
+    build_info = get_build_info(binary)
+    binary_sha256 = file_sha256(binary)
+    probe = resolve_probe(binary, args.probe or None)
+
+    with tempfile.TemporaryDirectory(prefix="xref-search-latency-") as tmp:
+        work_root = Path(tmp)
+        resources = check_resources(sizes, float(args.non_ascii_ratio), work_root)
+        size_reports: list[dict[str, Any]] = []
+        all_oracle_ok = True
+        all_counters_ok = True
+        phase_no_double_count: bool | None = True if probe is not None else None
+
+        for size in sizes:
+            size_dir = work_root / f"size-{size}"
+            repo_dir = size_dir / "repo"
+            index_dir = size_dir / "index"
+            fixture_info = generate_fixture(
+                repo_dir, size, int(args.seed), float(args.non_ascii_ratio)
+            )
+            create_git_fixture(repo_dir)
+            blobs = read_git_blobs(repo_dir)
+            if len(blobs) != size:
+                fail(
+                    "oracle_failed",
+                    f"raw Git blob count {len(blobs)} != fixture size {size}",
+                )
+            if sum(len(raw) for _, raw in blobs) != fixture_info["bytes"]:
+                fail("oracle_failed", "raw Git blob byte total differs from fixture")
+            index_result = run_capture(
+                [
+                    binary,
+                    "index",
+                    repo_dir,
+                    "--out",
+                    index_dir,
+                    "--json",
+                ],
+                timeout=900,
+                env=git_env(),
+            )
+            if index_result.returncode != 0:
+                stderr = index_result.stderr.decode("utf-8", errors="replace")[-1000:]
+                stdout = index_result.stdout.decode("utf-8", errors="replace")[-1000:]
+                fail(
+                    "index_failed",
+                    f"xref index failed ({index_result.returncode}): {stderr!r} {stdout!r}",
+                )
+            try:
+                index_summary = json.loads(index_result.stdout.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                fail("index_failed", "xref index --json did not emit valid JSON")
+            if int(index_summary.get("files", -1)) != size:
+                fail("index_failed", "indexed file count differs from fixture size")
+            if (index_dir / "CURRENT").is_file():
+                snapshot = (index_dir / "CURRENT").read_text(encoding="utf-8").strip()
+            else:
+                fail("index_failed", "index output is missing CURRENT")
+            if not snapshot:
+                fail("index_failed", "index CURRENT is empty")
+            index_files, index_bytes = dir_stats(index_dir)
+
+            query_reports: list[dict[str, Any]] = []
+            size_oracle_ok = True
+            size_counters_ok = True
+            size_phase_ok = True if probe is not None else None
+            for spec in FROZEN_QUERIES:
+                if probe is not None:
+                    observation = run_probe_query(
+                        probe,
+                        index_dir,
+                        snapshot,
+                        spec,
+                        repeats=int(args.repeats),
+                        warmups=int(args.warmup),
+                    )
+                else:
+                    observation = run_cli_query(
+                        binary,
+                        index_dir,
+                        snapshot,
+                        spec,
+                        repeats=int(args.repeats),
+                        warmups=int(args.warmup),
+                    )
+                expected = build_oracle(spec, blobs)
+                oracle_result = validate_query_observation(
+                    spec,
+                    observation,
+                    expected,
+                    fixture_info,
+                    blobs,
+                )
+                wall = wall_stats(observation["wall_samples_ns"])
+                counters = dict(observation["counters"])
+                # Ensure uniform counter keys with null for unavailable CLI fields.
+                for key in COUNTER_FIELDS:
+                    counters.setdefault(key, None)
+                counters["hits_returned"] = len(observation["hits"])
+                phase_ns = observation["phase_ns"]
+                query_report = {
+                    "id": spec["id"],
+                    "category": spec["category"],
+                    "limit": int(spec["limit"]),
+                    "timing_method": observation["timing_method"],
+                    "repeats": int(args.repeats),
+                    "warmup": int(args.warmup),
+                    "wall_ns": wall,
+                    "phase_ns": phase_ns,
+                    "phase_sum_ns": observation["phase_sum_ns"],
+                    "counters": counters,
+                    "outcome": observation["outcome"],
+                    "oracle": oracle_result,
+                    "hits": [
+                        {key: hit.get(key) for key in PUBLIC_HIT_KEYS}
+                        for hit in observation["hits"]
+                    ],
+                }
+                query_reports.append(query_report)
+                if not oracle_result["passed"]:
+                    size_oracle_ok = False
+                if any(counters.get(key) is None for key in ("content_read_files", "content_read_bytes", "files_matched", "non_ascii_files", "non_ascii_superset_applied")):
+                    size_counters_ok = False
+                if phase_ns is None:
+                    size_phase_ok = False
+            size_report = {
+                "files": size,
+                "fixture": public_fixture_info(fixture_info),
+                "index": {
+                    "indexed_files": int(index_summary.get("files", size)),
+                    "skipped_files": int(index_summary.get("skipped_files", 0)),
+                    "symbols": int(index_summary.get("symbols", 0)),
+                    "refs": int(index_summary.get("refs", 0)),
+                    "index_files": int(index_files),
+                    "index_bytes": int(index_bytes),
+                    "format": int(index_summary.get("index_format", build_info["index_format"]))
+                    if isinstance(index_summary.get("index_format"), int)
+                    else int(build_info["index_format"]),
+                },
+                "queries": query_reports,
+                "controls": {
+                    "oracle_passed": bool(size_oracle_ok),
+                    "phase_no_double_count": size_phase_ok,
+                    "counters_consistent": bool(size_counters_ok),
+                },
+            }
+            size_reports.append(size_report)
+            all_oracle_ok = all_oracle_ok and size_oracle_ok
+            all_counters_ok = all_counters_ok and size_counters_ok
+            if probe is not None:
+                phase_no_double_count = phase_no_double_count and bool(size_phase_ok)
+
+        environment = collect_resources(work_root)
+        environment["timing_method"] = (
+            "probe_in_process" if probe is not None else "cli_process_wall"
+        )
+        reasons: list[str] = []
+        if probe is None:
+            reasons.append("phase_breakdown_unavailable")
+            reasons.append("cli_fallback_includes_process_startup_wall")
+        if not all_counters_ok:
+            reasons.append("phase_counters_unavailable_in_cli_fallback")
+        if not all_oracle_ok:
+            reasons.append("oracle_failed")
+        if probe is not None and phase_no_double_count is not True:
+            reasons.append("phase_no_double_count_unverified")
+        supported = (
+            probe is not None
+            and all_oracle_ok
+            and all_counters_ok
+            and phase_no_double_count is True
+        )
+        if not supported and not reasons:
+            reasons.append("phase_counters_insufficient")
+        attribution_status = (
+            "counters_support_environment_diagnostic_attribution"
+            if supported
+            else "insufficient_to_attribute"
+        )
+        report = {
+            "schema": SCHEMA,
+            "schema_version": SCHEMA_VERSION,
+            "kind": "public-environment-diagnostic",
+            "binary": {
+                "name": binary.name,
+                "sha256": binary_sha256,
+                "build_info": build_info,
+            },
+            "environment": environment,
+            "parameters": {
+                "sizes": sizes,
+                "seed": int(args.seed),
+                "non_ascii_ratio": float(args.non_ascii_ratio),
+                "repeats": int(args.repeats),
+                "warmup": int(args.warmup),
+                "probe_available": probe is not None,
+                "query_ids": [spec["id"] for spec in FROZEN_QUERIES],
+            },
+            "sizes": size_reports,
+            "attribution": {
+                "status": attribution_status,
+                "reasons": reasons,
+                "explains_164": False,
+                "scope": "public_synthetic_environment_diagnostic_only",
+            },
+            "phase_boundaries": copy.deepcopy(PHASE_BOUNDARIES),
+            "limitations": list(LIMITATIONS),
+            "controls": {
+                "oracle_passed": bool(all_oracle_ok),
+                "phase_no_double_count": phase_no_double_count,
+                "counters_consistent": bool(all_counters_ok),
+            },
+        }
+        forbidden = [
+            str(work_root),
+            str(repo_dir) if "repo_dir" in locals() else "",
+            str(index_dir) if "index_dir" in locals() else "",
+            str(binary.resolve().parent),
+        ] + [query_string(spec) for spec in FROZEN_QUERIES] + [
+            spec["text"] for spec in FROZEN_QUERIES
+        ]
+        validate_public_report(report, forbidden)
+        write_json_new(output_path, report)
+        return report
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        fail("bad_arguments", message)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = JsonArgumentParser(description=__doc__, add_help=True)
+    parser.add_argument(
+        "--binary",
+        default=os.environ.get("XREF_BIN", "target/release/xref"),
+        help="xref binary built with `xref index` and `xref search` subcommands",
+    )
+    parser.add_argument(
+        "--sizes",
+        default=",".join(str(size) for size in DEFAULT_SIZES),
+        help="comma-separated fixture file counts (default: 10000,100000)",
+    )
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--non-ascii-ratio",
+        "--non-ascii-fraction",
+        dest="non_ascii_ratio",
+        type=float,
+        default=DEFAULT_NON_ASCII_RATIO,
+    )
+    parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS)
+    parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
+    parser.add_argument(
+        "--probe",
+        default="",
+        help="explicit search_phase_probe executable (defaults to auto-discovery)",
+    )
+    parser.add_argument("--out", default="-", help="new report path or '-' for stdout")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = parse_args(argv)
+        run_benchmark(args)
+        return 0
+    except BenchError as exc:
+        payload = {
+            "ok": False,
+            "status": "failed",
+            "schema": SCHEMA,
+            "error": {"code": exc.code, "message": exc.message},
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+        sys.stdout.flush()
+        if exc.code in (
+            "output_exists",
+            "output_symlink",
+            "output_reserved_name",
+            "output_parent_missing",
+            "output_path_unsafe",
+            "bad_arguments",
+            "insufficient_disk",
+            "insufficient_memory",
+            "insufficient_resources",
+        ):
+            return 2
+        return 1
+    except KeyboardInterrupt:
+        payload = {
+            "ok": False,
+            "status": "failed",
+            "schema": SCHEMA,
+            "error": {"code": "interrupted", "message": "interrupted"},
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+        return 1
+    except Exception as exc:  # pragma: no cover - defensive boundary
+        payload = {
+            "ok": False,
+            "status": "failed",
+            "schema": SCHEMA,
+            "error": {"code": "internal_error", "message": type(exc).__name__},
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
