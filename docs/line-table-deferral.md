@@ -16,9 +16,9 @@
   `crates/xref-index/src/search.rs` 单测。
 - 公开 harness 与负控：`tools/bench-line-table-deferral.py`、
   `tools/test_bench_line_table_deferral.py`。
-- 公开报告归档（由父任务在本机 clean release 实跑后写入）：
-  `docs/data/line-table-deferral-175.results.json`
-  （schema `openxref-line-table-deferral-175-v1`）。
+- 公开报告归档：`docs/data/line-table-deferral-175.results.json`
+  （schema `openxref-line-table-deferral-175-v1`，SHA-256
+  `cd5be5f1fe238636e5fd1f08a9bbe65e67988313f73216730234c1686746e01f`）。
 
 ## 最小实现与语义保持
 
@@ -182,19 +182,73 @@ baseline 必须是干净 `06b763c550966cf1268c1a7f482df58d918173a9` 构建
 `index_format` 一致；报告记录 exact binary/probe/tool SHA-256 与 build-info。
 probe 只读 immutable 打开显式 pinned generation，不改 `CURRENT`。
 
-## 实跑状态与解释边界
+## 实跑结果（2026-12-26，clean exact baseline/candidate，WSL Linux musl release）
 
-- 本实现提交已完成 Rust 单测/真实 Git A/B/C 集成测试与 Python harness/
-  负控测试（见上命令）；**10k/100k 公开实跑尚未在本提交内执行**，需由
-  父任务从干净 baseline/candidate checkout 构建 release 二进制后运行上述
-  完整命令，并将新报告归档为 `docs/data/line-table-deferral-175.results.json`
-  （或单独结果 commit 记录 actual command、clean binary/probe SHA、exact
-  merged SHA、10k/100k 各 query 的 actual candidate/scanned/read/line-table
-  counts 与 normal/metrics latency p50/p95）。不得用 dirty 二进制或伪造
-  数字填充归档。
-- **必要验收**是实际 `line_table_builds` 工作量消除：no-match/limit 后
-  lookahead 真实 builds=0，需要 collect 的每个实际文件最多一次；baseline
-  legacy unconditional 计数与负控可重复验证。
+- **实测命令**（从仓库根目录、输出树外新文件；stdout/stderr 为空且 rc=0）：
+
+```bash
+python3 tools/bench-line-table-deferral.py \
+  --baseline-binary /tmp/openxref-175-build/bin/xref-baseline-06b763c \
+  --baseline-probe /tmp/openxref-175-build/bin/search_phase_probe-baseline-06b763c \
+  --binary /tmp/openxref-175-build/bin/xref-candidate-c00a5b5 \
+  --probe /tmp/openxref-175-build/bin/line_table_probe-candidate-c00a5b5 \
+  --sizes 10000,100000 --repeats 3 --warmup 1 --seed 166166 --non-ascii-ratio 0.25 \
+  --out /tmp/openxref-175-build/results-175.json
+```
+
+- **身份（全部 `build-info dirty=false, index_format=22, version=0.1.0`）**：
+  - baseline commit `06b763c550966cf1268c1a7f482df58d918173a9`；`xref` SHA-256
+    `9c2b3b8853863d90149beef2f97f12f5977b0b0637fb157efef1d1dd29f2d421`；
+    `search_phase_probe` v2 SHA-256
+    `2eacf4d85d377f651a0ff3de99cb407364c9320371deac3594c67e9216a894f2`。
+  - candidate commit `c00a5b513cef4fa6a11db6f19c8d6cb7873abaa3`；`xref` SHA-256
+    `7c21df94759a021d8c096ee032f3783f1c8cd13aa067d545a0b655ba78f25e67`；
+    `line_table_probe` v1 SHA-256
+    `db135e3a95abb7416aefdd9016ec2eec6b6cf0267546331a6f8aea87e58239f2`。
+  - 报告 SHA-256
+    `cd5be5f1fe238636e5fd1f08a9bbe65e67988313f73216730234c1686746e01f`；
+    `validate_public_report` 重算通过；`controls` 全部 true（
+    `raw_git_oracle_passed`, `exact_baseline_candidate_parity`,
+    `phase_no_double_count`, `line_table_work_verified`,
+    `legacy_unconditional_negative_control_verified`,
+    `interleaved_ab_order`, `real_git_ab_checks`, `redaction_self_check_ok`）。
+    `real_git` 32 条查询（A/B+C dirty）全部与 raw Git oracle/两边 parity 通过，
+    old generation readable、CURRENT/index tree unchanged、dirty C invisible、
+    wrong pin rejected。
+- **10k/100k 实测代表数据**（`line_table_builds` baseline legacy → candidate
+  actual；counters/candidate/scanned/read 来自 candidate 实际 probe；时延单位
+  ms，p50 / p95，normal / metrics；完整 14 条查询 ×2 size 的 p50/p95、9 phase、
+  counters 与 drains 均在归档 JSON）：
+
+| size | query class | builds base→cand | cand files (candidate/scanned/read) | cand read bytes | cand norm p50/p95 | cand metric p50/p95 | base norm p50/p95 | base metric p50/p95 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 10k | `absent_no_hit` | 2500→0 | 2500/2500/2500 | 631,399 | 0.708/0.829 | 0.942/1.062 | 1.197/2.606 | 1.348/1.893 |
+| 10k | `unique_limit_one_many_miss` | 2500→1 | 2500/2500/2500 | 631,399 | 0.810/1.204 | 0.994/1.426 | 1.192/1.194 | 1.497/1.945 |
+| 10k | `per_file_cap_collect_tail_misses` | 2501→1 | 2501/2501/2501 | 651,990 | 0.940/1.029 | 1.220/1.466 | 1.508/1.685 | 1.768/2.123 |
+| 10k | `unique_case_insensitive` | 2500→1 | 2500/2500/2500 | 631,399 | 0.782/1.292 | 1.005/1.478 | 1.249/1.528 | 1.515/2.190 |
+| 10k | `high_frequency_limit` | 21→20 | 10000/21/21 | 5,301 | 1.290/1.428 | 1.282/1.302 | 1.265/1.334 | 1.274/1.319 |
+| 100k | `absent_no_hit` | 25000→0 | 25000/25000/25000 | 6,367,399 | 7.824/10.234 | 11.318/12.669 | 13.450/15.266 | 15.818/19.041 |
+| 100k | `unique_limit_one_many_miss` | 25000→1 | 25000/25000/25000 | 6,367,399 | 9.918/11.908 | 11.703/13.195 | 13.824/15.024 | 15.683/17.210 |
+| 100k | `per_file_cap_collect_tail_misses` | 25001→1 | 25001/25001/25001 | 6,387,991 | 8.847/9.554 | 11.299/11.752 | 14.719/14.972 | 17.199/20.011 |
+| 100k | `unique_case_insensitive` | 25000→1 | 25000/25000/25000 | 6,367,399 | 9.903/12.051 | 13.634/14.292 | 15.619/15.915 | 17.894/18.159 |
+| 100k | `high_frequency_limit` | 21→20 | 100000/21/21 | 5,301 | 7.709/7.900 | 7.131/8.081 | 7.598/8.201 | 7.184/8.635 |
+
+- **工作量消除结果（必要验收）**：no-hit `absent_no_hit` 10k/100k 从
+  2500/25000 → **0**；`unique_limit_one_many_miss` 2500/25000 → **1**；
+  `per_file_cap_collect_tail_misses` 2501/25001 → **1**；no-hit case-sensitive/
+  Kelvin 等 builds=0；每个实际进入 collect 的文件最多 1 次；单文件多命中
+  `unique_case_insensitive` 2500/25000 → 1；baseline legacy 计数为旧
+  unconditional 等于 `content_read_files` 并由 Rust 真实 hook 负控验证。
+- **时延解释（诚实说明）**：多数 no-hit/稀疏/收集类查询 wall 有不同程度下降
+  （例如 100k absent_no_hit normal p50 13.450→7.824ms、per_file_cap_tail
+  14.719→8.847ms），但并非所有查询都有收益，`high_frequency_limit` 等
+  10k/100k 基本持平或 p50 略有波动（候选 1.290 vs 1.265 / 7.709 vs 7.598ms），
+  说明不能把阶段转移（content_read_ns→hit_collect_ns）或个别类收益当作整体
+  毫秒收益/SLO；延迟数据仅同机 warm 描述性证据，不是跨机承诺。
+  计划保留所有冻结旧档未改；`content_read_bytes` 是逻辑 mmap 字节不是物理 I/O。
+- **必要验收边界**：实际 `line_table_builds` 消除可重复验证；baseline
+  legacy unconditional 计数与负控可重复验证；如某些查询/整体 wall 无明显
+  收益或存在噪声，如实说明，不以阶段转移或计数消除冒充整体毫秒收益。
 - 延迟 p50/p95 只作同机、warm、单进程、公开合成/小型真实 Git fixture 的
   描述性证据，不是 SLO、不解释私有 Android17/AOSP 或 #164 musl 并发负载；
   若某些查询或整体 wall 无明显收益/存在噪声，如实说明，不以阶段转移或
