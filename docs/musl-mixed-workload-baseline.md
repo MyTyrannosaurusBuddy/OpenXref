@@ -152,7 +152,7 @@ python3 tools/bench-musl-mixed-workload.py --fixture synthetic \
 python3 tools/verify_musl_mixed_report.py --report /tmp/musl-mixed-synthetic-public.json
 ```
 
-`tools/test_bench_musl_mixed_workload.py` 共 **20 tests**（含真实 release CLI
+`tools/test_bench_musl_mixed_workload.py` 共 **23 tests**（含真实 release CLI
 公共合成 A/B smoke）：生成/verifier 公共 schema 与固定匿名标签、真实 pairwise
 时间区间重叠正控、fake overlap（heavy 移出 light 窗口 + 只保留包络相交但
 pairwise=0 的中间空档构造 + pairwise 计数篡改）拒绝、light/heavy 计数交换与
@@ -171,6 +171,22 @@ deadline+0.2s grace+0.3s 平台容差内、截止后不发新请求、typed
 线程数累加）、配置边界（queries 6–12、repeats/warmup/concurrency/rounds/
 timeout 上限）与缺 artifact typed 失败零索引。CI package job 运行同一测试
 命令。
+
+### 合成门禁失败诊断（#172）
+
+公开合成测试的 `SyntheticFixtureTest.setUpClass` 在 benchmark 子进程返回
+非零时，不再只打印可能为空的 stdout/stderr：它读取已写出的公共 report，并
+输出一行严格 allowlist 的失败摘要（`report_state`、失败原因、verdict 布尔、
+actual overlap/请求数、phase 汇总、失败事件 repeat/opcode/outcome/
+error_class、typed error code 等白名单字段），同时继续抛出异常使 gate 保持
+非零退出。诊断覆盖 `status=failed` 的 overlap 缺失与 oracle 失败两类报告，
+以及 rc1、缺 report、无效 JSON report、typed subprocess error 分支；私有
+evidence 字段、raw stdout/stderr、路径和原始响应不会进入摘要，测试用
+sentinel 负控确证。失败不会被重试或吞掉，也不会伪造 overlap。该修改不改变
+真实授权 workload、预算、绝对 deadline、oracle 或 pairwise 正长度 overlap
+定义。原 #164 归档报告 verifier 保持通过。2026-12-25 在 clean release
+`976ccb6` 上实跑 12 次公开合成 Git/TCP smoke 全部 `passed`（未复现原 CI
+失败，故未改动 synthetic orchestration）。
 
 ## 授权环境复跑命令（占位符；真实路径/私有配置不进入公仓）
 
