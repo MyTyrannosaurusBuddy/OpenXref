@@ -17,6 +17,11 @@ axum = "0.8.9"
 tokio = { version = "1.54.1", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["fs", "cors", "compression-gzip", "set-header"] }
 tower = "0.5.3"
+# #182 opt-in loopback h2c search cancellation: h2 0.4.21 gives explicit
+# per-stream RST_STREAM reason/connection-error distinction; futures-util moves
+# from dev-dependencies for transparent request/response body stream bridging.
+h2 = "0.4.21"
+futures-util = "0.3"
 
 [dev-dependencies]
 http-body-util = "0.1.5"
@@ -25,7 +30,6 @@ protobuf = "3.7.2"
 scip = "0.10.0"
 serde_json.workspace = true
 tempfile.workspace = true
-futures-util = "0.3"
 tower = { version = "0.5.3", features = ["util"] }
 # #181 test-only transport diagnostic: exact locked versions already used by
 # axum::serve; isolated hyper HTTP/1 builder half_close(false/true) only.

@@ -27,3 +27,5 @@ protobuf = "3.7.2"
 scip = "0.10.0"
 tempfile.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
+# #182 real CLI opt-in h2c prior-knowledge mode/wire tests only.
+h2 = "0.4.21"

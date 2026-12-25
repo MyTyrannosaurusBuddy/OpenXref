@@ -83,6 +83,10 @@ xref serve -i .xref -r /path/to/local/git/repo \
 # (GET /api/v1/file/history/pages and GET /api/v1/directory/history/pages)
 xref serve -i .xref -r /path/to/local/git/repo \
   --file-history-pages --directory-history-pages --bind 127.0.0.1 --port 7890
+# Opt-in loopback-only h2c HTTP/2 prior-knowledge mode with per-stream
+# RST_STREAM(CANCEL) search cancellation (default HTTP/1 unchanged)
+xref serve -i .xref -r /path/to/local/git/repo \
+  --h2c-search-cancel --bind 127.0.0.1 --port 7890
 
 # Local read-only MCP stdio adapter over the loopback backend
 # (workspace/file/xref/refs/relationships/context/search). stdout carries

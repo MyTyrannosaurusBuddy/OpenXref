@@ -447,6 +447,7 @@ impl AdmissionMetrics {
 
 mod directory_history_pages;
 mod file_history_pages;
+mod h2c_search_cancel;
 
 pub use directory_history_pages::{
     DirectoryHistoryPagesOptions, DEFAULT_DIRECTORY_HISTORY_PAGES_IDLE_TIMEOUT_MS,
@@ -1251,6 +1252,13 @@ pub struct ServerOptions {
     /// a loopback bind address and refuses non-loopback startup before
     /// opening any index pool/router.
     pub tree_descendants: bool,
+    /// Explicit operator opt-in for #182 loopback-only h2c HTTP/2 prior
+    /// knowledge serving with per-stream `RST_STREAM(CANCEL)` cooperative
+    /// cancellation for `GET /api/v1/search` only. `false` keeps the unchanged
+    /// default HTTP/1 `axum::serve` transport; when enabled, `serve()` requires
+    /// a loopback bind address and refuses non-loopback startup before opening
+    /// any index pool/router. Other routes keep normal behavior (no cancel).
+    pub h2c_search_cancel: bool,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -1780,6 +1788,11 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             "--directory-history-pages enables the loopback-only paged directory history endpoint and requires a loopback --bind address; got {addr}"
         );
     }
+    if opts.h2c_search_cancel && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--h2c-search-cancel enables the loopback-only HTTP/2 prior-knowledge search cancellation mode and requires a loopback --bind address; got {addr}"
+        );
+    }
     // Clamp before the pool opens any connection: a huge worker setting must
     // not create thousands of SQLite connections at startup.
     let workers = opts.workers.clamp(1, MAX_WORKERS);
@@ -1843,10 +1856,18 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         opts.tree_descendants,
     );
     let rt = tokio::runtime::Runtime::new()?;
+    let h2c_search_cancel = opts.h2c_search_cancel;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        println!("OpenXref listening on http://{addr}");
-        axum::serve(listener, app).await?;
+        if h2c_search_cancel {
+            println!(
+                "OpenXref listening on http://{addr} (HTTP/2 prior-knowledge h2c; explicit opt-in; RST_STREAM(CANCEL) cancels GET /api/v1/search only)"
+            );
+            h2c_search_cancel::serve_h2c(listener, app).await?;
+        } else {
+            println!("OpenXref listening on http://{addr}");
+            axum::serve(listener, app).await?;
+        }
         Ok::<_, anyhow::Error>(())
     })
 }
@@ -1938,20 +1959,42 @@ struct V1Search {
     offset: Option<usize>,
 }
 
+/// Optional request extension present only when the opt-in #182 loopback h2c
+/// adapter routes `GET /api/v1/search`. Default HTTP/1 requests never carry it.
+struct OptionalH2SearchCancel(Option<SearchCancelFlag>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalH2SearchCancel {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<h2c_search_cancel::H2SearchCancelContext>()
+                .map(|context| context.flag.clone()),
+        ))
+    }
+}
+
 async fn v1_search(
     State(st): State<Shared>,
     ApiQuery(p): ApiQuery<V1Search>,
+    OptionalH2SearchCancel(h2_cancel): OptionalH2SearchCancel,
 ) -> Result<Json<Value>, ApiError> {
+    if let Some(cancel) = h2_cancel {
+        // #182 explicit opt-in h2c only: the flag is armed strictly by the
+        // per-stream RST_STREAM(CANCEL) adapter before it drops the handler
+        // future; all other reset reasons/connection errors do not arm it.
+        return v1_search_with_explicit_cancel(&st, p, cancel).await;
+    }
     let search_deadline = st.search_deadline;
-    // TRANSPORT LIMITATION (#179): the current axum::serve/hyper HTTP/1
+    // TRANSPORT LIMITATION (#179): the default axum::serve/hyper HTTP/1
     // transport drops this handler future on ANY peer FIN, including a
     // legitimate half-close while the client still waits for the response.
     // Binding cancellation to handler-future drop here would therefore cancel
-    // valid half-closed clients. Keep the production route unchanged until a
-    // transport can provide a deterministic stream-reset/cancel signal; see
-    // docs/search-client-disconnect-cancellation.md. The cooperative
-    // ownership core is implemented and deterministically tested below (and
-    // ready for such a transport).
+    // valid half-closed clients. Keep the default HTTP/1 production route
+    // unchanged (cancel=None); #182's explicit opt-in loopback h2c mode above
+    // takes the extension branch only on an observed RST_STREAM(CANCEL).
     run(&st, move |s| {
         v1_search_in_with_deadline_and_cancel(s, p, search_deadline, None)
     })
@@ -1994,12 +2037,12 @@ fn search_early_cancel_precheck(
     )))
 }
 
-/// Cooperative cancellation ownership core for full-text search. The current
-/// HTTP/1 production route intentionally stays unarmed (see `v1_search`); this
-/// entry point is exercised by cfg(test) deterministic tests and is ready for a
-/// transport with an unambiguous stream-reset/cancel signal.
-#[allow(dead_code)]
-async fn v1_search_with_cancel_ownership(
+/// Explicit cooperative-cancellation core for full-text search: the caller
+/// owns the flag and arms it only on an unambiguous transport signal (#182
+/// h2c RST_STREAM(CANCEL) or cfg(test) deterministic tests), without binding
+/// arbitrary handler-future drop to cancellation. Default HTTP/1 passes
+/// `cancel=None`; the #182 opt-in h2c route arms the per-stream flag only.
+async fn v1_search_with_explicit_cancel(
     st: &AppState,
     p: V1Search,
     cancel: SearchCancelFlag,
@@ -2022,7 +2065,7 @@ async fn v1_search_test_with_cancel_ownership(
 ) -> Result<Json<Value>, ApiError> {
     let cancel = SearchCancelFlag::new();
     let handler_drop_guard = SearchCancelOnDrop::new(cancel.clone());
-    let result = v1_search_with_cancel_ownership(st, p, cancel).await;
+    let result = v1_search_with_explicit_cancel(st, p, cancel).await;
     drop(handler_drop_guard);
     result
 }
@@ -2033,7 +2076,7 @@ async fn v1_search_test_with_cancel_flag(
     p: V1Search,
     cancel: SearchCancelFlag,
 ) -> Result<Json<Value>, ApiError> {
-    v1_search_with_cancel_ownership(st, p, cancel).await
+    v1_search_with_explicit_cancel(st, p, cancel).await
 }
 
 #[cfg(test)]
@@ -9782,6 +9825,7 @@ mod tests {
                 limit: None,
                 offset: None,
             }),
+            OptionalH2SearchCancel(None),
         )
         .await
         .unwrap();
@@ -9831,6 +9875,7 @@ mod tests {
                         limit: None,
                         offset: None,
                     }),
+                    OptionalH2SearchCancel(None),
                 )
                 .await
             }
@@ -9888,6 +9933,7 @@ mod tests {
                 limit: None,
                 offset: None,
             }),
+            OptionalH2SearchCancel(None),
         )
         .await
         .unwrap();
@@ -14432,5 +14478,1100 @@ mod tests {
             rows.len(),
             std::env::consts::OS
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // #182 explicit opt-in loopback h2c HTTP/2 per-stream search cancellation
+    // -----------------------------------------------------------------------
+
+    use axum::body::Bytes as H2Bytes;
+    use axum::http::{Request as HttpRequest, Response as HttpResponse};
+
+    struct H2TestServer {
+        addr: SocketAddr,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for H2TestServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn h2_start_test_server(app: axum::Router) -> H2TestServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = h2c_search_cancel::serve_h2c(listener, app).await;
+        });
+        H2TestServer { addr, handle }
+    }
+
+    struct H2TestClient {
+        send: h2::client::SendRequest<H2Bytes>,
+        control: std::net::TcpStream,
+        conn_task: Option<tokio::task::JoinHandle<Result<(), h2::Error>>>,
+    }
+
+    impl H2TestClient {
+        async fn connect(addr: SocketAddr) -> Self {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let std_tcp = tcp.into_std().unwrap();
+            let control = std_tcp.try_clone().unwrap();
+            let tcp = tokio::net::TcpStream::from_std(std_tcp).unwrap();
+            let (send, connection) = h2::client::handshake(tcp).await.unwrap();
+            let conn_task = Some(tokio::spawn(connection));
+            Self {
+                send,
+                control,
+                conn_task,
+            }
+        }
+
+        async fn get(
+            &mut self,
+            addr: SocketAddr,
+            path_query: &str,
+        ) -> (h2::client::ResponseFuture, h2::SendStream<H2Bytes>) {
+            let request = HttpRequest::builder()
+                .method("GET")
+                .uri(format!("http://{addr}{path_query}"))
+                .body(())
+                .unwrap();
+            self.send.send_request(request, true).unwrap()
+        }
+
+        fn shutdown_write(&self) {
+            let _ = self.control.shutdown(std::net::Shutdown::Write);
+        }
+
+        fn shutdown_both(&self) {
+            let _ = self.control.shutdown(std::net::Shutdown::Both);
+        }
+
+        async fn close(mut self) {
+            let _ = self.control.shutdown(std::net::Shutdown::Both);
+            if let Some(task) = self.conn_task.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            }
+        }
+    }
+
+    struct H2RawInjectProxy {
+        addr: SocketAddr,
+        inject_tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, tokio::sync::oneshot::Sender<()>)>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for H2RawInjectProxy {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    impl H2RawInjectProxy {
+        async fn inject(&self, bytes: Vec<u8>) {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            self.inject_tx.send((bytes, ack_tx)).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), ack_rx)
+                .await
+                .expect("raw inject write ack timeout")
+                .expect("raw inject channel closed");
+        }
+    }
+
+    async fn h2_start_raw_inject_proxy(upstream: SocketAddr) -> H2RawInjectProxy {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (inject_tx, mut inject_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, tokio::sync::oneshot::Sender<()>)>();
+        let handle = tokio::spawn(async move {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(upstream_stream) = tokio::net::TcpStream::connect(upstream).await else {
+                return;
+            };
+            let (mut client_read, mut client_write) = tokio::io::split(client);
+            let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream_stream);
+            let client_to_server = tokio::spawn(async move {
+                let mut buffer = [0u8; 8192];
+                let mut inject_open = true;
+                loop {
+                    tokio::select! {
+                        read = client_read.read(&mut buffer) => {
+                            match read {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if upstream_write.write_all(&buffer[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        injected = inject_rx.recv(), if inject_open => {
+                            match injected {
+                                Some((bytes, ack)) => {
+                                    if upstream_write.write_all(&bytes).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = ack.send(());
+                                }
+                                None => {
+                                    inject_open = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let server_to_client = tokio::spawn(async move {
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match upstream_read.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if client_write.write_all(&buffer[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let _ = tokio::join!(client_to_server, server_to_client);
+        });
+        H2RawInjectProxy {
+            addr,
+            inject_tx,
+            handle,
+        }
+    }
+
+    fn h2_goaway_frame() -> Vec<u8> {
+        // Frame header: length=8, type=GOAWAY(7), flags=0, stream=0;
+        // payload: last_stream_id=0, error_code=NO_ERROR(0).
+        vec![0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    fn h2_rst_stream_cancel_frame(stream_id: u32) -> Vec<u8> {
+        let id = stream_id.to_be_bytes();
+        // Frame header: length=4, type=RST_STREAM(3), flags=0, stream id;
+        // payload: error_code=CANCEL(8).
+        vec![0, 0, 4, 3, 0, id[0], id[1], id[2], id[3], 0, 0, 0, 8]
+    }
+
+    async fn h2_read_response(
+        response: HttpResponse<h2::RecvStream>,
+    ) -> Result<(u16, H2Bytes), String> {
+        let status = response.status().as_u16();
+        let mut body = response.into_body();
+        let mut out = Vec::new();
+        loop {
+            match body.data().await {
+                Some(Ok(chunk)) => {
+                    let len = chunk.len();
+                    body.flow_control()
+                        .release_capacity(len)
+                        .map_err(|error| error.to_string())?;
+                    out.extend_from_slice(&chunk);
+                }
+                Some(Err(error)) => return Err(error.to_string()),
+                None => break,
+            }
+        }
+        Ok((status, H2Bytes::from(out)))
+    }
+
+    async fn h2_get_json(
+        client: &mut H2TestClient,
+        addr: SocketAddr,
+        path_query: &str,
+    ) -> Result<(u16, Value), String> {
+        let (response_future, _send) = client.get(addr, path_query).await;
+        let response = response_future
+            .await
+            .map_err(|error| format!("response:{error}"))?;
+        let (status, body) = h2_read_response(response).await?;
+        let json =
+            serde_json::from_slice::<Value>(&body).map_err(|error| format!("json:{error}"))?;
+        Ok((status, json))
+    }
+
+    async fn h2_health(app: &axum::Router) -> Value {
+        let (status, health) = router_response(app, "/api/v1/health").await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        health
+    }
+
+    fn h2_gauges_clean(health: &Value, permits: u64) -> bool {
+        health["admission"]["executing_now"] == 0
+            && health["admission"]["in_flight_now"] == 0
+            && health["admission"]["waiting_now"] == 0
+            && health["admission"]["available_permits"].as_u64() == Some(permits)
+            && health["active_jobs"] == 0
+    }
+
+    async fn h2_wait_health<F: Fn(&Value) -> bool>(app: &axum::Router, predicate: F) -> Value {
+        for _ in 0..500 {
+            let health = h2_health(app).await;
+            if predicate(&health) {
+                return health;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "h2 health condition timed out; last={}",
+            h2_health(app).await
+        );
+    }
+
+    async fn h2_wait_event<F: Fn(&h2c_search_cancel::test_observation::StreamEvent) -> bool>(
+        predicate: F,
+    ) -> Option<h2c_search_cancel::test_observation::StreamEvent> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = h2c_search_cancel::events_snapshot()
+                .into_iter()
+                .find(&predicate)
+            {
+                return Some(event);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn h2_next_query(seq: &mut usize) -> String {
+        let query = format!("order_needle{}", " ".repeat(*seq));
+        *seq += 1;
+        query
+    }
+
+    fn h2_search_path(query: &str, snapshot: &str) -> String {
+        format!(
+            "/api/v1/search?q={}&snapshot_id={snapshot}",
+            query.replace(' ', "%20")
+        )
+    }
+
+    async fn h2_await_prestart_flag(
+        rx: std::sync::mpsc::Receiver<Option<SearchCancelFlag>>,
+    ) -> SearchCancelFlag {
+        let entered = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5))),
+        )
+        .await
+        .expect("prestart gate timeout")
+        .expect("prestart gate join")
+        .expect("worker must enter prestart gate");
+        entered.expect("h2 search route owns explicit cancel flag")
+    }
+
+    #[tokio::test]
+    async fn h2c_search_stream_cancel_selective_matrix_and_recovery() {
+        let fx = build_real_git_ab_fixture();
+        let oracle_b = raw_blob_needle_hits(&fx.blobs_b, "order_needle");
+        let mut seq = 200usize;
+
+        // Phase 1: same real h2c connection, two gated running searches.
+        // Only stream 2 receives a real client RST_STREAM(CANCEL); stream 1
+        // must still return the exact raw-blob-oracle HTTP 200 response.
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 2).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            2,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let q1 = h2_next_query(&mut seq);
+        let q2 = h2_next_query(&mut seq);
+        let (gate1_rx, gate1_release) = search_disconnect_test_hook::install_after(&q1, 3);
+        let (gate2_rx, gate2_release) = search_disconnect_test_hook::install_after(&q2, 3);
+        let (resp1_fut, mut send1) = client
+            .get(server.addr, &h2_search_path(&q1, &fx.gen_b))
+            .await;
+        let id1 = resp1_fut.stream_id().as_u32();
+        let (resp2_fut, mut send2) = client
+            .get(server.addr, &h2_search_path(&q2, &fx.gen_b))
+            .await;
+        let id2 = resp2_fut.stream_id().as_u32();
+        assert_ne!(id1, id2);
+        let gate1 = tokio::spawn(async move { diag_await_gate(gate1_rx).await });
+        let gate2 = tokio::spawn(async move { diag_await_gate(gate2_rx).await });
+        let (cp1, flag1) = gate1.await.unwrap();
+        let (cp2, flag2) = gate2.await.unwrap();
+        assert_eq!(cp1, 4);
+        assert_eq!(cp2, 4);
+        assert!(!flag1.is_cancelled());
+        assert!(!flag2.is_cancelled());
+        let health = h2_health(&app).await;
+        assert_eq!(health["admission"]["executing_now"], 2);
+        assert_eq!(health["admission"]["in_flight_now"], 2);
+        assert_eq!(health["admission"]["available_permits"], 0);
+        assert!(
+            h2_wait_event(|event| event.kind == "search_accepted" && event.stream_id == id1)
+                .await
+                .is_some()
+        );
+        assert!(
+            h2_wait_event(|event| event.kind == "search_accepted" && event.stream_id == id2)
+                .await
+                .is_some()
+        );
+
+        // Real client RST_STREAM(CANCEL) on stream 2 only.
+        send2.send_reset(h2::Reason::CANCEL);
+        let event =
+            h2_wait_event(|event| event.kind == "stream_reset_cancel" && event.stream_id == id2)
+                .await
+                .expect("server must observe stream2 RST_STREAM(CANCEL) while gated");
+        assert_eq!(event.detail.as_deref(), Some("CANCEL"));
+        assert!(!h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "stream_reset_cancel" && event.stream_id == id1));
+        gate1_release.send(()).unwrap();
+        gate2_release.send(()).unwrap();
+
+        let response1 = tokio::time::timeout(Duration::from_secs(5), resp1_fut)
+            .await
+            .expect("stream1 response timeout")
+            .expect("stream1 must succeed");
+        let (status1, body1) = h2_read_response(response1).await.unwrap();
+        assert_eq!(status1, 200);
+        let json1: Value = serde_json::from_slice(&body1).unwrap();
+        assert!(diag_search_response_matches_oracle(
+            &json1, &fx.gen_b, &oracle_b, 100
+        ));
+        // Stream 2 receives a reset error, never a partial 200 success body.
+        let response2 = tokio::time::timeout(Duration::from_secs(5), resp2_fut)
+            .await
+            .expect("stream2 response timeout");
+        let response2 = response2.expect_err("reset stream2 must not deliver 200");
+        assert!(
+            response2.reason().is_some() || response2.is_reset() || response2.is_io(),
+            "unexpected stream2 client error: {response2:?}"
+        );
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["search_cancelled_executions_total"] == 1
+                && h["admission"]["executions_finished_total"] == 1
+                && h2_gauges_clean(h, 2)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_started_total"], 2);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["executions_panicked_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 1);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(health["admission"]["queue_cancelled_total"], 0);
+        assert_eq!(pool.available_connections(), 2);
+        assert!(h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "search_completed" && event.stream_id == id1));
+        // Subsequent real file/search recovery over the same live h2c connection.
+        let (status, file) = h2_get_json(
+            &mut client,
+            server.addr,
+            &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{file}");
+        assert_eq!(
+            file["lines"],
+            json!(raw_blob_lines(&fx.blobs_b, "src/000_a.c"))
+        );
+        let (status, recovered) = h2_get_json(
+            &mut client,
+            server.addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovered}");
+        assert!(diag_search_response_matches_oracle(
+            &recovered, &fx.gen_b, &oracle_b, 100
+        ));
+
+        // Late reset after stream1 already completed must not rewrite success.
+        let health_before_late = h2_health(&app).await;
+        assert_eq!(
+            health_before_late["admission"]["search_cancelled_executions_total"],
+            1
+        );
+        assert!(
+            health_before_late["admission"]["executions_succeeded_total"]
+                .as_u64()
+                .unwrap()
+                >= 3
+        );
+        send1.send_reset(h2::Reason::CANCEL);
+        let health_after_late = h2_health(&app).await;
+        assert_eq!(
+            health_after_late["admission"],
+            health_before_late["admission"]
+        );
+        assert!(!h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "stream_reset_cancel" && event.stream_id == id1));
+
+        // Non-CANCEL reset reason on another running stream: never arm cancel;
+        // handler completes with normal success metrics, client sees reset error.
+        let q3 = h2_next_query(&mut seq);
+        let (gate3_rx, gate3_release) = search_disconnect_test_hook::install_after(&q3, 3);
+        let (resp3_fut, mut send3) = client
+            .get(server.addr, &h2_search_path(&q3, &fx.gen_b))
+            .await;
+        let id3 = resp3_fut.stream_id().as_u32();
+        let gate3 = tokio::spawn(async move { diag_await_gate(gate3_rx).await });
+        let (cp3, flag3) = gate3.await.unwrap();
+        assert_eq!(cp3, 4);
+        assert!(!flag3.is_cancelled());
+        send3.send_reset(h2::Reason::INTERNAL_ERROR);
+        let event = h2_wait_event(|event| {
+            event.kind == "stream_reset_other_not_cancelled" && event.stream_id == id3
+        })
+        .await
+        .expect("server must observe non-CANCEL stream reset");
+        assert_eq!(event.detail.as_deref(), Some("INTERNAL_ERROR"));
+        gate3_release.send(()).unwrap();
+        let resp3 = tokio::time::timeout(Duration::from_secs(5), resp3_fut)
+            .await
+            .expect("stream3 response timeout")
+            .expect_err("non-CANCEL reset stream must not deliver fabricated 200");
+        assert!(resp3.is_reset() || resp3.reason().is_some() || resp3.is_io());
+        let base_started = health_before_late["admission"]["executions_started_total"]
+            .as_u64()
+            .unwrap();
+        let base_finished = health_before_late["admission"]["executions_finished_total"]
+            .as_u64()
+            .unwrap();
+        let base_succeeded = health_before_late["admission"]["executions_succeeded_total"]
+            .as_u64()
+            .unwrap();
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_started_total"] == base_started + 1
+                && h["admission"]["executions_finished_total"] == base_finished + 1
+                && h["admission"]["executions_succeeded_total"] == base_succeeded + 1
+                && h2_gauges_clean(h, 2)
+        })
+        .await;
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 1);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(pool.available_connections(), 2);
+        drop(client);
+        drop(server);
+
+        // Phase 2: real queued cancellation (1 worker blocked at checkpoint #4).
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let q_hold = h2_next_query(&mut seq);
+        let q_queued = h2_next_query(&mut seq);
+        let (hold_rx, hold_release) = search_disconnect_test_hook::install_after(&q_hold, 3);
+        let (hold_fut, _hold_send) = client
+            .get(server.addr, &h2_search_path(&q_hold, &fx.gen_b))
+            .await;
+        let hold_gate = tokio::spawn(async move { diag_await_gate(hold_rx).await });
+        let (cp_hold, hold_flag) = hold_gate.await.unwrap();
+        assert_eq!(cp_hold, 4);
+        assert!(!hold_flag.is_cancelled());
+        let (queued_fut, mut queued_send) = client
+            .get(server.addr, &h2_search_path(&q_queued, &fx.gen_b))
+            .await;
+        let queued_id = queued_fut.stream_id().as_u32();
+        let health = h2_wait_health(&app, |h| h["admission"]["waiting_now"] == 1).await;
+        assert_eq!(health["admission"]["queue_entries_total"], 2);
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        queued_send.send_reset(h2::Reason::CANCEL);
+        let event = h2_wait_event(|event| {
+            event.kind == "stream_reset_cancel" && event.stream_id == queued_id
+        })
+        .await
+        .expect("server must observe queued stream RST_STREAM(CANCEL)");
+        assert_eq!(event.detail.as_deref(), Some("CANCEL"));
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["queue_cancelled_total"] == 1 && h["admission"]["waiting_now"] == 0
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        hold_release.send(()).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), hold_fut)
+            .await
+            .expect("held search response timeout")
+            .expect("held search must succeed");
+        let (status, body) = h2_read_response(response).await.unwrap();
+        assert_eq!(status, 200);
+        let held_json: Value = serde_json::from_slice(&body).unwrap();
+        assert!(diag_search_response_matches_oracle(
+            &held_json, &fx.gen_b, &oracle_b, 100
+        ));
+        let queued_resp = tokio::time::timeout(Duration::from_secs(5), queued_fut)
+            .await
+            .expect("queued response timeout")
+            .expect_err("queued reset stream must not return success");
+        assert!(queued_resp.is_reset() || queued_resp.reason().is_some() || queued_resp.is_io());
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_finished_total"] == 1
+                && h["admission"]["executions_succeeded_total"] == 1
+                && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["queue_entries_total"], 2);
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["queue_cancelled_total"], 1);
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(pool.available_connections(), 1);
+        let (status, recovery_file) = h2_get_json(
+            &mut client,
+            server.addr,
+            &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_file}");
+        drop(client);
+        drop(server);
+
+        // Phase 3: admitted (permit+lease acquired) but execution not started;
+        // real RST_STREAM(CANCEL) while worker is in prestart gate counts only
+        // search_cancelled_before_start_total, never started/finished/cancelled.
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let q_pre = h2_next_query(&mut seq);
+        let (pre_rx, pre_release) = search_disconnect_test_hook::install_prestart(&q_pre);
+        let (pre_fut, mut pre_send) = client
+            .get(server.addr, &h2_search_path(&q_pre, &fx.gen_b))
+            .await;
+        let pre_id = pre_fut.stream_id().as_u32();
+        let pre_flag = h2_await_prestart_flag(pre_rx).await;
+        assert!(!pre_flag.is_cancelled());
+        let health = h2_health(&app).await;
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["in_flight_now"], 1);
+        assert_eq!(health["admission"]["available_permits"], 0);
+        assert_eq!(health["admission"]["executing_now"], 0);
+        assert_eq!(health["admission"]["executions_started_total"], 0);
+        pre_send.send_reset(h2::Reason::CANCEL);
+        let event =
+            h2_wait_event(|event| event.kind == "stream_reset_cancel" && event.stream_id == pre_id)
+                .await
+                .expect("server must observe prestart stream RST_STREAM(CANCEL)");
+        assert_eq!(event.detail.as_deref(), Some("CANCEL"));
+        assert!(pre_flag.is_cancelled());
+        pre_release.send(()).unwrap();
+        let _pre_resp = tokio::time::timeout(Duration::from_secs(5), pre_fut)
+            .await
+            .expect("prestart response timeout")
+            .expect_err("prestart reset stream must not deliver 200");
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["search_cancelled_before_start_total"] == 1
+                && h["admission"]["in_flight_now"] == 0
+                && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["executions_started_total"], 0);
+        assert_eq!(health["admission"]["executions_finished_total"], 0);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 0);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            1
+        );
+        let (status, recovery_file) = h2_get_json(
+            &mut client,
+            server.addr,
+            &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_file}");
+        let (status, recovery_search) = h2_get_json(
+            &mut client,
+            server.addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_search}");
+        assert!(diag_search_response_matches_oracle(
+            &recovery_search,
+            &fx.gen_b,
+            &oracle_b,
+            100
+        ));
+        drop(client);
+        drop(server);
+
+        // Phase 4: wrong pin / invalid query / deadline rules remain over
+        // real h2c, plus reset-at-prestart wrong-pin/deadline priority.
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let (status, wrong_pin) = h2_get_json(
+            &mut client,
+            server.addr,
+            "/api/v1/search?q=order_needle&snapshot_id=wrong-pin",
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 409, "{wrong_pin}");
+        assert_eq!(wrong_pin["code"], "snapshot_mismatch");
+        let (status, invalid_query) = h2_get_json(
+            &mut client,
+            server.addr,
+            &h2_search_path("sym:needle", &fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 400, "{invalid_query}");
+        assert_eq!(invalid_query["code"], "bad_request");
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_finished_total"] == 2 && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_errored_total"], 2);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+
+        // Wrong pin priority while an explicit CANCEL reset arrives at prestart.
+        let q_wrong = h2_next_query(&mut seq);
+        let (wrong_rx, wrong_release) = search_disconnect_test_hook::install_prestart(&q_wrong);
+        let (wrong_fut, mut wrong_send) = client
+            .get(
+                server.addr,
+                &format!(
+                    "/api/v1/search?q={}&snapshot_id=wrong-pin",
+                    q_wrong.replace(' ', "%20")
+                ),
+            )
+            .await;
+        let _wrong_flag = h2_await_prestart_flag(wrong_rx).await;
+        wrong_send.send_reset(h2::Reason::CANCEL);
+        assert!(h2_wait_event(|event| event.kind == "stream_reset_cancel")
+            .await
+            .is_some());
+        wrong_release.send(()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), wrong_fut)
+            .await
+            .expect("wrong pin reset response timeout");
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_finished_total"] == 3 && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_errored_total"], 3);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        drop(client);
+        drop(server);
+
+        // Expired deadline: normal h2c 504; reset-at-prestart still returns
+        // deadline-priority errored metrics (never running/before-start cancel).
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app =
+            router_with_workers_and_limits(pool, None, 1, Vec::new(), None, Some(Duration::ZERO));
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let (status, deadline_err) = h2_get_json(
+            &mut client,
+            server.addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 504, "{deadline_err}");
+        assert_eq!(deadline_err["code"], "search_deadline_exceeded");
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_finished_total"] == 1 && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_errored_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+
+        let q_dead = h2_next_query(&mut seq);
+        let (dead_rx, dead_release) = search_disconnect_test_hook::install_prestart(&q_dead);
+        let (dead_fut, mut dead_send) = client
+            .get(server.addr, &h2_search_path(&q_dead, &fx.gen_b))
+            .await;
+        let _dead_flag = h2_await_prestart_flag(dead_rx).await;
+        dead_send.send_reset(h2::Reason::CANCEL);
+        assert!(h2_wait_event(|event| event.kind == "stream_reset_cancel")
+            .await
+            .is_some());
+        dead_release.send(()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), dead_fut)
+            .await
+            .expect("deadline reset response timeout");
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_finished_total"] == 2 && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_errored_total"], 2);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        client.close().await;
+        drop(server);
+
+        // Phase 5a: connection-level full FIN/EOF close is not stream CANCEL.
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let q_fin = h2_next_query(&mut seq);
+        let (fin_rx, fin_release) = search_disconnect_test_hook::install_after(&q_fin, 3);
+        let (fin_fut, _fin_send) = client
+            .get(server.addr, &h2_search_path(&q_fin, &fx.gen_b))
+            .await;
+        let fin_id = fin_fut.stream_id().as_u32();
+        let fin_gate = tokio::spawn(async move { diag_await_gate(fin_rx).await });
+        let (cp_fin, flag_fin) = fin_gate.await.unwrap();
+        assert_eq!(cp_fin, 4);
+        assert!(!flag_fin.is_cancelled());
+        client.shutdown_both();
+        let fin_event = h2_wait_event(|event| {
+            event.stream_id == fin_id
+                && (event.kind == "connection_error_not_cancelled"
+                    || event.kind == "connection_goaway_not_cancelled")
+        })
+        .await
+        .expect("server should observe connection EOF as non-cancel");
+        assert!(!h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "stream_reset_cancel"));
+        fin_release.send(()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), fin_fut).await;
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_started_total"] == 1
+                && h["admission"]["executions_finished_total"] == 1
+                && h["admission"]["search_cancelled_executions_total"] == 0
+                && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(pool.available_connections(), 1);
+        println!("H2C_CONNECTION_EVENT fin={:?}", fin_event.kind);
+        client.close().await;
+        let mut recovery_client = H2TestClient::connect(server.addr).await;
+        let (status, recovery_file) = h2_get_json(
+            &mut recovery_client,
+            server.addr,
+            &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_file}");
+        recovery_client.close().await;
+        drop(server);
+
+        // Phase 5b: client TCP SHUT_WR (half-close write side) is not stream CANCEL.
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let q_shut = h2_next_query(&mut seq);
+        let (shut_rx, shut_release) = search_disconnect_test_hook::install_after(&q_shut, 3);
+        let (shut_fut, _shut_send) = client
+            .get(server.addr, &h2_search_path(&q_shut, &fx.gen_b))
+            .await;
+        let shut_id = shut_fut.stream_id().as_u32();
+        let shut_gate = tokio::spawn(async move { diag_await_gate(shut_rx).await });
+        let (cp_shut, flag_shut) = shut_gate.await.unwrap();
+        assert_eq!(cp_shut, 4);
+        assert!(!flag_shut.is_cancelled());
+        client.shutdown_write();
+        let shut_event = h2_wait_event(|event| {
+            event.stream_id == shut_id
+                && (event.kind == "connection_error_not_cancelled"
+                    || event.kind == "connection_goaway_not_cancelled")
+        })
+        .await
+        .expect("server should observe SHUT_WR connection event as non-cancel");
+        assert!(!h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "stream_reset_cancel"));
+        shut_release.send(()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), shut_fut).await;
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_started_total"] == 1
+                && h["admission"]["executions_finished_total"] == 1
+                && h["admission"]["search_cancelled_executions_total"] == 0
+                && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        println!("H2C_CONNECTION_EVENT shut_wr={:?}", shut_event.kind);
+        client.close().await;
+        let mut recovery_client = H2TestClient::connect(server.addr).await;
+        let (status, recovery_search) = h2_get_json(
+            &mut recovery_client,
+            server.addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_search}");
+        assert!(diag_search_response_matches_oracle(
+            &recovery_search,
+            &fx.gen_b,
+            &oracle_b,
+            100
+        ));
+        recovery_client.close().await;
+        drop(server);
+
+        // Phase 5c: real wire GOAWAY from client via loopback proxy is not stream CANCEL.
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let proxy = h2_start_raw_inject_proxy(server.addr).await;
+        let mut client = H2TestClient::connect(proxy.addr).await;
+        let q_go = h2_next_query(&mut seq);
+        let (go_rx, go_release) = search_disconnect_test_hook::install_after(&q_go, 3);
+        let (go_fut, _go_send) = client
+            .get(server.addr, &h2_search_path(&q_go, &fx.gen_b))
+            .await;
+        let go_id = go_fut.stream_id().as_u32();
+        let go_gate = tokio::spawn(async move { diag_await_gate(go_rx).await });
+        let (cp_go, flag_go) = go_gate.await.unwrap();
+        assert_eq!(cp_go, 4);
+        assert!(!flag_go.is_cancelled());
+        proxy.inject(h2_goaway_frame()).await;
+        let go_event = h2_wait_event(|event| {
+            event.stream_id == go_id
+                && (event.kind == "connection_goaway_not_cancelled"
+                    || event.kind == "connection_error_not_cancelled")
+        })
+        .await;
+        assert!(!h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "stream_reset_cancel"));
+        go_release.send(()).unwrap();
+        let go_response = tokio::time::timeout(Duration::from_secs(5), go_fut)
+            .await
+            .expect("GOAWAY response timeout");
+        let go_actual = match go_response {
+            Ok(response) => match h2_read_response(response).await {
+                Ok((status, body)) => {
+                    let json: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(status, 200);
+                    assert!(diag_search_response_matches_oracle(
+                        &json, &fx.gen_b, &oracle_b, 100
+                    ));
+                    "response_200_oracle".to_string()
+                }
+                Err(error) => format!("body_error:{error}"),
+            },
+            Err(error) => format!("client_error:{error}"),
+        };
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_started_total"] == 1
+                && h["admission"]["executions_finished_total"] == 1
+                && h["admission"]["search_cancelled_executions_total"] == 0
+                && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        println!(
+            "H2C_CONNECTION_EVENT goaway={:?} outcome={go_actual}",
+            go_event.as_ref().map(|event| event.kind)
+        );
+        client.close().await;
+        drop(proxy);
+        let mut recovery_client = H2TestClient::connect(server.addr).await;
+        let (status, recovery_file) = h2_get_json(
+            &mut recovery_client,
+            server.addr,
+            &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_file}");
+        recovery_client.close().await;
+        drop(server);
+
+        // Phase 5d: duplicate real RST_STREAM(CANCEL) frames on the same
+        // stream are not double counted and do not start work twice.
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let proxy = h2_start_raw_inject_proxy(server.addr).await;
+        let mut client = H2TestClient::connect(proxy.addr).await;
+        let q_dup = h2_next_query(&mut seq);
+        let (dup_rx, dup_release) = search_disconnect_test_hook::install_after(&q_dup, 3);
+        let (dup_fut, _dup_send) = client
+            .get(server.addr, &h2_search_path(&q_dup, &fx.gen_b))
+            .await;
+        let dup_id = dup_fut.stream_id().as_u32();
+        let dup_gate = tokio::spawn(async move { diag_await_gate(dup_rx).await });
+        let (cp_dup, flag_dup) = dup_gate.await.unwrap();
+        assert_eq!(cp_dup, 4);
+        assert!(!flag_dup.is_cancelled());
+        let frame = h2_rst_stream_cancel_frame(dup_id);
+        proxy.inject(frame.clone()).await;
+        assert!(h2_wait_event(|event| {
+            event.kind == "stream_reset_cancel" && event.stream_id == dup_id
+        })
+        .await
+        .is_some());
+        proxy.inject(frame).await;
+        dup_release.send(()).unwrap();
+        let health = h2_wait_health(&app, |h| {
+            h["admission"]["executions_started_total"] == 1
+                && h["admission"]["search_cancelled_executions_total"] == 1
+                && h2_gauges_clean(h, 1)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_finished_total"], 0);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 0);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(pool.available_connections(), 1);
+        assert_eq!(
+            h2c_search_cancel::events_snapshot()
+                .iter()
+                .filter(|event| event.kind == "stream_reset_cancel" && event.stream_id == dup_id)
+                .count(),
+            1
+        );
+        drop(dup_fut);
+        client.close().await;
+        drop(proxy);
+        // Recovery on a clean new connection proves duplicate reset did not
+        // corrupt shared server state.
+        let mut recovery_client = H2TestClient::connect(server.addr).await;
+        let (status, recovery_search) = h2_get_json(
+            &mut recovery_client,
+            server.addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_search}");
+        assert!(diag_search_response_matches_oracle(
+            &recovery_search,
+            &fx.gen_b,
+            &oracle_b,
+            100
+        ));
+        recovery_client.close().await;
+        drop(server);
     }
 }

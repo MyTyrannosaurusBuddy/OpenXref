@@ -406,6 +406,15 @@ viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译�
 
 请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`。
 
+**显式 opt-in h2c 逐流取消（#182）**：默认 HTTP/1 传输与上述行为不变；仅当
+`xref serve` 显式传入 `--h2c-search-cancel` 且绑定 loopback 时，服务器以
+HTTP/2 prior-knowledge (h2c) 监听，只有该模式下的 `GET /api/v1/search` 会在
+真实 per-stream `RST_STREAM(CANCEL)` 时复用 #179 合作取消核心（复用独立
+`search_cancelled_before_start_total`/`search_cancelled_executions_total` 与
+`queue_cancelled_total`、#173 lease 顺序与 #56 503/504 规则）；FIN/SHUT_WR/EOF/
+GOAWAY、其他 stream reset 与非 CANCEL reset 不会取消。非 loopback 启动被拒绝；
+其他 route 无取消。详见 `docs/h2c-search-stream-cancel.md`。
+
 **执行期限（#56）**：该全文搜索路径从 worker 实际开始执行起有固定
 `DEFAULT_SEARCH_EXECUTION_DEADLINE_MS=5000` 合作式执行期限（与 admission
 队列等待的 `OPENXREF_QUEUE_TIMEOUT_MS` 分开；未进入 worker 的排队超时仍返回

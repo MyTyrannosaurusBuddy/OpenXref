@@ -194,6 +194,11 @@ enum Cmd {
         /// route GET /api/v1/tree/descendants; requires a loopback --bind address.
         #[arg(long = "tree-descendants")]
         tree_descendants: bool,
+        /// Explicitly enable loopback-only HTTP/2 prior-knowledge (h2c) mode
+        /// with per-stream RST_STREAM(CANCEL) cancellation for GET /api/v1/search;
+        /// requires a loopback --bind address. Default HTTP/1 serving is unchanged.
+        #[arg(long = "h2c-search-cancel")]
+        h2c_search_cancel: bool,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -636,6 +641,7 @@ fn main() -> Result<()> {
             symbol_name_substring,
             symbol_name_qualified,
             tree_descendants,
+            h2c_search_cancel,
             static_dir,
             cors_origin,
         } => {
@@ -660,6 +666,7 @@ fn main() -> Result<()> {
                 symbol_name_substring,
                 symbol_name_qualified,
                 tree_descendants,
+                h2c_search_cancel,
                 cors_origins: cors_origin,
             })?;
         }
