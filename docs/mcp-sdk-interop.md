@@ -42,7 +42,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `src/partial.c` 的同一 range 注入 512 个不同 SCIP noise occurrence 触发既有
   refs evidence budget partial（不修改 fixture 以外的任何行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 八工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 九工具精确
   列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界），并计算 schema digest。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
@@ -61,13 +61,30 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   response/outcome/work 与同 pin direct HTTP 逐字段对拍，outcome=complete、
   entries=1、scan_budget=4096，text JSON == structuredContent；另在未启用
   `--symbol-name-qualified` 的 B 服务上以 B pin 调用验证 `409
-  symbol_name_qualified_unavailable` 与错 pin 区分）。
+  symbol_name_qualified_unavailable` 与错 pin 区分）→ `openxref_symbols_location`
+  显式固定 pin 链（#155：qualified 返回的 `symbol_id` → 单 GET `/api/v1/symbols/
+  location` 得 `located`/原始 `location`/完整 identity/status 并与直连 HTTP
+  逐字段对拍，保留 raw role 与 1-based byte column，不伪 UTF-16 → 显式 pin
+  的 `openxref_file` 读取该 location path 与 HTTP 对拍 → 显式 pin 的
+  `openxref_refs` 用同一 symbol_id 与 HTTP 对拍；每步独立固定 pin、各恰一次
+  GET、text JSON == structuredContent）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
 - 负控：
-  - 缺 pin：7 个读工具（非 workspace discover，含
-    `openxref_symbols_qualified`）本地 `isError=true` typed `400 bad_request`、
-    `retryable=false`、零后端请求；
+  - 缺 pin：8 个读工具（非 workspace discover，含
+    `openxref_symbols_qualified` 与 `openxref_symbols_location`）本地
+    `isError=true` typed `400 bad_request`、`retryable=false`、零后端请求；
+  - `openxref_symbols_location` 负例/状态控制（#155）：12 类本地结构错误
+    （缺 symbol_id、字符串/浮点/null/bool/数组/对象 symbol_id、未知字段含
+    path、空/空白 snapshot_id）typed `400 bad_request` 且零请求；64 位整数边界
+    `0/-1/i64::MIN/i64::MAX+1/u64::MAX` 各一次 GET 原样转发并与直连 HTTP
+    `400 bad_request` 逐字段一致；未知 symbol id → `404 not_found`；A 用 B pin
+    且含非法 symbol_id 0 保持 pin 优先 `409 snapshot_mismatch` + re-pin hint
+    且不 retry/repin；公开合成 fixture 注入无 location 符号 → `200
+    no_readable_location`（完整 identity/status、无 location 字段）；注入 4097
+    条声明候选 → 独立 `500 symbol_location_limit_exceeded`（非
+    no_readable_location，retryable=false）；成功与上述后端错误均恰一次 GET
+    且 `_meta.http_status` 对应；
   - `openxref_symbols_qualified` 结构/参数/409 负例（#153）：非整数/null/浮点
     limit、未知字段、非字符串 container 等 5 类本地结构错误均为 typed `400
     bad_request` 且零请求；整数 `limit=0` 与空 `container` 原样转发一次并对拍

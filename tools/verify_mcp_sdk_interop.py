@@ -54,6 +54,7 @@ REQUIRED_TOOLS = (
     "openxref_search",
     "openxref_context",
     "openxref_symbols_qualified",
+    "openxref_symbols_location",
 )
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
@@ -1358,6 +1359,75 @@ def parity_with_direct(
     return error
 
 
+def inject_symbol_location_fixtures(index_dir: Path, pin: str) -> dict[str, int]:
+    """Add public synthetic symbol/location rows to the fixture snapshot."""
+    db_path = index_dir / "generations" / pin / "index.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT file_id, start_byte, end_byte, line, col, end_line, end_col "
+            "FROM symbol_locations ORDER BY id LIMIT 1"
+        )
+        row = cur.fetchone()
+        check(
+            row is not None,
+            "fixture_error",
+            "missing base symbol_locations row for location fixtures",
+        )
+        file_id, start_byte, end_byte, line, col, end_line, end_col = row
+        cur.execute(
+            "INSERT INTO symbols(scheme,key,lang,name,kind,origin) VALUES(?,?,?,?,?,?)",
+            (
+                "l1",
+                "mcp_location_no_readable",
+                "python",
+                "mcp_location_no_readable",
+                "function",
+                "l1",
+            ),
+        )
+        no_readable_id = int(cur.lastrowid)
+        cur.execute(
+            "INSERT INTO symbols(scheme,key,lang,name,kind,origin) VALUES(?,?,?,?,?,?)",
+            (
+                "l1",
+                "mcp_location_hard_limit",
+                "c",
+                "mcp_location_hard_limit",
+                "function",
+                "l1",
+            ),
+        )
+        hard_limit_id = int(cur.lastrowid)
+        cur.executemany(
+            "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,"
+            "line,col,end_line,end_col,role) VALUES(?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    hard_limit_id,
+                    file_id,
+                    start_byte,
+                    end_byte,
+                    line,
+                    col,
+                    end_line,
+                    end_col,
+                    "declaration",
+                )
+                for _ in range(4097)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "no_readable_id": no_readable_id,
+        "hard_limit_id": hard_limit_id,
+        "hard_limit_rows": 4097,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Workflow checks
 
@@ -1470,6 +1540,8 @@ async def verify_interop(
         import_scip(index_b, scip_b_path, "B")
         deadline.check("fixture indexes ready")
 
+        gen_a_fixture = (index_a / "CURRENT").read_text(encoding="utf-8").strip()
+        location_fixture_ids = inject_symbol_location_fixtures(index_a, gen_a_fixture)
         expected_refs = expected_refs_from_sources(files_a)
         definition = locate_in_line(files_a, TARGET_PATH, TARGET_DEFINITION_LINE, TARGET_SYMBOL)
         report["fixture"] = {
@@ -1482,6 +1554,8 @@ async def verify_interop(
             "prompt_marker": marker_posix,
             "git_commit_a": commit_a,
             "git_commit_b": commit_b,
+            "location_fixtures": location_fixture_ids,
+            "location_fixture_generation": gen_a_fixture,
         }
 
         deadline.check("before server creation")
@@ -1567,7 +1641,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact eight tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact nine tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -1718,6 +1792,30 @@ async def verify_interop(
             "schema_failed",
             "openxref_symbols_qualified schema mismatch",
             {"schema": qualified_schema},
+        )
+        location_schema = by_name["openxref_symbols_location"].inputSchema
+        location_desc = by_name["openxref_symbols_location"].description
+        location_props = location_schema.get("properties", {})
+        check(
+            location_schema.get("required") == ["snapshot_id", "symbol_id"]
+            and location_schema.get("additionalProperties") is False
+            and location_props.get("snapshot_id", {}).get("minLength") == 1
+            and location_props.get("symbol_id", {}).get("type") == "integer"
+            and location_props.get("symbol_id", {}).get("minimum") == 1
+            and location_props.get("symbol_id", {}).get("maximum") == 9223372036854775807
+            and "GET /api/v1/symbols/location" in location_desc
+            and "no_readable_location" in location_desc
+            and "snapshot_mismatch" in location_desc
+            and "symbol_location_limit_exceeded" in location_desc
+            and "0-based half-open UTF-8 byte offsets" in location_desc
+            and "raw 1-based byte columns" in location_desc
+            and "never converted to or claimed as UTF-16" in location_desc
+            and "role definition/declaration preserved verbatim" in location_desc
+            and "No capability preflight GET" in location_desc
+            and "never retried" in location_desc,
+            "schema_failed",
+            "openxref_symbols_location schema mismatch",
+            {"schema": location_schema},
         )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
@@ -2504,6 +2602,13 @@ async def verify_interop(
             limit=1,
             http_requests=1,
         )
+        qualified_symbol_id = direct_qualified["entries"][0]["symbol_id"]
+        check(
+            isinstance(qualified_symbol_id, int) and qualified_symbol_id > 0,
+            "fixture_error",
+            "qualified symbol id missing",
+            {"entry": direct_qualified["entries"][0]},
+        )
 
         # 9c. Qualified symbols negative controls via official SDK: local
         # structural errors are typed 400 with zero backend requests; integer
@@ -2744,6 +2849,446 @@ async def verify_interop(
             automatic_retry=False,
         )
 
+        # 9d. Qualified -> location -> explicit file/refs SDK chain (#155):
+        # every step uses an explicit fixed pin, one GET and direct parity.
+        location_args = {"snapshot_id": pin_a, "symbol_id": qualified_symbol_id}
+        location_call = await client_a.call_raw("openxref_symbols_location", location_args)
+        location_request = expect_one_request(
+            location_call, "GET", "/api/v1/symbols/location?"
+        )
+        location_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(location_request["target"]).query
+        )
+        check(
+            location_qs
+            == {"snapshot_id": [pin_a], "symbol_id": [str(qualified_symbol_id)]},
+            "request_mismatch",
+            "symbols location request query mismatch",
+            {"query": location_qs},
+        )
+        direct_location = direct_get(
+            server_a, "/api/v1/symbols/location", location_args, args.timeout
+        )
+        location_structured = parity_with_direct(
+            location_call, pin_a, "/api/v1/symbols/location", direct_location
+        )
+        location_identity = {
+            key: direct_location.get(key)
+            for key in (
+                "snapshot_id",
+                "symbol_id",
+                "name",
+                "scheme",
+                "kind",
+                "lang",
+                "container",
+            )
+        }
+        check(
+            direct_location.get("status") == "located"
+            and direct_location.get("snapshot_id") == pin_a
+            and direct_location.get("symbol_id") == qualified_symbol_id
+            and direct_location.get("location", {}).get("path") == "src/qualified.py"
+            and direct_location.get("location", {}).get("role")
+            in ("definition", "declaration")
+            and isinstance(direct_location.get("location", {}).get("start_byte"), int)
+            and isinstance(direct_location.get("location", {}).get("end_byte"), int)
+            and direct_location["location"]["start_byte"]
+            < direct_location["location"]["end_byte"],
+            "fixture_error",
+            "qualified_method location fixture mismatch",
+            {"response": direct_location},
+        )
+        check(
+            location_structured.get("requested") == {"symbol_id": qualified_symbol_id}
+            and location_structured.get("status") == "located"
+            and location_structured.get("identity") == location_identity
+            and location_structured.get("location") == direct_location.get("location"),
+            "parity_failed",
+            "symbols location structured identity/status/location mismatch",
+            {"structured": location_structured},
+        )
+        located_path = direct_location["location"]["path"]
+        located_line = direct_location["location"]["line"]
+        location_file_args = {
+            "snapshot_id": pin_a,
+            "path": located_path,
+            "start_line": 0,
+            "end_line": max(3, int(located_line) + 1),
+        }
+        location_file_call = await client_a.call_raw(
+            "openxref_file", location_file_args
+        )
+        location_file_request = expect_one_request(
+            location_file_call, "GET", "/api/v1/file?"
+        )
+        location_file_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(location_file_request["target"]).query
+        )
+        check(
+            location_file_qs.get("snapshot_id") == [pin_a]
+            and location_file_qs.get("path") == [located_path],
+            "request_mismatch",
+            "location-chain file request query mismatch",
+            {"query": location_file_qs},
+        )
+        direct_location_file = direct_get(
+            server_a, "/api/v1/file", location_file_args, args.timeout
+        )
+        location_file_structured = parity_with_direct(
+            location_file_call, pin_a, "/api/v1/file", direct_location_file
+        )
+        check(
+            location_file_structured["response"]["snapshot_id"] == pin_a
+            and "qualified_method" in "\n".join(direct_location_file.get("lines", [])),
+            "fixture_error",
+            "location-chain file content mismatch",
+            {"response": direct_location_file},
+        )
+        location_refs_args = {
+            "snapshot_id": pin_a,
+            "symbol_id": qualified_symbol_id,
+            "limit": REFS_PAGE_LIMIT,
+        }
+        location_refs_call = await client_a.call_raw(
+            "openxref_refs", location_refs_args
+        )
+        location_refs_request = expect_one_request(
+            location_refs_call, "GET", "/api/v1/refs?"
+        )
+        location_refs_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(location_refs_request["target"]).query
+        )
+        check(
+            location_refs_qs.get("snapshot_id") == [pin_a]
+            and location_refs_qs.get("symbol_id") == [str(qualified_symbol_id)],
+            "request_mismatch",
+            "location-chain refs request query mismatch",
+            {"query": location_refs_qs},
+        )
+        direct_location_refs = direct_get(
+            server_a, "/api/v1/refs", location_refs_args, args.timeout
+        )
+        location_refs_structured = parity_with_direct(
+            location_refs_call, pin_a, "/api/v1/refs", direct_location_refs
+        )
+        check(
+            location_refs_structured["response"]["snapshot_id"] == pin_a
+            and isinstance(location_refs_structured["response"].get("references"), list),
+            "fixture_error",
+            "location-chain refs response mismatch",
+            {"response": direct_location_refs},
+        )
+        record(
+            "symbols_location_chain",
+            steps=4,
+            explicit_pin_each_step=True,
+            qualified_symbol_id=qualified_symbol_id,
+            location_path=located_path,
+            location_line=located_line,
+            location_status="located",
+            location_http_requests=1,
+            file_http_requests=1,
+            refs_http_requests=1,
+        )
+
+        # 9e. openxref_symbols_location negative/state controls.
+        # Local structural errors: typed 400 bad_request, zero requests.
+        before_location_structural = len(proxy_a.snapshot())
+        location_structural_cases = [
+            {"snapshot_id": pin_a},
+            {"snapshot_id": pin_a, "symbol_id": "1"},
+            {"snapshot_id": pin_a, "symbol_id": 1.5},
+            {"snapshot_id": pin_a, "symbol_id": 1.0},
+            {"snapshot_id": pin_a, "symbol_id": None},
+            {"snapshot_id": pin_a, "symbol_id": True},
+            {"snapshot_id": pin_a, "symbol_id": []},
+            {"snapshot_id": pin_a, "symbol_id": {}},
+            {"snapshot_id": pin_a, "symbol_id": qualified_symbol_id, "extra": True},
+            {"snapshot_id": pin_a, "symbol_id": qualified_symbol_id, "path": located_path},
+            {"snapshot_id": "", "symbol_id": qualified_symbol_id},
+            {"snapshot_id": " ", "symbol_id": qualified_symbol_id},
+        ]
+        for bad_args in location_structural_cases:
+            call = await client_a.call_raw("openxref_symbols_location", bad_args)
+            expect_one_request(
+                call, "GET", "/api/v1/symbols/location?", allow_empty=True
+            )
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "symbols location structural error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_location_structural,
+            "request_count_mismatch",
+            "symbols location local structural errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_location_structural:]},
+        )
+        record(
+            "symbols_location_local_structural_400",
+            case_count=len(location_structural_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        # Exact 64-bit integer boundaries forwarded once to backend 400 parity.
+        before_forwarded_location = len(proxy_a.snapshot())
+        forwarded_location_requests = 0
+        for raw_symbol_id in (
+            "0",
+            "-1",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "18446744073709551615",
+        ):
+            forwarded_args = {
+                "snapshot_id": pin_a,
+                "symbol_id": json.loads(raw_symbol_id),
+            }
+            call = await client_a.call_raw("openxref_symbols_location", forwarded_args)
+            request = expect_one_request(
+                call, "GET", "/api/v1/symbols/location?"
+            )
+            forwarded_location_requests += 1
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(request["target"]).query)
+            check(
+                qs == {"snapshot_id": [pin_a], "symbol_id": [raw_symbol_id]},
+                "request_mismatch",
+                f"forwarded symbol_id {raw_symbol_id} query mismatch",
+                {"query": qs, "raw": raw_symbol_id},
+            )
+            direct_bad = direct_get(
+                server_a,
+                "/api/v1/symbols/location",
+                forwarded_args,
+                args.timeout,
+                expected_status=400,
+            )
+            error = parity_with_direct(
+                call,
+                pin_a,
+                "/api/v1/symbols/location",
+                direct_bad,
+                expected_status=400,
+            )
+            check(
+                error["code"] == "bad_request" and error["retryable"] is False,
+                "parity_failed",
+                f"forwarded symbol_id {raw_symbol_id} typed 400 mismatch",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_forwarded_location + forwarded_location_requests,
+            "request_count_mismatch",
+            "forwarded symbol_id requests must each be exactly one GET",
+            {"requests": proxy_a.snapshot()[before_forwarded_location:]},
+        )
+        record(
+            "symbols_location_forwarded_typed_400",
+            case_count=forwarded_location_requests,
+            http_requests=forwarded_location_requests,
+            retryable=False,
+        )
+
+        # Unknown symbol id -> 404 not_found direct parity, one GET.
+        unknown_location_args = {"snapshot_id": pin_a, "symbol_id": 999999999}
+        call = await client_a.call_raw(
+            "openxref_symbols_location", unknown_location_args
+        )
+        expect_one_request(call, "GET", "/api/v1/symbols/location?")
+        direct_unknown_location = direct_get(
+            server_a,
+            "/api/v1/symbols/location",
+            unknown_location_args,
+            args.timeout,
+            expected_status=404,
+        )
+        error = parity_with_direct(
+            call,
+            pin_a,
+            "/api/v1/symbols/location",
+            direct_unknown_location,
+            expected_status=404,
+        )
+        check(
+            error["code"] == "not_found" and error["retryable"] is False,
+            "parity_failed",
+            "unknown symbol location typed 404 mismatch",
+            {"error": error},
+        )
+        record(
+            "symbols_location_unknown_404",
+            code=error["code"],
+            http_status=404,
+            http_requests=1,
+        )
+
+        # Wrong pin (including pin priority over forwarded invalid symbol_id)
+        # -> 409 snapshot_mismatch + re-pin hint, direct parity, one GET each.
+        before_location_wrong_pin = len(proxy_a.snapshot())
+        for wrong_symbol_id in (0, qualified_symbol_id):
+            wrong_location_args = {"snapshot_id": pin_b, "symbol_id": wrong_symbol_id}
+            call = await client_a.call_raw(
+                "openxref_symbols_location", wrong_location_args
+            )
+            request = expect_one_request(call, "GET", "/api/v1/symbols/location?")
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(request["target"]).query, keep_blank_values=True
+            )
+            check(
+                qs
+                == {"snapshot_id": [pin_b], "symbol_id": [str(wrong_symbol_id)]},
+                "request_mismatch",
+                "location wrong-pin request query mismatch",
+                {"query": qs},
+            )
+            direct_wrong_location = direct_get(
+                server_a,
+                "/api/v1/symbols/location",
+                wrong_location_args,
+                args.timeout,
+                expected_status=409,
+            )
+            error = parity_with_direct(
+                call,
+                pin_b,
+                "/api/v1/symbols/location",
+                direct_wrong_location,
+                expected_status=409,
+            )
+            hint = call["meta"].get("hint")
+            check(
+                error["code"] == "snapshot_mismatch"
+                and error["retryable"] is False
+                and isinstance(hint, str)
+                and "re-pin" in hint,
+                "parity_failed",
+                "location wrong pin must be pin-priority 409 with re-pin hint",
+                {"error": error, "meta": call["meta"]},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_location_wrong_pin + 2,
+            "request_count_mismatch",
+            "location wrong pin must not trigger retry/repin",
+            {"requests": proxy_a.snapshot()[before_location_wrong_pin:]},
+        )
+        record(
+            "symbols_location_wrong_pin_409",
+            case_count=2,
+            http_status=409,
+            http_requests=2,
+            pin_priority_with_invalid_symbol_id=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+
+        # Known identity with no readable location -> 200 no_readable_location,
+        # full identity/status, no location field, direct parity, one GET.
+        no_readable_args = {
+            "snapshot_id": pin_a,
+            "symbol_id": location_fixture_ids["no_readable_id"],
+        }
+        call = await client_a.call_raw("openxref_symbols_location", no_readable_args)
+        request = expect_one_request(call, "GET", "/api/v1/symbols/location?")
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(request["target"]).query)
+        check(
+            qs
+            == {
+                "snapshot_id": [pin_a],
+                "symbol_id": [str(location_fixture_ids["no_readable_id"])],
+            },
+            "request_mismatch",
+            "no_readable_location request query mismatch",
+            {"query": qs},
+        )
+        direct_no_readable = direct_get(
+            server_a, "/api/v1/symbols/location", no_readable_args, args.timeout
+        )
+        no_readable_structured = parity_with_direct(
+            call,
+            pin_a,
+            "/api/v1/symbols/location",
+            direct_no_readable,
+        )
+        no_readable_identity = {
+            key: direct_no_readable.get(key)
+            for key in (
+                "snapshot_id",
+                "symbol_id",
+                "name",
+                "scheme",
+                "kind",
+                "lang",
+                "container",
+            )
+        }
+        check(
+            direct_no_readable.get("status") == "no_readable_location"
+            and "location" not in direct_no_readable
+            and "location" not in no_readable_structured
+            and no_readable_structured.get("requested")
+            == {"symbol_id": location_fixture_ids["no_readable_id"]}
+            and no_readable_structured.get("status") == "no_readable_location"
+            and no_readable_structured.get("identity") == no_readable_identity
+            and direct_no_readable.get("name") == "mcp_location_no_readable"
+            and direct_no_readable.get("snapshot_id") == pin_a
+            and direct_no_readable.get("symbol_id")
+            == location_fixture_ids["no_readable_id"],
+            "parity_failed",
+            "no_readable_location response mismatch",
+            {"structured": no_readable_structured, "direct": direct_no_readable},
+        )
+        record(
+            "symbols_location_no_readable_200",
+            status="no_readable_location",
+            identity_complete=True,
+            has_location=False,
+            http_requests=1,
+        )
+
+        # Hard 4097-candidate limit -> distinct 500
+        # symbol_location_limit_exceeded (never no_readable_location), direct
+        # parity, one GET, no retry.
+        hard_limit_args = {
+            "snapshot_id": pin_a,
+            "symbol_id": location_fixture_ids["hard_limit_id"],
+        }
+        call = await client_a.call_raw("openxref_symbols_location", hard_limit_args)
+        expect_one_request(call, "GET", "/api/v1/symbols/location?")
+        direct_hard_limit = direct_get(
+            server_a,
+            "/api/v1/symbols/location",
+            hard_limit_args,
+            args.timeout,
+            expected_status=500,
+        )
+        error = parity_with_direct(
+            call,
+            pin_a,
+            "/api/v1/symbols/location",
+            direct_hard_limit,
+            expected_status=500,
+        )
+        check(
+            error["code"] == "symbol_location_limit_exceeded"
+            and error["code"] != "no_readable_location"
+            and error["retryable"] is False,
+            "parity_failed",
+            "hard location limit must be distinct typed 500",
+            {"error": error},
+        )
+        record(
+            "symbols_location_hard_limit_500",
+            code=error["code"],
+            http_status=500,
+            http_requests=1,
+            distinct_from_no_readable_location=True,
+            automatic_retry=False,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -2814,6 +3359,7 @@ async def verify_interop(
                 "openxref_symbols_qualified",
                 {"container": "QualifiedContainer", "name": "qualified_method"},
             ),
+            ("openxref_symbols_location", {"symbol_id": qualified_symbol_id}),
         ]
         missing_results = []
         for name, bad_args in missing_pin_cases:
@@ -3029,6 +3575,12 @@ async def verify_interop(
             + 1  # qualified symbols GET
             + 2  # qualified forwarded typed 400 (limit 0 + empty container)
             + 1  # qualified wrong-pin 409 (pin priority)
+            + 3  # symbols location chain (location GET + file GET + refs GET)
+            + 5  # location forwarded symbol_id typed 400 boundaries
+            + 1  # location unknown id 404
+            + 2  # location wrong-pin 409 (pin priority, incl invalid symbol_id 0)
+            + 1  # location no_readable_location 200
+            + 1  # location hard-limit 500
             + 2  # prompt search + file
             + 1  # typed error 404
         )
