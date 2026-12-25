@@ -1458,15 +1458,29 @@ body.xref-resizing {
 /* ---- editor ---- */
 
 #filebar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 4px;
+  flex: 0 0 auto;
   padding: 4px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   color: var(--muted);
   font-family: var(--mono);
   font-size: 11.5px;
+  white-space: normal;
+  overflow: visible;
+}
+
+#filebar[hidden] {
+  display: none;
+}
+
+#filebar .file-link,
+#filebar .filebar-meta {
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 0 0 auto;
 }
 
 #outline {
@@ -2466,7 +2480,17 @@ body.xref-resizing {
 }
 
 /* #156 fixed-snapshot whole-file literal find in the open file view. */
+.file-find[hidden] {
+  display: none;
+}
+
 .file-find {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  height: fit-content;
+  max-height: calc(var(--file-find-outline-budget, 440px) * 0.6);
+  min-height: 0;
   align-self: stretch;
   min-width: 0;
   max-width: calc(100% - 24px);
@@ -2476,31 +2500,51 @@ body.xref-resizing {
   border-radius: 6px;
   background: #f6f8fa;
   font-size: 12px;
+  overflow: hidden;
 }
 
 /* Keep the Find panel and the Outline from overlapping: while Find is open,
  * the Outline joins the viewer flex column below the Find panel so both the
  * outline rows and the Find input/results/Close stay fully mouse- and
  * keyboard-clickable without a z-index stacking conflict. When Find closes,
- * the Outline returns to its existing floating overlay position. */
+ * the Outline returns to its existing floating overlay position.
+ *
+ * Shared height budget: viewer height = 100vh - 48px header. Reserve up to
+ * 60px for the wrapping filebar, 14px for panel margins and 170px minimum
+ * readable editor; the remaining budget is split 60/40 between the Find panel
+ * and the Outline. Each panel is fit-content up to its share and scrolls
+ * internally when dense, so neither can squeeze the source editor to 0px. */
+#viewer[data-file-find-open='true'] {
+  --file-find-outline-budget: max(0px, calc(100vh - 292px));
+}
+
 #viewer[data-file-find-open='true'] #outline {
   position: static;
   align-self: flex-end;
   flex: 0 0 auto;
+  height: fit-content;
+  min-height: 0;
   z-index: auto;
   margin: 0 12px 6px 0;
   max-width: calc(100% - 24px);
-  max-height: min(35vh, 300px);
+  max-height: calc(var(--file-find-outline-budget) * 0.4);
+  overflow: auto;
 }
 
 #viewer[data-file-find-open='true'] #outline-list {
-  max-height: min(30vh, 240px);
+  max-height: none;
+  overflow: visible;
+}
+
+#viewer[data-file-find-open='true'] #editor {
+  min-height: 170px;
 }
 
 .file-find-head {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
   min-width: 0;
   gap: 8px;
   margin-bottom: 6px;
@@ -2508,13 +2552,17 @@ body.xref-resizing {
 
 .file-find-title {
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .file-find-scope {
+  flex: 1 1 auto;
   min-width: 0;
   color: #57606a;
   font-size: 11px;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .file-find-close {
@@ -2523,6 +2571,7 @@ body.xref-resizing {
 
 .file-find-form {
   display: flex;
+  flex: 0 0 auto;
   min-width: 0;
   gap: 6px;
   margin-bottom: 6px;
@@ -2537,6 +2586,7 @@ body.xref-resizing {
 }
 
 .file-find-status {
+  flex: 0 0 auto;
   color: #57606a;
   margin-bottom: 4px;
   overflow-wrap: anywhere;
@@ -2559,9 +2609,15 @@ body.xref-resizing {
 .file-find-results {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
   gap: 3px;
   max-height: 220px;
   overflow: auto;
+}
+
+.file-find-note {
+  flex: 0 0 auto;
 }
 
 .file-find-hit {

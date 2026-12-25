@@ -492,6 +492,198 @@ function raceCContent(): string {
   return lines.join('\n') + '\n'
 }
 
+function denseCContent(): string {
+  const lines: string[] = []
+  for (let line = 0; line < 100; line += 1) {
+    lines.push(
+      `int dense_symbol_${String(line).padStart(3, '0')}(void) { return ${line}; }`,
+    )
+  }
+  return lines.join('\n') + '\n'
+}
+
+interface BoxRect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
+
+interface FileFindLayout {
+  viewer: BoxRect
+  filebar: BoxRect
+  find: BoxRect
+  outline: BoxRect
+  editor: BoxRect
+  scroller: BoxRect
+  outlinePosition: string
+  overlap: boolean
+  outlineList: { clientHeight: number; scrollHeight: number } | null
+  findResults: { clientHeight: number; scrollHeight: number } | null
+}
+
+async function readFileFindLayout(page: Page): Promise<FileFindLayout> {
+  return page.evaluate(() => {
+    const rect = (selector: string): BoxRect => {
+      const element = document.querySelector(selector)
+      if (!element) throw new Error(`missing ${selector}`)
+      const r = element.getBoundingClientRect()
+      return {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      }
+    }
+    const viewer = rect('#viewer')
+    const filebar = rect('#filebar')
+    const find = rect('#file-find')
+    const outline = rect('#outline')
+    const editor = rect('#editor')
+    const scroller = rect('#editor .cm-scroller')
+    const overlap = !(
+      find.right <= outline.left ||
+      outline.right <= find.left ||
+      find.bottom <= outline.top ||
+      outline.bottom <= find.top
+    )
+    const outlineEl = document.querySelector('#outline') as HTMLElement | null
+    const resultsEl = document.querySelector('.file-find-results') as HTMLElement | null
+    return {
+      viewer,
+      filebar,
+      find,
+      outline,
+      editor,
+      scroller,
+      outlinePosition: getComputedStyle(document.querySelector('#outline') as HTMLElement).position,
+      overlap,
+      outlineList: outlineEl
+        ? { clientHeight: outlineEl.clientHeight, scrollHeight: outlineEl.scrollHeight }
+        : null,
+      findResults: resultsEl
+        ? { clientHeight: resultsEl.clientHeight, scrollHeight: resultsEl.scrollHeight }
+        : null,
+    }
+  })
+}
+
+function expectUsableFindOutlineLayout(layout: FileFindLayout, label: string) {
+  expect(layout.overlap, `${label}: Find/Outline overlap`).toBe(false)
+  expect(layout.filebar.height, `${label}: filebar height`).toBeGreaterThanOrEqual(18)
+  expect(layout.find.height, `${label}: Find height`).toBeGreaterThanOrEqual(140)
+  expect(layout.outline.height, `${label}: Outline height`).toBeGreaterThanOrEqual(70)
+  expect(layout.editor.height, `${label}: editor height`).toBeGreaterThanOrEqual(165)
+  expect(layout.scroller.height, `${label}: scroller height`).toBeGreaterThanOrEqual(120)
+  expect(layout.outline.bottom, `${label}: Outline bottom`).toBeLessThanOrEqual(
+    layout.viewer.bottom + 1,
+  )
+  expect(layout.editor.bottom, `${label}: editor bottom`).toBeLessThanOrEqual(
+    layout.viewer.bottom + 1,
+  )
+  expect(layout.find.top, `${label}: Find top`).toBeGreaterThanOrEqual(
+    layout.filebar.bottom - 1,
+  )
+  expect(layout.outline.top, `${label}: Outline below Find`).toBeGreaterThanOrEqual(
+    layout.find.bottom - 1,
+  )
+  expect(layout.outlineList?.scrollHeight ?? 0, `${label}: Outline list scrollable`).toBeGreaterThan(
+    layout.outlineList?.clientHeight ?? 0,
+  )
+  expect(layout.findResults?.scrollHeight ?? 0, `${label}: Find results scrollable`).toBeGreaterThan(
+    layout.findResults?.clientHeight ?? 0,
+  )
+}
+
+async function assertHighlightVisibleInEditor(page: Page) {
+  const probe = await page.evaluate(() => {
+    const match = document.querySelector('.file-find-match')
+    const scroller = document.querySelector('#editor .cm-scroller') as HTMLElement | null
+    const editor = document.querySelector('#editor') as HTMLElement | null
+    if (!match || !scroller || !editor) return null
+    const mr = match.getBoundingClientRect()
+    const sr = scroller.getBoundingClientRect()
+    const er = editor.getBoundingClientRect()
+    const clipTop = Math.max(sr.top, er.top, 0)
+    const clipBottom = Math.min(sr.bottom, er.bottom, window.innerHeight)
+    const clipLeft = Math.max(sr.left, er.left, 0)
+    const clipRight = Math.min(sr.right, er.right, window.innerWidth)
+    const visibleRect = {
+      top: Math.max(mr.top, clipTop),
+      bottom: Math.min(mr.bottom, clipBottom),
+      left: Math.max(mr.left, clipLeft),
+      right: Math.min(mr.right, clipRight),
+    }
+    const visible =
+      mr.height > 0 &&
+      mr.width > 0 &&
+      mr.top >= clipTop - 1 &&
+      mr.bottom <= clipBottom + 1 &&
+      mr.left >= clipLeft - 1 &&
+      mr.right <= clipRight + 1 &&
+      visibleRect.bottom - visibleRect.top >= mr.height - 1 &&
+      visibleRect.right - visibleRect.left >= mr.width - 1
+    const visibleLines = Array.from(document.querySelectorAll('.cm-line')).filter((line) => {
+      const r = line.getBoundingClientRect()
+      return (
+        r.height > 0 &&
+        r.bottom > sr.top + 1 &&
+        r.top < sr.bottom - 1 &&
+        r.bottom > er.top &&
+        r.top < er.bottom
+      )
+    }).length
+    const hit = document.elementFromPoint(
+      (visibleRect.left + visibleRect.right) / 2,
+      (visibleRect.top + visibleRect.bottom) / 2,
+    )
+    return {
+      text: match.textContent,
+      visible,
+      matchRect: {
+        top: mr.top,
+        bottom: mr.bottom,
+        left: mr.left,
+        right: mr.right,
+        width: mr.width,
+        height: mr.height,
+      },
+      scrollerRect: {
+        top: sr.top,
+        bottom: sr.bottom,
+        left: sr.left,
+        right: sr.right,
+        height: sr.height,
+      },
+      editorHeight: er.height,
+      scrollerHeight: sr.height,
+      visibleLines,
+      topElementClass:
+        hit instanceof HTMLElement
+          ? hit.className
+          : hit
+            ? hit.parentElement?.className ?? ''
+            : '',
+      topIsMatch:
+        hit !== null &&
+        (hit === match ||
+          match.contains(hit) ||
+          (hit instanceof HTMLElement && hit.closest('.file-find-match') !== null)),
+    }
+  })
+  expect(probe, 'highlight probe').not.toBeNull()
+  expect(probe!.text).toBe('dense_symbol_')
+  expect(probe!.visible, JSON.stringify(probe)).toBe(true)
+  expect(probe!.scrollerHeight).toBeGreaterThanOrEqual(120)
+  expect(probe!.visibleLines).toBeGreaterThanOrEqual(5)
+  expect(probe!.topIsMatch, JSON.stringify(probe)).toBe(true)
+  return probe!
+}
+
 async function openOutlinePanel(page: Page) {
   const details = page.locator('#outline')
   await expect(details).toBeVisible()
@@ -605,6 +797,7 @@ function makeFixture(): { root: string; repo: string; index: string } {
   writeBytes(repo, 'src/中文 空格+%_ path.c', Buffer.from('path_special needle\n', 'utf8'))
   writeBytes(repo, 'src/skip_binary.bin', Buffer.from('abc\0def\n', 'utf8'))
   writeBytes(repo, 'src/race.c', Buffer.from(raceCContent(), 'utf8'))
+  writeBytes(repo, 'src/dense.c', Buffer.from(denseCContent(), 'utf8'))
   commitAll(repo, 'generation A')
   return { root, repo, index }
 }
@@ -1890,4 +2083,126 @@ test('real Find panel and Outline coexist without overlap for mouse and keyboard
   await page.keyboard.press('Enter')
   await expect(page.locator('.file-find')).toBeVisible()
   expect(new URL(page.url()).searchParams.get('line')).toBe('1')
+})
+
+test('real dense 100-item Outline and 20 Find results share height budget with visible highlight, internal scrolling and Close recovery', async ({
+  page,
+}) => {
+  const denseUrl = `${serverA!.url}/?path=${encodeURIComponent('src/dense.c')}`
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await page.goto(denseUrl)
+  await expect(page.locator('#filebar')).toContainText('dense.c')
+  await openOutlinePanel(page)
+  await expect(page.locator('.outline-row')).toHaveCount(100)
+  await openFind(page)
+  await submitFind(page, 'dense_symbol_')
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'truncated')
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  const layout1280 = await readFileFindLayout(page)
+  expectUsableFindOutlineLayout(layout1280, '1280x720 find+outline')
+
+  // Scroll to a later Find result and click it via real mouse; the highlight
+  // must be actually visible inside the editor scroller with multiple lines.
+  const laterHit = page.locator('.file-find-hit').nth(19)
+  await laterHit.scrollIntoViewIfNeeded()
+  await laterHit.click()
+  await expect(laterHit).toHaveAttribute('aria-current', 'true')
+  await expect(page.locator('.file-find-match')).toHaveCount(1)
+  const firstProbe = await assertHighlightVisibleInEditor(page)
+  expect(firstProbe.matchRect.top).toBeGreaterThanOrEqual(firstProbe.scrollerRect.top - 1)
+  expect(firstProbe.matchRect.bottom).toBeLessThanOrEqual(firstProbe.scrollerRect.bottom + 1)
+  const resultsScrollTop = await page
+    .locator('.file-find-results')
+    .evaluate((el) => (el as HTMLElement).scrollTop)
+  expect(resultsScrollTop).toBeGreaterThan(0)
+
+  // Scroll to a later Outline row and click it via real mouse (in-window
+  // selectCommitted); layout stays usable and Find results remain.
+  const outlineLate = page.locator('.outline-row').filter({ hasText: 'dense_symbol_090' }).first()
+  await outlineLate.scrollIntoViewIfNeeded()
+  await outlineLate.click()
+  expect(new URL(page.url()).searchParams.get('line')).toBe('91')
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'truncated')
+  const outlineScrollTop = await page
+    .locator('#outline')
+    .evaluate((el) => (el as HTMLElement).scrollTop)
+  expect(outlineScrollTop).toBeGreaterThan(0)
+  expectUsableFindOutlineLayout(await readFileFindLayout(page), '1280x720 after outline click')
+
+  // Resize while Find + dense Outline are open: the shared height budget must
+  // keep filebar readable, editor/scroller visible and both lists scrollable.
+  await page.setViewportSize({ width: 900, height: 600 })
+  const layout900 = await readFileFindLayout(page)
+  expectUsableFindOutlineLayout(layout900, '900x600 resized find+outline')
+  const midHit = page.locator('.file-find-hit').nth(10)
+  await midHit.scrollIntoViewIfNeeded()
+  await midHit.click()
+  await expect(midHit).toHaveAttribute('aria-current', 'true')
+  const resizedProbe = await assertHighlightVisibleInEditor(page)
+  expect(resizedProbe.editorHeight).toBeGreaterThanOrEqual(165)
+  expect(resizedProbe.scrollerHeight).toBeGreaterThanOrEqual(120)
+
+  const outlineLast = page.locator('.outline-row').filter({ hasText: 'dense_symbol_099' }).first()
+  await outlineLast.scrollIntoViewIfNeeded()
+  await outlineLast.click()
+  expect(new URL(page.url()).searchParams.get('line')).toBe('100')
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'truncated')
+  expectUsableFindOutlineLayout(await readFileFindLayout(page), '900x600 after outline click')
+
+  // Close Find: layout recovers, editor grows and Outline returns to the
+  // existing floating overlay.
+  await page.locator('.file-find-close').click()
+  await expect(page.locator('#file-find')).toBeHidden()
+  const closedLayout = await readFileFindLayout(page)
+  expect(closedLayout.editor.height).toBeGreaterThan(layout900.editor.height + 100)
+  expect(closedLayout.outlinePosition).toBe('absolute')
+
+  // Direct 900x600 open of dense.c: the filebar Find entry must be fully
+  // visible and clickable (not clipped/intercepted), then Find + Outline +
+  // 20 results still fit and can be interacted with before resizing up.
+  await page.setViewportSize({ width: 900, height: 600 })
+  await page.goto(denseUrl)
+  await expect(page.locator('#filebar')).toContainText('dense.c')
+  const entry = page.locator('.file-find-open')
+  await expect(entry).toBeVisible()
+  const entryProbe = await page.evaluate(() => {
+    const el = document.querySelector('.file-find-open') as HTMLElement | null
+    const bar = document.getElementById('filebar')
+    if (!el || !bar) return null
+    const r = el.getBoundingClientRect()
+    const br = bar.getBoundingClientRect()
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    return {
+      inside: hit !== null && (hit === el || el.contains(hit)),
+      elementRight: r.right,
+      barRight: br.right,
+      elementBottom: r.bottom,
+      barBottom: br.bottom,
+      barHeight: br.height,
+    }
+  })
+  expect(entryProbe, 'direct 900 entry probe').not.toBeNull()
+  expect(entryProbe!.inside, JSON.stringify(entryProbe)).toBe(true)
+  expect(entryProbe!.elementRight).toBeLessThanOrEqual(entryProbe!.barRight + 1)
+  expect(entryProbe!.elementBottom).toBeLessThanOrEqual(entryProbe!.barBottom + 1)
+  await entry.click()
+  await expect(page.locator('.file-find')).toBeVisible()
+  await expect(page.locator('.file-find-input')).toBeFocused()
+  await page.locator('#outline summary').click()
+  await expect(page.locator('.outline-row')).toHaveCount(100)
+  await submitFind(page, 'dense_symbol_')
+  await expect(page.locator('.file-find-hit')).toHaveCount(20)
+  await expect(page.locator('.file-find-outcome')).toHaveAttribute('data-outcome', 'truncated')
+  expectUsableFindOutlineLayout(await readFileFindLayout(page), 'direct 900x600 find+outline')
+
+  // Resize up with both panels open; interactions and visible highlight hold.
+  await page.setViewportSize({ width: 1280, height: 720 })
+  expectUsableFindOutlineLayout(await readFileFindLayout(page), '900->1280 resized find+outline')
+  const upHit = page.locator('.file-find-hit').nth(15)
+  await upHit.scrollIntoViewIfNeeded()
+  await upHit.click()
+  await expect(upHit).toHaveAttribute('aria-current', 'true')
+  await assertHighlightVisibleInEditor(page)
 })
