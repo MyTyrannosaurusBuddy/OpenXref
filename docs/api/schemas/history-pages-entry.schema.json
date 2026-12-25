@@ -17,14 +17,14 @@
   "properties": {
     "commit": {
       "type": "string",
-      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])",
       "description": "Full lowercase 40- or 64-hex Git commit id."
     },
     "parents": {
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])"
       },
       "description": "Parent full lowercase 40- or 64-hex commit ids in commit-header order; empty for a root commit and two or more entries for a merge commit."
     },

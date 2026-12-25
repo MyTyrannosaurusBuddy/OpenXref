@@ -33,7 +33,7 @@
     },
     "recorded_commit": {
       "type": "string",
-      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])",
       "description": "Full lowercase 40- or 64-hex commit recorded in the loaded manifest's clean source_revision."
     },
     "path": {

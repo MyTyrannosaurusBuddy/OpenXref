@@ -152,7 +152,9 @@ and `history-pages-entry.schema.json` (closed 7-field entry:
 `commit`, `parents`, `author_name`, `author_email`, `author_time`,
 `committer_time`, `subject`). `recorded_commit`, entry `commit` and every
 `parents` item are constrained to full lowercase 40- or 64-hex Git OIDs
-(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`, covering SHA-1/SHA-256); entry times are
+(`^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\s\S])`, covering SHA-1/SHA-256 and
+rejecting a trailing LF in Python `Draft202012Validator` where `$` alone can
+match before a final newline); entry times are
 signed Unix-second integers (not constrained non-negative); `commits_scanned`
 and `output_bytes` are non-negative session-cumulative counters with static
 server ceilings 256/262144; `page_size` is strictly 1..100 and budgets are
@@ -314,7 +316,7 @@ body (not JSON).
 `commit_scan_limit_reached` with `range_exhausted=false`/`has_next=false`/
 `truncated=true` for both routes, plus single-field mutations for
 `range_exhausted`, `commits_scanned=257`, `output_bytes=262145` and malformed
-OIDs), real shallow-middle `page_size=1` responses (`has_next=true`,
+OIDs including 40/64-hex plus a trailing LF), real shallow-middle `page_size=1` responses (`has_next=true`,
 `range_exhausted=false`, `complete=false`, `shallow_repository`) for both
 routes with `range_exhausted` mutation rejection, and real production-default
 32-session capacity 429 `*_history_pages_capacity_reached` on both routes with

@@ -1784,7 +1784,7 @@ class HistoryPagesContractTest(unittest.TestCase):
         self.assertFalse(response_schema["additionalProperties"])
         self.assertEqual(response_schema["properties"]["page_size"]["minimum"], 1)
         self.assertEqual(response_schema["properties"]["page_size"]["maximum"], 100)
-        oid_pattern = "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        oid_pattern = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\s\S])"
         self.assertEqual(response_schema["properties"]["recorded_commit"]["pattern"], oid_pattern)
         self.assertEqual(response_schema["properties"]["max_commits_scanned"]["maximum"], 256)
         self.assertEqual(response_schema["properties"]["max_output_bytes"]["maximum"], 262144)
@@ -1813,6 +1813,13 @@ class HistoryPagesContractTest(unittest.TestCase):
         self.assertEqual(
             entry_schema["properties"]["parents"]["items"]["pattern"], oid_pattern
         )
+        # Pure schema control: 40/64 lowercase hex pass, but an actual trailing
+        # LF must not slip past the `$` pre-newline match in Python's regex.
+        oid_validator = Draft202012Validator({"type": "string", "pattern": oid_pattern})
+        for length in (40, 64):
+            oid_validator.validate("a" * length)
+            with self.assertRaises(ValidationError, msg=f"{length} hex + LF"):
+                oid_validator.validate("a" * length + "\n")
         self.assertEqual(entry_schema["properties"]["author_time"]["type"], "integer")
         self.assertEqual(entry_schema["properties"]["committer_time"]["type"], "integer")
         self.assertNotIn("minimum", entry_schema["properties"]["author_time"])
@@ -3057,6 +3064,22 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
         def expect_invalid(label: str, payload: dict) -> None:
             with self.assertRaises(ValidationError, msg=label):
                 validator.validate(payload)
+
+        # Absolute-end OID guard: Python Draft202012Validator uses re.search,
+        # where `$` can match just before a trailing LF. All three OID
+        # locations must reject 40/64 lowercase hex followed by an actual LF.
+        for length in (40, 64):
+            oid_with_lf = "a" * length + "\n"
+            expect_invalid(
+                f"recorded_commit {length} hex + LF",
+                mutated(recorded_commit=oid_with_lf),
+            )
+            bad_entry = copy.deepcopy(real)
+            bad_entry["entries"][0]["commit"] = oid_with_lf
+            expect_invalid(f"entry commit {length} hex + LF", bad_entry)
+            bad_parent = copy.deepcopy(real)
+            bad_parent["entries"][0]["parents"] = [oid_with_lf]
+            expect_invalid(f"entry parent {length} hex + LF", bad_parent)
 
         for field in required_fields:
             bad = copy.deepcopy(real)
