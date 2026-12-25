@@ -689,12 +689,14 @@ shallow 可以是 `truncated=false && complete=false`。partial 不是错误，�
 
 错误映射：
 
-- `400 bad_request`：缺/空 `snapshot_id`、malformed query、非法
+- `400 bad_request`：缺/空/纯空白 `snapshot_id`、malformed query、非法
   `path`/`limit`/`max_commits_scanned`/`max_output_bytes`
   （`HistoryError::Invalid*`）。
 - `404 not_found`：路径在 recorded commit 不是 tracked blob
   （`PathUnavailable`）。
-- `409 snapshot_mismatch`：`snapshot_id` 不是 loaded snapshot（含旧 pin）。
+- `409 snapshot_mismatch`：非空 `snapshot_id` 按原始字面不等于 loaded
+  snapshot（含旧 pin 及前后空格/tab 包裹的 pin，**不 trim**；该检查先于
+  root/Git 访问，存在或缺失路径都返回 409）。
 - `409 snapshot_revision_unavailable`：dirty/unknown/legacy/非 Git 快照，
   或 manifest 中 recorded commit 格式非法
   （`SnapshotRevisionUnavailable`/`InvalidCommitId`）。
@@ -714,16 +716,23 @@ HTTP router 用例：pin B 只见 A、pin C 见 C/A、pin D 见 D/C/A，逐字�
 错 pin 409；shallow 200 partial；dirty/legacy/非 Git 快照 409；缺祖先/tree
 对象 409 `history_object_missing`；partial marker 409；非 Git 授权 root；请求
 附带 `repo`/`root`/`commit` 未知参数不改变固定来源；并核对 capabilities。
+测试并覆盖前后空格/tab 包裹正确 pin 在存在/缺失路径上均为 409 且先于
+Git（含无授权 root 的 router）：见 `file_history.rs` 同一用例。
 复现：`cargo test -p xref-server --test file_history -- --nocapture`。
 
 MCP 只读薄适配 #167 `openxref_file_history` 只调用本 §4.2 的
-`GET /api/v1/file/history`，不修改本节的库、HTTP 路由、schema、固定预算或
-服务端行为；详见 §12。检查服务端 `V1FileHistory` query 提取器可见其
-`Deserialize` 仅消费 `snapshot_id`/`path`/`limit`/`max_commits_scanned`/
-`max_output_bytes` 并默认 `limit=20`、`max_commits_scanned=256`、
-`max_output_bytes=262144`（未知扩展参数遵循本节/全局忽略约定）；MCP 适配器
-在本地更严格拒绝所有未知字段，只发送 `snapshot_id`、`path` 与可选 `limit`，
-绝不发送预算覆盖参数，未改动服务端。
+`GET /api/v1/file/history`；HTTP 路由、query schema、固定预算与响应字段不变。
+服务端仅做一处精确 pin 身份修复：`v1_file_history_in` 只用
+`trim().is_empty()` 判缺/空白必填错误，非空原始 `snapshot_id` 不 trim、原样
+传给 `check_snapshot`，并保证在 authorized root/Git 访问之前完成 pin 比对
+（前后空格/tab 包裹的 loaded pin、A/B 错 pin、存在和缺失路径均先返回 409
+`snapshot_mismatch`；空白 pin 仍 400）。检查服务端 `V1FileHistory` query
+提取器可见其 `Deserialize` 仅消费 `snapshot_id`/`path`/`limit`/
+`max_commits_scanned`/`max_output_bytes` 并默认 `limit=20`、
+`max_commits_scanned=256`、`max_output_bytes=262144`（未知扩展参数遵循本节/
+全局忽略约定）；MCP 适配器在本地更严格拒绝所有未知字段与空白 pin，只发送
+`snapshot_id`（一次编码保持原字面，不 trim）、`path` 与可选 `limit`，绝不
+发送预算覆盖参数。详见 §12。
 
 ## 4.3 `GET /api/v1/file/blame`
 

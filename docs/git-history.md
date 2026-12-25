@@ -596,7 +596,10 @@ may exist under a different path"`；测试覆盖 `git mv old.txt new.txt` 后�
 ## MCP 只读适配（#167）
 
 `openxref_file_history` 是既有 `GET /api/v1/file/history` 的薄只读 MCP adapter
-（不修改本文件所述的库/HTTP 语义）：固定显式 pin、literal normalized
+（库/HTTP 语义保持；服务端仅修复非空 pin 的精确身份边界：仅用
+`trim().is_empty()` 判空白必填 400，原始非空 `snapshot_id` 不 trim 地传给
+`check_snapshot`，并在 root/Git 访问前完成；前后空格/tab 包裹的 pin 对
+A/B、存在或缺失路径均先返回 409 `snapshot_mismatch`）：固定显式 pin、literal normalized
 repo-relative path（≤4096 UTF-8 字节；NFC/NFD/空格/`+`/`%`/冒号均为普通字符，
 一次 percent/form 编码）、可选严格整数 `limit` 1..=100（默认 20，不 clamp）；
 固定沿用 HTTP 默认预算 `max_commits_scanned=256`、`max_output_bytes=262144`，

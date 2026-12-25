@@ -103,22 +103,25 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   budget/repo/root/commit/revision/cursor 字段）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=79、B=16 次请求。
+  当前官方 SDK 会话 proxy 精确计数 A=87、B=25 次请求。
 - 负控：
   - 缺 pin：12 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、
     `openxref_symbols_prefix`、`openxref_file_find`、`openxref_file_blame` 与
     `openxref_file_history`）本地 `isError=true` typed `400 bad_request`、
     `retryable=false`、零后端请求；
-  - `openxref_file_history` 负例/状态控制（#167）：48 类本地结构/边界错误
+  - `openxref_file_history` 负例/状态控制（#167）：50 类本地结构/边界错误
     （缺/空/空白/null/数字 snapshot_id、缺/null/数字/空/NUL/control/反斜杠/
     绝对/穿越/点段/空段/尾斜杠/4097 字节 ASCII 与 UTF-8 path、limit null/
     bool/浮点/字符串/数组/对象/0/-1/101/超 u64、未知 repo/root/commit/revision/
     cursor/max_commits_scanned/max_output_bytes/budget/offset/page_token 字段、
     错 pin 与非法 path/limit/unknown 组合）全部 typed `400 bad_request` 零请求；
     4096 字节 ASCII/UTF-8 路径、缺失路径与冒号 literal 路径（4 个边界例）恰一次
-    GET 且与直连 HTTP 对拍；错误后恢复成功；合法 A pin 对 B 保持 pin 优先
-    `409 snapshot_mismatch` + re-pin hint 且无 retry/repin；
+    GET 且与直连 HTTP 对拍；错误后恢复成功；合法 A pin 对 B（含缺失路径）保持
+    pin 优先 `409 snapshot_mismatch` + re-pin hint 且无 retry/repin；A/B 各自
+    loaded pin 的前/后空格、两端空格及 tab 包裹（共 16 个存在/缺失路径例）都按
+    原始字面视为错 pin，先于 Git 访问返回 409 + re-pin hint（绝不会 trim 成
+    正确 pin 或落到 404）；
   - `openxref_file_blame` 负例/状态控制（#165）：45 类本地结构/边界错误
     （缺/空/空白/null/数字 snapshot_id、缺/null/数字/空/NUL/control/反斜杠/
     绝对/穿越/空段/4097 字节 ASCII 与 UTF-8 path、缺/null/bool/浮点/字符串/

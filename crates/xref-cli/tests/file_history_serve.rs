@@ -1415,6 +1415,10 @@ fn cli_serve_file_history_real_git_ab_merge_c_tcp_mcp_oracle_and_boundaries() {
             "wrong pin + unknown cursor",
             json!({"snapshot_id": "wrong-pin", "path": HISTORY_PATH, "cursor": "abc"}),
         ),
+        (
+            "blank tab snapshot_id",
+            json!({"snapshot_id": "\t", "path": HISTORY_PATH}),
+        ),
     ];
     for (label, args) in invalid_cases {
         mcp_history_error_zero(&mut client_a, &proxy_a, args, label);
@@ -1434,6 +1438,55 @@ fn cli_serve_file_history_real_git_ab_merge_c_tcp_mcp_oracle_and_boundaries() {
         1,
         "valid wrong pin",
     );
+    for wrapped in [
+        format!(" {gen_a}"),
+        format!("{gen_a} "),
+        format!(" {gen_a} "),
+        format!("\t{gen_a}\t"),
+    ] {
+        for path in [HISTORY_PATH, "src/no_such_file.c"] {
+            mcp_history_error(
+                &mut client_a,
+                &proxy_a,
+                Some(port_a),
+                &wrapped,
+                path,
+                None,
+                409,
+                "snapshot_mismatch",
+                1,
+                "whitespace-wrapped exact pin is still a wrong pin",
+            );
+            mcp_history_error(
+                &mut client_b,
+                &proxy_b,
+                Some(port_b),
+                &wrapped,
+                path,
+                None,
+                409,
+                "snapshot_mismatch",
+                1,
+                "whitespace-wrapped pin on B reader is wrong pin",
+            );
+        }
+    }
+    // Cross-generation A pin on B reader, for both existing and missing paths,
+    // must stay pin-priority 409 and never be trimmed into B's loaded pin.
+    for path in [HISTORY_PATH, "src/no_such_file.c"] {
+        mcp_history_error(
+            &mut client_b,
+            &proxy_b,
+            Some(port_b),
+            &gen_a,
+            path,
+            None,
+            409,
+            "snapshot_mismatch",
+            1,
+            "A pin on B reader",
+        );
+    }
     mcp_history_error(
         &mut client_a,
         &proxy_a,

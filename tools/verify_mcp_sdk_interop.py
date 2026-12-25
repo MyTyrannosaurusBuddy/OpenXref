@@ -4658,6 +4658,8 @@ async def verify_interop(
             {"path": TARGET_PATH},
             {"snapshot_id": "", "path": TARGET_PATH},
             {"snapshot_id": " ", "path": TARGET_PATH},
+            {"snapshot_id": "\t", "path": TARGET_PATH},
+            {"snapshot_id": " \t ", "path": TARGET_PATH},
             {"snapshot_id": None, "path": TARGET_PATH},
             {"snapshot_id": 7, "path": TARGET_PATH},
             {"snapshot_id": pin_a},
@@ -5016,6 +5018,103 @@ async def verify_interop(
             http_requests=1,
             pin_priority_with_valid_args=True,
             hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+        # Wrong-pin priority must be byte-literal and precede Git access: a
+        # missing path with a wrong pin stays 409 snapshot_mismatch, never 404.
+        history_wrong_pin_missing = {
+            "snapshot_id": pin_a,
+            "path": "src/no_such_history_file.c",
+        }
+        call_missing = await client_b.call_raw(
+            "openxref_file_history", history_wrong_pin_missing
+        )
+        expect_one_request(call_missing, "GET", "/api/v1/file/history?")
+        direct_missing = direct_get(
+            server_b,
+            "/api/v1/file/history",
+            history_wrong_pin_missing,
+            args.timeout,
+            expected_status=409,
+        )
+        error_missing = parity_with_direct(
+            call_missing,
+            pin_b,
+            "/api/v1/file/history",
+            direct_missing,
+            expected_status=409,
+        )
+        check(
+            error_missing["code"] == "snapshot_mismatch"
+            and error_missing["retryable"] is False
+            and isinstance(call_missing["meta"].get("hint"), str)
+            and "re-pin" in call_missing["meta"]["hint"],
+            "parity_failed",
+            "file_history wrong pin on missing path must stay 409 with re-pin hint",
+            {"error": error_missing, "meta": call_missing["meta"]},
+        )
+        # Whitespace/tab-wrapped exact loaded pins are still wrong pins on both
+        # A and B readers, for both existing and missing paths.
+        wrapped_history_cases = 0
+        for server_pin, client, server, proxy in (
+            (pin_a, client_a, server_a, proxy_a),
+            (pin_b, client_b, server_b, proxy_b),
+        ):
+            for wrapped in (
+                f" {server_pin}",
+                f"{server_pin} ",
+                f" {server_pin} ",
+                f"\t{server_pin}\t",
+            ):
+                for path in (TARGET_PATH, "src/no_such_history_file.c"):
+                    wrapped_args = {"snapshot_id": wrapped, "path": path}
+                    call_wrapped = await client.call_raw(
+                        "openxref_file_history", wrapped_args
+                    )
+                    request_wrapped = expect_one_request(
+                        call_wrapped, "GET", "/api/v1/file/history?"
+                    )
+                    wrapped_qs = urllib.parse.parse_qs(
+                        urllib.parse.urlsplit(request_wrapped["target"]).query,
+                        keep_blank_values=True,
+                    )
+                    check(
+                        wrapped_qs
+                        == {"snapshot_id": [wrapped], "path": [path]},
+                        "request_mismatch",
+                        "wrapped wrong pin must be forwarded byte-literally",
+                        {"query": wrapped_qs},
+                    )
+                    direct_wrapped = direct_get(
+                        server,
+                        "/api/v1/file/history",
+                        wrapped_args,
+                        args.timeout,
+                        expected_status=409,
+                    )
+                    error_wrapped = parity_with_direct(
+                        call_wrapped,
+                        server_pin,
+                        "/api/v1/file/history",
+                        direct_wrapped,
+                        expected_status=409,
+                    )
+                    check(
+                        error_wrapped["code"] == "snapshot_mismatch"
+                        and error_wrapped["retryable"] is False
+                        and isinstance(call_wrapped["meta"].get("hint"), str)
+                        and "re-pin" in call_wrapped["meta"]["hint"],
+                        "parity_failed",
+                        "whitespace-wrapped exact pin must be 409 snapshot_mismatch",
+                        {"error": error_wrapped, "meta": call_wrapped["meta"]},
+                    )
+                    wrapped_history_cases += 1
+        record(
+            "file_history_wrong_pin_wrapped_existing_missing_409",
+            case_count=wrapped_history_cases,
+            http_status=409,
+            hint_mentions_repin=True,
+            pin_priority_before_git=True,
             automatic_retry_or_repin=False,
         )
         call_bad_local = await client_b.call_raw(
@@ -5434,6 +5533,7 @@ async def verify_interop(
             + 1  # file_history missing path 404
             + 1  # file_history colon literal path 404
             + 1  # file_history recovery after errors
+            + 8  # file_history wrapped-pin A existing/missing 409
             + 2  # prompt search + file
             + 1  # typed error 404
         )
@@ -5458,6 +5558,8 @@ async def verify_interop(
             + 1  # file_history B K+1 limit 1
             + 2  # file_history NFC/NFD literal paths
             + 1  # file_history wrong-pin 409 (pin priority)
+            + 1  # file_history wrong-pin missing path 409
+            + 8  # file_history wrapped-pin B existing/missing 409
         )
         check(
             len(proxy_b.snapshot()) == expected_b_proxy,

@@ -171,7 +171,8 @@ fn oracle_commits(entries: &[Value]) -> Vec<String> {
 
 fn history_uri(snapshot_id: &str, path: &str, extra: &str) -> String {
     format!(
-        "/api/v1/file/history?snapshot_id={snapshot_id}&path={}{extra}",
+        "/api/v1/file/history?snapshot_id={}&path={}{extra}",
+        query_encode(snapshot_id),
         query_encode(path)
     )
 }
@@ -330,6 +331,45 @@ async fn file_history_http_matches_git_oracle_for_pinned_b_c_and_old_pins() {
         assert_eq!(error["code"], "bad_request");
         assert!(error["error"].as_str().unwrap().contains("snapshot_id"));
     }
+    // Whitespace/tab-only pins are still local 400, but a non-blank pin is
+    // compared byte-literally: surrounding whitespace must never be trimmed
+    // into the loaded pin, for both existing and absent paths.
+    for blank in [" ", "   ", "\t", " \t "] {
+        let (status, error) = get(&app_c, &history_uri(blank, "src/p.c", "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {error}");
+        assert_eq!(error["code"], "bad_request");
+    }
+    let wrapped_pins = [
+        format!(" {snap_c}"),
+        format!("{snap_c} "),
+        format!(" {snap_c} "),
+        format!("\t{snap_c}\t"),
+    ];
+    for bad_pin in &wrapped_pins {
+        for path in ["src/p.c", "src/missing.c"] {
+            let (status, error) = get(&app_c, &history_uri(bad_pin, path, "")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{bad_pin:?} {path}: {error}");
+            assert_eq!(error["code"], "snapshot_mismatch");
+            assert_eq!(error["retryable"], false);
+        }
+    }
+    // The exact pin check must precede authorized_root/Git access: even with a
+    // missing history root, wrapped/wrong pins stay 409 snapshot_mismatch.
+    let (no_root_app, _) = app_for_generation(
+        &index,
+        Some(&snap_c),
+        Some(tmp.path().join("missing-history-root")),
+    );
+    for bad_pin in &wrapped_pins {
+        for path in ["src/p.c", "src/missing.c"] {
+            let (status, error) = get(&no_root_app, &history_uri(bad_pin, path, "")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{bad_pin:?} {path}: {error}");
+            assert_eq!(error["code"], "snapshot_mismatch");
+        }
+    }
+    let (status, error) = get(&no_root_app, &history_uri(&snap_c, "src/p.c", "")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "history_repository_unavailable");
 
     // Input validation errors are typed 400; absent paths at the recorded
     // commit are typed 404, never empty complete history.

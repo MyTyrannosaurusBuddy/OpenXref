@@ -494,6 +494,7 @@ class RealBinarySmokeTest(unittest.TestCase):
             "file_history_local_structural_400",
             "file_history_oracle_and_literal_paths",
             "file_history_wrong_pin_409",
+            "file_history_wrong_pin_wrapped_existing_missing_409",
             "file_history_wrong_pin_invalid_local_400",
             "file_history_boundary_positive_and_recovery",
             "prompt_injection_inert_data",
@@ -586,7 +587,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["file_blame_boundary_positive_and_recovery"]["exact_4096_utf8"], True)
         self.assertIs(checks["file_blame_boundary_positive_and_recovery"]["recovery_after_errors"], True)
         self.assertEqual(checks["file_history_local_structural_400"]["http_requests"], 0)
-        self.assertEqual(checks["file_history_local_structural_400"]["case_count"], 48)
+        self.assertEqual(checks["file_history_local_structural_400"]["case_count"], 50)
         self.assertIs(checks["file_history_local_structural_400"]["retryable"], False)
         self.assertEqual(checks["file_history_oracle_and_literal_paths"]["cases"], 6)
         self.assertIs(checks["file_history_oracle_and_literal_paths"]["full_15_fields"], True)
@@ -603,6 +604,13 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["file_history_wrong_pin_409"]["pin_priority_with_valid_args"], True)
         self.assertIs(checks["file_history_wrong_pin_409"]["hint_mentions_repin"], True)
         self.assertIs(checks["file_history_wrong_pin_409"]["automatic_retry_or_repin"], False)
+        self.assertEqual(
+            checks["file_history_wrong_pin_wrapped_existing_missing_409"]["case_count"], 16
+        )
+        self.assertIs(
+            checks["file_history_wrong_pin_wrapped_existing_missing_409"]["pin_priority_before_git"],
+            True,
+        )
         self.assertEqual(checks["file_history_wrong_pin_invalid_local_400"]["code"], "bad_request")
         self.assertEqual(checks["file_history_wrong_pin_invalid_local_400"]["http_status"], 400)
         self.assertEqual(checks["file_history_wrong_pin_invalid_local_400"]["http_requests"], 0)
@@ -620,8 +628,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 79)
-        self.assertEqual(report["proxy_requests"]["b_count"], 16)
+        self.assertEqual(report["proxy_requests"]["a_count"], 87)
+        self.assertEqual(report["proxy_requests"]["b_count"], 25)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())

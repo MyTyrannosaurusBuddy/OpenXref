@@ -3138,13 +3138,15 @@ fn v1_file_history_in(
     p: V1FileHistory,
     configured_root: Option<PathBuf>,
 ) -> Result<Json<Value>, ApiError> {
-    let snapshot_id = p.snapshot_id.as_deref().map(str::trim).unwrap_or("");
-    if snapshot_id.is_empty() {
+    let raw_snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if raw_snapshot_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "snapshot_id is required for /api/v1/file/history and must be non-empty".to_string(),
         ));
     }
-    check_snapshot(searcher, Some(snapshot_id))?;
+    // Keep the supplied non-blank pin byte-literal for exact snapshot identity:
+    // trimming must never turn a wrong whitespace-wrapped pin into a match.
+    check_snapshot(searcher, Some(raw_snapshot_id))?;
     let repo_root = authorized_history_root(searcher, configured_root, "history")?;
     let options = FileHistoryOptions {
         limit: p.limit.unwrap_or(DEFAULT_HISTORY_LIMIT),
