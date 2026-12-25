@@ -24,7 +24,10 @@ capture/index、服务部署/配置/资源限制修改，也不修改任何生�
   authorized 原报告额外只接受精确历史 digest
   `60ed731249796029c8572a1e9e1cc70c4247476b269bf356f59d74a3903b220f`
   （不做前缀/大小写/namespace 宽松匹配；零值、未知值、改一位、大小写变化
-  均拒绝，synthetic 报告也不接受该 legacy digest）。
+  均拒绝，synthetic 报告也不接受该 legacy digest）；且 legacy digest 必须同时
+  绑定精确原归档 `SOURCE_171_SHA256` 的实际文件字节（CLI 直接校验 raw bytes；
+  validator 无 raw bytes 时严格校验原格式 canonical serialization 的 SHA-256），
+  任何字段/格式改动保留旧 digest 的 payload 均被拒绝。
   - **离线 #169 绑定**：authorized 报告验收要求本地冻结 #169 归档文件
     `docs/data/android17-search-ab-169.results.json` 的 SHA-256 精确等于
     `feb24f8795ab00e6c704a85c607e4d9eef04e641fa5d8824c5c009877124ea6b`，
@@ -341,8 +344,13 @@ release `xref`（`XREF_BIN` 或 `target/release/xref.exe`）与 clean
   `content_read_bytes=0`、`non_ascii_files` 偏离 8184、
   `non_ascii_superset_applied=false` 均被拒；零值/未知值/改一位 legacy
   digest/大写 legacy digest 与 synthetic 使用 legacy digest 均被拒，仅原归档
-  精确 legacy digest 通过；#169 归档换成语义相同但字节不同文件（错误 SHA）
-  在显式与默认路径均 typed 拒绝；synthetic 验证在 #169 路径缺失时仍通过。
+  精确 legacy digest 通过；保留旧 legacy tool digest 但改写 no_hit
+  `content_read_bytes`/`candidate_order_ns`/`phase_sum_ns`/`wall_ns` 并重算
+  summary 的 forged payload（validator 与 CLI raw bytes 两条路径）均被拒；
+  #169 归档换成语义相同但字节不同文件（错误 SHA）
+  在显式与默认路径均 typed 拒绝；synthetic 验证在 #169 路径缺失时仍通过；
+  测试用 `write_bytes(original + b"\n")` 构造不同字节文件并在 Windows/Linux
+  LF 均断言 SHA 不同（避免同格式重写恰好生成原字节的假通过）。
 - 派生 matched deltas 负控：new 派生文件通过 `--verify-group-deltas`
   （rc0/ok=true，绑定原 #171 归档与 #169 SHA、27 对）；核验 unique metric
   wall 三组配对中位 `+6,131,238.5/+11,731,944/+7,178,655.5 ns`

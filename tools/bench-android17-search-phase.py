@@ -2633,6 +2633,7 @@ def validate_public_report(
     *,
     require_passed: bool = True,
     reference_report_path: str | Path | None = None,
+    raw_bytes: bytes | None = None,
 ) -> None:
     if not isinstance(report, dict):
         _verify_fail("report_schema_invalid", "report must be an object")
@@ -2918,6 +2919,32 @@ def validate_public_report(
     if require_passed:
         _req(report["status"] == "passed" and measurement_valid, "report_not_passed", "report status is not passed")
 
+    # Exact historical script digest is accepted ONLY for the exact archived
+    # #171 report payload (byte-identical file or its exact canonical original
+    # serialization); any mutation, reformatting or other authorized report
+    # retaining the historical digest is rejected.
+    if report["tool_sha256"] == LEGACY_TOOL_SHA256:
+        _req(
+            fixture_kind == "authorized_existing_fixed_snapshot",
+            "report_consistency_violation",
+            "legacy tool_sha256 is only accepted for the archived authorized #171 report",
+        )
+        if raw_bytes is not None:
+            _req(
+                hashlib.sha256(raw_bytes).hexdigest() == SOURCE_171_SHA256,
+                "report_consistency_violation",
+                "legacy tool_sha256 is only accepted for exact archived #171 report bytes",
+            )
+        else:
+            canonical = (
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+            _req(
+                hashlib.sha256(canonical).hexdigest() == SOURCE_171_SHA256,
+                "report_consistency_violation",
+                "legacy tool_sha256 is only accepted for the exact archived #171 report payload",
+            )
+
 
 def _validate_pair_metric_object(obj: Any, context: str) -> None:
     _exact_keys(obj, GROUP_DELTA_PAIR_METRIC_KEYS, context)
@@ -3005,6 +3032,7 @@ def validate_group_deltas_report(
         source_report,
         require_passed=True,
         reference_report_path=reference_report_path,
+        raw_bytes=source_data,
     )
     _req(
         source_report.get("tool_sha256") == LEGACY_TOOL_SHA256,
@@ -3168,10 +3196,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify_report:
             path = Path(args.verify_report)
             try:
-                report = json.loads(path.read_text(encoding="utf-8"))
+                raw_bytes = path.read_bytes()
+                report = json.loads(raw_bytes.decode("utf-8"))
             except Exception:
                 fail("report_schema_invalid", "report is not valid JSON")
-            validate_public_report(report, require_passed=True)
+            validate_public_report(report, require_passed=True, raw_bytes=raw_bytes)
             payload = {
                 "ok": True,
                 "schema": report["schema"],

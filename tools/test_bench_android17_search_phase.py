@@ -1449,13 +1449,42 @@ class SearchPhaseAttributionTests(unittest.TestCase):
         bad["tool_sha256"] = B.LEGACY_TOOL_SHA256
         expect_reject(bad, "legacy digest on synthetic report")
 
+        # Legacy digest is only accepted for the exact archived #171 bytes;
+        # a payload that otherwise passes phase/parity/summary checks but
+        # mutates archived fields while keeping the old tool digest is rejected.
+        forged_legacy = copy.deepcopy(original)
+        for event in forged_legacy["events"]:
+            if event["class"] == "search_no_hit":
+                event["counts"]["content_read_bytes"] += 1000
+                event["phase_ns"]["candidate_order_ns"] += 1000
+                event["phase_sum_ns"] += 1000
+                event["wall_ns"] += 1000
+        rederive_report(forged_legacy)
+        self.assertEqual(forged_legacy["tool_sha256"], B.LEGACY_TOOL_SHA256)
+        err = expect_reject(forged_legacy, "legacy digest mutated archived payload")
+        self.assertEqual(err.code, "report_consistency_violation")
+        self.assertIn("legacy tool_sha256", err.message)
+        with tempfile.TemporaryDirectory(prefix="openxref-171-legacy-") as tmp:
+            forged_path = Path(tmp) / "forged-legacy.json"
+            forged_path.write_text(
+                json.dumps(forged_legacy, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(BENCH), "--verify-report", str(forged_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertFalse(json.loads(proc.stdout)["ok"])
+
         # Wrong #169 archive hash with semantically identical JSON bytes rejected.
         with tempfile.TemporaryDirectory(prefix="openxref-171-refhash-") as tmp:
             tampered_ref = Path(tmp) / "tampered-169.json"
-            tampered_ref.write_text(
-                json.dumps(json.loads(reference_path.read_text(encoding="utf-8")), indent=2) + "\n",
-                encoding="utf-8",
-            )
+            tampered_ref.write_bytes(reference_path.read_bytes() + b"\n")
             self.assertNotEqual(
                 hashlib.sha256(tampered_ref.read_bytes()).hexdigest(),
                 B.REFERENCE_169_SHA256,
@@ -1576,16 +1605,18 @@ class SearchPhaseAttributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="openxref-171-derived-") as tmp:
             root = Path(tmp)
             tampered_source = root / "tampered-171.json"
-            tampered_source.write_text(
-                json.dumps(json.loads(archived_path.read_text(encoding="utf-8")), indent=2) + "\n",
-                encoding="utf-8",
+            tampered_source.write_bytes(archived_path.read_bytes() + b"\n")
+            self.assertNotEqual(
+                hashlib.sha256(tampered_source.read_bytes()).hexdigest(),
+                B.SOURCE_171_SHA256,
             )
             err = expect_reject(copy.deepcopy(derived), "derived wrong archived source hash", archive_path=tampered_source)
             self.assertEqual(err.code, "report_consistency_violation")
             tampered_ref = root / "tampered-169.json"
-            tampered_ref.write_text(
-                json.dumps(json.loads(reference_path.read_text(encoding="utf-8")), indent=2) + "\n",
-                encoding="utf-8",
+            tampered_ref.write_bytes(reference_path.read_bytes() + b"\n")
+            self.assertNotEqual(
+                hashlib.sha256(tampered_ref.read_bytes()).hexdigest(),
+                B.REFERENCE_169_SHA256,
             )
             err = expect_reject(copy.deepcopy(derived), "derived wrong #169 archive hash", reference_report_path=tampered_ref)
             self.assertEqual(err.code, "reference_report_invalid")
