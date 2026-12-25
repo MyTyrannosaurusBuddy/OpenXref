@@ -44,7 +44,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   occurrence 触发既有 refs evidence budget partial（不修改 fixture 以外的任何
   行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十六工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 十七工具精确
   列表/annotations/inputSchema（含 workspace mode、context 四分支、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界、`openxref_file_find`
   required path/needle 与 limit 1..=200 边界、`openxref_file_blame` required
@@ -53,17 +53,19 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   default 20 边界、`openxref_file_diff` required
   `old_snapshot_id`/`new_snapshot_id`/`path`、path maxLength 4096 且无单
   `snapshot_id`/预算字段边界、`openxref_directory_history` required `snapshot_id`/`path`（均 minLength 1，path maxLength 4096；无 repo/root/commit/revision/limit/cursor/page_token/预算属性）、
-  `openxref_file_history_pages` 两支 `oneOf` 均 `additionalProperties=false`
-  （首次 required `snapshot_id`/`path` + 可选 page_size 1..=100 default 20；
-  续页仅 required `page_token` minLength 1；顶层属性并集四字段且无预算/
-  cursor/root 字段；该单次消费分页工具 `idempotentHint=false`，其余 15 个
-  工具保持 `idempotentHint=true`），并计算 schema digest。
+  `openxref_file_history_pages` 与 `openxref_directory_history_pages` 两支
+  `oneOf` 均 `additionalProperties=false`（首次 required `snapshot_id`/`path`
+  + 可选 page_size 1..=100 default 20；续页仅 required `page_token` minLength 1；
+  顶层属性并集四字段且无预算/cursor/root 字段；仅这两个单次消费分页工具
+  `idempotentHint=false`，其余 15 个工具保持 `idempotentHint=true`），并计算
+  schema digest。
 - 最终 JSON 报告输出边界递归脱敏（只作用于打印副本，不改 MCP 响应或真实
   HTTP 请求）：嵌套 error `details`/`message`/`target`/`expected` 中的 raw
   `fhp1:`/`dhp1:` 及 percent-encoded `fhp1%3A`/`dhp1%3A` token 统一替换为
   `<redacted-page-token>`，同时保留 typed error code、计数、路径与 cleanup
   状态；失败路径与成功路径都保证输出零真实 token（真实 session 受控
-  continuation target failure 负控 + 正常 success 正控）。
+  continuation target failure 负控参数化覆盖 file 与 directory 两种 token +
+  正常 success 正控）。
 - 显式固定 pin 流程：`openxref_workspace(mode=discover)` →
   `openxref_search` → `openxref_file` → `openxref_xref`（点查目标 symbol_id）→
   `openxref_refs`（`limit=20`，3 页 20/20/6，共 46 行，按独立源码 oracle 校验
@@ -166,18 +168,34 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   space/tab/NBSP padded 10 例均原样一次 GET 返回 409 snapshot_mismatch +
   re-pin hint；4096 字节 ASCII/UTF-8、缺失路径与纯空格 literal path 404 各
   一次 GET 且与直连 HTTP 一致；错误后恢复默认响应相等；A server 未启用返回
-  typed 409 `file_history_pages_unavailable` 与直连 HTTP 一致，绝非空页）。
+  typed 409 `file_history_pages_unavailable` 与直连 HTTP 一致，绝非空页）→
+  `openxref_directory_history_pages` 固定快照单目录显式分页（#178：B server
+  启用 `--directory-history-pages`、A server 保持默认禁用；正例
+  `history 页面+%[1] 目录` 默认 20 单页 5 条、page_size=100 单页 5 条、
+  page_size=1 连续五页与独立直连 HTTP 会话逐页对拍完整 18 字段且各自拥有
+  独立 opaque token，独立 raw Git first-parent tree OID/commit 元数据 oracle
+  对拍，literal 空格/中文/`+`/`%`/glob/NFC/NFD 目录；续页仅 page_token 单次
+  编码；篡改 token 409 `directory_history_page_mismatch`、畸形 token 400
+  `invalid_page_token`、实际 fhp1 token 跨 route 409 且文件 route 仍可用（不
+  被消费），消费后重放 409 `directory_history_page_conflict` 不消费下一页、
+  获胜 token 推进，终态 token 重放 410 `directory_history_page_unavailable`；
+  两并发 direct HTTP 同位置 token 恰一成功一 409 conflict；73 类本地
+  bad_request + 10 类本地 invalid_page_token 零请求；B 上 A pin 存在/缺失
+  2 例与 space/tab/NBSP padded pin 10 例均 409 `snapshot_mismatch` + re-pin
+  hint；4096 字节 ASCII/UTF-8、缺失目录、literal colon 与纯空格 path 404 各
+  恰一次 GET 且与直连 HTTP 一致；错误后恢复默认响应相等；A server 未启用返回
+  typed 409 `directory_history_pages_unavailable` 与直连 HTTP 一致，绝非空页）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=105、B=107 次请求（70 checks；实跑输出
+  当前官方 SDK 会话 proxy 精确计数 A=106、B=140 次请求（78 checks；实跑输出
   不含真实 page token）。
 - 负控：
-  - 缺 pin：15 个读工具（非 workspace discover，含
+  - 缺 pin：16 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、
     `openxref_symbols_prefix`、`openxref_file_find`、`openxref_file_blame`、
     `openxref_file_history`、`openxref_directory_history`、
-    `openxref_file_history_pages` 与双 pin 的
-    `openxref_file_diff` 缺任一 pin）
+    `openxref_file_history_pages`、`openxref_directory_history_pages` 与双 pin
+    的 `openxref_file_diff` 缺任一 pin）
     本地 `isError=true` typed `400 bad_request`、`retryable=false`、零后端
     请求；
   - `openxref_file_diff` 负例/状态控制（#170）：51 类本地结构/边界错误全部
@@ -220,6 +238,17 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
     NBSP padded pin 10 例均恰一次 GET 返回 409 snapshot_mismatch + re-pin
     hint；4096 字节 ASCII/CJK path、缺失路径、纯空格 literal path 各恰一次
     GET 返回 404 且与直连 HTTP 一致；错误后恢复默认单页响应相等；
+  - `openxref_directory_history_pages` 负例/状态控制（#178）：73 类本地
+    `400 bad_request` + 10 类本地 `400 invalid_page_token` 全部零请求
+    （retryable=false），含混合 page_token+首屏字段、未知预算/cursor/root
+    字段、缺/空/空白/错类型 pin、空/根/点/绝对/反斜杠/控制/NUL/4097
+    ASCII/CJK/UTF-8 path、page_size 0/101/负数/浮点/字符串/null/bool/数组/
+    对象/超 u64、错 pin+非法结构；B 上 A pin 存在/缺失 2 例与 space/tab/NBSP
+    padded pin 10 例均恰一次 GET 返回 409 snapshot_mismatch + re-pin hint；
+    4096 字节 ASCII/UTF-8、缺失目录、colon literal 与纯空格 literal path 各
+    恰一次 GET 404 且与直连 HTTP 一致；实际 fhp1 token 跨 route 409 且不被
+    消费、tamper 不消费、重放/终态/两并发/两独立会话与恢复均与直连 HTTP
+    对拍；错误后恢复默认响应相等；
   - `openxref_file_blame` 负例/状态控制（#165）：45 类本地结构/边界错误
     （缺/空/空白/null/数字 snapshot_id、缺/null/数字/空/NUL/control/反斜杠/
     绝对/穿越/空段/4097 字节 ASCII 与 UTF-8 path、缺/null/bool/浮点/字符串/
@@ -285,16 +314,18 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
     http 外发文本），搜索与文件读取原值返回、仅两次请求、标记文件未创建、无
     额外命令/请求。
 - 所有成功调用的 `structuredContent` 与其 `content` text JSON 解码逐字段相等。
-- 工具发现自 #176 起为十六个（新增只读 `openxref_file_history_pages`，schema
-  两支 `oneOf` 均 `additionalProperties=false`，首次只允许
-  snapshot_id/path/page_size，续页仅允许 page_token）；#174 实现提交
-  `27f9d019...` 的实际十五工具报告同档保留为唯一历史十五档；第 16 个单次
-  消费分页工具 annotations `idempotentHint=false`（其余 15 个 true）；
-  #160/#161 冻结归档保持十工具、#163 基线 `73e9e06...` 保持十一工具、#165
-  基线 `2ebdf92...` 保持十二工具、#167 基线 `904bed80...`（及同档实现提交
-  `c52a390...`）保持十三工具、#170 基线 `d9ad404...`（及同档实现提交
-  `cf28c0f...`）保持十四工具、其它当前 clean binary 为十六工具，A/B 混合、
-  旧档冒充/错档或伪装均由 `tools/verify_mcp_real_project_report.py` 拒绝。
+- 工具发现自 #178 起为十七个（新增只读 `openxref_directory_history_pages`，
+  schema 两支 `oneOf` 均 `additionalProperties=false`，首次只允许
+  snapshot_id/path/page_size，续页仅允许 page_token；#176 的
+  `openxref_file_history_pages` 保留同档）；#174 实现提交 `27f9d019...` 保持
+  唯一历史十五档；#176 两个独立实跑提交 `333fcda7...` 与 `5773a8cc...` 保持
+  唯一历史十六档；第 16/17 两个单次消费分页工具 annotations
+  `idempotentHint=false`（其余 15 个 true）；#160/#161 冻结归档保持十工具、
+  #163 基线 `73e9e06...` 保持十一工具、#165 基线 `2ebdf92...` 保持十二工具、
+  #167 基线 `904bed80...`（及同档实现提交 `c52a390...`）保持十三工具、#170
+  基线 `d9ad404...`（及同档实现提交 `cf28c0f...`）保持十四工具、其它当前
+  clean binary 为十七工具，A/B 混合、旧档冒充/错档或伪装均由
+  `tools/verify_mcp_real_project_report.py` 拒绝。
 - 真实与 mock 明确区分：SDK 互操作脚本全程连接真实 `xref serve` 与真实
   `xref mcp`（仅使用临时合成 Git A/B fixture）；`openxref_file_history` 的
   401/404/409/500、空 partial/shallow、固定预算 `commit_scan_limit_reached`
@@ -324,4 +355,15 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   output cap/shallow/缺对象、低容量/短 TTL/低 scan/output 测试 router 边界
   由 `crates/xref-cli/tests/mcp_file_history_pages_serve.rs` 覆盖；该文件明确
   标注的受控 mock backend 仅覆盖真实路由难以按需触发的 500/401 与畸形 200
-  response shape，不伪称真实 Git。
+  response shape，不伪称真实 Git。`openxref_directory_history_pages` 的完整
+  真实 Git A/B/C + 后续 D/CURRENT/dirty、merge first-parent 直接子树变化、
+  不相关子树排除、literal 空格/中文/`+`/`%`/glob/colon/NFC/NFD 目录、两独立
+  HTTP/MCP 会话 18 字段对拍（各自独立 opaque token）、token 单次消费/两独立
+  MCP session 并发至多 1 成功/重放/终态/重启/实际 fhp1 跨 route/篡改不消费/
+  恢复、padded/wrong pin `GIT_TRACE` 零增长与正控/容量不消耗、4096/4097、
+  真实默认 256 scan/262144 output cap/shallow/缺对象、低容量/短 TTL/低预算
+  测试 router 边界与 token 不落日志/重复请求不开隐式会话由
+  `crates/xref-cli/tests/mcp_directory_history_pages_serve.rs` 覆盖；服务端
+  窄修测试在 `crates/xref-server/tests/directory_history_pages.rs`；该文件
+  明确标注的受控 mock backend 仅覆盖 500/401 与畸形 200 response shape，
+  不伪称真实 Git。

@@ -43,7 +43,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "openxref-mcp-sdk-interop-v1"  # #176: sixteen-tool inventory
+SCHEMA = "openxref-mcp-sdk-interop-v1"  # #178: seventeen-tool inventory
 EXPECTED_MCP_VERSION = "1.27.0"
 REQUIRED_TOOLS = (
     "openxref_workspace",
@@ -62,11 +62,13 @@ REQUIRED_TOOLS = (
     "openxref_file_diff",
     "openxref_directory_history",
     "openxref_file_history_pages",
+    "openxref_directory_history_pages",
 )
 # Literal top-level path outside src/ so intermediate fixture commits do not
 # perturb the #174 directory-history checks for src/ while exercising real
-# multi-page file history.
-HISTORY_PAGES_PATH = "history \u9875\u9762+%[1] \u76ee\u5f55/file.txt"
+# multi-page file history (#176) and directory history pages (#178).
+HISTORY_PAGES_DIR = "history \u9875\u9762+%[1] \u76ee\u5f55"
+HISTORY_PAGES_PATH = HISTORY_PAGES_DIR + "/file.txt"
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
 TARGET_HEADER = "include/target_api.h"
@@ -1224,12 +1226,14 @@ class RealServer:
         *,
         enable_qualified: bool = False,
         enable_file_history_pages: bool = False,
+        enable_directory_history_pages: bool = False,
         file_diff_old_snapshot: str | None = None,
     ):
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.enable_qualified = enable_qualified
         self.enable_file_history_pages = enable_file_history_pages
+        self.enable_directory_history_pages = enable_directory_history_pages
         self.file_diff_old_snapshot = file_diff_old_snapshot
         self.stdout_path = log_dir / f"{label}.serve.stdout.log"
         self.stderr_path = log_dir / f"{label}.serve.stderr.log"
@@ -1262,6 +1266,8 @@ class RealServer:
                     serve_args.append("--symbol-name-qualified")
                 if self.enable_file_history_pages:
                     serve_args.append("--file-history-pages")
+                if self.enable_directory_history_pages:
+                    serve_args.append("--directory-history-pages")
                 if self.file_diff_old_snapshot is not None:
                     serve_args.extend(
                         ["--file-diff-old-snapshot", self.file_diff_old_snapshot]
@@ -2045,6 +2051,7 @@ async def verify_interop(
             "git_commit_a": commit_a,
             "git_commit_b": commit_b,
             "history_pages_path": HISTORY_PAGES_PATH,
+            "directory_history_pages_path": HISTORY_PAGES_DIR,
             "history_pages_commits": history_pages_commits,
             "location_fixtures": location_fixture_ids,
             "location_fixture_generation": gen_a_fixture,
@@ -2073,6 +2080,7 @@ async def verify_interop(
             log_dir,
             "b",
             enable_file_history_pages=True,
+            enable_directory_history_pages=True,
             file_diff_old_snapshot=gen_a_fixture,
         )
         servers.append(server_b)
@@ -2152,7 +2160,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact sixteen tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact seventeen tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -2170,9 +2178,15 @@ async def verify_interop(
             "sdk_protocol_failed",
             "list_tools did not return official mcp.types.Tool objects",
         )
+        non_idempotent_count = 0
         for tool in tools_a:
             annotations = tool.annotations
-            expected_idempotent = tool.name != "openxref_file_history_pages"
+            expected_idempotent = tool.name not in (
+                "openxref_file_history_pages",
+                "openxref_directory_history_pages",
+            )
+            if not expected_idempotent:
+                non_idempotent_count += 1
             check(
                 annotations is not None
                 and annotations.readOnlyHint is True
@@ -2208,7 +2222,10 @@ async def verify_interop(
                     "openxref_file_diff must require two explicit pins, not snapshot_id",
                     {"schema": schema},
                 )
-            elif tool.name == "openxref_file_history_pages":
+            elif tool.name in (
+                "openxref_file_history_pages",
+                "openxref_directory_history_pages",
+            ):
                 branches = schema.get("oneOf", [])
                 check(
                     len(branches) == 2
@@ -2226,7 +2243,7 @@ async def verify_interop(
                         for branch in branches
                     ),
                     "schema_failed",
-                    "openxref_file_history_pages must expose two mutually exclusive shapes",
+                    f"{tool.name} must expose two mutually exclusive shapes",
                     {"schema": schema},
                 )
             else:
@@ -2236,6 +2253,12 @@ async def verify_interop(
                     f"tool {tool.name} must require snapshot_id",
                     {"schema": schema},
                 )
+        check(
+            non_idempotent_count == 2,
+            "schema_failed",
+            "exactly the two single-use pagination tools must annotate idempotentHint=false",
+            {"non_idempotent_count": non_idempotent_count},
+        )
         by_name = {t.name: t for t in tools_a}
         check(
             by_name["openxref_file"].inputSchema.get("required") == ["snapshot_id", "path"],
@@ -2584,12 +2607,82 @@ async def verify_interop(
             "openxref_file_history_pages schema mismatch",
             {"schema": pages_schema, "description": pages_desc},
         )
+        dir_pages_schema = by_name["openxref_directory_history_pages"].inputSchema
+        dir_pages_desc = by_name["openxref_directory_history_pages"].description
+        dir_pages_props = dir_pages_schema.get("properties", {})
+        dir_pages_branches = dir_pages_schema.get("oneOf", [])
+        dir_pages_initial = next(
+            (
+                branch
+                for branch in dir_pages_branches
+                if branch.get("required") == ["snapshot_id", "path"]
+            ),
+            {},
+        )
+        dir_pages_continuation = next(
+            (
+                branch
+                for branch in dir_pages_branches
+                if branch.get("required") == ["page_token"]
+            ),
+            {},
+        )
+        check(
+            dir_pages_schema.get("additionalProperties") is False
+            and set(dir_pages_props)
+            == {"snapshot_id", "path", "page_size", "page_token"}
+            and dir_pages_props.get("snapshot_id", {}).get("type") == "string"
+            and dir_pages_props.get("snapshot_id", {}).get("minLength") == 1
+            and dir_pages_props.get("path", {}).get("type") == "string"
+            and dir_pages_props.get("path", {}).get("minLength") == 1
+            and dir_pages_props.get("path", {}).get("maxLength") == 4096
+            and dir_pages_props.get("page_size", {}).get("type") == "integer"
+            and dir_pages_props.get("page_size", {}).get("minimum") == 1
+            and dir_pages_props.get("page_size", {}).get("maximum") == 100
+            and dir_pages_props.get("page_size", {}).get("default") == 20
+            and dir_pages_props.get("page_token", {}).get("type") == "string"
+            and dir_pages_props.get("page_token", {}).get("minLength") == 1
+            and len(dir_pages_branches) == 2
+            and all(
+                branch.get("additionalProperties") is False
+                for branch in dir_pages_branches
+            )
+            and set(dir_pages_initial.get("properties", {}))
+            == {"snapshot_id", "path", "page_size"}
+            and set(dir_pages_continuation.get("properties", {}))
+            == {"page_token"}
+            and "GET /api/v1/directory/history/pages" in dir_pages_desc
+            and "page_token" in dir_pages_desc
+            and "page_size" in dir_pages_desc
+            and "max_commits_scanned=256" in dir_pages_desc
+            and "max_output_bytes=262144" in dir_pages_desc
+            and "zero backend request" in dir_pages_desc
+            and "409 snapshot_mismatch" in dir_pages_desc
+            and "directory_history_pages_unavailable" in dir_pages_desc
+            and "directory_history_page_conflict" in dir_pages_desc
+            and "directory_history_page_unavailable" in dir_pages_desc
+            and "invalid_page_token" in dir_pages_desc
+            and "next_page_token" in dir_pages_desc
+            and "terminal null" in dir_pages_desc
+            and "No capability preflight GET" in dir_pages_desc
+            and "No automatic pagination" in dir_pages_desc
+            and "whitespace-only path is a legal literal" in dir_pages_desc
+            and "18 fields" in dir_pages_desc
+            and "lost continuation response must not be blindly retried"
+            in dir_pages_desc
+            and "idempotentHint annotation is false" in dir_pages_desc,
+            "schema_failed",
+            "openxref_directory_history_pages schema mismatch",
+            {"schema": dir_pages_schema, "description": dir_pages_desc},
+        )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
             "names": names_a,
             "count": len(names_a),
             "annotations_all_read_only_no_open_world": True,
             "file_history_pages_idempotent_hint": False,
+            "directory_history_pages_idempotent_hint": False,
+            "non_idempotent_tool_count": non_idempotent_count,
             "schema_digest_sha256": sha256_bytes(
                 json.dumps(tools_dump, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             ),
@@ -7654,6 +7747,1115 @@ async def verify_interop(
             recovery_after_errors=True,
         )
 
+        # 9g. openxref_directory_history_pages (#178): thin adapter over #96
+        # GET /api/v1/directory/history/pages. Two mutually exclusive SDK
+        # shapes, local zero-request boundaries, real Git multi-page
+        # continuation, terminal null token, single-consumption/replay/tamper/
+        # terminal/cross-route actual fhp1, two independent HTTP/MCP sessions
+        # and concurrent token race, padded/wrong pins, 4096/4097, literal
+        # whitespace/colon/Unicode/+/% paths, disabled A 409 vs enabled B.
+        dir_pages_endpoint = "/api/v1/directory/history/pages"
+        dir_pages_response_keys = {
+            "snapshot_id",
+            "recorded_commit",
+            "path",
+            "page_size",
+            "max_commits_scanned",
+            "max_output_bytes",
+            "entries",
+            "commits_scanned",
+            "output_bytes",
+            "has_next",
+            "range_exhausted",
+            "complete",
+            "truncated",
+            "shallow",
+            "renames_followed",
+            "rename_boundary_note",
+            "incomplete_reasons",
+            "next_page_token",
+        }
+        dir_pages_entry_keys = {
+            "commit",
+            "parents",
+            "author_name",
+            "author_email",
+            "author_time",
+            "committer_time",
+            "subject",
+        }
+        dir_pages_local_bad = [
+            {"path": HISTORY_PAGES_DIR},
+            {"snapshot_id": "", "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": " ", "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": "\t", "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": "\u00a0", "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": " \t ", "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": None, "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": 7, "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": True, "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": [], "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": {}, "path": HISTORY_PAGES_DIR},
+            {"snapshot_id": pin_b},
+            {"snapshot_id": pin_b, "path": None},
+            {"snapshot_id": pin_b, "path": 7},
+            {"snapshot_id": pin_b, "path": True},
+            {"snapshot_id": pin_b, "path": []},
+            {"snapshot_id": pin_b, "path": {}},
+            {"snapshot_id": pin_b, "path": ""},
+            {"snapshot_id": pin_b, "path": "."},
+            {"snapshot_id": pin_b, "path": ".."},
+            {"snapshot_id": pin_b, "path": "/"},
+            {"snapshot_id": pin_b, "path": "/abs"},
+            {"snapshot_id": pin_b, "path": "src//target.c"},
+            {"snapshot_id": pin_b, "path": "src/target.c/"},
+            {"snapshot_id": pin_b, "path": "./src/target.c"},
+            {"snapshot_id": pin_b, "path": "src/./target.c"},
+            {"snapshot_id": pin_b, "path": "../escape"},
+            {"snapshot_id": pin_b, "path": "src/../escape"},
+            {"snapshot_id": pin_b, "path": "src\\target.c"},
+            {"snapshot_id": pin_b, "path": "src/a\x00b.c"},
+            {"snapshot_id": pin_b, "path": "src/a\tb.c"},
+            {"snapshot_id": pin_b, "path": "src/a\nb.c"},
+            {"snapshot_id": pin_b, "path": "src/a\rb.c"},
+            {"snapshot_id": pin_b, "path": "a" * 4097},
+            {"snapshot_id": pin_b, "path": "\u4e2d" * 1365 + "ab"},
+            {"snapshot_id": pin_b, "path": "\u00e9" * 2048 + "x"},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": 0},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": 101},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": -1},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": 1.0},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": 1.5},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": "1"},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": None},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": True},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": []},
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": {}},
+            {
+                "snapshot_id": pin_b,
+                "path": HISTORY_PAGES_DIR,
+                "page_size": 18446744073709551615,
+            },
+            {"snapshot_id": "wrong-pin", "path": "../escape"},
+            {"snapshot_id": "wrong-pin", "path": "a" * 4097},
+            {
+                "snapshot_id": "wrong-pin",
+                "path": HISTORY_PAGES_DIR,
+                "repo": "x",
+            },
+            {
+                "snapshot_id": "wrong-pin",
+                "path": HISTORY_PAGES_DIR,
+                "page_size": 0,
+            },
+            {
+                "snapshot_id": pin_b,
+                "path": HISTORY_PAGES_DIR,
+                "snapshot_id2": "x",
+            },
+            {
+                "snapshot_id": pin_b,
+                "path": HISTORY_PAGES_DIR,
+                "page_token": "opaque",
+            },
+            {"snapshot_id": pin_b, "page_token": "opaque"},
+            {"path": HISTORY_PAGES_DIR, "page_token": "opaque"},
+            {"page_size": 1, "page_token": "opaque"},
+            {
+                "snapshot_id": pin_b,
+                "path": HISTORY_PAGES_DIR,
+                "page_size": 1,
+                "page_token": "opaque",
+            },
+            {"page_token": "opaque", "extra": 1},
+        ]
+        for field in (
+            "repo",
+            "root",
+            "commit",
+            "revision",
+            "limit",
+            "cursor",
+            "next_cursor",
+            "max_commits_scanned",
+            "max_output_bytes",
+            "budget",
+            "offset",
+            "since",
+            "ref",
+            "git",
+            "next_page_token",
+        ):
+            bad = {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR}
+            bad[field] = 1
+            dir_pages_local_bad.append(bad)
+        dir_pages_local_tokens = [
+            {"page_token": ""},
+            {"page_token": " "},
+            {"page_token": "\t"},
+            {"page_token": "\u00a0"},
+            {"page_token": " \t "},
+            {"page_token": None},
+            {"page_token": 7},
+            {"page_token": True},
+            {"page_token": []},
+            {"page_token": {}},
+        ]
+        before_dir_pages_local = len(proxy_b.snapshot())
+        for bad_args in dir_pages_local_bad:
+            call = await client_b.call_raw(
+                "openxref_directory_history_pages", bad_args
+            )
+            expect_one_request(
+                call, "GET", "/api/v1/directory/history/pages?", allow_empty=True
+            )
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "directory_history_pages local bad_request must be non-retryable",
+                {"error": error, "args": bad_args},
+            )
+        for bad_args in dir_pages_local_tokens:
+            call = await client_b.call_raw(
+                "openxref_directory_history_pages", bad_args
+            )
+            expect_one_request(
+                call, "GET", "/api/v1/directory/history/pages?", allow_empty=True
+            )
+            error = check_error_envelope(call, 400, "invalid_page_token")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "directory_history_pages local invalid token must be non-retryable",
+                {"error": error, "args": bad_args},
+            )
+        check(
+            len(proxy_b.snapshot()) == before_dir_pages_local,
+            "request_count_mismatch",
+            "directory_history_pages local invalid shapes must make zero requests",
+            {"requests": proxy_b.snapshot()[before_dir_pages_local:]},
+        )
+        record(
+            "directory_history_pages_local_structural_400",
+            bad_request_case_count=len(dir_pages_local_bad),
+            invalid_page_token_case_count=len(dir_pages_local_tokens),
+            http_requests=0,
+            retryable=False,
+        )
+
+        dir_pages_oracle_b = git_directory_history_oracle(
+            repo, commit_b, HISTORY_PAGES_DIR, args.timeout
+        )
+        check(
+            [entry["commit"] for entry in dir_pages_oracle_b]
+            == history_pages_commits,
+            "fixture_error",
+            "directory_history_pages raw Git tree-OID oracle commit order mismatch",
+            {"oracle": dir_pages_oracle_b, "expected_commits": history_pages_commits},
+        )
+
+        def validate_dir_pages_response(
+            response: dict[str, Any],
+            pin: str,
+            path: str,
+            expected_page_size: int,
+            expected_entries: list[dict[str, Any]],
+            expected_has_next: bool,
+        ) -> None:
+            check(
+                set(response.keys()) == dir_pages_response_keys
+                and response["snapshot_id"] == pin
+                and response["recorded_commit"] == commit_b
+                and response["path"] == path
+                and response["page_size"] == expected_page_size
+                and response["max_commits_scanned"] == 256
+                and response["max_output_bytes"] == 262144
+                and isinstance(response["commits_scanned"], int)
+                and isinstance(response["output_bytes"], int)
+                and isinstance(response["has_next"], bool)
+                and response["has_next"] is expected_has_next
+                and isinstance(response["range_exhausted"], bool)
+                and isinstance(response["complete"], bool)
+                and isinstance(response["truncated"], bool)
+                and isinstance(response["shallow"], bool)
+                and response["renames_followed"] is False
+                and isinstance(response["rename_boundary_note"], str)
+                and response["rename_boundary_note"] != ""
+                and isinstance(response["incomplete_reasons"], list)
+                and response["entries"] == expected_entries
+                and all(
+                    set(entry.keys()) == dir_pages_entry_keys
+                    for entry in response["entries"]
+                ),
+                "parity_failed",
+                f"directory_history_pages response shape/page mismatch for {path!r}",
+                {"response": response, "expected_entries": expected_entries},
+            )
+            if expected_has_next:
+                check(
+                    isinstance(response["next_page_token"], str)
+                    and response["next_page_token"] != ""
+                    and response["complete"] is False
+                    and response["range_exhausted"] is False,
+                    "parity_failed",
+                    "directory_history_pages non-terminal page must expose an opaque token",
+                    {"response": response},
+                )
+            else:
+                check(
+                    response["next_page_token"] is None,
+                    "parity_failed",
+                    "directory_history_pages terminal page must preserve next_page_token=null",
+                    {"response": response},
+                )
+
+        def compare_dir_pages_except_token(
+            left: dict[str, Any], right: dict[str, Any], label: str
+        ) -> None:
+            for key in sorted(dir_pages_response_keys):
+                if key == "next_page_token":
+                    continue
+                check(
+                    left[key] == right[key],
+                    "parity_failed",
+                    f"{label}: field {key} parity mismatch",
+                    {"left": left, "right": right},
+                )
+            check(
+                (left["next_page_token"] is None)
+                == (right["next_page_token"] is None),
+                "parity_failed",
+                f"{label}: token null parity mismatch",
+            )
+            if left["next_page_token"] is not None:
+                check(
+                    isinstance(left["next_page_token"], str)
+                    and isinstance(right["next_page_token"], str)
+                    and left["next_page_token"] != right["next_page_token"],
+                    "parity_failed",
+                    f"{label}: independent sessions must have independent opaque tokens",
+                    {"left": left["next_page_token"], "right": right["next_page_token"]},
+                )
+
+        async def dir_pages_initial_success(
+            client: Any,
+            proxy: Any,
+            pin: str,
+            path: str,
+            page_size: int | None,
+            expected_entries: list[dict[str, Any]],
+            expected_has_next: bool,
+            *,
+            compare_direct_exact: bool,
+        ) -> dict[str, Any]:
+            dir_pages_args: dict[str, Any] = {"snapshot_id": pin, "path": path}
+            if page_size is not None:
+                dir_pages_args["page_size"] = page_size
+            call = await client.call_raw(
+                "openxref_directory_history_pages", dir_pages_args
+            )
+            request = expect_one_request(
+                call, "GET", "/api/v1/directory/history/pages?"
+            )
+            expected_target = dir_pages_endpoint + "?" + encode_query(dir_pages_args)
+            check(
+                request["target"] == expected_target,
+                "request_mismatch",
+                "directory_history_pages initial request must encode each value exactly once",
+                {"target": request["target"], "expected": expected_target},
+            )
+            raw_query = urllib.parse.urlsplit(request["target"]).query
+            check(
+                "+" not in raw_query and " " not in raw_query,
+                "request_mismatch",
+                "directory_history_pages initial query must be percent/form-encoded once",
+                {"target": request["target"]},
+            )
+            if "+" in path and "%" in path:
+                check(
+                    "%2B%25" in request["target"]
+                    and "%2525" not in request["target"],
+                    "request_mismatch",
+                    "directory_history_pages literal +/% must be encoded exactly once",
+                    {"target": request["target"]},
+                )
+            expected_page_size = page_size if page_size is not None else 20
+            if compare_direct_exact:
+                direct = direct_get(
+                    server_b, dir_pages_endpoint, dir_pages_args, args.timeout
+                )
+                structured = parity_with_direct(
+                    call, pin, dir_pages_endpoint, direct
+                )
+            else:
+                check(
+                    call["isError"] is False,
+                    "unexpected_tool_error",
+                    "directory_history_pages initial call failed",
+                    {"structured": call["structured"]},
+                )
+                structured = check_success_envelope(
+                    call, pin, dir_pages_endpoint
+                )
+            response = structured["response"]
+            validate_dir_pages_response(
+                response,
+                pin,
+                path,
+                expected_page_size,
+                expected_entries,
+                expected_has_next,
+            )
+            check(
+                structured["requested"] == {"path": path, "page_size": page_size}
+                and call["text_json"] == structured,
+                "parity_failed",
+                "directory_history_pages structured requested/text mismatch",
+                {"structured": structured},
+            )
+            return response
+
+        async def dir_pages_continue_success(
+            client: Any,
+            proxy: Any,
+            pin: str,
+            token: str,
+            path: str,
+            page_size: int,
+            expected_entries: list[dict[str, Any]],
+            expected_has_next: bool,
+        ) -> dict[str, Any]:
+            cont_args = {"page_token": token}
+            call = await client.call_raw(
+                "openxref_directory_history_pages", cont_args
+            )
+            request = expect_one_request(
+                call, "GET", "/api/v1/directory/history/pages?"
+            )
+            expected_target = dir_pages_endpoint + "?" + encode_query(cont_args)
+            check(
+                request["target"] == expected_target,
+                "request_mismatch",
+                "directory_history_pages continuation must forward only encoded page_token",
+                {"target": request["target"], "expected": expected_target},
+            )
+            structured = check_success_envelope(call, pin, dir_pages_endpoint)
+            response = structured["response"]
+            validate_dir_pages_response(
+                response,
+                pin,
+                path,
+                page_size,
+                expected_entries,
+                expected_has_next,
+            )
+            check(
+                structured["requested"] == {"page_token": token}
+                and call["text_json"] == structured,
+                "parity_failed",
+                "directory_history_pages continuation structured requested/text mismatch",
+                {"structured": structured},
+            )
+            return response
+
+        dir_pages_default = await dir_pages_initial_success(
+            client_b,
+            proxy_b,
+            pin_b,
+            HISTORY_PAGES_DIR,
+            None,
+            dir_pages_oracle_b,
+            False,
+            compare_direct_exact=True,
+        )
+        dir_pages_100 = await dir_pages_initial_success(
+            client_b,
+            proxy_b,
+            pin_b,
+            HISTORY_PAGES_DIR,
+            100,
+            dir_pages_oracle_b,
+            False,
+            compare_direct_exact=True,
+        )
+        check(
+            dir_pages_default["page_size"] == 20
+            and dir_pages_default["complete"] is True
+            and dir_pages_default["truncated"] is False
+            and dir_pages_100["page_size"] == 100
+            and dir_pages_100["complete"] is True
+            and dir_pages_default["recorded_commit"] == commit_b,
+            "parity_failed",
+            "directory_history_pages default/page_size=100 terminal response mismatch",
+        )
+        literal_dir_pages_cases = (
+            "src/\u4e2d\u6587 \u7a7a\u683c+%[1] \u76ee\u5f55",
+            "src/caf\u00e9+%[1] nfc",
+            "src/cafe\u0301+%[1] nfd",
+        )
+        literal_dir_oracles: dict[str, list[dict[str, Any]]] = {}
+        for literal_dir in literal_dir_pages_cases:
+            literal_oracle = git_directory_history_oracle(
+                repo, commit_b, literal_dir, args.timeout
+            )
+            literal_dir_oracles[literal_dir] = literal_oracle
+            literal_response = await dir_pages_initial_success(
+                client_b,
+                proxy_b,
+                pin_b,
+                literal_dir,
+                None,
+                literal_oracle,
+                False,
+                compare_direct_exact=True,
+            )
+            check(
+                literal_response["path"] == literal_dir
+                and os.path.basename(literal_dir) in literal_dir,
+                "parity_failed",
+                f"directory_history_pages literal path echo mismatch: {literal_dir!r}",
+                {"response": literal_response},
+            )
+
+        dir_pages_token1_response = await dir_pages_initial_success(
+            client_b,
+            proxy_b,
+            pin_b,
+            HISTORY_PAGES_DIR,
+            1,
+            dir_pages_oracle_b[:1],
+            True,
+            compare_direct_exact=False,
+        )
+        dir_pages_token = dir_pages_token1_response["next_page_token"]
+        check(
+            isinstance(dir_pages_token, str) and dir_pages_token.startswith("dhp1:"),
+            "fixture_error",
+            "missing directory page1 token",
+        )
+        # Second independent HTTP session at the same pinned request: full
+        # 18-field parity except its own independent opaque token; both
+        # sessions advance in lockstep across all remaining pages.
+        direct_dir_p1_args = {
+            "snapshot_id": pin_b,
+            "path": HISTORY_PAGES_DIR,
+            "page_size": 1,
+        }
+        direct_dir_p1 = direct_get(
+            server_b, dir_pages_endpoint, direct_dir_p1_args, args.timeout
+        )
+        validate_dir_pages_response(
+            direct_dir_p1,
+            pin_b,
+            HISTORY_PAGES_DIR,
+            1,
+            dir_pages_oracle_b[:1],
+            True,
+        )
+        compare_dir_pages_except_token(
+            dir_pages_token1_response, direct_dir_p1, "directory two-session page1"
+        )
+        direct_dir_token = direct_dir_p1["next_page_token"]
+        check(
+            isinstance(direct_dir_token, str)
+            and direct_dir_token.startswith("dhp1:"),
+            "fixture_error",
+            "missing direct directory page1 token",
+        )
+
+        def flip_last_hex(token: str) -> str:
+            last = token[-1]
+            replacement = "1" if last == "0" else "0"
+            return token[:-1] + replacement
+
+        dir_pages_tampered = flip_last_hex(dir_pages_token)
+        call_tampered = await client_b.call_raw(
+            "openxref_directory_history_pages",
+            {"page_token": dir_pages_tampered},
+        )
+        expect_one_request(call_tampered, "GET", "/api/v1/directory/history/pages?")
+        direct_dir_tampered = direct_get(
+            server_b,
+            dir_pages_endpoint,
+            {"page_token": dir_pages_tampered},
+            args.timeout,
+            expected_status=409,
+        )
+        error_dir_tampered = parity_with_direct(
+            call_tampered,
+            pin_b,
+            dir_pages_endpoint,
+            direct_dir_tampered,
+            expected_status=409,
+        )
+        check(
+            error_dir_tampered["code"] == "directory_history_page_mismatch",
+            "parity_failed",
+            "tampered directory page token must be typed 409 mismatch",
+            {"error": error_dir_tampered},
+        )
+
+        call_bad_dir_token = await client_b.call_raw(
+            "openxref_directory_history_pages", {"page_token": "not-a-token"}
+        )
+        expect_one_request(
+            call_bad_dir_token, "GET", "/api/v1/directory/history/pages?"
+        )
+        direct_dir_bad_token = direct_get(
+            server_b,
+            dir_pages_endpoint,
+            {"page_token": "not-a-token"},
+            args.timeout,
+            expected_status=400,
+        )
+        error_dir_bad_token = parity_with_direct(
+            call_bad_dir_token,
+            pin_b,
+            dir_pages_endpoint,
+            direct_dir_bad_token,
+            expected_status=400,
+        )
+        check(
+            error_dir_bad_token["code"] == "invalid_page_token",
+            "parity_failed",
+            "backend directory invalid_page_token must pass through typed 400",
+            {"error": error_dir_bad_token},
+        )
+
+        # Actual directory token presented to file route is rejected; actual
+        # fhp1 token presented to directory route is typed 409 mismatch and is
+        # not consumed, so the file route still advances it afterwards.
+        file_route_p1_args = {
+            "snapshot_id": pin_b,
+            "path": HISTORY_PAGES_PATH,
+            "page_size": 1,
+        }
+        direct_file_p1 = direct_get(
+            server_b, "/api/v1/file/history/pages", file_route_p1_args, args.timeout
+        )
+        file_route_token = direct_file_p1.get("next_page_token")
+        check(
+            isinstance(file_route_token, str)
+            and file_route_token.startswith("fhp1:"),
+            "fixture_error",
+            "missing actual fhp1 token for cross-route control",
+        )
+        call_dir_with_fhp = await client_b.call_raw(
+            "openxref_directory_history_pages", {"page_token": file_route_token}
+        )
+        expect_one_request(
+            call_dir_with_fhp, "GET", "/api/v1/directory/history/pages?"
+        )
+        direct_dir_with_fhp = direct_get(
+            server_b,
+            dir_pages_endpoint,
+            {"page_token": file_route_token},
+            args.timeout,
+            expected_status=409,
+        )
+        error_dir_with_fhp = parity_with_direct(
+            call_dir_with_fhp,
+            pin_b,
+            dir_pages_endpoint,
+            direct_dir_with_fhp,
+            expected_status=409,
+        )
+        check(
+            error_dir_with_fhp["code"] == "directory_history_page_mismatch",
+            "parity_failed",
+            "actual fhp1 token must be typed 409 mismatch on directory route",
+            {"error": error_dir_with_fhp},
+        )
+        direct_file_after_fhp = direct_get(
+            server_b,
+            "/api/v1/file/history/pages",
+            {"page_token": file_route_token},
+            args.timeout,
+        )
+        check(
+            direct_file_after_fhp.get("path") == HISTORY_PAGES_PATH,
+            "parity_failed",
+            "fhp1 token must not be consumed by directory route rejection",
+            {"response": direct_file_after_fhp},
+        )
+
+        dir_pages_all_entries = list(dir_pages_token1_response["entries"])
+        dir_pages_count = 1
+        dir_pages_token_next = dir_pages_token
+        last_dir_terminal_token: str | None = None
+        replay_checked = False
+        for expected_index in range(1, len(dir_pages_oracle_b)):
+            expected_has_next = expected_index < len(dir_pages_oracle_b) - 1
+            consumed_token = dir_pages_token_next
+            mcp_page = await dir_pages_continue_success(
+                client_b,
+                proxy_b,
+                pin_b,
+                consumed_token,
+                HISTORY_PAGES_DIR,
+                1,
+                dir_pages_oracle_b[expected_index : expected_index + 1],
+                expected_has_next,
+            )
+            direct_page = direct_get(
+                server_b,
+                dir_pages_endpoint,
+                {"page_token": direct_dir_token},
+                args.timeout,
+            )
+            validate_dir_pages_response(
+                direct_page,
+                pin_b,
+                HISTORY_PAGES_DIR,
+                1,
+                dir_pages_oracle_b[expected_index : expected_index + 1],
+                expected_has_next,
+            )
+            compare_dir_pages_except_token(
+                mcp_page,
+                direct_page,
+                f"directory two-session page{expected_index + 1}",
+            )
+            if expected_index == 1 and not replay_checked:
+                replay_checked = True
+                call_replay = await client_b.call_raw(
+                    "openxref_directory_history_pages",
+                    {"page_token": dir_pages_token},
+                )
+                expect_one_request(
+                    call_replay, "GET", "/api/v1/directory/history/pages?"
+                )
+                direct_replay = direct_get(
+                    server_b,
+                    dir_pages_endpoint,
+                    {"page_token": dir_pages_token},
+                    args.timeout,
+                    expected_status=409,
+                )
+                error_replay = parity_with_direct(
+                    call_replay,
+                    pin_b,
+                    dir_pages_endpoint,
+                    direct_replay,
+                    expected_status=409,
+                )
+                check(
+                    error_replay["code"] == "directory_history_page_conflict"
+                    and isinstance(mcp_page["next_page_token"], str),
+                    "parity_failed",
+                    "replayed consumed directory token must conflict without consuming next",
+                    {"error": error_replay, "page": mcp_page},
+                )
+            dir_pages_all_entries.extend(mcp_page["entries"])
+            dir_pages_count += 1
+            if not expected_has_next:
+                last_dir_terminal_token = consumed_token
+                break
+            next_mcp_token = mcp_page["next_page_token"]
+            next_direct_token = direct_page["next_page_token"]
+            check(
+                isinstance(next_mcp_token, str) and isinstance(next_direct_token, str),
+                "fixture_error",
+                "missing directory continuation token",
+            )
+            dir_pages_token_next = next_mcp_token
+            direct_dir_token = next_direct_token
+        check(
+            dir_pages_count == len(dir_pages_oracle_b)
+            and dir_pages_all_entries == dir_pages_oracle_b
+            and last_dir_terminal_token is not None
+            and mcp_page["next_page_token"] is None
+            and direct_page["next_page_token"] is None,
+            "parity_failed",
+            "directory_history_pages page_size=1 concatenation mismatch",
+            {
+                "pages_count": dir_pages_count,
+                "entries": dir_pages_all_entries,
+                "oracle": dir_pages_oracle_b,
+            },
+        )
+        call_dir_terminal_replay = await client_b.call_raw(
+            "openxref_directory_history_pages",
+            {"page_token": last_dir_terminal_token},
+        )
+        expect_one_request(
+            call_dir_terminal_replay, "GET", "/api/v1/directory/history/pages?"
+        )
+        direct_dir_terminal_replay = direct_get(
+            server_b,
+            dir_pages_endpoint,
+            {"page_token": last_dir_terminal_token},
+            args.timeout,
+            expected_status=410,
+        )
+        error_dir_terminal_replay = parity_with_direct(
+            call_dir_terminal_replay,
+            pin_b,
+            dir_pages_endpoint,
+            direct_dir_terminal_replay,
+            expected_status=410,
+        )
+        check(
+            error_dir_terminal_replay["code"] == "directory_history_page_unavailable",
+            "parity_failed",
+            "directory terminal token replay must be typed 410 unavailable",
+            {"error": error_dir_terminal_replay},
+        )
+
+        # Two concurrent direct HTTP requests present the same directory
+        # position token: at most/exactly one page succeeds, the other gets
+        # typed 409 directory_history_page_conflict.
+        direct_race_initial = direct_get(
+            server_b,
+            dir_pages_endpoint,
+            {"snapshot_id": pin_b, "path": HISTORY_PAGES_DIR, "page_size": 1},
+            args.timeout,
+        )
+        race_token = direct_race_initial.get("next_page_token")
+        check(
+            isinstance(race_token, str),
+            "fixture_error",
+            "missing directory concurrency token",
+        )
+        race_url = (
+            f"{server_b.url}{dir_pages_endpoint}?"
+            + encode_query({"page_token": race_token})
+        )
+        race_results: list[tuple[int, Any]] = []
+        race_lock = threading.Lock()
+        race_start = threading.Barrier(2)
+
+        def directory_race_worker() -> None:
+            race_start.wait(timeout=args.timeout)
+            outcome = http_get_json(race_url, args.timeout)
+            with race_lock:
+                race_results.append(outcome)
+
+        race_threads = [
+            threading.Thread(target=directory_race_worker, daemon=True)
+            for _ in range(2)
+        ]
+        for race_thread in race_threads:
+            race_thread.start()
+        for race_thread in race_threads:
+            race_thread.join(timeout=args.timeout)
+            check(
+                not race_thread.is_alive(),
+                "overall_timeout",
+                "directory concurrency worker did not finish",
+            )
+        check(
+            len(race_results) == 2,
+            "fixture_error",
+            "directory concurrency race missing results",
+            {"results": race_results},
+        )
+        race_statuses = sorted(status for status, _ in race_results)
+        race_success = [body for status, body in race_results if status == 200]
+        race_conflict = [body for status, body in race_results if status == 409]
+        check(
+            race_statuses == [200, 409]
+            and len(race_success) == 1
+            and len(race_conflict) == 1
+            and race_conflict[0].get("code") == "directory_history_page_conflict"
+            and race_success[0].get("snapshot_id") == pin_b
+            and race_success[0].get("path") == HISTORY_PAGES_DIR,
+            "parity_failed",
+            "two-session concurrent directory token race must allow exactly one success",
+            {"results": race_results},
+        )
+
+        record(
+            "directory_history_pages_oracle_and_pagination",
+            cases=5,
+            full_18_fields=True,
+            fixed_max_commits_scanned=256,
+            fixed_max_output_bytes=262144,
+            default_page_size_20=True,
+            page_size_1_pages=dir_pages_count,
+            terminal_next_page_token_null=True,
+            two_independent_http_mcp_sessions=True,
+            independent_opaque_tokens=True,
+            chinese_space_plus_percent_glob_literal=True,
+            literal_plus_percent_space_once=True,
+            nfc_nfd_paths=True,
+            raw_git_oracle=True,
+            direct_http_parity=True,
+        )
+        record(
+            "directory_history_pages_token_lifecycle",
+            tampered_token_mismatch=True,
+            malformed_token_400_invalid_page_token=True,
+            cross_route_fhp1_mismatch=True,
+            cross_route_fhp1_not_consumed=True,
+            replay_consumed_conflict=True,
+            replay_does_not_consume_next=True,
+            winning_token_advances_after_replay=True,
+            terminal_replay_410_unavailable=True,
+            two_session_concurrency_at_most_one_success=True,
+            tokens_not_recorded=True,
+        )
+
+        dir_pages_wrong_cases = 0
+        for path in (HISTORY_PAGES_DIR, "history missing/directory"):
+            wrong_args = {"snapshot_id": pin_a, "path": path}
+            call = await client_b.call_raw(
+                "openxref_directory_history_pages", wrong_args
+            )
+            request = expect_one_request(
+                call, "GET", "/api/v1/directory/history/pages?"
+            )
+            check(
+                request["target"] == dir_pages_endpoint + "?" + encode_query(wrong_args),
+                "request_mismatch",
+                "directory_history_pages wrong pin must forward raw pin unchanged",
+                {"target": request["target"]},
+            )
+            direct_wrong = direct_get(
+                server_b,
+                dir_pages_endpoint,
+                wrong_args,
+                args.timeout,
+                expected_status=409,
+            )
+            error_wrong = parity_with_direct(
+                call,
+                pin_b,
+                dir_pages_endpoint,
+                direct_wrong,
+                expected_status=409,
+            )
+            check(
+                error_wrong["code"] == "snapshot_mismatch"
+                and error_wrong["retryable"] is False
+                and isinstance(call["meta"].get("hint"), str)
+                and "re-pin" in call["meta"]["hint"],
+                "parity_failed",
+                "directory_history_pages wrong pin must stay 409 with re-pin hint",
+                {"error": error_wrong, "meta": call["meta"]},
+            )
+            dir_pages_wrong_cases += 1
+        record(
+            "directory_history_pages_wrong_pin_409",
+            case_count=dir_pages_wrong_cases,
+            code="snapshot_mismatch",
+            http_status=409,
+            http_requests=dir_pages_wrong_cases,
+            pin_priority_with_valid_args=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+
+        wrapped_dir_pages_cases = 0
+        for wrapped in (
+            f" {pin_b}",
+            f"{pin_b} ",
+            f" {pin_b} ",
+            f"\t{pin_b}\t",
+            f"\u00a0{pin_b}\u00a0",
+        ):
+            for path in (HISTORY_PAGES_DIR, "history missing/directory"):
+                wrapped_args = {"snapshot_id": wrapped, "path": path}
+                call_wrapped = await client_b.call_raw(
+                    "openxref_directory_history_pages", wrapped_args
+                )
+                request_wrapped = expect_one_request(
+                    call_wrapped, "GET", "/api/v1/directory/history/pages?"
+                )
+                check(
+                    request_wrapped["target"]
+                    == dir_pages_endpoint + "?" + encode_query(wrapped_args),
+                    "request_mismatch",
+                    "wrapped directory_history_pages pin must be forwarded byte-literally",
+                    {"target": request_wrapped["target"]},
+                )
+                direct_wrapped = direct_get(
+                    server_b,
+                    dir_pages_endpoint,
+                    wrapped_args,
+                    args.timeout,
+                    expected_status=409,
+                )
+                error_wrapped = parity_with_direct(
+                    call_wrapped,
+                    pin_b,
+                    dir_pages_endpoint,
+                    direct_wrapped,
+                    expected_status=409,
+                )
+                check(
+                    error_wrapped["code"] == "snapshot_mismatch"
+                    and error_wrapped["retryable"] is False
+                    and isinstance(call_wrapped["meta"].get("hint"), str)
+                    and "re-pin" in call_wrapped["meta"]["hint"],
+                    "parity_failed",
+                    "wrapped directory_history_pages pin must be 409 snapshot_mismatch",
+                    {"error": error_wrapped, "meta": call_wrapped["meta"]},
+                )
+                wrapped_dir_pages_cases += 1
+        record(
+            "directory_history_pages_wrong_pin_wrapped_existing_missing_409",
+            case_count=wrapped_dir_pages_cases,
+            http_status=409,
+            hint_mentions_repin=True,
+            pin_priority_before_git=True,
+            automatic_retry_or_repin=False,
+        )
+
+        call_bad_dir_pages_local = await client_b.call_raw(
+            "openxref_directory_history_pages",
+            {"snapshot_id": pin_a, "path": "../escape"},
+        )
+        expect_one_request(
+            call_bad_dir_pages_local,
+            "GET",
+            "/api/v1/directory/history/pages?",
+            allow_empty=True,
+        )
+        error_bad_dir_pages_local = check_error_envelope(
+            call_bad_dir_pages_local, 400, "bad_request"
+        )
+        check(
+            error_bad_dir_pages_local["retryable"] is False,
+            "parity_failed",
+            "directory_history_pages wrong-pin local error must be non-retryable 400",
+            {"error": error_bad_dir_pages_local},
+        )
+        record(
+            "directory_history_pages_wrong_pin_invalid_local_400",
+            code=error_bad_dir_pages_local["code"],
+            http_status=400,
+            http_requests=0,
+            retryable=False,
+        )
+
+        disabled_dir_pages_args = {
+            "snapshot_id": pin_a,
+            "path": HISTORY_PAGES_DIR,
+        }
+        call_dir_pages_disabled = await client_a.call_raw(
+            "openxref_directory_history_pages", disabled_dir_pages_args
+        )
+        request_dir_pages_disabled = expect_one_request(
+            call_dir_pages_disabled, "GET", "/api/v1/directory/history/pages?"
+        )
+        check(
+            request_dir_pages_disabled["target"]
+            == dir_pages_endpoint + "?" + encode_query(disabled_dir_pages_args),
+            "request_mismatch",
+            "disabled directory_history_pages request target mismatch",
+            {"target": request_dir_pages_disabled["target"]},
+        )
+        direct_dir_pages_disabled = direct_get(
+            server_a,
+            dir_pages_endpoint,
+            disabled_dir_pages_args,
+            args.timeout,
+            expected_status=409,
+        )
+        error_dir_pages_disabled = parity_with_direct(
+            call_dir_pages_disabled,
+            pin_a,
+            dir_pages_endpoint,
+            direct_dir_pages_disabled,
+            expected_status=409,
+        )
+        check(
+            error_dir_pages_disabled["code"]
+            == "directory_history_pages_unavailable"
+            and error_dir_pages_disabled["retryable"] is False
+            and "response" not in call_dir_pages_disabled["structured"],
+            "parity_failed",
+            "disabled directory_history_pages must be typed 409 unavailable",
+            {"error": error_dir_pages_disabled},
+        )
+        record(
+            "directory_history_pages_disabled_409",
+            code=error_dir_pages_disabled["code"],
+            http_status=409,
+            http_requests=1,
+            distinct_from_snapshot_mismatch=True,
+            never_empty_page=True,
+        )
+
+        dir_pages_path_4096 = "a" * 4096
+        dir_pages_path_4096_utf8 = "\u4e2d" * 1365 + "a"
+        check(
+            len(dir_pages_path_4096_utf8.encode("utf-8")) == 4096,
+            "fixture_error",
+            "directory_history_pages 4096 UTF-8 fixture byte length mismatch",
+        )
+        dir_pages_boundary_cases = [
+            (dir_pages_path_4096, 404, "not_found"),
+            (dir_pages_path_4096_utf8, 404, "not_found"),
+            ("history missing/directory", 404, "not_found"),
+            (HISTORY_PAGES_DIR + ":literal", 404, "not_found"),
+            ("   ", 404, "not_found"),
+        ]
+        for path, expected_status, expected_code in dir_pages_boundary_cases:
+            boundary_args = {"snapshot_id": pin_b, "path": path}
+            call = await client_b.call_raw(
+                "openxref_directory_history_pages", boundary_args
+            )
+            request = expect_one_request(
+                call, "GET", "/api/v1/directory/history/pages?"
+            )
+            check(
+                request["target"]
+                == dir_pages_endpoint + "?" + encode_query(boundary_args),
+                "request_mismatch",
+                f"directory_history_pages boundary target mismatch for {path[:16]!r}",
+                {"target": request["target"]},
+            )
+            direct_boundary = direct_get(
+                server_b,
+                dir_pages_endpoint,
+                boundary_args,
+                args.timeout,
+                expected_status=expected_status,
+            )
+            error = parity_with_direct(
+                call,
+                pin_b,
+                dir_pages_endpoint,
+                direct_boundary,
+                expected_status=expected_status,
+            )
+            check(
+                error["code"] == expected_code
+                and error["retryable"] is False,
+                "parity_failed",
+                f"directory_history_pages boundary error mismatch for {path[:16]!r}",
+                {"error": error},
+            )
+        recovered_dir_pages = await dir_pages_initial_success(
+            client_b,
+            proxy_b,
+            pin_b,
+            HISTORY_PAGES_DIR,
+            None,
+            dir_pages_oracle_b,
+            False,
+            compare_direct_exact=True,
+        )
+        check(
+            recovered_dir_pages == dir_pages_default,
+            "parity_failed",
+            "directory_history_pages recovery must match initial default response",
+            {"recovery": recovered_dir_pages, "initial": dir_pages_default},
+        )
+        record(
+            "directory_history_pages_boundary_positive_and_recovery",
+            boundary_cases=len(dir_pages_boundary_cases),
+            exact_4096_ascii=True,
+            exact_4096_utf8=True,
+            missing_404=True,
+            colon_literal=True,
+            whitespace_only_path_literal=True,
+            recovery_after_errors=True,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -7734,6 +8936,7 @@ async def verify_interop(
             ("openxref_file_history", {"path": TARGET_PATH}),
             ("openxref_directory_history", {"path": "src"}),
             ("openxref_file_history_pages", {"path": HISTORY_PAGES_PATH}),
+            ("openxref_directory_history_pages", {"path": HISTORY_PAGES_DIR}),
             (
                 "openxref_file_diff",
                 {"new_snapshot_id": pin_b, "path": TARGET_PATH},
@@ -7988,6 +9191,7 @@ async def verify_interop(
             + 1  # directory_history recovery after errors
             + 10  # directory_history wrapped-pin A existing/missing 409
             + 1  # file_history_pages disabled route 409 file_history_pages_unavailable
+            + 1  # directory_history_pages disabled route 409 directory_history_pages_unavailable
             + 1  # file_diff disabled route 409 file_diff_unavailable
             + 2  # prompt search + file
             + 1  # typed error 404
@@ -8032,6 +9236,20 @@ async def verify_interop(
             + 10  # file_history_pages wrapped-pin existing/missing 409
             + 4  # file_history_pages boundary 4096 ascii/utf8 + missing + whitespace
             + 1  # file_history_pages recovery after errors
+            + 1  # directory_history_pages default/20 terminal
+            + 1  # directory_history_pages page_size=100 terminal
+            + 3  # directory_history_pages literal Chinese/NFC/NFD directories
+            + 1  # directory_history_pages page_size=1 initial page
+            + 4  # directory_history_pages page_size=1 continuation pages 2-5
+            + 1  # directory_history_pages tampered token mismatch
+            + 1  # directory_history_pages malformed token invalid_page_token
+            + 1  # directory_history_pages cross-route fhp1 mismatch
+            + 1  # directory_history_pages replay consumed token conflict
+            + 1  # directory_history_pages terminal token replay 410
+            + 2  # directory_history_pages wrong-pin existing/missing 409
+            + 10  # directory_history_pages wrapped-pin existing/missing 409
+            + 5  # directory_history_pages boundary 4096 ascii/utf8 + missing + colon + whitespace
+            + 1  # directory_history_pages recovery after errors
             + 1  # file_diff A/B TARGET oracle
             + 1  # file_diff same-blob unicode
             + 2  # file_diff NFC/NFD literal paths

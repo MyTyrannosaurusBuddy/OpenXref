@@ -249,13 +249,20 @@ FOURTEEN_TOOL_BASELINE_COMMIT = "d9ad404006312621a63d90c5ec948507746433b0"
 EARLY_FOURTEEN_TOOL_BASELINE_COMMIT = "cf28c0fe163eca41782773eaaba9fe22db85a9fd"
 # Known #174 implementation commit with the exact fifteen-tool inventory.
 FIFTEEN_TOOL_BASELINE_COMMIT = "27f9d019f19f4f19e4c65d229ce2e5752c94c0f5"
+# Known #176 implementation/fix commits with both independent real runs of the
+# exact sixteen-tool inventory (adds openxref_file_history_pages only).
+SIXTEEN_TOOL_BASELINE_COMMITS = {
+    "333fcda7eead5586f4345c2d07ad1f51a3195ec6",
+    "5773a8cc898a30f0da4e126aa50fa802099d367f",
+}
 HISTORICAL_TOOL_NAMES = sorted(TOOL_NAMES)
 ELEVEN_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
 TWELVE_TOOL_NAMES = sorted(set(ELEVEN_TOOL_NAMES) | {"openxref_file_blame"})
 THIRTEEN_TOOL_NAMES = sorted(set(TWELVE_TOOL_NAMES) | {"openxref_file_history"})
 FOURTEEN_TOOL_NAMES = sorted(set(THIRTEEN_TOOL_NAMES) | {"openxref_file_diff"})
 FIFTEEN_TOOL_NAMES = sorted(set(FOURTEEN_TOOL_NAMES) | {"openxref_directory_history"})
-CURRENT_TOOL_NAMES = sorted(set(FIFTEEN_TOOL_NAMES) | {"openxref_file_history_pages"})
+SIXTEEN_TOOL_NAMES = sorted(set(FIFTEEN_TOOL_NAMES) | {"openxref_file_history_pages"})
+CURRENT_TOOL_NAMES = sorted(set(SIXTEEN_TOOL_NAMES) | {"openxref_directory_history_pages"})
 EXPECTED_TOOL_NAMES = CURRENT_TOOL_NAMES
 
 
@@ -923,8 +930,10 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     # exposes fourteen (adds openxref_file_diff);
     # the #174 implementation commit 27f9d01 exposes fifteen
     # (adds openxref_directory_history);
-    # every other current clean binary exposes sixteen
-    # (adds openxref_file_history_pages).
+    # both #176 implementation/fix commits 333fcda and 5773a8c expose sixteen
+    # (adds openxref_file_history_pages);
+    # every other current clean binary exposes seventeen
+    # (adds openxref_directory_history_pages).
     early_binary = require_dict(report.get("binary"), "binary_invalid", "report.binary")
     early_build = require_dict(early_binary.get("build_info"), "binary_invalid", "binary.build_info")
     binary_build_commit = early_build.get("commit")
@@ -952,6 +961,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         expected_inventory = FOURTEEN_TOOL_NAMES
     elif binary_build_commit == FIFTEEN_TOOL_BASELINE_COMMIT:
         expected_inventory = FIFTEEN_TOOL_NAMES
+    elif binary_build_commit in SIXTEEN_TOOL_BASELINE_COMMITS:
+        expected_inventory = SIXTEEN_TOOL_NAMES
     else:
         expected_inventory = CURRENT_TOOL_NAMES
     expected_inventory_count = len(expected_inventory)
@@ -962,7 +973,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         13: "historical thirteen (#167 baseline)",
         14: "historical fourteen (#170 baseline)",
         15: "historical fifteen (#174 baseline)",
-        16: "current sixteen",
+        16: "historical sixteen (#176 baseline)",
+        17: "current seventeen",
     }[expected_inventory_count]
     setup = require_dict(sdk.get("session_setup"), "sdk_mismatch", "sdk.session_setup")
     inventories: dict[str, list[str]] = {}

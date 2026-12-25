@@ -1748,7 +1748,7 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
     // optional literal exact_path property with strict documentation.
     let listed = client_b.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     let refs_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_refs")

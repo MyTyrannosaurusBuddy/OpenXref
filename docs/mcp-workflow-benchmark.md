@@ -33,9 +33,9 @@ Harness：`tools/bench-mcp-workflow.py`，测试：`tools/test_bench_mcp_workflo
    `notifications/initialized`、`tools/list`（确认当前工具清单包含既有七个
    工具 `openxref_workspace`/`openxref_file`/`openxref_xref`/`openxref_refs`/
    `openxref_relationships`/`openxref_context`/`openxref_search`，并随
-   #132/#133/#135/#163/#165/#167/#170/#174/#176 增加至当前十六工具（含
+   #132/#133/#135/#163/#165/#167/#170/#174/#176/#178 增加至当前十七工具（含
    `openxref_file_history`/`openxref_file_diff`/`openxref_directory_history`/
-   `openxref_file_history_pages`）；
+   `openxref_file_history_pages`/`openxref_directory_history_pages`）；
    不改变本工作流任务本身），随后在同一 pin 上执行
    `openxref_file → openxref_xref → openxref_refs`。
 3. `openxref_xref` 从目标定义解析出 `refs_for`（不透明 `symbol_id`）。refs

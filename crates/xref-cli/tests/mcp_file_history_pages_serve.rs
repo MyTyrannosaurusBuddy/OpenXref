@@ -1175,7 +1175,7 @@ fn assert_tool_inventory_and_schema(init: &Value, listed: &Value) {
         );
     }
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16, "exactly sixteen read-only tools");
+    assert_eq!(tools.len(), 17, "exactly seventeen read-only tools");
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_file_history_pages")

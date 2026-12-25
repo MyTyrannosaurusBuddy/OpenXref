@@ -528,8 +528,9 @@ HTTP/会话适配层；不改 #93 单次 `/api/v1/directory/history`、#84 文�
   `history_repository_unavailable`，Git<2.45 500 `history_git_unsupported`，
   内层不变量 500 `internal`。错误 envelope 与
   `docs/api/schemas/error.schema.json` enum 已更新。
-- 测试：`crates/xref-server/tests/directory_history_pages.rs` 10 项真实临时 Git
-  （默认禁用/opt-in/caps/严格 query 与 token、page_size 1/2/3/20/100 逐字段对拍
+- 测试：`crates/xref-server/tests/directory_history_pages.rs` 11 项真实临时 Git
+  （#178 新增 raw pin 精确比较/padded wrong pin 零 Git 且不消耗 max_active=1
+  容量；默认禁用/opt-in/caps/严格 query 与 token、page_size 1/2/3/20/100 逐字段对拍
   #95 与旧 pin/CURRENT/HEAD/dirty 隔离、累计 scan/output 组合 cap、shallow/
   缺失目标 tree/分页中缺 parent tree 清理、假时钟过期/容量/终态释放、完成时刻
   刷新空闲（处理跨过旧 idle 阈值后立即续页仍成功）、同 token 并发
@@ -541,8 +542,9 @@ HTTP/会话适配层；不改 #93 单次 `/api/v1/directory/history`、#84 文�
   双向跨类型+分页中缺 tree 409/410/新会话恢复）。回归：既有 #93
   `directory_history`/`directory_history_serve`、#84 `file_history_pages`/
   `file_history_pages_serve`、#95 `git_directory_history_paged*` 全部保持通过。
-- 边界：仅 loopback-opt-in 库内分页的 HTTP 适配；不提供 Web UI/MCP/持久化
-  token/自动翻页/AOSP 性能声明。
+- 边界：仅 loopback-opt-in 库内分页的 HTTP 适配（#96 原交付不提供 Web UI/MCP；
+  Web #101 与只读 MCP #178 `openxref_directory_history_pages` 均为独立薄消费者）；
+  不提供持久化 token/自动翻页/AOSP 性能声明。
 
 ## Rename 边界
 
@@ -657,8 +659,9 @@ output cap、shallow、缺对象、dirty/legacy/非 Git/partial clone/无 root�
 分页 MCP adapter（默认仍禁用，必须显式
 `xref serve --file-history-pages --bind loopback`；未启用时透传 typed 409
 `file_history_pages_unavailable`，绝不空页/404/空成功）。工具 annotations 为
-`readOnlyHint=true`、`destructiveHint=false`、`openWorldHint=false`，仅本工具
-`idempotentHint=false`（其余 15 个只读工具保持 `idempotentHint=true`）：续页
+`readOnlyHint=true`、`destructiveHint=false`、`openWorldHint=false`，本工具与
+#178 `openxref_directory_history_pages` 均 `idempotentHint=false`（其余 15 个
+只读工具保持 `idempotentHint=true`）：续页
 `page_token` 单次消费，丢失 continuation 响应不可盲目重试，重放会得到 typed
 409 `file_history_page_conflict`（终态 410 `file_history_page_unavailable`），
 必须用显式 pinned `snapshot_id` 重新发起首屏请求。两种严格互斥且
@@ -709,6 +712,77 @@ mock。官方 SDK 1.27.0 真实 A/B 16 工具、70 checks、proxy 精确 105/107
 oracle/直连 HTTP/73 类 bad_request + 10 类 invalid_page_token 本地零请求/
 token 生命周期/2+10 例错与 padded pin/4096/4097/纯空格 path 与恢复），覆盖
 `tools/verify_mcp_sdk_interop.py`。
+
+## MCP 只读适配（#178）
+
+`openxref_directory_history_pages` 是 #96 `GET /api/v1/directory/history/pages`
+的薄只读分页 MCP adapter（默认仍禁用，必须显式
+`xref serve --directory-history-pages --bind loopback`；未启用时透传 typed 409
+`directory_history_pages_unavailable`，绝不空页/404/空成功）。工具 annotations
+为 `readOnlyHint=true`、`destructiveHint=false`、`openWorldHint=false`、
+`idempotentHint=false`（与 #176 文件分页同为单次消费分页工具，其余 15 个只读
+工具保持 `idempotentHint=true`）；续页 `page_token` 单次消费，丢失 continuation
+响应不可盲目重试，重放得到 typed 409 `directory_history_page_conflict`
+（终态 410 `directory_history_page_unavailable`），必须用显式 pinned
+`snapshot_id` 重新发起首屏请求。复用 #176 严格 schema/错误/一次性 token 框架，
+不改变文件分页/其余 15 个无状态工具/#96 session 状态机。两种严格互斥且
+`additionalProperties=false` 的 shape：
+
+- 首次（无 `page_token`）：required 原始非空 `snapshot_id` + literal normalized
+  **非根** repo-relative 目录 `path`（非空、≤4096 UTF-8 字节、无 control/NUL/
+  反斜杠/绝对/`.`/`..`/空段；纯空白 path 是合法 literal，仅空 path 非法；
+  NFC/NFD/中文/空格/`+`/`%`/glob-like/colon 按原值一次 percent/form 编码），
+  可选严格整数 `page_size` 1..=100（默认 20；省略时不发送该 query 参数）；
+- 续页：仅 required 原始非空/非空白 opaque `page_token`，不可附加
+  `snapshot_id`/`path`/`page_size`；不 trim/解码/解析 MAC/猜 token；空/纯空白/
+  错类型 token 本地 typed 400 `invalid_page_token` 零 GET。
+
+混合/多字段/未知/错误类型/空或纯空白 pin、空/根/非法/超长 path、`page_size`
+0/101/负数/浮点/字符串/null/bool/数组/对象/超 u64、错 pin + 非法结构全部本地
+typed 400 `bad_request` 零 GET；仅结构合法请求恰一次固定 GET，无 capability
+预检、隐式补 pin、trim/normalize、自动分页/重试、re-pin、budget/repo/root/
+commit/revision/limit/cursor 覆盖、fetch/checkout 或 fallback。服务端
+`directory_history_pages.rs` 同步窄修：仅 `trim().is_empty()` 判断空白必填 400，
+原始非空 pin 不再 trim 地参与精确比较；padded/wrong pin 在授权 root/Git/容量/
+会话创建前返回 typed 409 `snapshot_mismatch` + re-pin hint，不打开会话或消耗
+容量，#96 session 状态机不变。默认 disabled 409
+`directory_history_pages_unavailable`、429 capacity、409 mismatch/conflict、
+410 unavailable、400 `invalid_page_token` 及既有 typed 404/409/500 原样透传。
+200 响应完整 18 字段逐字段透出（`snapshot_id`/`recorded_commit`/`path`/
+`page_size`/`max_commits_scanned`/`max_output_bytes`/`entries` 原 first-parent
+顺序含 commit/parents/author_name/author_email/author_time/committer_time/
+subject、累计 `commits_scanned`/`output_bytes`、`has_next`/`range_exhausted`/
+`complete`/`truncated`/`shallow`/`renames_followed=false`/
+`rename_boundary_note`/`incomplete_reasons`/`next_page_token`）；非终态返回 opaque
+token、终态 `next_page_token=null` 原样保留，empty/partial/shallow/has_next 与
+scan/output cap 不压平成 complete/404，服务端更严格预算配置原样保留。
+`structuredContent` 首次为 `{snapshot_id, requested:{path,page_size},
+provenance:{endpoint:"/api/v1/directory/history/pages",snapshot_id}, response}`
+（省略 page_size 时 `requested.page_size=null`，响应为服务端实际 20）；续页为
+`{snapshot_id:<server response snapshot_id>, requested:{page_token}, provenance,
+response}`，不解析 token 或接受新 pin。测试：服务端
+`crates/xref-server/tests/directory_history_pages.rs` 新增
+`directory_history_pages_pin_compare_keeps_raw_pin_byte_literal_and_priority`
+（padded/wrong pin 对存在/缺失目录 409、先于 root/Git、容量不消耗）；CLI
+`crates/xref-cli/tests/mcp_directory_history_pages_serve.rs` 6 项真实临时 Git
+A/B/C+后续 D/CURRENT/dirty、merge first-parent 直接子树变化 + 独立 raw Git
+tree OID oracle、不相关子树/兄弟前缀排除、literal 空格/中文/`+`/`%`/glob/
+colon 与 NFC/NFD、page_size 1/2/100/default 20、两独立 HTTP/MCP 会话 18 字段
+对拍（各自独立 opaque token）、token 单次消费/两独立 MCP session 并发同位置
+至多 1 成功/重放/终态/重启/实际 fhp1 跨 route 拒绝且不消耗/篡改不消耗/恢复、
+padded/wrong pin `GIT_TRACE` 零增长与正确 pin 缺目录正控增长、4096/4097
+ASCII/CJK、纯空格 literal path、真实默认 256 scan cap/262144 output cap/
+shallow/缺对象、低容量/短 TTL/低 scan/output 测试 router 边界、明确标注受控
+mock（仅 500/401/畸形 200 shape）、token 不落日志/重复请求不开隐式会话。
+官方 SDK 1.27.0 真实 A/B 17 工具、当前 proxy 精确 106/140 请求（A server 保持
+`--directory-history-pages` 禁用验证 409 `directory_history_pages_unavailable`，
+B server 仅启用该 flag 验证目录 pages 默认 20/page_size 1 五页/100/字面路径/
+raw Git oracle/直连 HTTP/73 类 bad_request+10 类 invalid_page_token 零请求/
+两独立 HTTP/MCP 会话/并发至多 1 成功/token 生命周期/实际 fhp1 跨 route/
+padded/wrong pin/4096/4097/纯空格/colon 与恢复）；`fhp1`/`dhp1` raw 与
+percent-encoded token 在最终报告输出边界递归脱敏，受控真实 session
+continuation failure 负控覆盖 file 与 directory 两种 token，正常 success 输出
+零真实 token。
 
 ## 测试与复现
 

@@ -1255,7 +1255,7 @@ fn cli_serve_file_find_real_git_ab_tcp_oracle_states_and_errors() {
     }
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     let find_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_file_find")

@@ -54,7 +54,7 @@ raw pinned Git blob / `git show` 原始字节，不从待测 MCP/HTTP 输出反�
   （schema `openxref-mcp-real-project-workflow-tasks-v1`，7 个任务）
 - Benchmark：`tools/bench-mcp-real-project.py`
 - Fail-closed 报告验证器：`tools/verify_mcp_real_project_report.py`
-- 验证器/负控与 CLI 边界测试：`tools/test_bench_mcp_real_project.py`（38 tests；#176 更新 16 工具/15 历史档位断言后实跑仍 38 tests OK）
+- 验证器/负控与 CLI 边界测试：`tools/test_bench_mcp_real_project.py`（38 tests；#178 更新 17 工具/16 与 15 历史档位断言（含 #176 两个独立 16 工具提交）后实跑仍 38 tests OK）
 - 本次归档二进制：`target/release/xref.exe`，version `0.1.0`，build commit
   `8dfdec541ea0c9253ab2827664d664786cb89afd`，**`dirty=false`**，index format
   `22`，size `21,292,544` bytes，SHA-256
@@ -76,11 +76,14 @@ raw pinned Git blob / `git show` 原始字节，不从待测 MCP/HTTP 输出反�
   （增加只读 `openxref_file_diff`，schema 明确要求双 pin 例外），#174 基线
   `27f9d019...` 为 15 个（增加只读 `openxref_directory_history`，schema 要求
   显式原始 `snapshot_id` + 非根 literal `path`；该实际 15 工具报告同档保留），
-  #176 起当前工具发现为 16 个（增加只读 `openxref_file_history_pages`，两支
-  `oneOf` 分别 only snapshot_id/path/page_size 与 only page_token），冻结
-  任务/取样/历史归档不改写，verifier 明确区分历史十工具、`73e9e06` 十一工具、
-  `2ebdf92` 十二工具、`904bed80...`/`c52a390...` 十三工具、
-  `d9ad404...`/`cf28c0f...` 十四工具、`27f9d019...` 十五工具与当前十六工具）。
+  #176 两个独立实跑提交 `333fcda7...`/`5773a8cc...` 为 16 个（增加只读
+  `openxref_file_history_pages`，两支 `oneOf` 分别 only snapshot_id/path/
+  page_size 与 only page_token），#178 起当前工具发现为 17 个（增加只读
+  `openxref_directory_history_pages`，同两支 `oneOf` 且与 #176 同为仅有的两个
+  `idempotentHint=false` 工具），冻结任务/取样/历史归档不改写，verifier 明确
+  区分历史十工具、`73e9e06` 十一工具、`2ebdf92` 十二工具、`904bed80...`/
+  `c52a390...` 十三工具、`d9ad404...`/`cf28c0f...` 十四工具、`27f9d019...`
+  十五工具、`333fcda7...`/`5773a8cc...` 十六工具与当前十七工具）。
   SDK 1.27 在首个成功 `call_tool` 内部会惰性拉取 `tools/list` 缓存 schema，
   因此脚本显式在 setup 完成并单列 bytes：每个 session `initialize` 请求/响应
   `154/2,263 B`，`tools/list` 请求/响应 `104/23,189 B`，**0 个 backend HTTP
@@ -307,11 +310,12 @@ python tools/test_bench_mcp_real_project.py -v
   `openxref_symbols_prefix`、`openxref_symbols_qualified`、
   `openxref_symbols_location`、`openxref_file_find`、`openxref_file_blame`、
   `openxref_file_history`、`openxref_file_diff`、`openxref_directory_history`、
-  `openxref_file_history_pages`、`openxref_workspace` 等不支持工具。
+  `openxref_file_history_pages`、`openxref_directory_history_pages`、
+  `openxref_workspace` 等不支持工具。
 - 历史 #160/#161 归档与冻结任务/取样保持十工具记录；当前执行器工具发现已更新
-  为十六工具（新增只读 `openxref_file_find`、`openxref_file_blame`、
-  `openxref_file_history`、`openxref_file_diff`、`openxref_directory_history`
-  与 `openxref_file_history_pages`）。
+  为十七工具（新增只读 `openxref_file_find`、`openxref_file_blame`、
+  `openxref_file_history`、`openxref_file_diff`、`openxref_directory_history`、
+  `openxref_file_history_pages` 与 `openxref_directory_history_pages`）。
   验证器强制同一固定 binary 的 A/B 两个 session 使用完全相同的 exact
   inventory，并按 binary build commit 绑定：
   `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史十工具，#163 基线
@@ -321,10 +325,12 @@ python tools/test_bench_mcp_real_project.py -v
   `c52a3906af9aa4854b5726b30962cee4fc828e60`）必须为十三工具，#170 基线
   `d9ad404006312621a63d90c5ec948507746433b0`（及同档实现提交
   `cf28c0fe163eca41782773eaaba9fe22db85a9fd`）必须为十四工具，#174 实现提交
-  `27f9d019f19f4f19e4c65d229ce2e5752c94c0f5` 必须为十五工具，其它当前 clean
-  binary 必须为当前十六工具（含 `openxref_file_diff`、`openxref_directory_history`
-  与 `openxref_file_history_pages`）；A/B 混合、旧档冒充或任一档位错配均拒绝，
-  历史归档原样通过。
+  `27f9d019f19f4f19e4c65d229ce2e5752c94c0f5` 必须为十五工具，#176 两个独立
+  16 工具提交 `333fcda7eead5586f4345c2d07ad1f51a3195ec6`/
+  `5773a8cc898a30f0da4e126aa50fa802099d367f` 必须为十六工具，其它当前 clean
+  binary 必须为当前十七工具（含 `openxref_file_diff`、`openxref_directory_history`、
+  `openxref_file_history_pages` 与 `openxref_directory_history_pages`）；A/B
+  混合、旧档冒充、降档或替换均拒绝，历史归档原样通过。
   未在本机重新生成当前 clean 真实工程报告，也未重写任何历史归档；上述档位
   约束通过 verifier 合成报告与负控测试验证，不声称 Android17/AOSP 生产行为。
 - `effective_data_bytes` 是 JSON 字节数而非 token 数，报告不做 token 估算；

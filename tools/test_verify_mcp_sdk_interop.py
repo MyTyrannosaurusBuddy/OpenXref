@@ -78,6 +78,14 @@ class FixtureAndOracleTest(unittest.TestCase):
     def test_files_are_deterministic_and_generations_differ(self) -> None:
         self.assertEqual(self.files_a, M.build_fixture_files("A", self.marker))
         self.assertNotEqual(self.files_a, self.files_b)
+
+    def test_required_tool_inventory_is_seventeen_with_directory_pages(self) -> None:
+        self.assertEqual(len(M.REQUIRED_TOOLS), 17)
+        self.assertEqual(len(set(M.REQUIRED_TOOLS)), 17)
+        self.assertIn("openxref_file_history_pages", M.REQUIRED_TOOLS)
+        self.assertIn("openxref_directory_history_pages", M.REQUIRED_TOOLS)
+        self.assertEqual(M.HISTORY_PAGES_PATH, M.HISTORY_PAGES_DIR + "/file.txt")
+        self.assertIn("+%[1]", M.HISTORY_PAGES_DIR)
         self.assertIn(b"return value + 4;", self.files_a["src/target.c"])
         self.assertIn(b"return value + 14;", self.files_b["src/target.c"])
         self.assertIn(M.PROMPT_QUERY.encode("utf-8"), self.files_a[M.PROMPT_PATH])
@@ -527,10 +535,12 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 16)
+        self.assertEqual(report["tools"]["count"], 17)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
+        self.assertIs(report["tools"]["directory_history_pages_idempotent_hint"], False)
+        self.assertEqual(report["tools"]["non_idempotent_tool_count"], 2)
         self.assertNotRegex(result.stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -599,6 +609,14 @@ class RealBinarySmokeTest(unittest.TestCase):
             "file_history_pages_wrong_pin_invalid_local_400",
             "file_history_pages_disabled_409",
             "file_history_pages_boundary_positive_and_recovery",
+            "directory_history_pages_local_structural_400",
+            "directory_history_pages_oracle_and_pagination",
+            "directory_history_pages_token_lifecycle",
+            "directory_history_pages_wrong_pin_409",
+            "directory_history_pages_wrong_pin_wrapped_existing_missing_409",
+            "directory_history_pages_wrong_pin_invalid_local_400",
+            "directory_history_pages_disabled_409",
+            "directory_history_pages_boundary_positive_and_recovery",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -867,6 +885,59 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["missing_404"], True)
         self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["whitespace_only_path_literal"], True)
         self.assertIs(checks["file_history_pages_boundary_positive_and_recovery"]["recovery_after_errors"], True)
+        self.assertEqual(checks["directory_history_pages_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["directory_history_pages_local_structural_400"]["bad_request_case_count"], 73)
+        self.assertEqual(checks["directory_history_pages_local_structural_400"]["invalid_page_token_case_count"], 10)
+        self.assertIs(checks["directory_history_pages_local_structural_400"]["retryable"], False)
+        self.assertEqual(checks["directory_history_pages_oracle_and_pagination"]["cases"], 5)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["full_18_fields"], True)
+        self.assertEqual(checks["directory_history_pages_oracle_and_pagination"]["fixed_max_commits_scanned"], 256)
+        self.assertEqual(checks["directory_history_pages_oracle_and_pagination"]["fixed_max_output_bytes"], 262144)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["default_page_size_20"], True)
+        self.assertEqual(checks["directory_history_pages_oracle_and_pagination"]["page_size_1_pages"], 5)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["terminal_next_page_token_null"], True)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["two_independent_http_mcp_sessions"], True)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["independent_opaque_tokens"], True)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["chinese_space_plus_percent_glob_literal"], True)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["literal_plus_percent_space_once"], True)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["nfc_nfd_paths"], True)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["raw_git_oracle"], True)
+        self.assertIs(checks["directory_history_pages_oracle_and_pagination"]["direct_http_parity"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["tampered_token_mismatch"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["malformed_token_400_invalid_page_token"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["cross_route_fhp1_mismatch"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["cross_route_fhp1_not_consumed"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["replay_consumed_conflict"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["replay_does_not_consume_next"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["winning_token_advances_after_replay"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["terminal_replay_410_unavailable"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["two_session_concurrency_at_most_one_success"], True)
+        self.assertIs(checks["directory_history_pages_token_lifecycle"]["tokens_not_recorded"], True)
+        self.assertEqual(checks["directory_history_pages_wrong_pin_409"]["code"], "snapshot_mismatch")
+        self.assertEqual(checks["directory_history_pages_wrong_pin_409"]["http_status"], 409)
+        self.assertEqual(checks["directory_history_pages_wrong_pin_409"]["case_count"], 2)
+        self.assertIs(checks["directory_history_pages_wrong_pin_409"]["pin_priority_with_valid_args"], True)
+        self.assertIs(checks["directory_history_pages_wrong_pin_409"]["hint_mentions_repin"], True)
+        self.assertIs(checks["directory_history_pages_wrong_pin_409"]["automatic_retry_or_repin"], False)
+        self.assertEqual(checks["directory_history_pages_wrong_pin_wrapped_existing_missing_409"]["case_count"], 10)
+        self.assertEqual(checks["directory_history_pages_wrong_pin_wrapped_existing_missing_409"]["http_status"], 409)
+        self.assertIs(checks["directory_history_pages_wrong_pin_wrapped_existing_missing_409"]["pin_priority_before_git"], True)
+        self.assertEqual(checks["directory_history_pages_wrong_pin_invalid_local_400"]["code"], "bad_request")
+        self.assertEqual(checks["directory_history_pages_wrong_pin_invalid_local_400"]["http_status"], 400)
+        self.assertEqual(checks["directory_history_pages_wrong_pin_invalid_local_400"]["http_requests"], 0)
+        self.assertIs(checks["directory_history_pages_wrong_pin_invalid_local_400"]["retryable"], False)
+        self.assertEqual(checks["directory_history_pages_disabled_409"]["code"], "directory_history_pages_unavailable")
+        self.assertEqual(checks["directory_history_pages_disabled_409"]["http_status"], 409)
+        self.assertEqual(checks["directory_history_pages_disabled_409"]["http_requests"], 1)
+        self.assertIs(checks["directory_history_pages_disabled_409"]["distinct_from_snapshot_mismatch"], True)
+        self.assertIs(checks["directory_history_pages_disabled_409"]["never_empty_page"], True)
+        self.assertEqual(checks["directory_history_pages_boundary_positive_and_recovery"]["boundary_cases"], 5)
+        self.assertIs(checks["directory_history_pages_boundary_positive_and_recovery"]["exact_4096_ascii"], True)
+        self.assertIs(checks["directory_history_pages_boundary_positive_and_recovery"]["exact_4096_utf8"], True)
+        self.assertIs(checks["directory_history_pages_boundary_positive_and_recovery"]["missing_404"], True)
+        self.assertIs(checks["directory_history_pages_boundary_positive_and_recovery"]["colon_literal"], True)
+        self.assertIs(checks["directory_history_pages_boundary_positive_and_recovery"]["whitespace_only_path_literal"], True)
+        self.assertIs(checks["directory_history_pages_boundary_positive_and_recovery"]["recovery_after_errors"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -874,56 +945,76 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 105)
-        self.assertEqual(report["proxy_requests"]["b_count"], 107)
+        self.assertEqual(report["proxy_requests"]["a_count"], 106)
+        self.assertEqual(report["proxy_requests"]["b_count"], 140)
 
     def test_continuation_failure_report_redacts_same_real_session_token(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())
         original_check = M.check
-        captured: list[dict] = []
+        cases = (
+            (
+                "file",
+                "file_history_pages continuation must forward only encoded page_token",
+                "/api/v1/file/history/pages?page_token=",
+                "fhp1:",
+            ),
+            (
+                "directory",
+                "directory_history_pages continuation must forward only encoded page_token",
+                "/api/v1/directory/history/pages?page_token=",
+                "dhp1:",
+            ),
+        )
+        for label, expected_message, expected_prefix, raw_prefix in cases:
+            with self.subTest(label=label):
+                captured: list[dict] = []
 
-        def fail_on_continuation_target(condition, code, message, details=None):
-            if (
-                code == "request_mismatch"
-                and message.startswith(
-                    "file_history_pages continuation must forward only encoded page_token"
-                )
-            ):
-                captured.append(details)
-                raise M.InteropError(code, message, details)
-            return original_check(condition, code, message, details)
+                def fail_on_continuation_target(
+                    condition, code, message, details=None, expected=expected_message
+                ):
+                    if (
+                        code == "request_mismatch"
+                        and message.startswith(expected)
+                    ):
+                        captured.append(details)
+                        raise M.InteropError(code, message, details)
+                    return original_check(condition, code, message, details)
 
-        buf = io.StringIO()
-        with mock.patch.object(M, "check", side_effect=fail_on_continuation_target):
-            with contextlib.redirect_stdout(buf):
-                rc = M.main(
-                    [
-                        "--binary",
-                        binary,
-                        "--timeout",
-                        "60",
-                        "--overall-timeout",
-                        "300",
-                    ]
-                )
-        stdout = buf.getvalue()
-        self.assertEqual(rc, 1)
-        report = json.loads(stdout)
-        self.assertIs(report["ok"], False)
-        self.assertEqual(report["status"], "failed")
-        self.assertEqual(report["error"]["code"], "request_mismatch")
-        self.assertIs(report["cleanup_ok"], True)
-        self.assertIs(report["cleanup"]["temp_dir_removed"], True)
-        self.assertEqual(len(captured), 1)
-        expected_target = captured[0]["expected"]
-        self.assertTrue(expected_target.startswith("/api/v1/file/history/pages?page_token="))
-        encoded_token = expected_target.split("page_token=", 1)[1]
-        raw_token = urllib.parse.unquote(encoded_token)
-        self.assertTrue(raw_token.startswith("fhp1:"))
-        self.assertIn(M.REDACTED_PAGE_TOKEN, stdout)
-        self.assertNotIn(raw_token, stdout)
-        self.assertNotIn(encoded_token, stdout)
-        self.assertNotRegex(stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
+                buf = io.StringIO()
+                with mock.patch.object(
+                    M, "check", side_effect=fail_on_continuation_target
+                ):
+                    with contextlib.redirect_stdout(buf):
+                        rc = M.main(
+                            [
+                                "--binary",
+                                binary,
+                                "--timeout",
+                                "60",
+                                "--overall-timeout",
+                                "300",
+                            ]
+                        )
+                stdout = buf.getvalue()
+                self.assertEqual(rc, 1)
+                report = json.loads(stdout)
+                self.assertIs(report["ok"], False)
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["error"]["code"], "request_mismatch")
+                self.assertIs(report["cleanup_ok"], True)
+                self.assertIs(report["cleanup"]["temp_dir_removed"], True)
+                self.assertEqual(len(captured), 1)
+                expected_target = captured[0]["expected"]
+                self.assertTrue(expected_target.startswith(expected_prefix))
+                encoded_token = expected_target.split("page_token=", 1)[1]
+                raw_token = urllib.parse.unquote(encoded_token)
+                self.assertTrue(raw_token.startswith(raw_prefix))
+                self.assertIn(M.REDACTED_PAGE_TOKEN, stdout)
+                self.assertNotIn(raw_token, stdout)
+                self.assertNotIn(encoded_token, stdout)
+                self.assertNotRegex(stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
+                # Positive control: a normal success report is already covered
+                # by the full smoke test above with zero token regex output.
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())
