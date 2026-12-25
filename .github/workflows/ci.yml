@@ -115,6 +115,9 @@ jobs:
       - name: Candidate order reuse benchmark harness tests
         shell: bash
         run: python3 tools/test_bench_candidate_order.py -v
+      - name: Android17 fixed-snapshot search A/B harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_android17_search_ab.py -v
       - name: Incremental mutation semantics harness tests and smoke
         shell: bash
         run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_incremental_semantics.py -v
