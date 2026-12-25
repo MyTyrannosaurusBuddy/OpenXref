@@ -132,7 +132,18 @@ occurrence）、`coverage`（按 origin 的覆盖/uncovered 文件数、跳过�
   `executing_now` 取自 `/health` 同一 `active_jobs` gauge。
 - `executions_finished_total` = `executions_succeeded_total` +
   `executions_errored_total` + `executions_panicked_total`；成功/typed error/
-  panic（闭包内 `catch_unwind` 区分后重新 unwind）分别计数。
+  panic（闭包内 `catch_unwind` 区分后重新 unwind）分别计数。正常/错误/other
+  route 口径不变。
+- `search_cancelled_executions_total`（#179）：已开始执行的 `GET /api/v1/search`
+  在共享取消标记下于下一个实际合作检查点退出、回收 worker/lease/permit 的
+  独立计数；不计入 success/error/panic/finished，不冒充 504 或内部错误。
+  排队等待期 future 被 drop 仍只计入既有 `queue_cancelled_total` 且不启动
+  blocking work。当前 `axum::serve`/hyper HTTP/1 transport 在 peer FIN 时
+  无论完整断连还是合法半关闭都会 drop handler future，无法确定区分二者；
+  因此生产 `/api/v1/search` 不把该 ambiguous drop 绑定为取消（保持既有行为），
+  该计数仅在确定性测试 / 未来能明确观察 stream reset 的 transport 触发；
+  typed limitation 与最小 transport 方案见
+  `docs/search-client-disconnect-cancellation.md`。
 - `execution_ms_total/max`：仅统计已结束的真实执行耗时；与排队耗时分开。
   连接获取时间不计入执行耗时，由 `in_flight_now` / `never_started` 反映。
 - **连接归还先于 permit 释放**：`run()` 的 admitted lease 在 success / typed

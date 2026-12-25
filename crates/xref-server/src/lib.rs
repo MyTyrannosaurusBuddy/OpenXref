@@ -14,7 +14,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -343,10 +343,15 @@ pub struct AdmissionStats {
     /// Blocking executions that actually began after connection acquisition.
     pub executions_started_total: u64,
     /// Executions that ended successfully/with error/panic (sum of the three).
+    /// Cooperative client-cancellation exits are counted separately below and
+    /// are never counted as success, error or panic.
     pub executions_finished_total: u64,
     pub executions_succeeded_total: u64,
     pub executions_errored_total: u64,
     pub executions_panicked_total: u64,
+    /// Started full-text search executions that stopped at a cooperative
+    /// checkpoint because the handler future was dropped/cancelled.
+    pub search_cancelled_executions_total: u64,
     /// Sum of completed execution durations (monotonic ms; real executions only).
     pub execution_ms_total: u64,
     pub execution_ms_max: u64,
@@ -375,6 +380,7 @@ struct AdmissionMetrics {
     executions_succeeded: AtomicU64,
     executions_errored: AtomicU64,
     executions_panicked: AtomicU64,
+    search_cancelled_executions: AtomicU64,
     execution_ms_total: AtomicU64,
     execution_ms_max: AtomicU64,
 }
@@ -421,6 +427,9 @@ impl AdmissionMetrics {
             executions_succeeded_total: self.executions_succeeded.load(Ordering::Relaxed),
             executions_errored_total: self.executions_errored.load(Ordering::Relaxed),
             executions_panicked_total: self.executions_panicked.load(Ordering::Relaxed),
+            search_cancelled_executions_total: self
+                .search_cancelled_executions
+                .load(Ordering::Relaxed),
             execution_ms_total: self.execution_ms_total.load(Ordering::Relaxed),
             execution_ms_max: self.execution_ms_max.load(Ordering::Relaxed),
         }
@@ -776,11 +785,115 @@ mod lease_test_hook {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Process-local cooperative cancellation flag shared by one full-text HTTP
+/// search handler future and its blocking worker. It is set only when the
+/// handler future is dropped (for example by a transport that observes stream
+/// reset), and read at the existing search checkpoints. It never aborts
+/// `spawn_blocking` or releases the pooled store/permit early.
+#[derive(Debug, Clone, Default)]
+struct SearchCancelFlag {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SearchCancelFlag {
+    #[allow(dead_code)] // ownership core is armed only when a transport supplies a deterministic signal
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Drop guard held across the `v1_search` handler `.await`: dropping the
+/// handler future flips the shared flag; normal response completion drops it
+/// only after the worker result has already been produced/counted.
+#[allow(dead_code)] // transport-blocked ownership core; exercised by cfg(test) deterministic tests
+struct SearchCancelOnDrop {
+    flag: SearchCancelFlag,
+}
+
+impl SearchCancelOnDrop {
+    #[allow(dead_code)]
+    fn new(flag: SearchCancelFlag) -> Self {
+        Self { flag }
+    }
+}
+
+impl Drop for SearchCancelOnDrop {
+    fn drop(&mut self) {
+        self.flag.cancel();
+    }
+}
+
+/// Typed internal cooperative-search cancellation marker. Never emitted as a
+/// successful response or as a deadline/internal error: the handler future is
+/// already gone when the flag is set; metrics record it separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchCancelled;
+
+impl std::fmt::Display for SearchCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("full-text search cancelled cooperatively at the next checkpoint")
+    }
+}
+
+impl std::error::Error for SearchCancelled {}
+
+#[cfg(test)]
+mod search_disconnect_test_hook {
+    use super::SearchCancelFlag;
+    use std::collections::HashMap;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+
+    struct Gate {
+        entered: Sender<Option<SearchCancelFlag>>,
+        release: Receiver<()>,
+    }
+
+    fn active() -> &'static Mutex<HashMap<String, Gate>> {
+        static ACTIVE: OnceLock<Mutex<HashMap<String, Gate>>> = OnceLock::new();
+        ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Test-only, cfg(test)-compiled checkpoint gate. No production debug
+    /// endpoint or release-build hook is added. Gates are keyed by their
+    /// unique test query so concurrent tests never interfere.
+    pub(super) fn install(query: &str) -> (Receiver<Option<SearchCancelFlag>>, Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        active().lock().unwrap().insert(
+            query.to_string(),
+            Gate {
+                entered: entered_tx,
+                release: release_rx,
+            },
+        );
+        (entered_rx, release_tx)
+    }
+
+    pub(super) fn on_checkpoint(query: &str, cancel: Option<&SearchCancelFlag>) {
+        let gate = active().lock().unwrap().remove(query);
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(cancel.cloned());
+            let _ = gate.release.recv();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExecutionOutcome {
     Success,
     Error,
     Panic,
+    Cancelled,
 }
 
 /// Tracks an actually-started blocking execution, including panics. The guard
@@ -813,8 +926,19 @@ impl ExecutionGuard {
 
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
-        let ms = elapsed_ms(self.started);
         let outcome = self.outcome.unwrap_or(ExecutionOutcome::Panic);
+        if outcome == ExecutionOutcome::Cancelled {
+            // Independent cooperative-cancellation counter: never counted as
+            // success/error/panic and never included in execution duration or
+            // `executions_finished_total` (preserving existing metrics for all
+            // normal/error/other-route executions).
+            self.metrics
+                .search_cancelled_executions
+                .fetch_add(1, Ordering::Relaxed);
+            self.active.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let ms = elapsed_ms(self.started);
         match outcome {
             ExecutionOutcome::Success => {
                 self.metrics
@@ -831,6 +955,7 @@ impl Drop for ExecutionGuard {
                     .executions_panicked
                     .fetch_add(1, Ordering::Relaxed);
             }
+            ExecutionOutcome::Cancelled => unreachable!("handled above"),
         }
         self.metrics
             .executions_finished
@@ -898,7 +1023,12 @@ where
                 Ok(value)
             }
             Ok(Err(error)) => {
-                execution.finish(ExecutionOutcome::Error);
+                let outcome = if error.code == "search_cancelled" {
+                    ExecutionOutcome::Cancelled
+                } else {
+                    ExecutionOutcome::Error
+                };
+                execution.finish(outcome);
                 drop(lease);
                 Err(error)
             }
@@ -1435,6 +1565,13 @@ fn router_with_workers_settings(
         .route("/api/v1/capabilities", get(v1_capabilities))
         .route("/api/v1/workspace", get(v1_workspace))
         .route("/api/v1/snapshots", get(v1_snapshots));
+    #[cfg(test)]
+    let v1 = {
+        // Test-only route (never compiled into production binaries) that arms
+        // the cooperative ownership guard for deterministic handler-future
+        // drop tests. Real TCP tests use the unchanged /api/v1/search route.
+        v1.route("/api/v1/test/search-cancel", get(v1_search_test_handler))
+    };
 
     let mut api = v1.with_state(state);
     // CORS is off by default; only explicitly allowlisted origins are served.
@@ -1658,10 +1795,43 @@ async fn v1_search(
     ApiQuery(p): ApiQuery<V1Search>,
 ) -> Result<Json<Value>, ApiError> {
     let search_deadline = st.search_deadline;
+    // TRANSPORT LIMITATION (#179): the current axum::serve/hyper HTTP/1
+    // transport drops this handler future on ANY peer FIN, including a
+    // legitimate half-close while the client still waits for the response.
+    // Binding cancellation to handler-future drop here would therefore cancel
+    // valid half-closed clients. Keep the production route unchanged until a
+    // transport can provide a deterministic stream-reset/cancel signal; see
+    // docs/search-client-disconnect-cancellation.md. The cooperative
+    // ownership core is implemented and deterministically tested below (and
+    // ready for such a transport).
     run(&st, move |s| {
-        v1_search_in_with_deadline(s, p, search_deadline)
+        v1_search_in_with_deadline_and_cancel(s, p, search_deadline, None)
     })
     .await
+}
+
+#[cfg(test)]
+async fn v1_search_test_with_cancel_ownership(
+    st: &AppState,
+    p: V1Search,
+) -> Result<Json<Value>, ApiError> {
+    let search_deadline = st.search_deadline;
+    let cancel = SearchCancelFlag::new();
+    let handler_drop_guard = SearchCancelOnDrop::new(cancel.clone());
+    let result = run(st, move |s| {
+        v1_search_in_with_deadline_and_cancel(s, p, search_deadline, Some(&cancel))
+    })
+    .await;
+    drop(handler_drop_guard);
+    result
+}
+
+#[cfg(test)]
+async fn v1_search_test_handler(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1Search>,
+) -> Result<Json<Value>, ApiError> {
+    v1_search_test_with_cancel_ownership(&st, p).await
 }
 
 /// Shared text-search response used by HTTP and the structured CLI. `limit`
@@ -1685,6 +1855,17 @@ pub fn full_search_json_with_deadline(
     offset: usize,
     deadline: Option<Instant>,
 ) -> anyhow::Result<Value> {
+    full_search_json_with_deadline_and_cancel(searcher, q, limit, offset, deadline, None)
+}
+
+fn full_search_json_with_deadline_and_cancel(
+    searcher: &Searcher,
+    q: &str,
+    limit: usize,
+    offset: usize,
+    deadline: Option<Instant>,
+    cancel: Option<&SearchCancelFlag>,
+) -> anyhow::Result<Value> {
     if limit == 0 || limit > MAX_SEARCH_LIMIT {
         return Err(QueryError(format!("limit must be between 1 and {MAX_SEARCH_LIMIT}")).into());
     }
@@ -1699,10 +1880,29 @@ pub fn full_search_json_with_deadline(
         .and_then(|v| v.checked_add(1))
         .ok_or_else(|| QueryError("limit + offset overflows usize".into()))?;
     let query = parse_query(q);
-    let out = searcher.search_with_deadline(&query, want, deadline)?;
+    let mut checkpoint = || {
+        #[cfg(test)]
+        search_disconnect_test_hook::on_checkpoint(q, cancel);
+        cancel.is_some_and(|flag| flag.is_cancelled())
+            || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    };
+    let out = searcher
+        .search_with_checkpoint(&query, want, &mut checkpoint)
+        .map_err(|error| {
+            if cancel.is_some_and(|flag| flag.is_cancelled()) {
+                anyhow::Error::new(SearchCancelled)
+            } else {
+                error
+            }
+        })?;
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
     for h in out.hits.iter().skip(offset).take(limit) {
+        // Coordinate assembly checks the same per-request cancellation flag
+        // and wall deadline at each retained hit boundary.
+        if cancel.is_some_and(|flag| flag.is_cancelled()) {
+            return Err(SearchCancelled.into());
+        }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(SearchDeadlineExceeded {
                 scanned_files: out.scanned_files,
@@ -1738,17 +1938,27 @@ pub fn full_search_json_with_deadline(
     }))
 }
 
+#[cfg(test)]
 fn v1_search_in_with_deadline(
     searcher: &Searcher,
     p: V1Search,
     search_deadline: Duration,
 ) -> Result<Json<Value>, ApiError> {
+    v1_search_in_with_deadline_and_cancel(searcher, p, search_deadline, None)
+}
+
+fn v1_search_in_with_deadline_and_cancel(
+    searcher: &Searcher,
+    p: V1Search,
+    search_deadline: Duration,
+    cancel: Option<&SearchCancelFlag>,
+) -> Result<Json<Value>, ApiError> {
     check_snapshot(searcher, p.snapshot_id.as_deref())?;
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = paged_offset(p.offset)?;
     let deadline = Instant::now().checked_add(search_deadline);
-    Ok(Json(full_search_json_with_deadline(
-        searcher, &p.q, limit, offset, deadline,
+    Ok(Json(full_search_json_with_deadline_and_cancel(
+        searcher, &p.q, limit, offset, deadline, cancel,
     )?))
 }
 
@@ -8816,6 +9026,14 @@ impl ApiError {
             message,
         }
     }
+
+    fn search_cancelled(message: String) -> Self {
+        Self {
+            status: StatusCode::from_u16(499).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: "search_cancelled",
+            message,
+        }
+    }
     fn symbol_location_limit_exceeded() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -8864,6 +9082,9 @@ impl From<anyhow::Error> for ApiError {
         // Typed errors first: never guess the status from message text.
         if let Some(q) = e.downcast_ref::<QueryError>() {
             return ApiError::bad_request(q.0.clone());
+        }
+        if let Some(_cancelled) = e.downcast_ref::<SearchCancelled>() {
+            return ApiError::search_cancelled(e.to_string());
         }
         if let Some(deadline) = e.downcast_ref::<SearchDeadlineExceeded>() {
             return ApiError::search_deadline_exceeded(deadline.to_string());
@@ -11507,5 +11728,692 @@ mod tests {
         assert_eq!(body["code"], "internal");
         assert_eq!(body["retryable"], false);
         assert!(body.get("entries").is_none());
+    }
+
+    async fn router_response(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn wait_for_health<F>(app: &axum::Router, predicate: F) -> Value
+    where
+        F: Fn(&Value) -> bool,
+    {
+        let mut last = Value::Null;
+        for _ in 0..200 {
+            let (status, health) = router_response(app, "/api/v1/health").await;
+            assert_eq!(status, StatusCode::OK, "{health}");
+            last = health;
+            if predicate(&last) {
+                return last;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("health condition timed out; last={last}");
+    }
+
+    async fn tcp_send_get(stream: &mut tokio::net::TcpStream, addr: SocketAddr, uri: &str) {
+        use tokio::io::AsyncWriteExt;
+        let request = format!("GET {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn tcp_read_json(stream: &mut tokio::net::TcpStream) -> (StatusCode, Value) {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .expect("HTTP response must contain header/body separator");
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP response must contain status")
+            .parse()
+            .expect("HTTP status must be numeric");
+        let decoded = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            let mut out = String::new();
+            let mut rest = body;
+            loop {
+                let (size_hex, after) = rest
+                    .split_once("\r\n")
+                    .expect("chunk size line must be complete");
+                let size =
+                    usize::from_str_radix(size_hex.trim(), 16).expect("chunk size must be hex");
+                if size == 0 {
+                    break;
+                }
+                out.push_str(&after[..size]);
+                rest = &after[size + 2..];
+            }
+            out
+        } else {
+            body.to_string()
+        };
+        (
+            StatusCode::from_u16(status).unwrap(),
+            serde_json::from_str(&decoded).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn search_handler_future_drop_cancels_at_next_checkpoint_metrics_and_recovers_slot() {
+        use tower::ServiceExt;
+        let (root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let query = "__openxref_cancel_gate_router_drop__";
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install(query);
+        let uri = format!("/api/v1/test/search-cancel?q={query}&snapshot_id={snapshot}");
+        let request = axum::http::Request::builder()
+            .uri(&uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut fut = Box::pin(app.clone().oneshot(request));
+        let entered_task = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must enter the controlled checkpoint")
+        });
+        tokio::pin!(entered_task);
+        let cancel_flag = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut fut => panic!("search completed before checkpoint: {result:?}"),
+                result = &mut entered_task => result.unwrap().expect("hook join"),
+            }
+        })
+        .await
+        .expect("worker checkpoint timeout");
+        assert!(!cancel_flag.is_cancelled());
+        // Deterministic router test: dropping the handler future (as a
+        // disconnect-aware transport would) flips ownership; this is NOT the
+        // real TCP transport proof (see the real TCP tests below).
+        drop(fut);
+        assert!(cancel_flag.is_cancelled());
+        release_tx.send(()).unwrap();
+        let health = wait_for_health(&app, |h| {
+            h["admission"]["search_cancelled_executions_total"] == 1
+                && h["admission"]["executing_now"] == 0
+                && h["admission"]["in_flight_now"] == 0
+        })
+        .await;
+        assert_eq!(health["admission"]["queue_entries_total"], 1);
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 0);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 0);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["executions_panicked_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 1);
+        assert_eq!(health["admission"]["available_permits"], 1);
+        assert_eq!(health["admission"]["waiting_now"], 0);
+
+        let (status, light) = router_response(
+            &app,
+            &format!("/api/v1/file?path=f0.c&snapshot_id={snapshot}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{light}");
+        assert!(light["lines"][0].as_str().unwrap().contains("needle_0"));
+        let baseline = full_search_json(
+            &Searcher::open(root.path(), idx.path()).unwrap(),
+            "needle",
+            100,
+            0,
+        )
+        .unwrap();
+        let (status, normal) = router_response(
+            &app,
+            &format!("/api/v1/search?q=needle&snapshot_id={snapshot}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{normal}");
+        assert_eq!(normal, baseline);
+    }
+
+    #[tokio::test]
+    async fn search_future_drop_while_queued_counts_only_queue_cancel_and_first_still_succeeds() {
+        use tower::ServiceExt;
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let query = "__openxref_cancel_gate_router_queued__";
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install(query);
+        let request1 = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/test/search-cancel?q={query}&snapshot_id={snapshot}"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut fut1 = Box::pin(app.clone().oneshot(request1));
+        let entered_task = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first worker must enter checkpoint")
+        });
+        tokio::pin!(entered_task);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut fut1 => panic!("first search completed early: {result:?}"),
+                result = &mut entered_task => result.unwrap().expect("hook join"),
+            }
+        })
+        .await
+        .expect("first checkpoint timeout");
+
+        let request2 = axum::http::Request::builder()
+            .uri(format!("/api/v1/search?q=needle&snapshot_id={snapshot}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut fut2 = Box::pin(app.clone().oneshot(request2));
+        let mut observed_waiting = false;
+        for _ in 0..100 {
+            tokio::select! {
+                result = &mut fut2 => panic!("queued search completed before slot release: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            let (status, health) = router_response(&app, "/api/v1/health").await;
+            assert_eq!(status, StatusCode::OK, "{health}");
+            if health["admission"]["waiting_now"] == 1 {
+                observed_waiting = true;
+                break;
+            }
+        }
+        assert!(observed_waiting, "second search must visibly wait in queue");
+        drop(fut2);
+        let health = wait_for_health(&app, |h| {
+            h["admission"]["waiting_now"] == 0 && h["admission"]["queue_cancelled_total"] == 1
+        })
+        .await;
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(health["admission"]["in_flight_now"], 1);
+        assert_eq!(health["admission"]["available_permits"], 0);
+
+        release_tx.send(()).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), &mut fut1)
+            .await
+            .expect("first search must complete after release")
+            .expect("first handler");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["snapshot_id"], snapshot);
+        assert_eq!(body["hits"], json!([]));
+        let health = wait_for_health(&app, |h| {
+            h["admission"]["executing_now"] == 0
+                && h["admission"]["in_flight_now"] == 0
+                && h["admission"]["executions_finished_total"] == 1
+        })
+        .await;
+        assert_eq!(health["admission"]["queue_cancelled_total"], 1);
+        assert_eq!(health["admission"]["queue_acquired_total"], 1);
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(health["admission"]["available_permits"], 1);
+    }
+
+    #[tokio::test]
+    async fn parallel_searches_cancel_only_dropped_one_and_other_succeeds() {
+        use tower::ServiceExt;
+        let (root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 2).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            2,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let query = "__openxref_cancel_gate_router_parallel__";
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install(query);
+        let request_drop = axum::http::Request::builder()
+            .uri(format!(
+                "/api/v1/test/search-cancel?q={query}&snapshot_id={snapshot}"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut fut_drop = Box::pin(app.clone().oneshot(request_drop));
+        let entered_task = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("gated worker must enter checkpoint")
+        });
+        tokio::pin!(entered_task);
+        let cancel_flag = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut fut_drop => panic!("gated search completed early: {result:?}"),
+                result = &mut entered_task => result.unwrap().expect("hook join"),
+            }
+        })
+        .await
+        .expect("checkpoint timeout");
+
+        let baseline = full_search_json(
+            &Searcher::open(root.path(), idx.path()).unwrap(),
+            "needle",
+            100,
+            0,
+        )
+        .unwrap();
+        let (status, normal) = router_response(
+            &app,
+            &format!("/api/v1/search?q=needle&snapshot_id={snapshot}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{normal}");
+        assert_eq!(normal, baseline);
+        drop(fut_drop);
+        assert!(cancel_flag.is_cancelled());
+        release_tx.send(()).unwrap();
+        let health = wait_for_health(&app, |h| {
+            h["admission"]["search_cancelled_executions_total"] == 1
+                && h["admission"]["executions_succeeded_total"] == 1
+                && h["admission"]["executing_now"] == 0
+                && h["admission"]["in_flight_now"] == 0
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_started_total"], 2);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["executions_panicked_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 1);
+        assert_eq!(health["admission"]["available_permits"], 2);
+    }
+
+    #[tokio::test]
+    async fn search_deadline_and_wrong_pin_keep_existing_metrics_and_cancel_flag_is_idempotent() {
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let expired_app =
+            router_with_workers_and_limits(pool, None, 1, Vec::new(), None, Some(Duration::ZERO));
+        let (status, error) = router_response(
+            &expired_app,
+            &format!("/api/v1/search?q=needle&snapshot_id={snapshot}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{error}");
+        assert_eq!(error["code"], "search_deadline_exceeded");
+        let (_, health) = router_response(&expired_app, "/api/v1/health").await;
+        assert_eq!(health["admission"]["executions_errored_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+
+        let normal_pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let normal_app = router_with_workers_and_limits(
+            normal_pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let (status, error) =
+            router_response(&normal_app, "/api/v1/search?q=needle&snapshot_id=wrong-pin").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "snapshot_mismatch");
+        let (_, health) = router_response(&normal_app, "/api/v1/health").await;
+        assert_eq!(health["admission"]["executions_errored_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+
+        let flag = SearchCancelFlag::new();
+        let guard = SearchCancelOnDrop::new(flag.clone());
+        flag.cancel();
+        flag.cancel();
+        assert!(flag.is_cancelled());
+        drop(guard);
+        assert!(flag.is_cancelled());
+
+        // Cancel/success race: when the worker completes before any drop
+        // occurs, the post-completion guard drop cannot retroactively turn
+        // the already-recorded success into a cancellation.
+        let race_pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let race_st =
+            AppState::with_limits(race_pool, 1, Duration::from_secs(5), Duration::from_secs(5));
+        let Json(race) = v1_search_test_with_cancel_ownership(
+            &race_st,
+            V1Search {
+                q: "needle".into(),
+                snapshot_id: Some(snapshot.clone()),
+                limit: None,
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(race["hits"].as_array().unwrap().len(), 5);
+        let health = v1_health(State(Arc::clone(&race_st))).await.0;
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+    }
+
+    #[tokio::test]
+    async fn real_tcp_production_full_close_is_not_counted_cancelled_and_recovers() {
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let query = "__openxref_cancel_gate_real_tcp_close__";
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install(query);
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp_send_get(
+            &mut client,
+            addr,
+            &format!("/api/v1/search?q={query}&snapshot_id={snapshot}"),
+        )
+        .await;
+        let ownership = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("real TCP worker must enter checkpoint")
+        })
+        .await
+        .unwrap();
+        // Production /api/v1/search is intentionally not armed with the
+        // handler-drop guard while current HTTP/1 transport cannot distinguish
+        // full close from half-close.
+        assert!(ownership.is_none());
+        // Full TCP close: client sends FIN and is no longer waiting for any
+        // response. Current transport drops the handler future but the
+        // production route does not bind that ambiguous signal to cancellation;
+        // blocking work finishes normally and metrics stay in existing buckets.
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        release_tx.send(()).unwrap();
+
+        let mut health = Value::Null;
+        let mut status = StatusCode::INTERNAL_SERVER_ERROR;
+        for _ in 0..200 {
+            let mut hclient = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp_send_get(&mut hclient, addr, "/api/v1/health").await;
+            let (s, h) = tcp_read_json(&mut hclient).await;
+            status = s;
+            health = h;
+            if health["admission"]["executing_now"] == 0
+                && health["admission"]["in_flight_now"] == 0
+                && health["admission"]["executions_finished_total"] == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(health["admission"]["in_flight_now"], 0);
+        assert_eq!(health["admission"]["available_permits"], 1);
+
+        let mut next = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp_send_get(
+            &mut next,
+            addr,
+            &format!("/api/v1/file?path=f0.c&snapshot_id={snapshot}"),
+        )
+        .await;
+        let (status, light) = tcp_read_json(&mut next).await;
+        assert_eq!(status, StatusCode::OK, "{light}");
+        assert!(light["lines"][0].as_str().unwrap().contains("needle_0"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn real_tcp_transport_diagnostic_drops_handler_future_on_full_close_and_half_close() {
+        use tokio::io::AsyncWriteExt;
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut health = Value::Null;
+
+        // Diagnostic test-only route arms the drop guard to observe what the
+        // real axum::serve/hyper transport does on peer FIN: it drops the
+        // handler future on BOTH full close and half-close. That is why
+        // production /api/v1/search must not arm cancellation from that
+        // ambiguous signal.
+        for (index, half_close) in [(0usize, false), (1usize, true)] {
+            let query = if half_close {
+                "__openxref_cancel_gate_diag_half__"
+            } else {
+                "__openxref_cancel_gate_diag_close__"
+            };
+            let (entered_rx, release_tx) = search_disconnect_test_hook::install(query);
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp_send_get(
+                &mut client,
+                addr,
+                &format!("/api/v1/test/search-cancel?q={query}&snapshot_id={snapshot}"),
+            )
+            .await;
+            let ownership = tokio::task::spawn_blocking(move || {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker must enter checkpoint")
+            })
+            .await
+            .unwrap()
+            .expect("test route arms ownership guard");
+            if half_close {
+                // Half-close: client still waits to read a response; transport
+                // FIN handling drops the handler future nonetheless.
+                client.shutdown().await.unwrap();
+            } else {
+                drop(client);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                ownership.is_cancelled(),
+                "current transport is expected to drop handler future on peer FIN (index={index}, half_close={half_close})"
+            );
+            release_tx.send(()).unwrap();
+            for _ in 0..200 {
+                let mut hclient = tokio::net::TcpStream::connect(addr).await.unwrap();
+                tcp_send_get(&mut hclient, addr, "/api/v1/health").await;
+                let (status, h) = tcp_read_json(&mut hclient).await;
+                assert_eq!(status, StatusCode::OK, "{h}");
+                health = h;
+                if health["admission"]["executing_now"] == 0
+                    && health["admission"]["in_flight_now"] == 0
+                    && health["admission"]["search_cancelled_executions_total"] == index + 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                health["admission"]["search_cancelled_executions_total"],
+                index + 1,
+                "{health}"
+            );
+            assert_eq!(health["admission"]["in_flight_now"], 0);
+            assert_eq!(health["admission"]["available_permits"], 1);
+            assert_eq!(health["admission"]["executions_finished_total"], 0);
+            assert_eq!(health["admission"]["executions_succeeded_total"], 0);
+            assert_eq!(health["admission"]["executions_errored_total"], 0);
+            assert_eq!(health["admission"]["executions_panicked_total"], 0);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn real_tcp_half_close_production_route_is_not_counted_cancelled() {
+        use tokio::io::AsyncWriteExt;
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let query = "__openxref_cancel_gate_real_tcp_half_close__";
+        let (entered_rx, release_tx) = search_disconnect_test_hook::install(query);
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp_send_get(
+            &mut client,
+            addr,
+            &format!("/api/v1/search?q={query}&snapshot_id={snapshot}"),
+        )
+        .await;
+        let ownership = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("real TCP worker must enter checkpoint")
+        })
+        .await
+        .unwrap();
+        assert!(ownership.is_none());
+        client.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        release_tx.send(()).unwrap();
+
+        let mut health = Value::Null;
+        for _ in 0..200 {
+            let mut health_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp_send_get(&mut health_client, addr, "/api/v1/health").await;
+            let (status, h) = tcp_read_json(&mut health_client).await;
+            assert_eq!(status, StatusCode::OK, "{h}");
+            health = h;
+            if health["admission"]["executing_now"] == 0
+                && health["admission"]["in_flight_now"] == 0
+                && health["admission"]["executions_finished_total"] == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(health["admission"]["executions_started_total"], 1);
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(health["admission"]["in_flight_now"], 0);
+        assert_eq!(health["admission"]["available_permits"], 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn real_tcp_normal_search_positive_control_matches_local_oracle() {
+        let (root, idx, snapshot) = build_search_fixture();
+        let pool = xref_index::search::SearcherPool::open(idx.path(), 1).unwrap();
+        let app = router_with_workers_and_limits(
+            pool,
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let baseline = full_search_json(
+            &Searcher::open(root.path(), idx.path()).unwrap(),
+            "needle",
+            100,
+            0,
+        )
+        .unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp_send_get(
+            &mut client,
+            addr,
+            &format!("/api/v1/search?q=needle&snapshot_id={snapshot}"),
+        )
+        .await;
+        let (status, body) = tcp_read_json(&mut client).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, baseline);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 5);
+        assert_eq!(body["complete"], true);
+        assert_eq!(body["truncated"], false);
+        assert_eq!(body["scanned_files"], 5);
+        let mut health_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp_send_get(&mut health_client, addr, "/api/v1/health").await;
+        let (status, health) = tcp_read_json(&mut health_client).await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["admission"]["executions_finished_total"], 1);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        server.abort();
     }
 }
