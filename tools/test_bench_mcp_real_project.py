@@ -502,7 +502,10 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         self.assertEqual(len(V.HISTORICAL_TOOL_NAMES), 10)
         self.assertEqual(len(V.ELEVEN_TOOL_NAMES), 11)
         self.assertEqual(len(V.TWELVE_TOOL_NAMES), 12)
-        self.assertEqual(len(V.CURRENT_TOOL_NAMES), 13)
+        self.assertEqual(len(V.THIRTEEN_TOOL_NAMES), 13)
+        self.assertEqual(len(V.CURRENT_TOOL_NAMES), 14)
+        self.assertIn("openxref_file_diff", V.CURRENT_TOOL_NAMES)
+        self.assertNotIn("openxref_file_diff", V.THIRTEEN_TOOL_NAMES)
 
         # Exact #163 baseline 73e9e06 accepts only the exact eleven-tool set.
         eleven = copy.deepcopy(self.report)
@@ -524,16 +527,33 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         self.assertIn("openxref_file_blame", names_twelve)
         self.assertNotIn("openxref_file_history", names_twelve)
 
-        # Every other clean commit is the current thirteen-tool profile.
+        # Exact #167 baseline 904bed8 and its implementation commit c52a390
+        # accept only the exact thirteen-tool set (no file_diff).
+        for label, commit in (
+            ("904bed8", V.THIRTEEN_TOOL_BASELINE_COMMIT),
+            ("c52a390", V.EARLY_THIRTEEN_TOOL_BASELINE_COMMIT),
+        ):
+            thirteen = copy.deepcopy(self.report)
+            thirteen["binary"]["build_info"]["commit"] = commit
+            for side in ("a", "b"):
+                thirteen["sdk"]["session_setup"][side]["tools_listed"] = 13
+                thirteen["sdk"]["session_setup"][side]["tool_names"] = list(V.THIRTEEN_TOOL_NAMES)
+            self.assertTrue(V.verify_report(thirteen, self.tasks, self.corpus_manifest)["ok"], label)
+            names_thirteen = thirteen["sdk"]["session_setup"]["a"]["tool_names"]
+            self.assertIn("openxref_file_history", names_thirteen)
+            self.assertNotIn("openxref_file_diff", names_thirteen)
+
+        # Every other clean commit is the current fourteen-tool profile.
         current = copy.deepcopy(self.report)
         current["binary"]["build_info"]["commit"] = "b0b2ba0970a7eea96e37296beffa5b8044267a26"
         for side in ("a", "b"):
-            current["sdk"]["session_setup"][side]["tools_listed"] = 13
+            current["sdk"]["session_setup"][side]["tools_listed"] = 14
             current["sdk"]["session_setup"][side]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
         names = current["sdk"]["session_setup"]["a"]["tool_names"]
         self.assertIn("openxref_file_find", names)
         self.assertIn("openxref_file_blame", names)
         self.assertIn("openxref_file_history", names)
+        self.assertIn("openxref_file_diff", names)
         self.assertTrue(V.verify_report(current, self.tasks, self.corpus_manifest)["ok"])
 
         def expect(name: str, mutate):
@@ -549,33 +569,46 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
                 report["sdk"]["session_setup"][side]["tools_listed"] = count
                 report["sdk"]["session_setup"][side]["tool_names"] = list(names)
 
-        # Old 8dfdec5 baseline cannot claim eleven, twelve or thirteen tools.
+        # Old 8dfdec5 baseline cannot claim eleven/twelve/thirteen/fourteen.
         expect("old baseline as eleven", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 11, V.ELEVEN_TOOL_NAMES))
         expect("old baseline as twelve", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 12, V.TWELVE_TOOL_NAMES))
-        expect("old baseline as thirteen", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 13, V.CURRENT_TOOL_NAMES))
+        expect("old baseline as thirteen", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 13, V.THIRTEEN_TOOL_NAMES))
+        expect("old baseline as fourteen", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 14, V.CURRENT_TOOL_NAMES))
 
-        # 73e9e06 baseline cannot claim twelve (extra blame), thirteen (extra history) or ten.
+        # 73e9e06 baseline cannot claim twelve/thirteen/fourteen/ten.
         expect("73e9e06 as twelve", lambda r: set_inventory(r, V.ELEVEN_TOOL_BASELINE_COMMIT, 12, V.TWELVE_TOOL_NAMES))
-        expect("73e9e06 as thirteen", lambda r: set_inventory(r, V.ELEVEN_TOOL_BASELINE_COMMIT, 13, V.CURRENT_TOOL_NAMES))
+        expect("73e9e06 as thirteen", lambda r: set_inventory(r, V.ELEVEN_TOOL_BASELINE_COMMIT, 13, V.THIRTEEN_TOOL_NAMES))
+        expect("73e9e06 as fourteen", lambda r: set_inventory(r, V.ELEVEN_TOOL_BASELINE_COMMIT, 14, V.CURRENT_TOOL_NAMES))
         expect("73e9e06 as ten", lambda r: set_inventory(r, V.ELEVEN_TOOL_BASELINE_COMMIT, 10, V.HISTORICAL_TOOL_NAMES))
 
-        # 2ebdf92 baseline cannot claim eleven, thirteen or ten.
+        # 2ebdf92 baseline cannot claim eleven/thirteen/fourteen/ten.
         expect("2ebdf92 as eleven", lambda r: set_inventory(r, V.TWELVE_TOOL_BASELINE_COMMIT, 11, V.ELEVEN_TOOL_NAMES))
-        expect("2ebdf92 as thirteen", lambda r: set_inventory(r, V.TWELVE_TOOL_BASELINE_COMMIT, 13, V.CURRENT_TOOL_NAMES))
+        expect("2ebdf92 as thirteen", lambda r: set_inventory(r, V.TWELVE_TOOL_BASELINE_COMMIT, 13, V.THIRTEEN_TOOL_NAMES))
+        expect("2ebdf92 as fourteen", lambda r: set_inventory(r, V.TWELVE_TOOL_BASELINE_COMMIT, 14, V.CURRENT_TOOL_NAMES))
         expect("2ebdf92 as ten", lambda r: set_inventory(r, V.TWELVE_TOOL_BASELINE_COMMIT, 10, V.HISTORICAL_TOOL_NAMES))
 
-        # Current commit cannot claim twelve, eleven or ten, nor mix A/B inventories.
+        # 904bed8/c52a390 historical thirteen cannot claim fourteen or twelve.
+        for label, commit in (
+            ("904bed8", V.THIRTEEN_TOOL_BASELINE_COMMIT),
+            ("c52a390", V.EARLY_THIRTEEN_TOOL_BASELINE_COMMIT),
+        ):
+            expect(f"{label} as fourteen", lambda r, c=commit: set_inventory(r, c, 14, V.CURRENT_TOOL_NAMES))
+            expect(f"{label} as twelve", lambda r, c=commit: set_inventory(r, c, 12, V.TWELVE_TOOL_NAMES))
+            expect(f"{label} as thirteen without history", lambda r, c=commit: set_inventory(r, c, 13, V.TWELVE_TOOL_NAMES + ["openxref_file_diff"]))
+
+        # Current commit cannot claim thirteen/twelve/eleven/ten, nor mix A/B inventories.
         current_commit = "b0b2ba0970a7eea96e37296beffa5b8044267a26"
+        expect("current as thirteen", lambda r: set_inventory(r, current_commit, 13, V.THIRTEEN_TOOL_NAMES))
         expect("current as twelve", lambda r: set_inventory(r, current_commit, 12, V.TWELVE_TOOL_NAMES))
         expect("current as eleven", lambda r: set_inventory(r, current_commit, 11, V.ELEVEN_TOOL_NAMES))
         expect("current as ten", lambda r: set_inventory(r, current_commit, 10, V.HISTORICAL_TOOL_NAMES))
 
         def mixed_ab(report):
-            set_inventory(report, current_commit, 13, V.CURRENT_TOOL_NAMES)
-            report["sdk"]["session_setup"]["a"]["tools_listed"] = 12
-            report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.TWELVE_TOOL_NAMES)
+            set_inventory(report, current_commit, 14, V.CURRENT_TOOL_NAMES)
+            report["sdk"]["session_setup"]["a"]["tools_listed"] = 13
+            report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.THIRTEEN_TOOL_NAMES)
 
-        expect("current mixed A12/B13", mixed_ab)
+        expect("current mixed A13/B14", mixed_ab)
 
         def mixed_old_current(report):
             report["binary"]["build_info"]["commit"] = V.ELEVEN_TOOL_BASELINE_COMMIT
@@ -591,16 +624,21 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             report["sdk"]["session_setup"]["a"]["tools_listed"] = 12
             report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.TWELVE_TOOL_NAMES)
             report["sdk"]["session_setup"]["b"]["tools_listed"] = 13
-            report["sdk"]["session_setup"]["b"]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
+            report["sdk"]["session_setup"]["b"]["tool_names"] = list(V.THIRTEEN_TOOL_NAMES)
 
         expect("2ebdf92 mixed A12/B13", mixed_twelve_current)
 
-        def current_drop_history_one(report):
-            set_inventory(report, current_commit, 12, V.TWELVE_TOOL_NAMES)
-            report["sdk"]["session_setup"]["a"]["tools_listed"] = 13
-            report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
+        def current_drop_diff_one(report):
+            set_inventory(report, current_commit, 14, V.CURRENT_TOOL_NAMES)
+            report["sdk"]["session_setup"]["b"]["tools_listed"] = 13
+            report["sdk"]["session_setup"]["b"]["tool_names"] = list(V.THIRTEEN_TOOL_NAMES)
 
-        expect("current drop history on B only", current_drop_history_one)
+        expect("current drop diff on B only", current_drop_diff_one)
+
+        def old_tier_disguised_as_current(report):
+            set_inventory(report, V.HISTORICAL_BASELINE_COMMIT, 14, V.CURRENT_TOOL_NAMES)
+
+        expect("old 8dfdec5 disguised as current fourteen", old_tier_disguised_as_current)
 
     def test_dirty_binary_or_bad_build_info_rejected(self):
         def dirty(r):

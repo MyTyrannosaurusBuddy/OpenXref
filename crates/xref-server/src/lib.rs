@@ -3577,15 +3577,22 @@ async fn v1_file_diff(
     run(&st, move |s| v1_file_diff_in(s, p, configured_root, pair)).await
 }
 
-fn required_file_diff_parameter<'a>(
-    value: &'a Option<String>,
-    name: &str,
-) -> Result<&'a str, ApiError> {
+fn required_file_diff_pin<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, ApiError> {
     let value = value.as_deref().unwrap_or("");
-    if value.is_empty() {
+    if value.trim().is_empty() {
         return Err(ApiError::bad_request(format!(
             "{name} is required for /api/v1/file/diff and must be non-empty"
         )));
+    }
+    Ok(value)
+}
+
+fn required_file_diff_path(value: &Option<String>) -> Result<&str, ApiError> {
+    let value = value.as_deref().unwrap_or("");
+    if value.is_empty() {
+        return Err(ApiError::bad_request(
+            "path is required for /api/v1/file/diff and must be non-empty".to_string(),
+        ));
     }
     Ok(value)
 }
@@ -3632,9 +3639,9 @@ fn v1_file_diff_in(
                 .to_string(),
         )
     })?;
-    let old_snapshot = required_file_diff_parameter(&p.old_snapshot_id, "old_snapshot_id")?;
-    let new_snapshot = required_file_diff_parameter(&p.new_snapshot_id, "new_snapshot_id")?;
-    let path = required_file_diff_parameter(&p.path, "path")?;
+    let old_snapshot = required_file_diff_pin(&p.old_snapshot_id, "old_snapshot_id")?;
+    let new_snapshot = required_file_diff_pin(&p.new_snapshot_id, "new_snapshot_id")?;
+    let path = required_file_diff_path(&p.path)?;
     if old_snapshot == pair.new_snapshot_id
         && new_snapshot == pair.old_snapshot_id
         && old_snapshot != new_snapshot

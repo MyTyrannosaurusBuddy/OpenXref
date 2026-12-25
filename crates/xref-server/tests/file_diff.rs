@@ -128,7 +128,9 @@ fn query_encode(raw: &str) -> String {
 
 fn diff_uri(old_pin: &str, new_pin: &str, path: &str, extra: &str) -> String {
     format!(
-        "/api/v1/file/diff?old_snapshot_id={old_pin}&new_snapshot_id={new_pin}&path={}{extra}",
+        "/api/v1/file/diff?old_snapshot_id={}&new_snapshot_id={}&path={}{extra}",
+        query_encode(old_pin),
+        query_encode(new_pin),
         query_encode(path)
     )
 }
@@ -668,6 +670,72 @@ async fn file_diff_http_validates_query_parameters_and_pins_strictly() {
             "unexpected pin mismatch message: {error}"
         );
         assert!(error.get("hunks").is_none());
+    }
+
+    // Whitespace-only pins are still blank-required 400, while non-blank
+    // padded pins are compared byte-literally (never trimmed) and stay typed
+    // 409 snapshot_mismatch before any Git access, for existing and missing
+    // valid paths.
+    for blank in [" ", "   ", "\t", "\u{00a0}"] {
+        for (old_pin, new_pin) in [
+            (blank, gen_b.as_str()),
+            (gen_a.as_str(), blank),
+            (blank, blank),
+        ] {
+            let (status, error) = get(&app, &diff_uri(old_pin, new_pin, "src/a.c", "")).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{old_pin:?}->{new_pin:?}: {error}"
+            );
+            assert_eq!(error["code"], "bad_request");
+            assert!(error.get("hunks").is_none());
+        }
+    }
+    // A whitespace-only path is a literal one-space repository path (valid
+    // normalized path, not a blank required pin): #81 path semantics stay
+    // unchanged, so it reaches the diff library instead of becoming 400.
+    let (status, error) = get(&app, &diff_uri(&gen_a, &gen_b, " ", "")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "file_diff_unsupported_change");
+    let padded_pins = [
+        format!(" {} ", gen_a),
+        format!("\t{}\t", gen_a),
+        format!("\u{00a0}{}\u{00a0}", gen_a),
+        format!("{} ", gen_b),
+        format!("\t{}", gen_b),
+        format!("{}\u{00a0}", gen_b),
+    ];
+    for bad_old in &padded_pins {
+        for path in ["src/a.c", "src/missing.c"] {
+            let (status, error) = get(&app, &diff_uri(bad_old, &gen_b, path, "")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{bad_old:?} {path}: {error}");
+            assert_eq!(error["code"], "snapshot_mismatch");
+            assert!(error["error"].as_str().unwrap().contains("fixed diff pair"));
+            assert!(error.get("hunks").is_none());
+        }
+    }
+    for bad_new in &padded_pins {
+        for path in ["src/a.c", "src/missing.c"] {
+            let (status, error) = get(&app, &diff_uri(&gen_a, bad_new, path, "")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{bad_new:?} {path}: {error}");
+            assert_eq!(error["code"], "snapshot_mismatch");
+            assert!(error["error"].as_str().unwrap().contains("fixed diff pair"));
+            assert!(error.get("hunks").is_none());
+        }
+    }
+    // Swapped padded pins still report the swapped direction hint.
+    for (old_pin, new_pin) in [
+        (format!(" {} ", gen_b), gen_a.clone()),
+        (gen_b.clone(), format!("\u{00a0}{}\u{00a0}", gen_a)),
+    ] {
+        let (status, error) = get(&app, &diff_uri(&old_pin, &new_pin, "src/missing.c", "")).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{old_pin:?}->{new_pin:?}: {error}"
+        );
+        assert_eq!(error["code"], "snapshot_mismatch");
     }
 
     // Invalid normalized paths are 400; nothing mutated the repository.

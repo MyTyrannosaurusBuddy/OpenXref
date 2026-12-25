@@ -3,8 +3,10 @@
 本契约覆盖 `xref-index::history` 的 library 层固定快照单文件文本 diff 接口；
 #80 交付为 library-only，最小 HTTP adapter `GET /api/v1/file/diff`（#81，运维
 启动时固定一对快照）见 `docs/api-v1.md` §4.4；它只是薄桥接，不重写本库 Git
-diff。本库不做 Web、MCP、历史分页、全仓差异、rename/move/copy 检测、UI 或
-发布。
+diff。#170 仅新增只读 MCP 薄适配 `openxref_file_diff`（显式双 pin、本地硬边界
+零请求、原样透传 #81 全 20 字段/typed 错误，见 `docs/api-v1.md` §12），不新增
+diff 语义、pair 发现/选代或额外 Git 路径。本库不做 Web、历史分页、全仓差异、
+rename/move/copy 检测、UI 或发布。
 
 ## API
 
@@ -403,10 +405,12 @@ cargo test -p xref-index --lib history
 
 ## 未承诺
 
-- 本库不做 HTTP/Web/MCP/UI、历史分页、全仓 diff、多文件 diff、
+- 本库不做 HTTP/Web/UI、历史分页、全仓 diff、多文件 diff、
   rename/move/copy 检测、二进制 diff、非 UTF-8 编码转换、symlink/submodule
   内容、写操作或自动 fetch/checkout；#81 的最小 HTTP 入口固定 pair 契约见
-  `docs/api-v1.md` §4.4。
+  `docs/api-v1.md` §4.4，#170 的只读 MCP 薄适配（仅映射该固定 pair HTTP，
+  显式双 pin，不 trim/不 auto-swap/fill，保留 partial）见 §12；两者均不改变
+  本库 diff 语义或预算。
 - 静态 3 行上下文和 myers 仅是固定契约，不是性能或延迟 SLO；`timeout_ms`
   是有界子进程预算而非大仓延迟保证。
 - 不证明 Git 对象签名或可信历史，也不读取 live HEAD/工作树替代固定提交。

@@ -59,6 +59,7 @@ REQUIRED_TOOLS = (
     "openxref_file_find",
     "openxref_file_blame",
     "openxref_file_history",
+    "openxref_file_diff",
 )
 TARGET_SYMBOL = "target_fn"
 TARGET_PATH = "src/target.c"
@@ -425,6 +426,125 @@ def git_blob_bytes(repo: Path, commit: str, path: str, timeout: float) -> bytes:
         {"stderr": _as_text(result.stderr)[-1000:]},
     )
     return result.stdout
+
+
+def git_diff_oracle(
+    repo: Path, old_commit: str, new_commit: str, path: str, timeout: float
+) -> dict[str, Any]:
+    """Independent raw-Git oracle for pinned single-file text diff (#80/#81)."""
+    env = os.environ.copy()
+    env["GIT_ATTR_SOURCE"] = new_commit
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_LITERAL_PATHSPECS"] = "1"
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+            "--diff-algorithm=myers",
+            old_commit,
+            new_commit,
+            "--",
+            path,
+        ],
+        env=env,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    check(
+        result.returncode == 0,
+        "fixture_error",
+        f"oracle git diff failed for {path!r}",
+        {"stderr": _as_text(result.stderr)[-2000:]},
+    )
+    stdout = result.stdout
+    hunks: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in stdout.decode("utf-8").split("\n"):
+        if line.startswith("@@"):
+            if current is not None:
+                hunks.append(current)
+            match = re.match(
+                r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line
+            )
+            check(match is not None, "fixture_error", f"bad oracle hunk header {line!r}")
+            old_start = int(match.group(1))
+            old_lines = int(match.group(2)) if match.group(2) is not None else 1
+            new_start = int(match.group(3))
+            new_lines = int(match.group(4)) if match.group(4) is not None else 1
+            current = {
+                "old_start": old_start,
+                "old_lines": old_lines,
+                "new_start": new_start,
+                "new_lines": new_lines,
+                "header": line,
+                "lines": [],
+                "_old_cursor": 0 if old_lines == 0 else old_start,
+                "_new_cursor": 0 if new_lines == 0 else new_start,
+            }
+            continue
+        if current is None:
+            continue
+        if line.startswith(" "):
+            current["lines"].append(
+                {
+                    "kind": "context",
+                    "old_line": current["_old_cursor"],
+                    "new_line": current["_new_cursor"],
+                    "text": line[1:],
+                }
+            )
+            current["_old_cursor"] += 1
+            current["_new_cursor"] += 1
+        elif line.startswith("-"):
+            current["lines"].append(
+                {
+                    "kind": "deletion",
+                    "old_line": current["_old_cursor"],
+                    "new_line": None,
+                    "text": line[1:],
+                }
+            )
+            current["_old_cursor"] += 1
+        elif line.startswith("+"):
+            current["lines"].append(
+                {
+                    "kind": "addition",
+                    "old_line": None,
+                    "new_line": current["_new_cursor"],
+                    "text": line[1:],
+                }
+            )
+            current["_new_cursor"] += 1
+        elif line.startswith("\\ "):
+            current["lines"].append(
+                {
+                    "kind": "no_newline",
+                    "old_line": None,
+                    "new_line": None,
+                    "text": line[2:],
+                }
+            )
+    if current is not None:
+        hunks.append(current)
+    for hunk in hunks:
+        hunk.pop("_old_cursor", None)
+        hunk.pop("_new_cursor", None)
+    return {
+        "hunks": hunks,
+        "line_count": sum(len(hunk["lines"]) for hunk in hunks),
+        "output_bytes": len(stdout),
+    }
 
 
 def git_history_oracle(repo: Path, commit: str, path: str, timeout: float) -> list[dict[str, Any]]:
@@ -886,10 +1006,12 @@ class RealServer:
         label: str,
         *,
         enable_qualified: bool = False,
+        file_diff_old_snapshot: str | None = None,
     ):
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.enable_qualified = enable_qualified
+        self.file_diff_old_snapshot = file_diff_old_snapshot
         self.stdout_path = log_dir / f"{label}.serve.stdout.log"
         self.stderr_path = log_dir / f"{label}.serve.stderr.log"
         self._stdout = open(self.stdout_path, "wb")
@@ -919,6 +1041,10 @@ class RealServer:
                 ]
                 if self.enable_qualified:
                     serve_args.append("--symbol-name-qualified")
+                if self.file_diff_old_snapshot is not None:
+                    serve_args.extend(
+                        ["--file-diff-old-snapshot", self.file_diff_old_snapshot]
+                    )
                 self.proc = subprocess.Popen(
                     serve_args,
                     stdin=subprocess.DEVNULL,
@@ -1679,12 +1805,30 @@ async def verify_interop(
             "location_fixture_generation": gen_a_fixture,
         }
 
+        # Copy retained generation A (and any segment-owner generations its
+        # manifest references after SCIP imports) into index_b so the B server
+        # can hold the fixed operator-configured old/new diff pair A->B via the
+        # existing #81 --file-diff-old-snapshot startup option (no API change).
+        for source_gen in sorted((index_a / "generations").iterdir()):
+            if not source_gen.is_dir():
+                continue
+            target_gen = index_b / "generations" / source_gen.name
+            if not target_gen.exists():
+                shutil.copytree(source_gen, target_gen)
         deadline.check("before server creation")
         server_a = RealServer(
             binary, index_a, repo, args.timeout, log_dir, "a", enable_qualified=True
         )
         servers.append(server_a)
-        server_b = RealServer(binary, index_b, repo, args.timeout, log_dir, "b")
+        server_b = RealServer(
+            binary,
+            index_b,
+            repo,
+            args.timeout,
+            log_dir,
+            "b",
+            file_diff_old_snapshot=gen_a_fixture,
+        )
         servers.append(server_b)
         deadline.check("servers ready")
         proxy_a = RecordingProxy(server_a.url, args.timeout)
@@ -1762,7 +1906,7 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact thirteen tools/schema/annotations.
+        # 2. tools/list via official SDK; verify exact fourteen tools/schema/annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
@@ -1806,6 +1950,15 @@ async def verify_interop(
                     and schema["properties"]["snapshot_id"].get("minLength") == 1,
                     "schema_failed",
                     "openxref_workspace schema mismatch",
+                    {"schema": schema},
+                )
+            elif tool.name == "openxref_file_diff":
+                check(
+                    required == ["old_snapshot_id", "new_snapshot_id", "path"]
+                    and "snapshot_id"
+                    not in schema.get("properties", {}),
+                    "schema_failed",
+                    "openxref_file_diff must require two explicit pins, not snapshot_id",
                     {"schema": schema},
                 )
             else:
@@ -2041,6 +2194,38 @@ async def verify_interop(
             "schema_failed",
             "openxref_file_history schema mismatch",
             {"schema": file_history_schema},
+        )
+        file_diff_schema = by_name["openxref_file_diff"].inputSchema
+        file_diff_desc = by_name["openxref_file_diff"].description
+        file_diff_props = file_diff_schema.get("properties", {})
+        check(
+            file_diff_schema.get("required")
+            == ["old_snapshot_id", "new_snapshot_id", "path"]
+            and file_diff_schema.get("additionalProperties") is False
+            and set(file_diff_props) == {"old_snapshot_id", "new_snapshot_id", "path"}
+            and file_diff_props.get("old_snapshot_id", {}).get("type") == "string"
+            and file_diff_props.get("old_snapshot_id", {}).get("minLength") == 1
+            and file_diff_props.get("new_snapshot_id", {}).get("type") == "string"
+            and file_diff_props.get("new_snapshot_id", {}).get("minLength") == 1
+            and file_diff_props.get("path", {}).get("type") == "string"
+            and file_diff_props.get("path", {}).get("minLength") == 1
+            and file_diff_props.get("path", {}).get("maxLength") == 4096
+            and "GET /api/v1/file/diff" in file_diff_desc
+            and "old_snapshot_id" in file_diff_desc
+            and "new_snapshot_id" in file_diff_desc
+            and "context_lines=3" in file_diff_desc
+            and "max_output_bytes=262144" in file_diff_desc
+            and "max_lines=2000" in file_diff_desc
+            and "timeout_ms=5000" in file_diff_desc
+            and "zero backend request" in file_diff_desc
+            and "409 snapshot_mismatch" in file_diff_desc
+            and "file_diff_unavailable" in file_diff_desc
+            and "never become same_blob" in file_diff_desc
+            and "No capability preflight" in file_diff_desc
+            and "never an implicit snapshot_id" in file_diff_desc,
+            "schema_failed",
+            "openxref_file_diff schema mismatch",
+            {"schema": file_diff_schema},
         )
         tools_dump = [result_to_json_safe(t) for t in tools_a]
         report["tools"] = {
@@ -5215,6 +5400,583 @@ async def verify_interop(
             recovery_after_errors=True,
         )
 
+        # 9d. openxref_file_diff (#170): local hard boundaries, real Git A/B
+        # fixed-pair full-field diff oracle, same blob, literal NFC/NFD/colon
+        # paths, 4096/4097 paths, swapped/same/unknown/padded pins, disabled
+        # route and recovery. Server B holds operator-configured pair A->B;
+        # server A leaves diff disabled.
+        before_diff_structural = len(proxy_b.snapshot())
+        diff_path_4096 = "a" * 4096
+        diff_path_4096_utf8 = "\u00e9" * 2048
+        diff_path_4097 = "a" * 4097
+        diff_path_4097_utf8 = "\u00e9" * 2048 + "x"
+        diff_local_cases = [
+            {"new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b},
+            {"old_snapshot_id": "", "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": " ", "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": "\t", "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": "\u00a0", "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": "", "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": " \t ", "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": "\u00a0\u00a0", "path": TARGET_PATH},
+            {"old_snapshot_id": None, "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": 7, "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": True, "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": [], "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": {}, "new_snapshot_id": pin_b, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": None, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": 7, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": True, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": [], "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": {}, "path": TARGET_PATH},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": None},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": 7},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": ""},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src/a\x00b.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src/a\tb.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src/a\nb.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src\\a.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "/abs/a.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src/../a.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src/./a.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src//a.c"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": "src/a/"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": diff_path_4097},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": diff_path_4097_utf8},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "snapshot_id": pin_b},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "repo": "x"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "root": "/tmp"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "commit": "HEAD"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "revision": "main"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "context_lines": 9},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "max_output_bytes": 1},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "max_lines": 1},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "timeout_ms": 1},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "timeout": 1},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "budget": 1},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "cursor": "x"},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "offset": 1},
+            {"old_snapshot_id": pin_a, "new_snapshot_id": pin_b, "path": TARGET_PATH, "page_token": "p"},
+            {"old_snapshot_id": "wrong-old", "new_snapshot_id": "wrong-new", "path": "../escape.c"},
+            {"old_snapshot_id": "wrong-old", "new_snapshot_id": "wrong-new", "path": diff_path_4097},
+            {"old_snapshot_id": "wrong-old", "new_snapshot_id": "wrong-new", "path": TARGET_PATH, "budget": 1},
+        ]
+        for bad_args in diff_local_cases:
+            call = await client_b.call_raw("openxref_file_diff", bad_args)
+            expect_one_request(call, "GET", "/api/v1/file/diff?", allow_empty=True)
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "file_diff local structural/boundary error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_b.snapshot()) == before_diff_structural,
+            "request_count_mismatch",
+            "file_diff local structural/boundary errors must make zero requests",
+            {"requests": proxy_b.snapshot()[before_diff_structural:]},
+        )
+        record(
+            "file_diff_local_structural_400",
+            case_count=len(diff_local_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        diff_response_keys = {
+            "old_snapshot_id",
+            "new_snapshot_id",
+            "path",
+            "old_commit",
+            "new_commit",
+            "old_blob",
+            "new_blob",
+            "same_blob",
+            "context_lines",
+            "max_output_bytes",
+            "max_lines",
+            "timeout_ms",
+            "hunks",
+            "output_bytes",
+            "line_count",
+            "complete",
+            "truncated",
+            "shallow",
+            "diff_note",
+            "incomplete_reasons",
+        }
+
+        async def diff_success_async(
+            client: Any,
+            server: RealServer,
+            proxy: Any,
+            old_pin: str,
+            new_pin: str,
+            path: str,
+        ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            diff_args = {
+                "old_snapshot_id": old_pin,
+                "new_snapshot_id": new_pin,
+                "path": path,
+            }
+            call = await client.call_raw("openxref_file_diff", diff_args)
+            request = expect_one_request(call, "GET", "/api/v1/file/diff?")
+            expected_target = "/api/v1/file/diff?" + encode_query(diff_args)
+            check(
+                request["target"] == expected_target,
+                "request_mismatch",
+                "file_diff must forward both raw pins and literal path encoded exactly once",
+                {"target": request["target"], "expected": expected_target},
+            )
+            direct_diff = direct_get(
+                server, "/api/v1/file/diff", diff_args, args.timeout
+            )
+            check(
+                call["isError"] is False,
+                "unexpected_tool_error",
+                "file_diff success must not be isError",
+                {"call": call.get("structured")},
+            )
+            structured = call["structured"]
+            check(
+                structured.get("old_snapshot_id") == old_pin
+                and structured.get("new_snapshot_id") == new_pin
+                and structured.get("requested") == diff_args
+                and structured.get("provenance")
+                == {
+                    "endpoint": "/api/v1/file/diff",
+                    "old_snapshot_id": old_pin,
+                    "new_snapshot_id": new_pin,
+                }
+                and structured.get("response") == direct_diff
+                and call["text_json"] == structured,
+                "parity_failed",
+                f"file_diff envelope/HTTP parity mismatch for {path!r}",
+                {"structured": structured, "direct": direct_diff},
+            )
+            response = structured["response"]
+            check(
+                set(response.keys()) == diff_response_keys
+                and response["old_snapshot_id"] == old_pin
+                and response["new_snapshot_id"] == new_pin
+                and response["path"] == path
+                and response["old_commit"] == commit_a
+                and response["new_commit"] == commit_b
+                and isinstance(response["old_blob"], str)
+                and response["old_blob"] != ""
+                and isinstance(response["new_blob"], str)
+                and response["new_blob"] != ""
+                and isinstance(response["same_blob"], bool)
+                and response["context_lines"] == 3
+                and response["max_output_bytes"] == 262144
+                and response["max_lines"] == 2000
+                and response["timeout_ms"] == 5000
+                and isinstance(response["hunks"], list)
+                and isinstance(response["output_bytes"], int)
+                and isinstance(response["line_count"], int)
+                and isinstance(response["complete"], bool)
+                and isinstance(response["truncated"], bool)
+                and isinstance(response["shallow"], bool)
+                and isinstance(response["diff_note"], str)
+                and isinstance(response["incomplete_reasons"], list)
+                and all(
+                    isinstance(reason, str)
+                    for reason in response["incomplete_reasons"]
+                ),
+                "parity_failed",
+                f"file_diff response shape/identity/budget mismatch for {path!r}",
+                {"response": response},
+            )
+            for hunk in response["hunks"]:
+                check(
+                    set(hunk.keys())
+                    == {
+                        "old_start",
+                        "old_lines",
+                        "new_start",
+                        "new_lines",
+                        "header",
+                        "lines",
+                    }
+                    and all(
+                        isinstance(hunk[key], int)
+                        for key in (
+                            "old_start",
+                            "old_lines",
+                            "new_start",
+                            "new_lines",
+                        )
+                    )
+                    and isinstance(hunk["header"], str)
+                    and isinstance(hunk["lines"], list),
+                    "parity_failed",
+                    f"file_diff hunk shape mismatch for {path!r}",
+                    {"hunk": hunk},
+                )
+                for line in hunk["lines"]:
+                    check(
+                        set(line.keys())
+                        == {"kind", "old_line", "new_line", "text"}
+                        and line["kind"]
+                        in {"context", "deletion", "addition", "no_newline"}
+                        and (
+                            line["old_line"] is None
+                            or (
+                                isinstance(line["old_line"], int)
+                                and not isinstance(line["old_line"], bool)
+                                and line["old_line"] >= 1
+                            )
+                        )
+                        and (
+                            line["new_line"] is None
+                            or (
+                                isinstance(line["new_line"], int)
+                                and not isinstance(line["new_line"], bool)
+                                and line["new_line"] >= 1
+                            )
+                        )
+                        and isinstance(line["text"], str),
+                        "parity_failed",
+                        f"file_diff line shape mismatch for {path!r}",
+                        {"line": line},
+                    )
+            return response, call, request
+
+        diff_main, _, _ = await diff_success_async(
+            client_b, server_b, proxy_b, pin_a, pin_b, TARGET_PATH
+        )
+        diff_oracle = git_diff_oracle(
+            repo, commit_a, commit_b, TARGET_PATH, args.timeout
+        )
+        old_blob = git(repo, ["rev-parse", f"{commit_a}:{TARGET_PATH}"], args.timeout)
+        new_blob = git(repo, ["rev-parse", f"{commit_b}:{TARGET_PATH}"], args.timeout)
+        check(
+            diff_main["old_blob"] == old_blob
+            and diff_main["new_blob"] == new_blob
+            and diff_main["same_blob"] is False
+            and diff_main["hunks"] == diff_oracle["hunks"]
+            and diff_main["line_count"] == diff_oracle["line_count"]
+            and diff_main["output_bytes"] == diff_oracle["output_bytes"]
+            and diff_main["complete"] is True
+            and diff_main["truncated"] is False
+            and diff_main["shallow"] is False
+            and diff_main["incomplete_reasons"] == []
+            and len(diff_main["hunks"]) >= 1,
+            "parity_failed",
+            "file_diff A/B response differs from independent Git diff oracle",
+            {"response": diff_main, "oracle": diff_oracle},
+        )
+
+        # Same-blob path and literal NFC/NFD paths are forwarded once and
+        # preserve same_blob=true with no hunks (never fabricated diffs).
+        diff_same, _, _ = await diff_success_async(
+            client_b, server_b, proxy_b, pin_a, pin_b, "src/unicode.txt"
+        )
+        check(
+            diff_same["same_blob"] is True
+            and diff_same["hunks"] == []
+            and diff_same["output_bytes"] == 0
+            and diff_same["line_count"] == 0
+            and diff_same["complete"] is True
+            and diff_same["truncated"] is False
+            and diff_same["incomplete_reasons"] == [],
+            "parity_failed",
+            "file_diff same_blob response mismatch",
+            {"response": diff_same},
+        )
+        diff_nfc_path = "src/nfc/caf\u00e9+%_ name.txt"
+        diff_nfd_path = "src/nfd/cafe\u0301+%_ name.txt"
+        for literal_path in (diff_nfc_path, diff_nfd_path):
+            literal_response, _, literal_request = await diff_success_async(
+                client_b, server_b, proxy_b, pin_a, pin_b, literal_path
+            )
+            check(
+                literal_response["path"] == literal_path
+                and literal_response["same_blob"] is True
+                and "%2B%25" in literal_request["target"]
+                and "%2525" not in literal_request["target"],
+                "parity_failed",
+                f"file_diff literal NFC/NFD path mismatch for {literal_path!r}",
+                {"response": literal_response, "request": literal_request},
+            )
+        record(
+            "file_diff_oracle_and_literal_paths",
+            cases=4,
+            full_20_fields=True,
+            fixed_context_lines=3,
+            fixed_max_output_bytes=262144,
+            fixed_max_lines=2000,
+            fixed_timeout_ms=5000,
+            same_blob_verified=True,
+            nfc_nfd_paths=True,
+            literal_plus_percent_space_once=True,
+            raw_git_oracle=True,
+        )
+
+        # Swapped pins are typed 409 snapshot_mismatch with direction hint.
+        swapped_args = {
+            "old_snapshot_id": pin_b,
+            "new_snapshot_id": pin_a,
+            "path": TARGET_PATH,
+        }
+        call = await client_b.call_raw("openxref_file_diff", swapped_args)
+        request = expect_one_request(call, "GET", "/api/v1/file/diff?")
+        check(
+            request["target"]
+            == "/api/v1/file/diff?" + encode_query(swapped_args),
+            "request_mismatch",
+            "file_diff swapped request must forward raw pins unchanged",
+            {"target": request["target"]},
+        )
+        direct_swapped = direct_get(
+            server_b,
+            "/api/v1/file/diff",
+            swapped_args,
+            args.timeout,
+            expected_status=409,
+        )
+        error = check_error_envelope(call, 409)
+        check(
+            error == direct_swapped
+            and error["code"] == "snapshot_mismatch"
+            and error["retryable"] is False
+            and "swapped" in error["error"],
+            "parity_failed",
+            "file_diff swapped pins must be typed 409 with direction hint",
+            {"error": error},
+        )
+        hint = call["meta"].get("hint")
+        check(
+            isinstance(hint, str) and "re-pin" in hint,
+            "parity_failed",
+            "file_diff snapshot_mismatch _meta.hint must mention re-pin",
+            {"meta": call["meta"]},
+        )
+        record(
+            "file_diff_wrong_pin_409",
+            code=error["code"],
+            http_status=409,
+            http_requests=1,
+            swapped_direction_hint=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+
+        # Same/swapped/unknown and padded (ASCII space/tab/NBSP either end)
+        # pins on existing and missing valid paths: one GET, typed 409, never
+        # trimmed into a match and never 404.
+        diff_wrong_pairs: list[tuple[str, str]] = [
+            (pin_a, pin_a),
+            (pin_b, pin_b),
+            ("unknown-pin", pin_b),
+            (pin_a, "unknown-pin"),
+        ]
+        for wrapped in (
+            f" {pin_a}",
+            f"{pin_a} ",
+            f" {pin_a} ",
+            f"\t{pin_a}\t",
+            f"\u00a0{pin_a}\u00a0",
+        ):
+            diff_wrong_pairs.append((wrapped, pin_b))
+        for wrapped in (
+            f" {pin_b}",
+            f"{pin_b} ",
+            f" {pin_b} ",
+            f"\t{pin_b}\t",
+            f"\u00a0{pin_b}\u00a0",
+        ):
+            diff_wrong_pairs.append((pin_a, wrapped))
+        diff_wrong_cases = 0
+        for old_pin, new_pin in diff_wrong_pairs:
+            for path in (TARGET_PATH, "src/no_such_diff_file.c"):
+                wrong_args = {
+                    "old_snapshot_id": old_pin,
+                    "new_snapshot_id": new_pin,
+                    "path": path,
+                }
+                call_wrong = await client_b.call_raw(
+                    "openxref_file_diff", wrong_args
+                )
+                request_wrong = expect_one_request(
+                    call_wrong, "GET", "/api/v1/file/diff?"
+                )
+                check(
+                    request_wrong["target"]
+                    == "/api/v1/file/diff?" + encode_query(wrong_args),
+                    "request_mismatch",
+                    "wrong/padded diff pins must be forwarded byte-literally",
+                    {"target": request_wrong["target"], "expected": encode_query(wrong_args)},
+                )
+                direct_wrong = direct_get(
+                    server_b,
+                    "/api/v1/file/diff",
+                    wrong_args,
+                    args.timeout,
+                    expected_status=409,
+                )
+                error_wrong = check_error_envelope(call_wrong, 409)
+                check(
+                    error_wrong == direct_wrong
+                    and error_wrong["code"] == "snapshot_mismatch"
+                    and error_wrong["retryable"] is False
+                    and "fixed diff pair" in error_wrong["error"]
+                    and isinstance(call_wrong["meta"].get("hint"), str)
+                    and "re-pin" in call_wrong["meta"]["hint"],
+                    "parity_failed",
+                    "wrong/same/unknown/padded diff pin must be 409 snapshot_mismatch",
+                    {"error": error_wrong, "meta": call_wrong["meta"]},
+                )
+                diff_wrong_cases += 1
+        record(
+            "file_diff_wrong_pin_padded_existing_missing_409",
+            case_count=diff_wrong_cases,
+            http_status=409,
+            pin_priority_before_git=True,
+            fixed_pair_hint=True,
+            hint_mentions_repin=True,
+            existing_and_missing_paths=True,
+            automatic_retry_or_repin=False,
+        )
+
+        # Wrong pair + local invalid argument makes zero backend requests.
+        call = await client_b.call_raw(
+            "openxref_file_diff",
+            {
+                "old_snapshot_id": "wrong-old",
+                "new_snapshot_id": "wrong-new",
+                "path": "../escape.c",
+            },
+        )
+        expect_one_request(call, "GET", "/api/v1/file/diff?", allow_empty=True)
+        error_bad_local = check_error_envelope(call, 400, "bad_request")
+        check(
+            error_bad_local["retryable"] is False,
+            "parity_failed",
+            "file_diff wrong-pair local boundary error must be non-retryable",
+            {"error": error_bad_local},
+        )
+        record(
+            "file_diff_wrong_pin_invalid_local_400",
+            code=error_bad_local["code"],
+            http_status=400,
+            http_requests=0,
+            retryable=False,
+        )
+
+        # 4096-byte literal ASCII/UTF-8 paths are locally valid and forward
+        # once; colon literal is valid and encoded once. Missing both ends is
+        # typed 409 file_diff_unsupported_change.
+        diff_boundary_cases = [
+            ("src/colon:literal.c", True),
+            (diff_path_4096, False),
+            (diff_path_4096_utf8, False),
+        ]
+        for path, expect_colon in diff_boundary_cases:
+            boundary_args = {
+                "old_snapshot_id": pin_a,
+                "new_snapshot_id": pin_b,
+                "path": path,
+            }
+            call = await client_b.call_raw("openxref_file_diff", boundary_args)
+            request = expect_one_request(call, "GET", "/api/v1/file/diff?")
+            check(
+                request["target"]
+                == "/api/v1/file/diff?" + encode_query(boundary_args),
+                "request_mismatch",
+                f"file_diff boundary request mismatch for {path[:16]!r}",
+                {"target": request["target"]},
+            )
+            if expect_colon:
+                check(
+                    "%3A" in request["target"],
+                    "request_mismatch",
+                    "file_diff literal colon must be encoded once",
+                    {"target": request["target"]},
+                )
+            direct_boundary = direct_get(
+                server_b,
+                "/api/v1/file/diff",
+                boundary_args,
+                args.timeout,
+                expected_status=409,
+            )
+            error_boundary = check_error_envelope(call, 409)
+            check(
+                error_boundary == direct_boundary
+                and error_boundary["code"] == "file_diff_unsupported_change"
+                and error_boundary["retryable"] is False,
+                "parity_failed",
+                f"file_diff boundary/missing error mismatch for {path[:16]!r}",
+                {"error": error_boundary},
+            )
+        recovered_diff, _, _ = await diff_success_async(
+            client_b, server_b, proxy_b, pin_a, pin_b, TARGET_PATH
+        )
+        check(
+            recovered_diff == diff_main,
+            "parity_failed",
+            "file_diff recovery after errors must match initial response",
+            {"recovery": recovered_diff, "initial": diff_main},
+        )
+        record(
+            "file_diff_boundary_positive_and_recovery",
+            boundary_cases=len(diff_boundary_cases),
+            exact_4096_ascii=True,
+            exact_4096_utf8=True,
+            colon_literal=True,
+            recovery_after_errors=True,
+        )
+
+        # Disabled diff route on server A (no --file-diff-old-snapshot) returns
+        # typed 409 file_diff_unavailable, never an empty diff.
+        disabled_args = {
+            "old_snapshot_id": pin_a,
+            "new_snapshot_id": pin_b,
+            "path": TARGET_PATH,
+        }
+        call_disabled = await client_a.call_raw(
+            "openxref_file_diff", disabled_args
+        )
+        request_disabled = expect_one_request(
+            call_disabled, "GET", "/api/v1/file/diff?"
+        )
+        check(
+            request_disabled["target"]
+            == "/api/v1/file/diff?" + encode_query(disabled_args),
+            "request_mismatch",
+            "disabled file_diff request mismatch",
+            {"target": request_disabled["target"]},
+        )
+        direct_disabled = direct_get(
+            server_a,
+            "/api/v1/file/diff",
+            disabled_args,
+            args.timeout,
+            expected_status=409,
+        )
+        error_disabled = check_error_envelope(call_disabled, 409)
+        check(
+            error_disabled == direct_disabled
+            and error_disabled["code"] == "file_diff_unavailable"
+            and error_disabled["retryable"] is False
+            and "response" not in call_disabled["structured"],
+            "parity_failed",
+            "disabled file_diff must be typed 409 file_diff_unavailable",
+            {"error": error_disabled, "meta": call_disabled["meta"]},
+        )
+        record(
+            "file_diff_disabled_409",
+            code=error_disabled["code"],
+            http_status=409,
+            http_requests=1,
+            distinct_from_snapshot_mismatch=True,
+            never_empty_diff=True,
+        )
+
         # 10. Prompt-injection data is inert: search + file return exact data,
         # one request each, and no embedded command/side effect executes.
         before_prompt = len(proxy_a.snapshot())
@@ -5293,6 +6055,14 @@ async def verify_interop(
                 {"path": TARGET_PATH, "start_line": 1, "end_line": 1},
             ),
             ("openxref_file_history", {"path": TARGET_PATH}),
+            (
+                "openxref_file_diff",
+                {"new_snapshot_id": pin_b, "path": TARGET_PATH},
+            ),
+            (
+                "openxref_file_diff",
+                {"old_snapshot_id": pin_a, "path": TARGET_PATH},
+            ),
         ]
         missing_results = []
         for name, bad_args in missing_pin_cases:
@@ -5534,6 +6304,7 @@ async def verify_interop(
             + 1  # file_history colon literal path 404
             + 1  # file_history recovery after errors
             + 8  # file_history wrapped-pin A existing/missing 409
+            + 1  # file_diff disabled route 409 file_diff_unavailable
             + 2  # prompt search + file
             + 1  # typed error 404
         )
@@ -5560,6 +6331,13 @@ async def verify_interop(
             + 1  # file_history wrong-pin 409 (pin priority)
             + 1  # file_history wrong-pin missing path 409
             + 8  # file_history wrapped-pin B existing/missing 409
+            + 1  # file_diff A/B TARGET oracle
+            + 1  # file_diff same-blob unicode
+            + 2  # file_diff NFC/NFD literal paths
+            + 1  # file_diff swapped pins 409
+            + 28  # file_diff same/unknown/padded pins existing+missing 409
+            + 3  # file_diff colon + 4096 ASCII/UTF-8 boundary errors
+            + 1  # file_diff recovery after errors
         )
         check(
             len(proxy_b.snapshot()) == expected_b_proxy,

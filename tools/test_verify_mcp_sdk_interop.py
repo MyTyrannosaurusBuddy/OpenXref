@@ -449,7 +449,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 13)
+        self.assertEqual(report["tools"]["count"], 14)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         checks = {c["name"]: c for c in report["checks"]}
         for required in (
@@ -497,6 +497,13 @@ class RealBinarySmokeTest(unittest.TestCase):
             "file_history_wrong_pin_wrapped_existing_missing_409",
             "file_history_wrong_pin_invalid_local_400",
             "file_history_boundary_positive_and_recovery",
+            "file_diff_local_structural_400",
+            "file_diff_oracle_and_literal_paths",
+            "file_diff_wrong_pin_409",
+            "file_diff_wrong_pin_padded_existing_missing_409",
+            "file_diff_wrong_pin_invalid_local_400",
+            "file_diff_boundary_positive_and_recovery",
+            "file_diff_disabled_409",
             "prompt_injection_inert_data",
             "missing_pin_local_typed_400",
             "wrong_pin_409_no_auto_repin",
@@ -621,6 +628,55 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(checks["file_history_boundary_positive_and_recovery"]["missing_404"], True)
         self.assertIs(checks["file_history_boundary_positive_and_recovery"]["colon_literal"], True)
         self.assertIs(checks["file_history_boundary_positive_and_recovery"]["recovery_after_errors"], True)
+        self.assertEqual(checks["file_diff_local_structural_400"]["http_requests"], 0)
+        self.assertEqual(checks["file_diff_local_structural_400"]["case_count"], 51)
+        self.assertIs(checks["file_diff_local_structural_400"]["retryable"], False)
+        self.assertEqual(checks["file_diff_oracle_and_literal_paths"]["cases"], 4)
+        self.assertIs(checks["file_diff_oracle_and_literal_paths"]["full_20_fields"], True)
+        self.assertEqual(checks["file_diff_oracle_and_literal_paths"]["fixed_context_lines"], 3)
+        self.assertEqual(checks["file_diff_oracle_and_literal_paths"]["fixed_max_output_bytes"], 262144)
+        self.assertEqual(checks["file_diff_oracle_and_literal_paths"]["fixed_max_lines"], 2000)
+        self.assertEqual(checks["file_diff_oracle_and_literal_paths"]["fixed_timeout_ms"], 5000)
+        self.assertIs(checks["file_diff_oracle_and_literal_paths"]["same_blob_verified"], True)
+        self.assertIs(checks["file_diff_oracle_and_literal_paths"]["nfc_nfd_paths"], True)
+        self.assertIs(checks["file_diff_oracle_and_literal_paths"]["literal_plus_percent_space_once"], True)
+        self.assertIs(checks["file_diff_oracle_and_literal_paths"]["raw_git_oracle"], True)
+        self.assertEqual(checks["file_diff_wrong_pin_409"]["code"], "snapshot_mismatch")
+        self.assertEqual(checks["file_diff_wrong_pin_409"]["http_status"], 409)
+        self.assertEqual(checks["file_diff_wrong_pin_409"]["http_requests"], 1)
+        self.assertIs(checks["file_diff_wrong_pin_409"]["swapped_direction_hint"], True)
+        self.assertIs(checks["file_diff_wrong_pin_409"]["hint_mentions_repin"], True)
+        self.assertIs(checks["file_diff_wrong_pin_409"]["automatic_retry_or_repin"], False)
+        self.assertEqual(
+            checks["file_diff_wrong_pin_padded_existing_missing_409"]["case_count"],
+            28,
+        )
+        self.assertIs(
+            checks["file_diff_wrong_pin_padded_existing_missing_409"]["pin_priority_before_git"],
+            True,
+        )
+        self.assertIs(
+            checks["file_diff_wrong_pin_padded_existing_missing_409"]["fixed_pair_hint"],
+            True,
+        )
+        self.assertIs(
+            checks["file_diff_wrong_pin_padded_existing_missing_409"]["existing_and_missing_paths"],
+            True,
+        )
+        self.assertEqual(checks["file_diff_wrong_pin_invalid_local_400"]["code"], "bad_request")
+        self.assertEqual(checks["file_diff_wrong_pin_invalid_local_400"]["http_status"], 400)
+        self.assertEqual(checks["file_diff_wrong_pin_invalid_local_400"]["http_requests"], 0)
+        self.assertIs(checks["file_diff_wrong_pin_invalid_local_400"]["retryable"], False)
+        self.assertEqual(checks["file_diff_boundary_positive_and_recovery"]["boundary_cases"], 3)
+        self.assertIs(checks["file_diff_boundary_positive_and_recovery"]["exact_4096_ascii"], True)
+        self.assertIs(checks["file_diff_boundary_positive_and_recovery"]["exact_4096_utf8"], True)
+        self.assertIs(checks["file_diff_boundary_positive_and_recovery"]["colon_literal"], True)
+        self.assertIs(checks["file_diff_boundary_positive_and_recovery"]["recovery_after_errors"], True)
+        self.assertEqual(checks["file_diff_disabled_409"]["code"], "file_diff_unavailable")
+        self.assertEqual(checks["file_diff_disabled_409"]["http_status"], 409)
+        self.assertEqual(checks["file_diff_disabled_409"]["http_requests"], 1)
+        self.assertIs(checks["file_diff_disabled_409"]["distinct_from_snapshot_mismatch"], True)
+        self.assertIs(checks["file_diff_disabled_409"]["never_empty_diff"], True)
         self.assertIs(checks["partial_refs"]["is_error"], False)
         self.assertIs(checks["prompt_injection_inert_data"]["marker_created"], False)
         self.assertIs(report["cleanup"]["temp_dir_removed"], True)
@@ -628,8 +684,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 87)
-        self.assertEqual(report["proxy_requests"]["b_count"], 25)
+        self.assertEqual(report["proxy_requests"]["a_count"], 88)
+        self.assertEqual(report["proxy_requests"]["b_count"], 62)
 
     def test_cleanup_failure_is_not_reported_as_success(self) -> None:
         binary = str(Path(os.environ["XREF_BIN"]).resolve())
