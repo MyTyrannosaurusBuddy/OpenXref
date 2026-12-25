@@ -167,8 +167,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         fail("binary_not_found", f"binary not found: {args.binary}")
     if args.repeats < 3:
         fail("invalid_argument", "--repeats must be >= 3")
-    if args.warmup < 0:
-        fail("invalid_argument", "--warmup must be >= 0")
+    if args.warmup < 1:
+        fail("invalid_argument", "--warmup must be >= 1 (at least one discarded warmup pass is required)")
     if not (args.timeout > 0 and math.isfinite(args.timeout)):
         fail("invalid_argument", "--timeout must be positive finite")
     if not args.corpus and not args.fetch:
@@ -547,9 +547,26 @@ def resolve_toolchain(args: argparse.Namespace, tc: dict[str, Any]) -> dict[str,
             attempts.append({"check": label, "path": str(path), "result": "sha256_mismatch", "expected": expected, "actual": actual})
             raise ToolchainBlocker("opengrok_toolchain_mismatch", f"{label} sha256 does not match pinned toolchain manifest", attempts)
     ctags_hash = sha256_file(ctags_path)
-    if ctags_path.name.lower().endswith(".exe") and ctags_hash != ctags_spec["executable"]["sha256"]:
-        attempts.append({"check": "ctags_executable", "path": str(ctags_path), "result": "sha256_mismatch", "expected": ctags_spec["executable"]["sha256"], "actual": ctags_hash})
-        raise ToolchainBlocker("opengrok_toolchain_mismatch", "ctags executable sha256 does not match pinned toolchain manifest", attempts)
+    ctags_bytes = ctags_path.stat().st_size
+    ctags_profiles = ctags_spec.get("profiles") or {}
+    if ctags_path.name.lower().endswith(".exe"):
+        ctags_profile = "windows_msys2_reference"
+        profile_spec = ctags_profiles.get(ctags_profile)
+        if not profile_spec or profile_spec.get("source_attribution") != "msys2_packages":
+            attempts.append({"check": "ctags_profile", "path": str(ctags_path), "result": "profile_missing_in_manifest", "profile": ctags_profile})
+            raise ToolchainBlocker("opengrok_toolchain_mismatch", "Windows ctags profile is missing from pinned toolchain manifest", attempts)
+        if ctags_hash != profile_spec["executable"]["sha256"] or ctags_bytes != profile_spec["executable"]["bytes"]:
+            attempts.append({"check": "ctags_executable", "path": str(ctags_path), "result": "sha256_or_size_mismatch", "profile": ctags_profile, "expected": profile_spec["executable"], "actual": {"sha256": ctags_hash, "bytes": ctags_bytes}})
+            raise ToolchainBlocker("opengrok_toolchain_mismatch", "Windows ctags executable does not match pinned MSYS2 reference profile", attempts)
+    elif os.name != "nt":
+        ctags_profile = "posix_native_source"
+        profile_spec = ctags_profiles.get(ctags_profile)
+        if not profile_spec or profile_spec.get("source_attribution") != "universal_ctags_source_release":
+            attempts.append({"check": "ctags_profile", "path": str(ctags_path), "result": "profile_missing_in_manifest", "profile": ctags_profile})
+            raise ToolchainBlocker("opengrok_toolchain_mismatch", "native ctags profile is missing from pinned toolchain manifest", attempts)
+    else:
+        attempts.append({"check": "ctags_profile", "path": str(ctags_path), "result": "unrecognized_windows_ctags_without_exe_suffix"})
+        raise ToolchainBlocker("opengrok_toolchain_mismatch", "Windows ctags must be the pinned MSYS2 ctags.exe profile", attempts)
 
     java_ver = run_capture([str(java_path), "-version"], timeout=30)
     java_output = (java_ver["stdout"] + java_ver["stderr"]).decode("utf-8", "replace").strip()
@@ -581,13 +598,41 @@ def resolve_toolchain(args: argparse.Namespace, tc: dict[str, Any]) -> dict[str,
     if ctags_ver["returncode"] != 0 or not ctags_first.startswith(f"Universal Ctags {ctags_spec['version']}"):
         attempts.append({"check": "ctags_version", "path": str(ctags_path), "result": "version_mismatch", "expected": ctags_spec["version"], "actual_output": ctags_first})
         raise ToolchainBlocker("opengrok_toolchain_mismatch", "Universal Ctags version does not match pinned toolchain manifest", attempts)
+    if ctags_profile == "posix_native_source":
+        missing_fields = [field for field in profile_spec.get("required_version_fields", []) if field not in ctags_output]
+        if missing_fields:
+            attempts.append({"check": "ctags_native_build_evidence", "path": str(ctags_path), "result": "missing_version_fields", "missing_fields": missing_fields, "actual_output": ctags_output[:1000]})
+            raise ToolchainBlocker("opengrok_toolchain_mismatch", "native Universal Ctags build lacks required --version build/features attributes", attempts)
 
+    ctags_report: dict[str, Any] = {
+        "profile": ctags_profile,
+        "path": str(ctags_path),
+        "version": ctags_spec["version"],
+        "version_line": ctags_first,
+        "version_output": ctags_output,
+        "executable_sha256": ctags_hash,
+        "executable_bytes": ctags_bytes,
+    }
+    if ctags_profile == "windows_msys2_reference":
+        ctags_report.update({
+            "source_attribution": profile_spec["source_attribution"],
+            "packages": profile_spec["packages"],
+            "extract_note": profile_spec["extract_note"],
+        })
+    else:
+        ctags_report.update({
+            "source_attribution": profile_spec["source_attribution"],
+            "source_archive": profile_spec["source_archive"],
+            "required_version_fields": profile_spec["required_version_fields"],
+            "packages": [],
+        })
     toolchain = {
         "manifest": {
             "path": "tools/opengrok-basic.toolchain.json",
             "sha256": sha256_file(TOOLCHAIN_MANIFEST_PATH),
             "schema": tc["schema"],
         },
+        "profile": ctags_profile,
         "resolution_attempts": attempts,
         "java": {
             "path": str(java_path),
@@ -620,23 +665,16 @@ def resolve_toolchain(args: argparse.Namespace, tc: dict[str, Any]) -> dict[str,
             "catalina_jar_bytes": catalina_jar.stat().st_size,
             "source_archive": tomcat_spec["source_archive"],
         },
-        "ctags": {
-            "path": str(ctags_path),
-            "version": ctags_spec["version"],
-            "version_line": ctags_first,
-            "version_output": ctags_output,
-            "executable_sha256": ctags_hash,
-            "executable_bytes": ctags_path.stat().st_size,
-            "packages": ctags_spec["packages"],
-            "extract_note": ctags_spec["extract_note"],
-        },
+        "ctags": ctags_report,
         "run_method": tc["run_method"],
     }
     # Preserve exact shared run-method/source provenance for verifier comparison.
     toolchain["sources"] = {
+        "ctags_profile": ctags_profile,
         "opengrok_source_archive": opengrok_spec["source_archive"],
         "tomcat_source_archive": tomcat_spec["source_archive"],
-        "ctags_packages": ctags_spec["packages"],
+        "ctags_packages": profile_spec["packages"] if ctags_profile == "windows_msys2_reference" else [],
+        "ctags_source_archive": profile_spec.get("source_archive") if ctags_profile == "posix_native_source" else None,
         "java_reference": {k: java_spec[k] for k in ("required_major", "reference_version", "reference_vendor", "reference_version_output")},
         "run_method": tc["run_method"],
     }
@@ -1132,6 +1170,7 @@ def build_comparison(query: dict[str, Any], ox_norm: dict[str, Any], og_norm: di
 
 def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], BaseException | None]:
     started_all = time.perf_counter()
+    ensure(args.warmup >= 1, "benchmark requires at least one discarded warmup pass (--warmup >= 1)")
     queries_doc = json.loads(TASKS_PATH.read_text(encoding="utf-8"))
     corpus_manifest = json.loads(CORPUS_MANIFEST_PATH.read_text(encoding="utf-8"))
     toolchain_doc = json.loads(TOOLCHAIN_MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -1197,6 +1236,8 @@ def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], BaseExcepti
     try:
         files = load_corpus(args, corpus_manifest, work_dir)
         repo, capture_commit = create_capture_repo(work_dir, files)
+        expected_capture_commit = queries_doc["corpus"].get("capture_commit_expected")
+        ensure(capture_commit == expected_capture_commit, "capture commit differs from frozen expected slice capture commit", {"expected": expected_capture_commit, "actual": capture_commit})
         git_blobs: dict[str, bytes] = {}
         for entry in corpus_manifest["corpus"]["files"]:
             rel = entry["path"]
@@ -1208,6 +1249,37 @@ def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], BaseExcepti
 
         build_info = parse_build_info(args.binary)
         binary_bytes = Path(args.binary).read_bytes()
+        binary_sha256 = sha256_bytes(binary_bytes)
+        binary_size = len(binary_bytes)
+        xo_spec = toolchain_doc["openxref"]
+        baseline_commit = xo_spec["baseline_commit"]
+        baseline_ref = xo_spec["reference_baseline_binary"]
+        if build_info["version"] != xo_spec["version"] or build_info["index_format"] != xo_spec["index_format"]:
+            fail("binary_binding_invalid", "binary build-info version/index_format does not match pinned benchmark baseline", {"expected": {"version": xo_spec["version"], "index_format": xo_spec["index_format"]}, "actual": build_info})
+        diff_proc = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", baseline_commit, "--", *xo_spec["fresh_clean_build"]["production_tree_scope"]], capture_output=True, timeout=30)
+        production_tree_matches = diff_proc.returncode == 0
+        if not production_tree_matches:
+            fail("binary_binding_invalid", "current production Rust tree does not match pinned baseline commit", {"baseline_commit": baseline_commit, "scope": xo_spec["fresh_clean_build"]["production_tree_scope"], "git_diff_returncode": diff_proc.returncode})
+        if binary_sha256 == baseline_ref["sha256"]:
+            if binary_size != baseline_ref["size"] or build_info["commit"] != baseline_commit:
+                fail("binary_binding_invalid", "binary matches reference sha256 but size/commit does not match pinned baseline", {"expected": baseline_ref, "actual": {"size": binary_size, "commit": build_info["commit"]}})
+            build_kind = "baseline_commit_build"
+        else:
+            build_kind = "baseline_commit_build" if build_info["commit"] == baseline_commit else "fresh_clean_build_same_production_tree"
+        build_binding = {
+            "kind": build_kind,
+            "baseline_commit": baseline_commit,
+            "binary_build_commit": build_info["commit"],
+            "version": build_info["version"],
+            "index_format": build_info["index_format"],
+            "expected_index_format": xo_spec["index_format"],
+            "baseline_reference_binary": baseline_ref,
+            "binary_sha256": binary_sha256,
+            "binary_size": binary_size,
+            "production_tree_matches_baseline": True,
+            "production_tree_scope": xo_spec["fresh_clean_build"]["production_tree_scope"],
+            "clean_build": True,
+        }
         repo_head_result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
         repo_head = repo_head_result.stdout.strip() if repo_head_result.returncode == 0 else None
 
@@ -1253,9 +1325,10 @@ def run_benchmark(args: argparse.Namespace) -> tuple[dict[str, Any], BaseExcepti
         }
         report["binary"] = {
             "path": args.binary,
-            "sha256": sha256_bytes(binary_bytes),
-            "size": len(binary_bytes),
+            "sha256": binary_sha256,
+            "size": binary_size,
             "build_info": build_info,
+            "build_binding": build_binding,
             "repo_head": repo_head,
         }
         report["toolchain"] = {

@@ -49,6 +49,11 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(self.toolchain["ctags"]["version"], "6.2.1")
         self.assertEqual(self.toolchain["java"]["required_major"], 21)
         self.assertEqual(len(self.toolchain["ctags"]["packages"]), 11)
+        self.assertEqual(self.tasks["corpus"]["capture_commit_expected"], "773392c76a50a523b939b51487c31bc5a40a4534")
+        self.assertEqual(set(self.toolchain["ctags"]["profiles"].keys()), {"windows_msys2_reference", "posix_native_source"})
+        self.assertEqual(self.toolchain["ctags"]["profiles"]["posix_native_source"]["source_archive"]["sha256"], "2c63efe9e0e083dc50e6fdd8c5414781cc8873d8c8940cf553c01870ed962f8c")
+        self.assertEqual(self.toolchain["openxref"]["baseline_commit"], "8dfdec541ea0c9253ab2827664d664786cb89afd")
+        self.assertEqual(self.toolchain["openxref"]["index_format"], 22)
 
     def test_frozen_truth_oracle_counts(self):
         by_id = {q["id"]: q for q in self.tasks["queries"]}
@@ -106,6 +111,12 @@ class ManifestTest(unittest.TestCase):
 
         tampered = copy.deepcopy(self.tasks)
         tampered["corpus"]["digest_sha256"] = "0" * 64
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.validate_manifest(tampered, self.corpus, self.toolchain)
+        self.assertEqual(ctx.exception.code, "corpus_mismatch")
+
+        tampered = copy.deepcopy(self.tasks)
+        tampered["corpus"]["capture_commit_expected"] = "0" * 40
         with self.assertRaises(V.VerifyError) as ctx:
             V.validate_manifest(tampered, self.corpus, self.toolchain)
         self.assertEqual(ctx.exception.code, "corpus_mismatch")
@@ -271,6 +282,114 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         def run_method(r):
             r["toolchain"]["run_method"]["source_control"] = "git history indexed"
         self.mutate_and_expect(run_method, "toolchain_mismatch")
+
+    def test_warmup_zero_and_fixed_identity_mutations_rejected(self):
+        def warmup_zero(r):
+            r["benchmark"]["warmup"] = 0
+            r["warm_repeats"]["warmup_passes"] = 0
+        self.mutate_and_expect(warmup_zero, "aggregate_mismatch")
+
+        def warmup_passes_zero(r):
+            r["warm_repeats"]["warmup_passes"] = 0
+        self.mutate_and_expect(warmup_passes_zero, "aggregate_mismatch")
+
+        def capture_zero(r):
+            r["corpus"]["capture"]["capture_commit"] = "0" * 40
+        self.mutate_and_expect(capture_zero, "corpus_mismatch")
+
+        def binary_commit_zero(r):
+            r["binary"]["build_info"]["commit"] = "0" * 40
+        self.mutate_and_expect(binary_commit_zero, "binary_invalid")
+
+        def format_both_one(r):
+            r["binary"]["build_info"]["index_format"] = 1
+            r["index"]["index_format"] = 1
+        self.mutate_and_expect(format_both_one, "binary_invalid")
+
+        def binding_prod_false(r):
+            r["binary"]["build_binding"]["production_tree_matches_baseline"] = False
+        self.mutate_and_expect(binding_prod_false, "binary_invalid")
+
+        def binding_reference_tamper(r):
+            r["binary"]["build_binding"]["baseline_reference_binary"]["platform"] = "Other"
+        self.mutate_and_expect(binding_reference_tamper, "binary_invalid")
+
+        def binding_sha_tamper(r):
+            r["binary"]["build_binding"]["binary_sha256"] = "0" * 64
+        self.mutate_and_expect(binding_sha_tamper, "binary_invalid")
+
+    def test_fresh_clean_build_binding_accepted_and_kind_checked(self):
+        report = copy.deepcopy(self.report)
+        report["binary"]["sha256"] = "11" * 32
+        report["binary"]["size"] = 12345678
+        report["binary"]["build_info"]["commit"] = "e418f4152852558021642eb98ae6f3752ebbf398"
+        report["binary"]["build_binding"].update({
+            "kind": "fresh_clean_build_same_production_tree",
+            "binary_build_commit": "e418f4152852558021642eb98ae6f3752ebbf398",
+            "binary_sha256": "11" * 32,
+            "binary_size": 12345678,
+        })
+        result = V.verify_report(report, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
+        self.assertTrue(result["ok"])
+
+        bad = copy.deepcopy(report)
+        bad["binary"]["build_binding"]["kind"] = "baseline_commit_build"
+        with self.assertRaises(V.VerifyError) as ctx:
+            V.verify_report(bad, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
+        self.assertEqual(ctx.exception.code, "binary_invalid")
+
+    def test_native_ctags_profile_accepted_and_misattribution_rejected(self):
+        native = copy.deepcopy(self.report)
+        tc = native["toolchain"]
+        tc["profile"] = "posix_native_source"
+        ct = tc["ctags"]
+        ct["profile"] = "posix_native_source"
+        ct["source_attribution"] = "universal_ctags_source_release"
+        ct["source_archive"] = V.NATIVE_CTAGS_SOURCE
+        ct["packages"] = []
+        ct.pop("extract_note", None)
+        ct["required_version_fields"] = ["Compiled:", "Optional compiled features:"]
+        ct["executable_sha256"] = "aa4df56d" + "1" * 56
+        ct["executable_bytes"] = 654321
+        tc["sources"]["ctags_profile"] = "posix_native_source"
+        tc["sources"]["ctags_packages"] = []
+        tc["sources"]["ctags_source_archive"] = V.NATIVE_CTAGS_SOURCE
+        result = V.verify_report(native, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
+        self.assertTrue(result["ok"])
+
+        def expect_toolchain_mismatch(report):
+            with self.assertRaises(V.VerifyError) as ctx:
+                V.verify_report(report, self.tasks, self.corpus_manifest, self.toolchain, self.toolchain_sha)
+            self.assertEqual(ctx.exception.code, "toolchain_mismatch", ctx.exception.message)
+
+        def claim_msys2(s):
+            s["toolchain"]["ctags"]["packages"] = copy.deepcopy(self.toolchain["ctags"]["packages"])
+        expect_toolchain_mismatch((lambda r: (claim_msys2(r), r)[1])(copy.deepcopy(native)))
+
+        def wrong_native_source(s):
+            s["toolchain"]["ctags"]["source_archive"]["sha256"] = "0" * 64
+        expect_toolchain_mismatch((lambda r: (wrong_native_source(r), r)[1])(copy.deepcopy(native)))
+
+        def missing_build_fields(s):
+            s["toolchain"]["ctags"]["version_output"] = "Universal Ctags 6.2.1"
+        expect_toolchain_mismatch((lambda r: (missing_build_fields(r), r)[1])(copy.deepcopy(native)))
+
+        def native_hash_zero(s):
+            s["toolchain"]["ctags"]["executable_sha256"] = "0" * 64
+        expect_toolchain_mismatch((lambda r: (native_hash_zero(r), r)[1])(copy.deepcopy(native)))
+
+        def profile_label_windows(s):
+            s["toolchain"]["profile"] = "windows_msys2_reference"
+            s["toolchain"]["ctags"]["profile"] = "windows_msys2_reference"
+        expect_toolchain_mismatch((lambda r: (profile_label_windows(r), r)[1])(copy.deepcopy(native)))
+
+        def windows_claiming_native(s):
+            s["toolchain"]["ctags"]["source_archive"] = copy.deepcopy(V.NATIVE_CTAGS_SOURCE)
+        expect_toolchain_mismatch((lambda r: (windows_claiming_native(r), r)[1])(copy.deepcopy(self.report)))
+
+        def missing_profile(s):
+            del s["toolchain"]["profile"]
+        expect_toolchain_mismatch((lambda r: (missing_profile(r), r)[1])(copy.deepcopy(self.report)))
 
     def test_toolchain_index_and_webapp_evidence_tamper_rejected(self):
         def index_ms(r):
@@ -809,6 +928,13 @@ class BenchmarkCliBoundaryTest(unittest.TestCase):
             )
             self.assertNotEqual(bad_repeats.returncode, 0)
             self.assertEqual(json.loads(bad_repeats.stdout)["error"]["code"], "invalid_argument")
+
+            zero_warmup = subprocess.run(
+                [sys.executable, str(BENCH_PATH), "--binary", str(dummy), "--fetch", "--warmup", "0"],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(zero_warmup.returncode, 0)
+            self.assertEqual(json.loads(zero_warmup.stdout)["error"]["code"], "invalid_argument")
 
             missing_corpus = subprocess.run(
                 [sys.executable, str(BENCH_PATH), "--binary", str(dummy), "--out", "-"],

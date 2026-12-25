@@ -22,7 +22,8 @@
     "source_url_template": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/{path}",
     "truth_method": "Independent truth is recomputed from raw git-show blob bytes of the 7 pinned upstream files verified against Git blob SHA-1/SHA-256, including raw line, path, byte/UTF-16 occurrence and per-engine semantic oracles; no OpenXref or OpenGrok response is used to derive expected values.",
     "boundary": "Only seven real files from kernel/sched are included; not a full kernel tree or buildable kernel. Basic literal/text and file-path queries only; no AOSP/private tree, no full-tree benchmark, no semantic refs/symbol accuracy claim, no online performance numbers.",
-    "language_coverage": "C source and C header files (kernel/sched/*.c, *.h); OpenXref L1 tree-sitter heuristic index, OpenGrok C analyzer + Universal Ctags definitions; only text/path behavior compared."
+    "language_coverage": "C source and C header files (kernel/sched/*.c, *.h); OpenXref L1 tree-sitter heuristic index, OpenGrok C analyzer + Universal Ctags definitions; only text/path behavior compared.",
+    "capture_commit_expected": "773392c76a50a523b939b51487c31bc5a40a4534"
   },
   "queries": [
     {

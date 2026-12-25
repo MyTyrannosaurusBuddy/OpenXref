@@ -119,7 +119,116 @@
         "sha256": "5b9d8501886814d21a621635c28855737218c21dac97701a71b66e4ae8cd5e7e"
       }
     ],
-    "extract_note": "Download the pinned MSYS2 packages, verify each sha256, extract mingw64/bin/*.dll and ctags.exe into one bin directory (dependencies resolved in the pinned package set); ctags.exe is invoked with its bin directory on PATH."
+    "extract_note": "Download the pinned MSYS2 packages, verify each sha256, extract mingw64/bin/*.dll and ctags.exe into one bin directory (dependencies resolved in the pinned package set); ctags.exe is invoked with its bin directory on PATH.",
+    "profiles": {
+      "windows_msys2_reference": {
+        "platform_family": "windows",
+        "source_attribution": "msys2_packages",
+        "requires_executable_pin": true,
+        "executable": {
+          "filename": "ctags.exe",
+          "bytes": 1913095,
+          "sha256": "499bf496bbdb71aed4c37033d57d1c07c388c7e5aa3f5da5b16d0652db9210cd"
+        },
+        "packages": [
+          {
+            "name": "mingw-w64-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+            "bytes": 95428,
+            "sha256": "123768f30ae14ba654a6feb70f8526146a331bc85f831a91a549ffb3f6cbffc7"
+          },
+          {
+            "name": "mingw-w64-x86_64-cc-libs-16.2.0-8-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-cc-libs-16.2.0-8-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-cc-libs-16.2.0-8-any.pkg.tar.zst",
+            "bytes": 2479,
+            "sha256": "7210a03828cded09c751c442f27b085f73a96f945ebd9781b99270527e7dd433"
+          },
+          {
+            "name": "mingw-w64-x86_64-ctags-6.2.1-2-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-ctags-6.2.1-2-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-ctags-6.2.1-2-any.pkg.tar.zst",
+            "bytes": 971876,
+            "sha256": "3c15cd20c4c0033d484f15256f0205e1b8aa8f5532bc8a4d9d6de39d46129ee1"
+          },
+          {
+            "name": "mingw-w64-x86_64-jansson-2.15.1-1-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-jansson-2.15.1-1-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-jansson-2.15.1-1-any.pkg.tar.zst",
+            "bytes": 109623,
+            "sha256": "972c55228cf8fa0562da7b7e5df2691f3e7a9c6338955a5ce7dc28670f3cb9b2"
+          },
+          {
+            "name": "mingw-w64-x86_64-libiconv-1.19-1-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-libiconv-1.19-1-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libiconv-1.19-1-any.pkg.tar.zst",
+            "bytes": 745957,
+            "sha256": "21e334d0911f25de75d3e18e0697648bcecfa9658256d600cad0827d719c2f35"
+          },
+          {
+            "name": "mingw-w64-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+            "bytes": 39344,
+            "sha256": "d91352e827624a80a91a11bc164453156ff51ef5628098c33ddb4d5316134d07"
+          },
+          {
+            "name": "mingw-w64-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst",
+            "bytes": 831153,
+            "sha256": "5939674e6519082e2cb990f70ff0156a08876f85722d1178a3fdd7839fc38fb3"
+          },
+          {
+            "name": "mingw-w64-x86_64-libyaml-0.2.7-1-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-libyaml-0.2.7-1-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libyaml-0.2.7-1-any.pkg.tar.zst",
+            "bytes": 80530,
+            "sha256": "03942ab994ea178da7126b3b9c842e8a7e7be806fc164e3dbfc94cc1de9eda72"
+          },
+          {
+            "name": "mingw-w64-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+            "bytes": 2503444,
+            "sha256": "bce52874e5fa65990e479db6ee3312b18346a0e757456fa43ca41b21bfd279b5"
+          },
+          {
+            "name": "mingw-w64-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
+            "bytes": 61435,
+            "sha256": "dfe7fab66632eececc73d84053eae2be8dd2146ecefe0fc2133277706084d7ea"
+          },
+          {
+            "name": "mingw-w64-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+            "filename": "mingw-w64-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+            "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+            "bytes": 925000,
+            "sha256": "5b9d8501886814d21a621635c28855737218c21dac97701a71b66e4ae8cd5e7e"
+          }
+        ],
+        "extract_note": "Download the pinned MSYS2 packages, verify each sha256, extract mingw64/bin/*.dll and ctags.exe into one bin directory (dependencies resolved in the pinned package set); ctags.exe is invoked with its bin directory on PATH."
+      },
+      "posix_native_source": {
+        "platform_family": "posix",
+        "source_attribution": "universal_ctags_source_release",
+        "requires_executable_pin": false,
+        "source_archive": {
+          "url": "https://github.com/universal-ctags/ctags/releases/download/v6.2.1/universal-ctags-6.2.1.tar.gz",
+          "bytes": 3122094,
+          "sha256": "2c63efe9e0e083dc50e6fdd8c5414781cc8873d8c8940cf553c01870ed962f8c"
+        },
+        "version": "6.2.1",
+        "required_version_prefix": "Universal Ctags 6.2.1",
+        "required_version_fields": [
+          "Compiled:",
+          "Optional compiled features:"
+        ],
+        "note": "Native POSIX build from the pinned official Universal Ctags 6.2.1 source release; executable hash/bytes and full --version output are recorded from the actual fresh binary, not claimed as MSYS2 packages. Native builds are not byte-pinned across compilers/platforms."
+      }
+    }
   },
   "java": {
     "required_major": 21,
@@ -132,5 +241,24 @@
     "opengrok_webapp": "Copy extracted source.war into temp Tomcat copy webapps/source, patch WEB-INF/web.xml CONFIGURATION context-param to temp configuration.xml, patch connector port and bind address=127.0.0.1 in temp conf/server.xml, run catalina.bat run (Windows) / catalina.sh run (POSIX) with JAVA_HOME set; wait for /source/api/v1/system/ping == 200.",
     "source_control": "OpenGrok sourceRoot contains the same 7 hash-verified files without .git (no history index); OpenXref capture repo contains the same 7 blobs and truth is read via git show.",
     "query_api": "OpenGrok GET /source/api/v1/search?full=...|path=...; OpenXref GET /api/v1/search?snapshot_id=...&q=... or /api/v1/files/basename|basename-prefix endpoints."
+  },
+  "openxref": {
+    "baseline_commit": "8dfdec541ea0c9253ab2827664d664786cb89afd",
+    "version": "0.1.0",
+    "index_format": 22,
+    "reference_baseline_binary": {
+      "platform": "Windows 11 AMD64",
+      "size": 21292544,
+      "sha256": "09e920f14b5c82f1e88e3916f7719de6affdc6965220bace27532b0040d5f171"
+    },
+    "fresh_clean_build": {
+      "allowed": true,
+      "production_tree_scope": [
+        "crates/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "note": "A fresh clean build from a checked-out commit whose production Rust tree (crates/, Cargo.toml, Cargo.lock) matches the pinned baseline commit is allowed with explicit build_binding metadata; cross-platform binary sha256/size are recorded, not required equal to the Windows reference."
+    }
   }
 }

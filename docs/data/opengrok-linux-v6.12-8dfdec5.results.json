@@ -20617,12 +20617,34 @@
       "dirty_label": "false",
       "index_format": 22
     },
-    "repo_head": "f16e25f5830ab175476fd05a08515763af10b6da"
+    "repo_head": "f16e25f5830ab175476fd05a08515763af10b6da",
+    "build_binding": {
+      "kind": "baseline_commit_build",
+      "baseline_commit": "8dfdec541ea0c9253ab2827664d664786cb89afd",
+      "binary_build_commit": "8dfdec541ea0c9253ab2827664d664786cb89afd",
+      "version": "0.1.0",
+      "index_format": 22,
+      "expected_index_format": 22,
+      "baseline_reference_binary": {
+        "platform": "Windows 11 AMD64",
+        "size": 21292544,
+        "sha256": "09e920f14b5c82f1e88e3916f7719de6affdc6965220bace27532b0040d5f171"
+      },
+      "binary_sha256": "09e920f14b5c82f1e88e3916f7719de6affdc6965220bace27532b0040d5f171",
+      "binary_size": 21292544,
+      "production_tree_matches_baseline": true,
+      "production_tree_scope": [
+        "crates/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "clean_build": true
+    }
   },
   "toolchain": {
     "manifest": {
       "path": "tools/opengrok-basic.toolchain.json",
-      "sha256": "4787fa9be9b928a27d8db8032e56567936438cef66eabc6e22018a6d71e4e7db",
+      "sha256": "5d4b4febb81d9adbc57110bcefa15e89293b8c860f997e4a8a6c324ea772a7c7",
       "schema": "openxref-opengrok-basic-toolchain-v1"
     },
     "resolution_attempts": [],
@@ -20751,7 +20773,9 @@
           "sha256": "5b9d8501886814d21a621635c28855737218c21dac97701a71b66e4ae8cd5e7e"
         }
       ],
-      "extract_note": "Download the pinned MSYS2 packages, verify each sha256, extract mingw64/bin/*.dll and ctags.exe into one bin directory (dependencies resolved in the pinned package set); ctags.exe is invoked with its bin directory on PATH."
+      "extract_note": "Download the pinned MSYS2 packages, verify each sha256, extract mingw64/bin/*.dll and ctags.exe into one bin directory (dependencies resolved in the pinned package set); ctags.exe is invoked with its bin directory on PATH.",
+      "profile": "windows_msys2_reference",
+      "source_attribution": "msys2_packages"
     },
     "run_method": {
       "opengrok_indexer": "java -jar <opengrok.jar> -c <ctags> -s <sourceRoot> -d <dataRoot> -v -W <configuration.xml>",
@@ -20860,7 +20884,9 @@
         "opengrok_webapp": "Copy extracted source.war into temp Tomcat copy webapps/source, patch WEB-INF/web.xml CONFIGURATION context-param to temp configuration.xml, patch connector port and bind address=127.0.0.1 in temp conf/server.xml, run catalina.bat run (Windows) / catalina.sh run (POSIX) with JAVA_HOME set; wait for /source/api/v1/system/ping == 200.",
         "source_control": "OpenGrok sourceRoot contains the same 7 hash-verified files without .git (no history index); OpenXref capture repo contains the same 7 blobs and truth is read via git show.",
         "query_api": "OpenGrok GET /source/api/v1/search?full=...|path=...; OpenXref GET /api/v1/search?snapshot_id=...&q=... or /api/v1/files/basename|basename-prefix endpoints."
-      }
+      },
+      "ctags_profile": "windows_msys2_reference",
+      "ctags_source_archive": null
     },
     "index_ms": {
       "openxref": 2153.515,
@@ -20907,7 +20933,8 @@
       "deployment": "expanded pinned source.war into temp copy of Tomcat; patched WEB-INF/web.xml CONFIGURATION to temp configuration.xml and temp conf/server.xml connector port/address; default Tomcat webapps removed only in temp copy",
       "production_modified": false,
       "temp_workdir_cleaned": true
-    }
+    },
+    "profile": "windows_msys2_reference"
   },
   "index": {
     "pin": "gen-1798179985019",
