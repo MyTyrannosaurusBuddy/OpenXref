@@ -135,6 +135,9 @@ jobs:
       - name: MCP real-project workflow benchmark verifier and negative controls
         shell: bash
         run: python3 tools/test_bench_mcp_real_project.py -v
+      - name: OpenGrok basic comparison benchmark verifier and negative controls
+        shell: bash
+        run: python3 tools/test_bench_opengrok_basic.py -v
       - name: Symbol substring recall baseline harness negative controls
         shell: bash
         run: python3 tools/test_bench_symbol_substring_recall.py -v

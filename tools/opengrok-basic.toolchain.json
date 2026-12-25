@@ -1,0 +1,136 @@
+{
+  "schema": "openxref-opengrok-basic-toolchain-v1",
+  "opengrok": {
+    "version": "1.15.1",
+    "revision": "3e069b91beb9c7b105bd03405079a44ce298f0bf",
+    "source_archive": {
+      "url": "https://github.com/oracle/opengrok/releases/download/1.15.1/opengrok-1.15.1.tar.gz",
+      "bytes": 94489639,
+      "sha256": "c490ca63c8714987ff7b6263f384597fa389ffb34b49090a242bc5477ec9e4b5"
+    },
+    "jar": {
+      "path": "opengrok-1.15.1/lib/opengrok.jar",
+      "bytes": 2216914,
+      "sha256": "a6b3b97fadb08bfdfa5adc481c42aa8db274f8d8be3018e9cc243c72e66fc376"
+    },
+    "source_war": {
+      "path": "opengrok-1.15.1/lib/source.war",
+      "bytes": 56548287,
+      "sha256": "2fb576bc464b307a5cd78b4ae0b6a90a5e1f248f894a926a8893fdf3ccb2c8f8"
+    }
+  },
+  "tomcat": {
+    "version": "10.1.62",
+    "source_archive": {
+      "url": "https://archive.apache.org/dist/tomcat/tomcat-10/v10.1.62/bin/apache-tomcat-10.1.62.zip",
+      "bytes": 15292448,
+      "sha256": "6786ffd97dc0d3f7776bd0aa4ae3dcf9a2e0f77c92414e72579bfe36271a50b1"
+    },
+    "catalina_jar": {
+      "path": "apache-tomcat-10.1.62/lib/catalina.jar",
+      "bytes": 1897475,
+      "sha256": "95c690953cba0227c7c558bbf4f8e73b61db2407f3c625b727bec1c204d70609"
+    }
+  },
+  "ctags": {
+    "version": "6.2.1",
+    "version_line": "Universal Ctags 6.2.1, Copyright (C) 2015-2025 Universal Ctags Team",
+    "executable": {
+      "filename": "ctags.exe",
+      "bytes": 1913095,
+      "sha256": "499bf496bbdb71aed4c37033d57d1c07c388c7e5aa3f5da5b16d0652db9210cd"
+    },
+    "packages": [
+      {
+        "name": "mingw-w64-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+        "bytes": 95428,
+        "sha256": "123768f30ae14ba654a6feb70f8526146a331bc85f831a91a549ffb3f6cbffc7"
+      },
+      {
+        "name": "mingw-w64-x86_64-cc-libs-16.2.0-8-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-cc-libs-16.2.0-8-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-cc-libs-16.2.0-8-any.pkg.tar.zst",
+        "bytes": 2479,
+        "sha256": "7210a03828cded09c751c442f27b085f73a96f945ebd9781b99270527e7dd433"
+      },
+      {
+        "name": "mingw-w64-x86_64-ctags-6.2.1-2-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-ctags-6.2.1-2-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-ctags-6.2.1-2-any.pkg.tar.zst",
+        "bytes": 971876,
+        "sha256": "3c15cd20c4c0033d484f15256f0205e1b8aa8f5532bc8a4d9d6de39d46129ee1"
+      },
+      {
+        "name": "mingw-w64-x86_64-jansson-2.15.1-1-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-jansson-2.15.1-1-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-jansson-2.15.1-1-any.pkg.tar.zst",
+        "bytes": 109623,
+        "sha256": "972c55228cf8fa0562da7b7e5df2691f3e7a9c6338955a5ce7dc28670f3cb9b2"
+      },
+      {
+        "name": "mingw-w64-x86_64-libiconv-1.19-1-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-libiconv-1.19-1-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libiconv-1.19-1-any.pkg.tar.zst",
+        "bytes": 745957,
+        "sha256": "21e334d0911f25de75d3e18e0697648bcecfa9658256d600cad0827d719c2f35"
+      },
+      {
+        "name": "mingw-w64-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+        "bytes": 39344,
+        "sha256": "d91352e827624a80a91a11bc164453156ff51ef5628098c33ddb4d5316134d07"
+      },
+      {
+        "name": "mingw-w64-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst",
+        "bytes": 831153,
+        "sha256": "5939674e6519082e2cb990f70ff0156a08876f85722d1178a3fdd7839fc38fb3"
+      },
+      {
+        "name": "mingw-w64-x86_64-libyaml-0.2.7-1-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-libyaml-0.2.7-1-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libyaml-0.2.7-1-any.pkg.tar.zst",
+        "bytes": 80530,
+        "sha256": "03942ab994ea178da7126b3b9c842e8a7e7be806fc164e3dbfc94cc1de9eda72"
+      },
+      {
+        "name": "mingw-w64-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+        "bytes": 2503444,
+        "sha256": "bce52874e5fa65990e479db6ee3312b18346a0e757456fa43ca41b21bfd279b5"
+      },
+      {
+        "name": "mingw-w64-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-wineditline-2.208-1-any.pkg.tar.zst",
+        "bytes": 61435,
+        "sha256": "dfe7fab66632eececc73d84053eae2be8dd2146ecefe0fc2133277706084d7ea"
+      },
+      {
+        "name": "mingw-w64-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+        "filename": "mingw-w64-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+        "url": "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+        "bytes": 925000,
+        "sha256": "5b9d8501886814d21a621635c28855737218c21dac97701a71b66e4ae8cd5e7e"
+      }
+    ],
+    "extract_note": "Download the pinned MSYS2 packages, verify each sha256, extract mingw64/bin/*.dll and ctags.exe into one bin directory (dependencies resolved in the pinned package set); ctags.exe is invoked with its bin directory on PATH."
+  },
+  "java": {
+    "required_major": 21,
+    "reference_version_output": "openjdk version \"21.0.10\" 2026-01-20 LTS\nOpenJDK Runtime Environment Temurin-21.0.10+7 (build 21.0.10+7-LTS)\nOpenJDK 64-Bit Server VM Temurin-21.0.10+7 (build 21.0.10+7-LTS, mixed mode, sharing)",
+    "reference_vendor": "Eclipse Adoptium",
+    "reference_version": "21.0.10+7-LTS"
+  },
+  "run_method": {
+    "opengrok_indexer": "java -jar <opengrok.jar> -c <ctags> -s <sourceRoot> -d <dataRoot> -v -W <configuration.xml>",
+    "opengrok_webapp": "Copy extracted source.war into temp Tomcat copy webapps/source, patch WEB-INF/web.xml CONFIGURATION context-param to temp configuration.xml, patch connector port and bind address=127.0.0.1 in temp conf/server.xml, run catalina.bat run (Windows) / catalina.sh run (POSIX) with JAVA_HOME set; wait for /source/api/v1/system/ping == 200.",
+    "source_control": "OpenGrok sourceRoot contains the same 7 hash-verified files without .git (no history index); OpenXref capture repo contains the same 7 blobs and truth is read via git show.",
+    "query_api": "OpenGrok GET /source/api/v1/search?full=...|path=...; OpenXref GET /api/v1/search?snapshot_id=...&q=... or /api/v1/files/basename|basename-prefix endpoints."
+  }
+}
