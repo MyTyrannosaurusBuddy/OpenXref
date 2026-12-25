@@ -30460,3 +30460,90 @@ test('file find large-file target window preserves find state, does not commit s
     findRequests.filter((url) => url.includes('needle=boomFind')),
   ).toHaveLength(1)
 })
+
+test('file find snapshot error hides/disables the entry and invalidates results/highlight while keeping the readable file and filebar text stable', async ({
+  page,
+}) => {
+  await installMocks(page, {
+    fileFindCapability: true,
+    spans: (url) => ({
+      ...defaultSpans,
+      path: url.searchParams.get('path') ?? 'src/systemcalls.c',
+      start_line: Number(url.searchParams.get('start_line') ?? '0'),
+      end_line: Number(url.searchParams.get('end_line') ?? '0'),
+    }),
+    fileFind: (url) => {
+      const path = url.searchParams.get('path') ?? ''
+      const needle = url.searchParams.get('needle') ?? ''
+      return {
+        json: fileFindBody(SNAPSHOT, path, needle, [
+          fileFindEntry(3, 4, needle, 35),
+        ]),
+      }
+    },
+  })
+  let failXref = false
+  await page.route(/\/api\/v1\/xref\?/, async (route) => {
+    if (!failXref) {
+      await route.fallback()
+      return
+    }
+    await route.fulfill({
+      status: 409,
+      json: {
+        error: 'index snapshot changed',
+        code: 'snapshot_mismatch',
+        retryable: false,
+      },
+    })
+  })
+  await openPanicFile(page)
+  const urlBefore = page.url()
+  const historyBefore = await page.evaluate(() => history.length)
+  const sourceBefore = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __xrefView: { state: { doc: { toString: () => string } } }
+        }
+      ).__xrefView.state.doc.toString(),
+  )
+  await page.locator('.file-find-open').click()
+  await expect(page.locator('.file-find-input')).toBeFocused()
+  await page.locator('.file-find-input').fill('panic')
+  await page.locator('.file-find-input').press('Enter')
+  await expect(page.locator('.file-find-hit')).toHaveCount(1)
+  const filebarTextBefore = await page.locator('#filebar').textContent()
+  expect(filebarTextBefore).toContain('Find in file')
+
+  failXref = true
+  await clickSymbol(page, 'panic')
+  await expect(page.locator('#stats')).toContainText(
+    'The index snapshot changed. Reload to continue.',
+  )
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('.file-find-hit')).toHaveCount(0)
+  await expect(page.locator('.file-find-outcome')).toHaveCount(0)
+  await expect(page.locator('.file-find-match')).toHaveCount(0)
+  const entry = page.locator('.file-find-open')
+  await expect(entry).toHaveCount(1)
+  await expect(entry).toBeHidden()
+  await expect(entry).toBeDisabled()
+  expect(await page.locator('#filebar').textContent()).toBe(filebarTextBefore)
+  await entry.evaluate((element) => (element as HTMLButtonElement).click())
+  await expect(page.locator('#file-find')).toBeHidden()
+  await expect(page.locator('#filebar')).toContainText('systemcalls.c')
+  await expect(page.locator('.cm-content')).toContainText('panic')
+  expect(
+    await page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            __xrefView: { state: { doc: { toString: () => string } } }
+          }
+        ).__xrefView.state.doc.toString(),
+    ),
+  ).toBe(sourceBefore)
+  expect(page.url()).toBe(urlBefore)
+  expect(await page.evaluate(() => history.length)).toBe(historyBefore)
+})

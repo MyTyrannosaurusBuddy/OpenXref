@@ -769,7 +769,20 @@ function showSnapshotError(
   preserveSymbolSuggestions = false,
 ) {
   currentFilePin = null
-  invalidateFileFindForNavigation()
+  // Keep the filebar text stable for existing callers that surface a scoped
+  // 409 while the file stays readable, but hide/disable the fixed-pin Find
+  // entry and invalidate its state/highlight: no usable entry remains.
+  invalidateFileFindForNavigation({ keepEntry: true })
+  for (const button of Array.from(
+    filebarEl.querySelectorAll<HTMLButtonElement>('.file-find-open'),
+  )) {
+    button.hidden = true
+    button.disabled = true
+    button.setAttribute('aria-disabled', 'true')
+    // .file-link sets an author display value, which overrides the user-agent
+    // [hidden] rule; clear it inline so the invalid-pin entry is not shown.
+    button.style.display = 'none'
+  }
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
   if (!preserveSymbolSuggestions) invalidateSymbolPrefixSuggestions()
@@ -5647,6 +5660,7 @@ class FileFindHttpError extends Error {
 
 function fileFindEntryAvailable(): boolean {
   return (
+    !snapshotErrorShown &&
     fileFindCapability &&
     currentPath !== null &&
     currentFilePin !== null &&
