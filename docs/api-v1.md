@@ -1295,6 +1295,8 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
 - `410 file_history_page_unavailable`：token 未知、已过期、已过最长存活、
   已终态/失败清理、被容量清理或服务重启后不可用。
 - `429 file_history_pages_capacity_reached`：活跃会话达到上限（确定性拒绝）。
+- `503 busy`：既有 admission queue timeout（`retryable=true`，带
+  `Retry-After: 1`；不隐式重试）。
 - 既有 #70/#83 映射：`409 snapshot_revision_unavailable`（dirty/unknown/
   legacy/非 Git 快照）、`409 history_repository_unavailable`（非 Git/未配置
   root）、`409 history_repository_unsupported`（partial/promisor 等）、
@@ -1304,6 +1306,26 @@ HEAD→GET 自动回退去执行有状态 handler（否则会真实打开/推进
 - 错误响应沿用共享 `{error,code,retryable}` envelope（`retryable` 仅 503
   `busy` 为 true）；`docs/api/schemas/error.schema.json` enum 已加入上述新
   code。审计覆盖：不新增/改变 one-shot 错误。
+
+**机器可验证契约（#180）**：`docs/api/openapi-v1.yaml` 的
+`GET /api/v1/file/history/pages` 与 §4.7 目录路由共享
+`docs/api/schemas/history-pages-response.schema.json`（闭集 18 字段）+
+`history-pages-entry.schema.json`（闭集 7 字段），请求使用显式 structured
+query oneOf `history-pages-query.schema.json`（初始
+`snapshot_id`+`path`+可选严格整数 `page_size` 1..100 默认 20；续页 only
+`page_token`），并逐状态约束真实错误 code/retryable + HEAD `405`/`Allow: GET`
+非 JSON 空体零副作用。HTTP 实测补充：`page_size` 解码后必须是纯 ASCII 数字
+（允许前导 `0`，如 `020` -> 20；`%32` -> 2；带符号/空白/小数/空/越界仍
+400）；空/纯空白/语法畸形 `page_token` 为 `400 invalid_page_token`，与其它
+参数混用为 `400 bad_request`；合法 token（含其 key）可被 percent-encode
+一次，二次编码为 `invalid_page_token`；HTTP adapter 没有额外的 4096 字节
+token 长度规则（超长但语法非法仍是 `invalid_page_token`，不是独立 code）。
+字节长度、跨字段比较、原始 transport 限制及合法 partial/token 组合详见
+`docs/api/schema-contract.md` §Fixed-snapshot paged history contract。公开
+样例只用虚构不可用 token `example-token-not-live`，不记录真实 session token。
+真实 HTTP schema 测试（production defaults）在
+`tools/test_api_v1_schema.py`；受控低 cap/短 TTL/假时钟/router 选项用例仍由
+下列 #84/#96 Rust 测试覆盖。
 
 **测试**：
 
@@ -1743,6 +1765,8 @@ HEAD→GET 自动回退去执行有状态 handler，也不打开会话、不预�
 - `410 directory_history_page_unavailable`：token 未知、已过期、已过最长存活、
   已终态/失败清理、被容量清理或服务重启后不可用。
 - `429 directory_history_pages_capacity_reached`：活跃会话达到上限（确定性拒绝）。
+- `503 busy`：既有 admission queue timeout（`retryable=true`，带
+  `Retry-After: 1`；不隐式重试）。
 - 既有映射：`409 snapshot_revision_unavailable`（dirty/unknown/legacy/非 Git
   快照或 recorded commit 非法）、`409 history_repository_unavailable`（未配置
   root 或非 Git/非单一 top-level）、`409 history_repository_unsupported`
@@ -1753,6 +1777,19 @@ HEAD→GET 自动回退去执行有状态 handler，也不打开会话、不预�
 - 错误响应沿用共享 `{error,code,retryable}` envelope（`retryable` 仅 503
   `busy` 为 true）；`docs/api/schemas/error.schema.json` enum 已加入上述新
   code。审计覆盖：不新增/改变 #93 one-shot、#84 合法 token 续页响应与工具协议。
+
+**机器可验证契约（#180）**：与 §4.5 文件路由共享同一套
+`docs/api/schemas/history-pages-response.schema.json`（闭集 18 字段）+
+`history-pages-entry.schema.json`（闭集 7 字段）+ structured query oneOf
+`history-pages-query.schema.json`；OpenAPI 中两条路由各自固定目录
+`rename_boundary_note`、route 错误 code/retryable 和 HEAD `405`/`Allow: GET`
+非 JSON 空体零副作用，同时保留目录 first-parent 语义与目录 rename 说明，
+不混入文件路径或 first-parent 语义。HTTP 实测查询编码/`page_size` 数字规则/
+`page_token` 空、纯空白、percent、二次编码、混合形状及无独立 4096 字节
+token 规则与 §4.5 相同；详见 `docs/api/schema-contract.md`
+§Fixed-snapshot paged history contract。真实 HTTP schema 测试在
+`tools/test_api_v1_schema.py`（production defaults）；受控低 cap/短 TTL/假时钟
+router 用例仍由下列 #96 Rust 测试覆盖。
 
 **测试**：
 

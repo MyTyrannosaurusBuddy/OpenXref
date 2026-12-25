@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/history-pages-entry.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot paged history entry",
+  "description": "Shared seven-field commit metadata entry for both paged history endpoints. It carries commit metadata only; no diff, source bytes, work counters, file id or directory/view fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "commit",
+    "parents",
+    "author_name",
+    "author_email",
+    "author_time",
+    "committer_time",
+    "subject"
+  ],
+  "properties": {
+    "commit": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Full lowercase 40- or 64-hex Git commit id."
+    },
+    "parents": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Parent commit ids in commit-header order; empty for a root commit and two or more entries for a merge commit."
+    },
+    "author_name": { "type": "string" },
+    "author_email": { "type": "string" },
+    "author_time": {
+      "type": "integer",
+      "description": "Signed Unix seconds parsed from the commit author header (not constrained non-negative)."
+    },
+    "committer_time": {
+      "type": "integer",
+      "description": "Signed Unix seconds parsed from the commit committer header (not constrained non-negative)."
+    },
+    "subject": {
+      "type": "string",
+      "description": "First line of the commit message with a trailing CR stripped; not truncated or rewritten."
+    }
+  }
+}

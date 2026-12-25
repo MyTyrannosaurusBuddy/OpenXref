@@ -1,4 +1,4 @@
-# API v1 contract slice: search + file/spans + fixed-snapshot file find
+# API v1 contract slice: search + file/spans + fixed-snapshot file find + paged history
 
 `docs/api/openapi-v1.yaml` and `docs/api/schemas/*.schema.json` are a
 **validation slice of the existing HTTP v1 implementation**, not a new API or
@@ -8,7 +8,12 @@ a change to any response:
 - `GET /api/v1/file` → `file-response.schema.json`
 - `GET /api/v1/file/find` → `file-find-response.schema.json` (#156)
 - `GET /api/v1/xref/spans` → `spans-response.schema.json`
-- shared typed error envelope → `error.schema.json`
+- `GET /api/v1/file/history/pages` and
+  `GET /api/v1/directory/history/pages` → shared
+  `history-pages-response.schema.json` (#180), closed
+  `history-pages-entry.schema.json`, and structured
+  `history-pages-query.schema.json`
+- shared typed error envelope → `error.schema.json` (unchanged by #180)
 
 `/api/v1/file/find` (#156) is a thin read-only adapter over #154
 `Searcher::file_literal_find`: strict four-parameter query whitelist
@@ -138,19 +143,212 @@ XREF_BIN=$PWD/target/release/xref python3 tools/test_api_v1_schema.py -v
 Requires Python packages `jsonschema` and `pyyaml`; the CI package job installs
 them and runs this command against the release binary.
 
+## Fixed-snapshot paged history contract (#180)
+
+`GET /api/v1/file/history/pages` (#84) and
+`GET /api/v1/directory/history/pages` (#96) are stateful loopback-opt-in
+routes sharing `history-pages-response.schema.json` (closed 18-field response)
+and `history-pages-entry.schema.json` (closed 7-field entry:
+`commit`, `parents`, `author_name`, `author_email`, `author_time`,
+`committer_time`, `subject`). `recorded_commit` and entry times are signed
+Unix-second integers (not constrained non-negative); `commits_scanned` and
+`output_bytes` are non-negative session-cumulative counters; `page_size` is
+strictly 1..100 and budgets are positive up to the server limits
+(`max_commits_scanned` <=256, `max_output_bytes` <=262144; production defaults
+are exactly 256/262144 and controlled router options may be lower). Both
+routes keep their existing semantics rather than being flattened: file history
+is for one literal repo-relative blob path (renames not followed);
+directory history is first-parent for one literal non-root repo-relative
+directory tree path (directory renames appear as same-path deletion plus
+addition at the new path, not followed). Their route-specific OpenAPI response
+schemas pin the exact `rename_boundary_note`; `renames_followed` is always
+`false`.
+
+**Legal completeness/token combinations.** The schema encodes only
+implementation invariants expressible in Draft 2020-12 JSON Schema:
+`complete=true` iff `range_exhausted=true` and `incomplete_reasons=[]`;
+complete/truncated require `has_next=false`; `truncated=true` iff
+`incomplete_reasons` contains `commit_scan_limit_reached` or
+`output_byte_limit_reached`; `shallow=true` iff `incomplete_reasons` contains
+`shallow_repository`; `incomplete_reasons` is a unique subset of those three
+exact strings (emitted in that fixed order); `has_next=true` requires a
+non-empty string `next_page_token` and `has_next=false` requires `null` (server
+adapter sets token iff `has_next`). This still preserves all legal partial
+pages: a middle page with a next token is incomplete with empty reasons;
+terminal empty partial scan-cap/output-cap/shallow pages have `has_next=false`,
+`next_page_token=null`, `complete=false` and reasons; shallow pages may have
+`range_exhausted=true`/`truncated=false`; output cap may have
+`range_exhausted=true`/`truncated=true`; a terminal empty complete page is
+legal. Cross-field numeric comparisons (`commits_scanned <=
+max_commits_scanned`, `output_bytes <= max_output_bytes`,
+`len(entries) <= page_size`) and reason array order cannot be expressed by
+standard JSON Schema keywords and are documented here instead.
+
+**Query shapes and OpenAPI limitation.** The authoritative request shape is
+`history-pages-query.schema.json` (`oneOf` initial vs continuation, both closed)
+referenced by each operation's `x-query-schema` extension and
+`components.schemas.HistoryPagesQuery`. OpenAPI 3.1 individual `in: query`
+parameters cannot express mutually exclusive shapes via independent `required`
+flags, so all four parameters are truthfully `required: false`; the initial
+shape requires `snapshot_id` + `path` and optional integer `page_size` 1..100
+default 20, while continuation permits only non-empty opaque `page_token`.
+Mixed shapes, duplicate keys (including percent-encoded key variants),
+unknown/budget/root/commit/revision parameters and malformed percent/UTF-8
+keys or values are 400 `bad_request`. Values are percent-decoded once with
+strict UTF-8 validation; no second decode or writeback. Measured HTTP edge
+behavior: `page_size` must decode to ASCII digits only (no sign/whitespace/
+fraction; leading zeros are tolerated, e.g. `020` -> 20; `%32` -> 2);
+`snapshot_id` is 400 only when `trim().is_empty()` and otherwise compared
+byte-literally without trimming (padded/wrong -> 409 `snapshot_mismatch`,
+before root/Git/capacity/session work); `path` is literal normalized
+non-root repo-relative and never trimmed/case-folded/Unicode-normalized, with
+the server enforcing <=4096 UTF-8 bytes (JSON Schema `maxLength:4096` counts
+code points, so a multi-byte path can pass the schema yet receive 400; real
+HTTP tests cover this). Empty/whitespace-only or malformed-syntax continuation
+`page_token` returns 400 `invalid_page_token`, while mixing it with any other
+key returns 400 `bad_request`; a valid token may be percent-encoded once
+(including its key), double encoding fails `invalid_page_token`, and the HTTP
+adapter applies no separate application-level 4096-byte token-length rule
+(syntax-invalid long tokens are `invalid_page_token`, not a distinct 413/code).
+These are HTTP measured behaviors; no stricter MCP local token-shape rule is
+claimed as HTTP behavior.
+
+**Route errors (exact status/code/retryable).** `error.schema.json` is
+unchanged. Each route's OpenAPI responses constrain the actual typed codes:
+- `200`: shared 18-field schema + exact route rename note.
+- `400`: `bad_request` or `invalid_page_token`, `retryable=false`.
+- `404`: `not_found` (missing path / file not blob / directory missing or not
+  tree at recorded commit), `retryable=false`.
+- `409`: `snapshot_mismatch` (initial raw pin mismatch/padded),
+  `file_history_pages_unavailable` / `directory_history_pages_unavailable`
+  (route disabled by default; explicit loopback `--file-history-pages` /
+  `--directory-history-pages` opt-in only), route
+  `*_history_page_mismatch` (altered/wrong-type/snapshot/path/position token
+  binding; cross-type `dhp1`/`fhp1` rejected without consuming),
+  route `*_history_page_conflict` (consumed/concurrent duplicate; later page
+  not consumed), `snapshot_revision_unavailable` (dirty/unknown/legacy/non-Git
+  recorded source revision), `history_repository_unavailable`,
+  `history_repository_unsupported`, `history_object_missing` (missing
+  commit/ancestor/tree/object; session cleaned so token replay is 410). All
+  `retryable=false`.
+- `410`: route `*_history_page_unavailable` (unknown/expired/terminal/failed/
+  restart-cleared), `retryable=false`; explicit new first request required.
+- `429`: route `*_history_pages_capacity_reached` (active session capacity,
+  production default 32; deterministic, `retryable=false`); recovery only
+  after an existing session finishes/fails/expires.
+- `500`: `history_git_unsupported` or `internal`, `retryable=false`.
+- `503`: `busy`, `retryable=true` with `Retry-After: 1` for admission queue
+  timeout only; no implicit server retry.
+- `HEAD`: always `405` + `Allow: GET` with an empty non-JSON body (not an
+  error envelope) and zero store/session/token/capacity/Git side effects; it
+  never creates or consumes a page session. No implicit re-pin, replay,
+  retry or preflight exists.
+
+Public examples use only the fictitious unusable token placeholder
+`example-token-not-live`; real session tokens are process-local secrets and
+must not be recorded in docs/schemas.
+
+**Public sample response/error shapes (fictitious values; token placeholder
+`example-token-not-live` is not a live session token).** Initial file request
+`GET /api/v1/file/history/pages?snapshot_id=gen-example&path=src%2Fexample.c&page_size=1`
+returns 200 (directory route uses the same 18-field model with its own
+`rename_boundary_note` and first-parent directory semantics):
+
+```json
+{
+  "snapshot_id": "gen-example",
+  "recorded_commit": "1111111111111111111111111111111111111111",
+  "path": "src/example.c",
+  "page_size": 1,
+  "max_commits_scanned": 256,
+  "max_output_bytes": 262144,
+  "entries": [
+    {
+      "commit": "1111111111111111111111111111111111111111",
+      "parents": ["2222222222222222222222222222222222222222"],
+      "author_name": "Example Author",
+      "author_email": "example@example.invalid",
+      "author_time": 1700000000,
+      "committer_time": 1700000001,
+      "subject": "Example commit"
+    }
+  ],
+  "commits_scanned": 1,
+  "output_bytes": 211,
+  "has_next": true,
+  "range_exhausted": false,
+  "complete": false,
+  "truncated": false,
+  "shallow": false,
+  "renames_followed": false,
+  "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+  "incomplete_reasons": [],
+  "next_page_token": "example-token-not-live"
+}
+```
+
+Continuation sample query shape: `GET /api/v1/file/history/pages?page_token=example-token-not-live`
+(only `page_token`, never combined with initial fields). Representative typed
+errors (`error.schema.json` envelope; HEAD is not this envelope):
+
+```json
+{"error":"GET /api/v1/file/history/pages is not enabled; start xref serve with --file-history-pages on a loopback bind address","code":"file_history_pages_unavailable","retryable":false}
+{"error":"invalid page_token","code":"invalid_page_token","retryable":false}
+{"error":"page_token has already been consumed or superseded","code":"file_history_page_conflict","retryable":false}
+{"error":"page_token is unavailable or expired","code":"file_history_page_unavailable","retryable":false}
+{"error":"active history page sessions reached server capacity 32","code":"file_history_pages_capacity_reached","retryable":false}
+{"error":"query queue exceeded 10000 ms","code":"busy","retryable":true}
+```
+
+Directory errors use the directory-prefixed codes; `429`/`410`/`409` never
+implicitly retry or re-pin. `HEAD` returns bare `405` + `Allow: GET` with empty
+body (not JSON).
+
+**Executable validation and controlled-vs-production distinction.** New
+`tools/test_api_v1_schema.py` coverage starts real `xref serve` processes over
+independent real temporary Git fixtures (real A/B/merge commits and dirty
+snapshot, Unicode/space/literal `%` path) with production defaults:
+file/directory single-page (`page_size` 100 and omitted/default 20),
+multi-page (`page_size` 1 and 2; existing controlled Rust directory tests also
+cover page_size 20 multi-page), leading-zero/percent-encoded `page_size`,
+18/7-field closed schema and `$ref` resolution, complete/middle/terminal/empty
+partial legal combinations (schema acceptance for scan cap/shallow/output cap/
+combined), real production-default empty output-cap partial (>262144-byte
+entry) for both routes, real `.git/shallow` partial for both routes, missing
+object mid-session typed `409 history_object_missing` + `410` replay + restore
+recovery, dirty/non-Git/partial-marker typed `409`s for both routes, default
+disabled `409` for both routes, wrong/padded pin and priority, mixed/duplicate/
+illegal encoding/unknown/budget query `400`s, path byte-limit `400`
+(including 2000 CJK code points passing schema `maxLength` yet exceeding 4096
+UTF-8 bytes), cross-type token `409` without consumption, consumed token
+conflict, unknown/altered/terminal-replay `410`, HEAD `405`/Allow GET/empty
+non-JSON body/no side effects on initial, token and malformed positions, and
+schema mutation negative controls in both directions. Controlled low-cap
+scan-cap, 429 capacity, short TTL/fake-clock/max-lifetime, completion-time
+idle refresh and concurrent duplicate-token authority remain covered by the
+existing Rust real router/TCP tests in
+`crates/xref-server/tests/file_history_pages.rs` and
+`directory_history_pages.rs` (not run as production-default CLI processes in
+Python); the Python suite validates the exact scan-cap/shallow/output-cap
+response shapes against the closed schema and the route `429`/error envelope
+code/retryable contract from OpenAPI.
+
 ## Covered and intentionally uncovered
 
-Covered: only the four paths and schemas above (`search`, `file`,
-`file/find`, `xref/spans`), their query constraints and clamp semantics
-documented in the OpenAPI parameters, the shared typed error envelope,
-snapshot pin semantics, the spans/search completeness flags and the #156
-literal find three-outcome/typed-error contract (including
-`file_content_unavailable` and fixed 8 MiB `scan_budget_bytes`).
+Covered: the six paths and schemas above (`search`, `file`, `file/find`,
+`xref/spans`, `file/history/pages`, `directory/history/pages`), their query
+constraints and clamp/strict semantics documented in OpenAPI and
+`history-pages-query.schema.json`, the shared typed error envelope, snapshot
+pin semantics, the spans/search completeness flags, the #156 literal find
+three-outcome/typed-error contract (including `file_content_unavailable` and
+fixed 8 MiB `scan_budget_bytes`), and the #180 shared closed paged-history
+model/query oneOf/route error contract.
 
 Uncovered in this slice: `/api/v1/xref`, `/refs`, `/symbols`, `/files`,
 `/file/symbols`, `/include`, `/tree`, `/stats`, `/workspace`,
-`/snapshots`, `/capabilities`; response headers other than `Retry-After`
-documentation; CLI JSON, the Agent Context response-envelope schema, MCP and
+`/snapshots`, `/capabilities`, `/file/history`, `/directory/history` (one-shot
+routes); response headers other than `Retry-After` documentation; CLI JSON,
+the Agent Context response-envelope schema, MCP local token/argument rules and
 full-schema generation. No compatible v1 response or handler was changed to
-fit a schema; the only added route/schema is the #156 `/api/v1/file/find`
-adapter over the already-accepted #154 library query.
+fit a schema; #180 only adds OpenAPI/JSON Schema contract files and validation
+tests, leaving #156 and #179 behavior untouched.

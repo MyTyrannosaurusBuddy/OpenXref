@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/history-pages-query.schema.json",
+  "title": "OpenXref API v1 paged history query shape",
+  "description": "Structured semantic query contract for GET /api/v1/file/history/pages and GET /api/v1/directory/history/pages: exactly one of the initial request shape (snapshot_id + path + optional strict page_size) or the continuation shape (only opaque page_token). This schema models decoded query fields, not URL transport. OpenAPI individual parameters cannot express a mutually exclusive oneOf shape, byte-length limits, cross-field coupling or raw percent-decoding/duplicate-key rejection; those transport rules are documented in docs/api/schema-contract.md and exercised by real HTTP tests. Values are percent-decoded once with strict UTF-8 validation and malformed/duplicate/unknown keys are rejected with 400 bad_request. No implicit re-pin, retry or preflight exists.",
+  "oneOf": [
+    { "$ref": "#/$defs/initialRequest" },
+    { "$ref": "#/$defs/continuationRequest" }
+  ],
+  "$defs": {
+    "initialRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["snapshot_id", "path"],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Required raw non-blank snapshot pin. The server only rejects all-whitespace values (trim().is_empty()) with 400 bad_request; any other value is kept byte-literal for exact comparison with the loaded snapshot_id, so padded or wrong pins return 409 snapshot_mismatch without trimming, re-pinning or opening a session."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "allOf": [
+            {
+              "not": {
+                "pattern": "[\\\\\\u0000-\\u001f\\u007f-\\u009f]"
+              }
+            },
+            {
+              "not": {
+                "pattern": "^/|/$|//"
+              }
+            },
+            {
+              "not": {
+                "pattern": "(^|/)\\.\\.?(/|$)"
+              }
+            }
+          ],
+          "description": "Required literal normalized non-root repo-relative path (blob for file route, directory tree for directory route). Server validation requires UTF-8 length <=4096 bytes, no NUL/control characters, no backslash, no absolute/leading/trailing slash or empty component, and no '.'/'..' component; values are not trimmed, case-folded or Unicode-normalized. JSON Schema maxLength counts code points, not UTF-8 bytes, so a multi-byte path can pass this schema yet be rejected by the server byte limit (real HTTP test covers this limitation)."
+        },
+        "page_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20,
+          "description": "Optional strict integer 1..100 (default 20), never clamped. On the HTTP wire the decoded value must consist only of ASCII decimal digits; signing (+/-), whitespace, fraction, empty or overflow is 400 bad_request while leading zeros are tolerated (e.g. 020 -> 20). OpenAPI/JSON Schema integer form cannot express those raw decimal serialization rules."
+        }
+      }
+    },
+    "continuationRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["page_token"],
+      "properties": {
+        "page_token": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Sole query parameter on continuation requests and opaque non-empty token from the previous 200 response's next_page_token (sample placeholder: example-token-not-live). Server-side syntax is route-specific opaque fhp1/dhp1 token format; clients must not parse or fabricate it. Empty/whitespace-only values are routed to continuation validation and return 400 invalid_page_token (not bad_request); combining page_token with snapshot_id/path/page_size or duplicate/unknown keys returns 400 bad_request. HTTP server enforces no separate application-level 4096-byte token length boundary beyond syntax validation. Continuation never changes page_size/budgets or re-opens/re-pins the session."
+        }
+      }
+    }
+  }
+}

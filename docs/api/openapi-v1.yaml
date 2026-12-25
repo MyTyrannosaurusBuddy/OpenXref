@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: OpenXref API v1 (search + file/spans slice)
+  title: OpenXref API v1 (search/file/spans/find + paged history slice)
   version: 1.0.0
   description: |
     Contract slice for existing read-only HTTP v1 endpoints. It documents the
@@ -12,6 +12,19 @@ info:
     effective server clamps: search limit and spans cap accept any non-negative
     integer and clamp it; spans byte budgets return 200 with truncated flags
     (no 413 response is emitted by these three paths).
+
+    The two loopback-opt-in paged history routes
+    (`GET /api/v1/file/history/pages`, `GET /api/v1/directory/history/pages`)
+    share the closed 18-field `history-pages-response.schema.json` model and
+    the closed 7-field `history-pages-entry.schema.json` entry. Their request
+    shape is the explicit structured `oneOf` contract in
+    `history-pages-query.schema.json` (initial snapshot/path/page_size shape
+    XOR continuation-only page_token shape). OpenAPI 3.1 individual query
+    parameter `required` flags cannot encode that mutual exclusion, so all
+    four parameters are documented as `required: false` and the operation
+    `x-query-schema` extension carries the authoritative oneOf shape; see
+    `docs/api/schema-contract.md` for raw transport/byte-length/cross-field
+    limitations.
 servers:
   - url: /
 paths:
@@ -248,8 +261,538 @@ paths:
           $ref: "#/components/responses/SnapshotMismatch"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/file/history/pages:
+    get:
+      operationId: fileHistoryPages
+      summary: Loopback-opt-in fixed-snapshot paged file history
+      description: >-
+        Stateful read-only paged file history for one literal normalized
+        repo-relative blob path at the loaded clean snapshot pin (#84). Each
+        request is exactly one of two mutually exclusive query shapes described
+        by the structured `x-query-schema` oneOf: initial (`snapshot_id` +
+        `path` + optional strict integer `page_size` 1..100 default 20, never
+        clamped) or continuation (only opaque `page_token` from the previous
+        200 response); mixed shapes, unknown/duplicate keys and malformed
+        percent/UTF-8 encoding are 400 bad_request. Values decode once;
+        `snapshot_id` is rejected with 400 only when all-whitespace and is
+        otherwise kept byte-literal for exact pin comparison (padded/wrong pins
+        are 409 snapshot_mismatch before root/Git/capacity/session work);
+        `path` is literal normalized non-root repo-relative with no trim/case
+        folding/Unicode normalization (<=4096 UTF-8 bytes server limit; JSON
+        Schema cannot express byte length). File history is for this literal
+        blob path only; renames are not followed. The route is disabled by
+        default and returns 409 file_history_pages_unavailable unless the
+        server was started with the explicit loopback-only
+        `--file-history-pages` opt-in. Query parameters cannot change
+        snapshot pin, root, commit, page_size limits, budgets, TTLs or session
+        capacity. Continuation never re-pins, reopens, replays or preflights;
+        HEAD is explicitly 405 with `Allow: GET`, empty non-JSON body and zero
+        side effects.
+      x-query-schema:
+        $ref: "./schemas/history-pages-query.schema.json"
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: false
+          description: >-
+            Initial request shape only (with `path`; mutually exclusive with
+            `page_token`). Required key in the structured oneOf initial shape
+            even though OpenAPI cannot mark a conditional query parameter
+            required. Raw non-blank pin: all-whitespace is 400 bad_request;
+            any other value is compared byte-literally without trimming, so
+            wrong/padded pins return 409 snapshot_mismatch without re-pin.
+          schema:
+            type: string
+            minLength: 1
+        - name: path
+          in: query
+          required: false
+          description: >-
+            Initial request shape only. Required key in the structured oneOf
+            initial shape. Literal normalized non-root repo-relative blob path;
+            decoded once, never trimmed/case-folded/Unicode-normalized.
+            Server enforces UTF-8 byte length <=4096, no NUL/control
+            characters, no backslash, no leading/trailing slash or empty
+            segment, no '.'/'..' segment. Missing/empty/invalid path is 400
+            bad_request; missing or non-blob path at the recorded commit is
+            404 not_found; pin mismatch takes 409 priority.
+          schema:
+            type: string
+            minLength: 1
+        - name: page_size
+          in: query
+          required: false
+          description: >-
+            Initial request shape only; optional strict integer 1..100, default
+            20, never clamped. On the HTTP wire the decoded value must be only
+            ASCII decimal digits (no sign/whitespace/fraction); out-of-range,
+            malformed, empty or overflow values are 400 bad_request.
+            OpenAPI/JSON Schema integer form cannot express raw decimal wire
+            strictness or leading-zero tolerance.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: page_token
+          in: query
+          required: false
+          description: >-
+            Continuation request shape only: must be the sole query parameter
+            (mutually exclusive with `snapshot_id`/`path`/`page_size`). Opaque
+            non-empty token from the previous 200 response's
+            `next_page_token` (public sample placeholder:
+            `example-token-not-live`); clients must not parse or fabricate it.
+            Empty/whitespace-only or malformed-syntax token is 400
+            invalid_page_token; combining it with other parameters is 400
+            bad_request. No implicit re-pin/reopen/retry/preflight.
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: >-
+            Shared closed 18-field paged history response with route-specific
+            literal file rename boundary note.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileHistoryPagesResponse"
+        "400":
+          $ref: "#/components/responses/FileHistoryPagesBadRequest"
+        "404":
+          $ref: "#/components/responses/FileHistoryPagesNotFound"
+        "409":
+          $ref: "#/components/responses/FileHistoryPagesConflict"
+        "410":
+          $ref: "#/components/responses/FileHistoryPagesGone"
+        "429":
+          $ref: "#/components/responses/FileHistoryPagesCapacityReached"
+        "500":
+          $ref: "#/components/responses/FileHistoryPagesInternalError"
+        "503":
+          $ref: "#/components/responses/HistoryPagesServiceUnavailable"
+    head:
+      operationId: fileHistoryPagesHead
+      summary: HEAD is 405 Allow GET with zero side effects
+      description: >-
+        Always returns 405 with `Allow: GET` and an empty body (not a typed JSON
+        error envelope). The dedicated handler touches no store/session/token/
+        capacity/Git state, so HEAD neither creates nor consumes a page session
+        and a following GET at the same position succeeds unchanged.
+      responses:
+        "405":
+          $ref: "#/components/responses/HistoryPagesHeadNotAllowed"
+  /api/v1/directory/history/pages:
+    get:
+      operationId: directoryHistoryPages
+      summary: Loopback-opt-in fixed-snapshot paged first-parent directory history
+      description: >-
+        Stateful read-only paged first-parent directory history for one literal
+        normalized non-root repo-relative directory tree path at the loaded
+        clean snapshot pin (#96). Directory renames are not followed and appear
+        as a same-path deletion plus an addition at the new path. Each request
+        is exactly one of two mutually exclusive query shapes described by the
+        structured `x-query-schema` oneOf: initial (`snapshot_id` + `path` +
+        optional strict integer `page_size` 1..100 default 20, never clamped)
+        or continuation (only opaque `page_token` from the previous 200
+        response); mixed shapes, unknown/duplicate keys and malformed
+        percent/UTF-8 encoding are 400 bad_request. Values decode once;
+        `snapshot_id` is rejected with 400 only when all-whitespace and is
+        otherwise kept byte-literal for exact pin comparison (padded/wrong pins
+        are 409 snapshot_mismatch before root/Git/capacity/session work);
+        `path` is literal normalized non-root repo-relative with no trim/case
+        folding/Unicode normalization (<=4096 UTF-8 bytes server limit; JSON
+        Schema cannot express byte length). The route is disabled by default
+        and returns 409 directory_history_pages_unavailable unless the server
+        was started with the explicit loopback-only `--directory-history-pages`
+        opt-in. Query parameters cannot change snapshot pin, root, commit,
+        page_size limits, budgets, TTLs or session capacity. Continuation never
+        re-pins, reopens, replays or preflights; HEAD is explicitly 405 with
+        `Allow: GET`, empty non-JSON body and zero side effects.
+      x-query-schema:
+        $ref: "./schemas/history-pages-query.schema.json"
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: false
+          description: >-
+            Initial request shape only (with `path`; mutually exclusive with
+            `page_token`). Required key in the structured oneOf initial shape
+            even though OpenAPI cannot mark a conditional query parameter
+            required. Raw non-blank pin: all-whitespace is 400 bad_request;
+            any other value is compared byte-literally without trimming, so
+            wrong/padded pins return 409 snapshot_mismatch without re-pin.
+          schema:
+            type: string
+            minLength: 1
+        - name: path
+          in: query
+          required: false
+          description: >-
+            Initial request shape only. Required key in the structured oneOf
+            initial shape. Literal normalized non-root repo-relative directory
+            path; decoded once, never trimmed/case-folded/Unicode-normalized.
+            Server enforces UTF-8 byte length <=4096, no NUL/control
+            characters, no backslash, no leading/trailing slash or empty
+            segment, no '.'/'..' segment. Missing/empty/invalid path is 400
+            bad_request; missing directory or non-tree path at the recorded
+            commit is 404 not_found; pin mismatch takes 409 priority.
+          schema:
+            type: string
+            minLength: 1
+        - name: page_size
+          in: query
+          required: false
+          description: >-
+            Initial request shape only; optional strict integer 1..100, default
+            20, never clamped. On the HTTP wire the decoded value must be only
+            ASCII decimal digits (no sign/whitespace/fraction); out-of-range,
+            malformed, empty or overflow values are 400 bad_request.
+            OpenAPI/JSON Schema integer form cannot express raw decimal wire
+            strictness or leading-zero tolerance.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: page_token
+          in: query
+          required: false
+          description: >-
+            Continuation request shape only: must be the sole query parameter
+            (mutually exclusive with `snapshot_id`/`path`/`page_size`). Opaque
+            non-empty token from the previous 200 response's
+            `next_page_token` (public sample placeholder:
+            `example-token-not-live`); clients must not parse or fabricate it.
+            Empty/whitespace-only or malformed-syntax token is 400
+            invalid_page_token; combining it with other parameters is 400
+            bad_request. No implicit re-pin/reopen/retry/preflight.
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: >-
+            Shared closed 18-field paged history response with route-specific
+            literal directory rename boundary note.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DirectoryHistoryPagesResponse"
+        "400":
+          $ref: "#/components/responses/DirectoryHistoryPagesBadRequest"
+        "404":
+          $ref: "#/components/responses/DirectoryHistoryPagesNotFound"
+        "409":
+          $ref: "#/components/responses/DirectoryHistoryPagesConflict"
+        "410":
+          $ref: "#/components/responses/DirectoryHistoryPagesGone"
+        "429":
+          $ref: "#/components/responses/DirectoryHistoryPagesCapacityReached"
+        "500":
+          $ref: "#/components/responses/DirectoryHistoryPagesInternalError"
+        "503":
+          $ref: "#/components/responses/HistoryPagesServiceUnavailable"
+    head:
+      operationId: directoryHistoryPagesHead
+      summary: HEAD is 405 Allow GET with zero side effects
+      description: >-
+        Always returns 405 with `Allow: GET` and an empty body (not a typed JSON
+        error envelope). The dedicated handler touches no store/session/token/
+        capacity/Git state, so HEAD neither creates nor consumes a page session
+        and a following GET at the same position succeeds unchanged.
+      responses:
+        "405":
+          $ref: "#/components/responses/HistoryPagesHeadNotAllowed"
 components:
+  schemas:
+    HistoryPagesQuery:
+      $ref: "./schemas/history-pages-query.schema.json"
+    FileHistoryPagesResponse:
+      title: OpenXref API v1 paged file history response
+      description: >-
+        Shared 18-field response schema with the literal file rename boundary
+        note. File history is for the literal repo-relative blob path only.
+      allOf:
+        - $ref: "./schemas/history-pages-response.schema.json"
+        - type: object
+          properties:
+            rename_boundary_note:
+              const: "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path"
+    DirectoryHistoryPagesResponse:
+      title: OpenXref API v1 paged directory history response
+      description: >-
+        Shared 18-field response schema with the literal directory rename
+        boundary note. Directory history is first-parent for the literal
+        repo-relative directory path.
+      allOf:
+        - $ref: "./schemas/history-pages-response.schema.json"
+        - type: object
+          properties:
+            rename_boundary_note:
+              const: "directory history is for this literal repo-relative directory path only; directory renames are not followed and appear as a same-path deletion plus an addition at the new path"
   responses:
+    HistoryPagesHeadNotAllowed:
+      description: >-
+        Always METHOD_NOT_ALLOWED for HEAD with `Allow: GET` and an empty body;
+        not a typed JSON error envelope and no store/session/token/capacity/Git
+        side effects.
+      headers:
+        Allow:
+          description: Only GET is supported by the paged history route.
+          schema:
+            type: string
+            const: GET
+    HistoryPagesServiceUnavailable:
+      description: >-
+        Admission queue timeout typed 503 `busy` with `retryable=true` and the
+        Retry-After header (currently `1`); client should retry after the
+        indicated delay. This is the only retryable typed error on these
+        routes; there is no implicit server retry or replay.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying (currently "1").
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    const: busy
+                  retryable:
+                    const: true
+    FileHistoryPagesBadRequest:
+      description: >-
+        Typed 400 error envelope: `bad_request` for strict query whitelist,
+        unknown/duplicate/malformed-percent-or-UTF-8 keys/values, missing/blank
+        initial `snapshot_id`/`path`, invalid `page_size`, invalid path syntax
+        or mixed continuation shape; `invalid_page_token` for empty,
+        whitespace-only or malformed-syntax continuation token. `retryable` is
+        always false.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [bad_request, invalid_page_token]
+                  retryable:
+                    const: false
+    FileHistoryPagesNotFound:
+      description: >-
+        Typed 404 `not_found`: requested literal path is missing or not a blob
+        at the recorded commit. `retryable` is false; never an empty success.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [not_found]
+                  retryable:
+                    const: false
+    FileHistoryPagesConflict:
+      description: >-
+        Typed 409 conflicts, all `retryable=false`:
+        `file_history_pages_unavailable` (route disabled by default; requires
+        explicit loopback server `--file-history-pages` opt-in),
+        `snapshot_mismatch` (initial raw snapshot pin mismatch/padded pin),
+        `file_history_page_mismatch` (token altered, wrong route type,
+        snapshot/path/position binding mismatch), `file_history_page_conflict`
+        (token already consumed or concurrent duplicate loser, next page not
+        consumed), `snapshot_revision_unavailable` (dirty/unknown/legacy/non-Git
+        source revision), `history_repository_unavailable` (non-Git or
+        unauthorized/missing root), `history_repository_unsupported`
+        (partial/promisor repository), `history_object_missing` (missing
+        commit/ancestor/object; session is cleaned and later token replay is
+        410). No implicit re-pin, retry, reopen or preflight.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum:
+                      - snapshot_mismatch
+                      - file_history_pages_unavailable
+                      - file_history_page_mismatch
+                      - file_history_page_conflict
+                      - snapshot_revision_unavailable
+                      - history_repository_unavailable
+                      - history_repository_unsupported
+                      - history_object_missing
+                  retryable:
+                    const: false
+    FileHistoryPagesGone:
+      description: >-
+        Typed 410 `file_history_page_unavailable`: token unknown, expired
+        (idle/max lifetime), already terminal/failed-cleaned, cleared or
+        invalid after restart. `retryable` is false; start a new explicit first
+        page request to create a fresh session (no implicit reopen/re-pin).
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [file_history_page_unavailable]
+                  retryable:
+                    const: false
+    FileHistoryPagesCapacityReached:
+      description: >-
+        Typed 429 `file_history_pages_capacity_reached`: active server session
+        capacity reached (default 32; server-configured, not request-tunable).
+        Deterministic rejection with `retryable=false` and no Git/page work;
+        recovery is explicit after existing sessions finish, fail or expire.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [file_history_pages_capacity_reached]
+                  retryable:
+                    const: false
+    FileHistoryPagesInternalError:
+      description: >-
+        Typed 500 error envelope, `retryable=false`:
+        `history_git_unsupported` (Git <2.45 or unparseable version) or
+        `internal` (malformed commit, Git command/session lock/worker failure);
+        never an empty success or complete=true page.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [history_git_unsupported, internal]
+                  retryable:
+                    const: false
+    DirectoryHistoryPagesBadRequest:
+      description: >-
+        Typed 400 error envelope: `bad_request` for strict query whitelist,
+        unknown/duplicate/malformed-percent-or-UTF-8 keys/values, missing/blank
+        initial `snapshot_id`/`path`, invalid `page_size`, invalid path syntax
+        or mixed continuation shape; `invalid_page_token` for empty,
+        whitespace-only or malformed-syntax continuation token. `retryable` is
+        always false.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [bad_request, invalid_page_token]
+                  retryable:
+                    const: false
+    DirectoryHistoryPagesNotFound:
+      description: >-
+        Typed 404 `not_found`: requested literal directory path is missing or
+        not a tree at the recorded commit. `retryable` is false; never an empty
+        success.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [not_found]
+                  retryable:
+                    const: false
+    DirectoryHistoryPagesConflict:
+      description: >-
+        Typed 409 conflicts, all `retryable=false`:
+        `directory_history_pages_unavailable` (route disabled by default;
+        requires explicit loopback server `--directory-history-pages` opt-in),
+        `snapshot_mismatch` (initial raw snapshot pin mismatch/padded pin),
+        `directory_history_page_mismatch` (token altered, wrong route type,
+        snapshot/path/position binding mismatch), `directory_history_page_conflict`
+        (token already consumed or concurrent duplicate loser, next page not
+        consumed), `snapshot_revision_unavailable` (dirty/unknown/legacy/non-Git
+        source revision), `history_repository_unavailable` (non-Git or
+        unauthorized/missing root), `history_repository_unsupported`
+        (partial/promisor repository), `history_object_missing` (missing
+        commit/ancestor/tree/object; session is cleaned and later token replay
+        is 410). No implicit re-pin, retry, reopen or preflight.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum:
+                      - snapshot_mismatch
+                      - directory_history_pages_unavailable
+                      - directory_history_page_mismatch
+                      - directory_history_page_conflict
+                      - snapshot_revision_unavailable
+                      - history_repository_unavailable
+                      - history_repository_unsupported
+                      - history_object_missing
+                  retryable:
+                    const: false
+    DirectoryHistoryPagesGone:
+      description: >-
+        Typed 410 `directory_history_page_unavailable`: token unknown, expired
+        (idle/max lifetime), already terminal/failed-cleaned, cleared or
+        invalid after restart. `retryable` is false; start a new explicit first
+        page request to create a fresh session (no implicit reopen/re-pin).
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [directory_history_page_unavailable]
+                  retryable:
+                    const: false
+    DirectoryHistoryPagesCapacityReached:
+      description: >-
+        Typed 429 `directory_history_pages_capacity_reached`: active server
+        session capacity reached (default 32; server-configured, independent
+        from file paged sessions, not request-tunable). Deterministic rejection
+        with `retryable=false` and no Git/page work; recovery is explicit after
+        existing sessions finish, fail or expire.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [directory_history_pages_capacity_reached]
+                  retryable:
+                    const: false
+    DirectoryHistoryPagesInternalError:
+      description: >-
+        Typed 500 error envelope, `retryable=false`:
+        `history_git_unsupported` (Git <2.45 or unparseable version) or
+        `internal` (malformed commit, Git command/session lock/worker failure);
+        never an empty success or complete=true page.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "./schemas/error.schema.json"
+              - properties:
+                  code:
+                    enum: [history_git_unsupported, internal]
+                  retryable:
+                    const: false
     BadRequest:
       description: Typed invalid parameter or range error.
       content:

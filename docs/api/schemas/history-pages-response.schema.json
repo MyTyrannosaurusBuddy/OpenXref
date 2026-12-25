@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/history-pages-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot paged history response (shared 18-field model)",
+  "description": "Shared response model for GET /api/v1/file/history/pages (#84) and GET /api/v1/directory/history/pages (#96). Both routes emit the same 18 top-level fields and seven-field entries; route-specific semantics remain in each route's definitions: file history is for one literal repo-relative blob path and directory history is first-parent for one literal repo-relative directory path; neither follows renames. Cross-field numeric comparisons (commits_scanned <= max_commits_scanned, output_bytes <= max_output_bytes, len(entries) <= page_size) are implementation invariants documented in schema-contract.md and cannot be expressed as standard JSON Schema numeric comparisons.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "recorded_commit",
+    "path",
+    "page_size",
+    "max_commits_scanned",
+    "max_output_bytes",
+    "entries",
+    "commits_scanned",
+    "output_bytes",
+    "has_next",
+    "range_exhausted",
+    "complete",
+    "truncated",
+    "shallow",
+    "renames_followed",
+    "rename_boundary_note",
+    "incomplete_reasons",
+    "next_page_token"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Fixed loaded snapshot generation id echoed from the server, never re-pinned by continuation requests."
+    },
+    "recorded_commit": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Full lowercase 40- or 64-hex commit recorded in the loaded manifest's clean source_revision."
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Literal normalized repo-relative path bound to the session (blob for file history, non-root directory tree for directory history)."
+    },
+    "page_size": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Strict requested page size (default 20) fixed for the whole session; never clamped and never changed by continuation requests."
+    },
+    "max_commits_scanned": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 256,
+      "description": "Session-cumulative commit scan budget configured by the server (production default 256); requests cannot enlarge it. Server options may make it stricter."
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 262144,
+      "description": "Session-cumulative serialized-entry output byte budget configured by the server (production default 262144); requests cannot enlarge it. Server options may make it stricter."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "$ref": "./history-pages-entry.schema.json" },
+      "description": "Ordered commit metadata entries for this page. Empty is legal on sparse middle pages and on terminal empty partial/complete pages."
+    },
+    "commits_scanned": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Session-cumulative commits inspected so far; on success equals delivered cumulative work and never exceeds max_commits_scanned (cross-field comparison cannot be expressed in JSON Schema)."
+    },
+    "output_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Session-cumulative serialized entry JSON bytes accepted toward max_output_bytes; a rejected over-cap entry is not counted (cross-field comparison cannot be expressed in JSON Schema)."
+    },
+    "has_next": {
+      "type": "boolean",
+      "description": "True only when uninspected commits remain in the fixed bounded session and no cumulative scan/output cap terminated it. Coupled with next_page_token."
+    },
+    "range_exhausted": {
+      "type": "boolean",
+      "description": "True only when every commit in the bounded session sequence was inspected and no older ancestry was cut by max_commits_scanned. Does not by itself imply complete=true (output-cap or shallow partial pages may have range_exhausted=true)."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True iff range_exhausted=true and incomplete_reasons is empty; terminal incomplete/shallow/cap pages stay false."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff commit_scan_limit_reached or output_byte_limit_reached is present in incomplete_reasons; never reflects page_size or shallow alone."
+    },
+    "shallow": {
+      "type": "boolean",
+      "description": "True iff the repository has a shallow boundary and shallow_repository is present in incomplete_reasons."
+    },
+    "renames_followed": {
+      "type": "boolean",
+      "const": false,
+      "description": "Always false for both routes; neither file nor directory paged history follows renames."
+    },
+    "rename_boundary_note": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Route-specific literal boundary note. File route explains renames are not followed for this literal path; directory route explains directory renames appear as same-path deletion plus addition at the new path. Route response schemas in openapi-v1.yaml constrain the exact note per route."
+    },
+    "incomplete_reasons": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 3,
+      "items": {
+        "type": "string",
+        "enum": [
+          "commit_scan_limit_reached",
+          "output_byte_limit_reached",
+          "shallow_repository"
+        ]
+      },
+      "description": "Ordered subset of commit_scan_limit_reached, output_byte_limit_reached and shallow_repository (coder emits fixed order; order is not encoded as a JSON Schema keyword). Empty on complete and ordinary middle pages; non-empty terminal partial/shallow pages are legal and do not imply a next token."
+    },
+    "next_page_token": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Opaque continuation token: a non-empty string iff has_next=true and null iff has_next=false. Terminal partial/shallow pages therefore have null while incomplete. Clients must not parse or fabricate tokens."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "has_next": { "const": true } },
+        "required": ["has_next"]
+      },
+      "then": {
+        "properties": {
+          "next_page_token": { "type": "string", "minLength": 1 }
+        }
+      },
+      "else": {
+        "properties": {
+          "next_page_token": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "range_exhausted": { "const": true },
+          "truncated": { "const": false },
+          "shallow": { "const": false },
+          "has_next": { "const": false },
+          "incomplete_reasons": { "maxItems": 0 },
+          "next_page_token": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "range_exhausted": { "const": true },
+          "incomplete_reasons": { "maxItems": 0 }
+        },
+        "required": ["range_exhausted", "incomplete_reasons"]
+      },
+      "then": {
+        "properties": {
+          "complete": { "const": true }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "complete": { "const": false },
+          "has_next": { "const": false },
+          "incomplete_reasons": {
+            "contains": {
+              "enum": [
+                "commit_scan_limit_reached",
+                "output_byte_limit_reached"
+              ]
+            },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": false } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": [
+                "commit_scan_limit_reached",
+                "output_byte_limit_reached"
+              ]
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "shallow": { "const": true } },
+        "required": ["shallow"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "shallow_repository" },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "shallow": { "const": false } },
+        "required": ["shallow"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "shallow_repository" },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "has_next": { "const": false } },
+        "required": ["has_next"]
+      },
+      "then": {
+        "anyOf": [
+          {
+            "properties": { "range_exhausted": { "const": true } },
+            "required": ["range_exhausted"]
+          },
+          {
+            "properties": { "truncated": { "const": true } },
+            "required": ["truncated"]
+          }
+        ]
+      }
+    }
+  ]
+}
