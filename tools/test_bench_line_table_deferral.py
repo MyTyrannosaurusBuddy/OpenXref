@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -742,6 +743,97 @@ class HarnessTests(unittest.TestCase):
             mutate(bad)
             with self.assertRaises(B.BenchError):
                 B.validate_public_report(bad)
+
+    def test_archived_report_binding_ratio_identity_and_cli_verify(self):
+        archive = HERE.parent / "docs" / "data" / "line-table-deferral-175.results.json"
+        raw = archive.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), B.ARCHIVE_175_SHA256)
+        original = json.loads(raw.decode("utf-8"))
+        self.assertEqual(original["tool_sha256"], B.LEGACY_TOOL_SHA256)
+        B.validate_public_report(original, raw_bytes=raw)
+        B.validate_public_report(original)
+        verify = subprocess.run(
+            [sys.executable, str(BENCH), "--verify-report", str(archive)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        payload = json.loads(verify.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["sizes"], [10000, 100000])
+        self.assertEqual(payload["queries"], 28)
+        self.assertEqual(payload["real_git_queries"], 32)
+
+        # Exaggerated speed ratio with original wall/work/phase held fixed is
+        # rejected both with legacy digest and with current digest.
+        for digest in (B.LEGACY_TOOL_SHA256, B.current_tool_sha256()):
+            bad = copy.deepcopy(original)
+            bad["tool_sha256"] = digest
+            query = bad["sizes"][1]["queries"][0]
+            self.assertNotEqual(query["comparison"]["normal_wall_p50_ratio"], 0.00001)
+            query["comparison"]["normal_wall_p50_ratio"] = 0.00001
+            with self.assertRaises(B.BenchError) as ctx:
+                B.validate_public_report(bad, raw_bytes=raw if digest == B.LEGACY_TOOL_SHA256 else None)
+            self.assertEqual(ctx.exception.code, "report_consistency_violation")
+            self.assertIn("ratio", ctx.exception.message)
+            bad_note = copy.deepcopy(original)
+            bad_note["tool_sha256"] = digest
+            bad_note["sizes"][0]["queries"][0]["comparison"]["note"] = "fabricated note"
+            with self.assertRaises(B.BenchError):
+                B.validate_public_report(bad_note, raw_bytes=raw if digest == B.LEGACY_TOOL_SHA256 else None)
+
+        # Fake but format-valid candidate identity can never inherit the
+        # delivered archive identity; explicit expected digests/commit are
+        # independently enforced for current-digest reusable runs.
+        fake_commit = "8901234567890123456789012345678901234567"
+        fake_sha = "8" * 64
+        bad_identity = copy.deepcopy(original)
+        bad_identity["candidate_binary"]["build_info"]["commit"] = fake_commit
+        bad_identity["candidate_binary"]["sha256"] = fake_sha
+        bad_identity["candidate_probe"]["sha256"] = fake_sha
+        with self.assertRaises(B.BenchError):
+            B.validate_public_report(bad_identity, raw_bytes=raw)
+        bad_identity["tool_sha256"] = B.current_tool_sha256()
+        with self.assertRaises(B.BenchError):
+            B.validate_public_report(
+                bad_identity,
+                expected_candidate_commit=B.DELIVERED_CANDIDATE_COMMIT,
+                expected_candidate_binary_sha256=B.DELIVERED_CANDIDATE_BINARY_SHA256,
+                expected_candidate_probe_sha256=B.DELIVERED_CANDIDATE_PROBE_SHA256,
+            )
+        current_ok = copy.deepcopy(original)
+        current_ok["tool_sha256"] = B.current_tool_sha256()
+        B.validate_public_report(
+            current_ok,
+            expected_candidate_commit=B.DELIVERED_CANDIDATE_COMMIT,
+            expected_candidate_binary_sha256=B.DELIVERED_CANDIDATE_BINARY_SHA256,
+            expected_candidate_probe_sha256=B.DELIVERED_CANDIDATE_PROBE_SHA256,
+        )
+
+        # Tool digest tamper / reformatted copy with historical digest rejected.
+        bad_digest = copy.deepcopy(original)
+        bad_digest["tool_sha256"] = "0" * 64
+        with self.assertRaises(B.BenchError):
+            B.validate_public_report(bad_digest, raw_bytes=raw)
+        with tempfile.TemporaryDirectory(prefix="openxref-175-verify-") as tmp:
+            reformatted = Path(tmp) / "archive-copy.json"
+            reformatted.write_bytes(raw + b"\n")
+            self.assertNotEqual(hashlib.sha256(reformatted.read_bytes()).hexdigest(), B.ARCHIVE_175_SHA256)
+            cli = subprocess.run(
+                [sys.executable, str(BENCH), "--verify-report", str(reformatted)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+            self.assertNotEqual(cli.returncode, 0)
+            self.assertFalse(json.loads(cli.stdout)["ok"])
+        self.assertIsNone(B._ratio_or_none(0, 0))
+        self.assertEqual(B._ratio_or_none(5, 10), 0.5)
 
     def test_report_has_no_raw_query_text_path_snippet_or_digest(self):
         report = make_valid_report()

@@ -207,7 +207,18 @@ python3 tools/bench-line-table-deferral.py \
     `db135e3a95abb7416aefdd9016ec2eec6b6cf0267546331a6f8aea87e58239f2`。
   - 报告 SHA-256
     `cd5be5f1fe238636e5fd1f08a9bbe65e67988313f73216730234c1686746e01f`；
-    `validate_public_report` 重算通过；`controls` 全部 true（
+    `validate_public_report` 重算通过；离线复核命令
+    `python3 tools/bench-line-table-deferral.py --verify-report
+    docs/data/line-table-deferral-175.results.json` → `ok=true, sizes=[10000,100000],
+    queries=28, real_git_queries=32`。**归档 verifier 绑定**：历史工具
+    digest `a77f2bfe…` 仅接受精确原归档字节 SHA `cd5be5f1…`（含原始
+    baseline/candidate binary/probe 固定 SHA 与 candidate commit
+    `c00a5b5…`），任意等价格式改写/字段篡改均拒绝；当前脚本 digest 可用
+    可重用验证器并支持 `--expect-candidate-commit` /
+    `--expect-candidate-binary-sha256` / `--expect-candidate-probe-sha256`
+    独立绑定实际身份；所有 comparison 的 p50/p95 ratio、delta、builds 与
+    note 均从两侧实际统计统一重算并逐项相等校验（baseline 为 0 时 ratio
+    必须为 null），不接受夸大倍率；`controls` 全部 true（
     `raw_git_oracle_passed`, `exact_baseline_candidate_parity`,
     `phase_no_double_count`, `line_table_work_verified`,
     `legacy_unconditional_negative_control_verified`,

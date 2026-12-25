@@ -63,6 +63,17 @@ SCHEMA = "openxref-line-table-deferral-175-v1"
 SCHEMA_VERSION = 1
 KIND = "public-environment-diagnostic"
 BASELINE_COMMIT = "06b763c550966cf1268c1a7f482df58d918173a9"
+# Frozen delivered #175 identity and archive binding (only exact archived
+# bytes may use the historical tool digest; current reports use current SHA).
+DELIVERED_CANDIDATE_COMMIT = "c00a5b513cef4fa6a11db6f19c8d6cb7873abaa3"
+LEGACY_TOOL_SHA256 = "a77f2bfe33344437ea7c79ce86df9e66fb2dc13bf70af9c0cc31fe7785578b6c"
+ARCHIVE_175_SHA256 = "cd5be5f1fe238636e5fd1f08a9bbe65e67988313f73216730234c1686746e01f"
+ARCHIVE_175_PATH = Path(__file__).resolve().parent.parent / "docs" / "data" / "line-table-deferral-175.results.json"
+DELIVERED_BASELINE_BINARY_SHA256 = "9c2b3b8853863d90149beef2f97f12f5977b0b0637fb157efef1d1dd29f2d421"
+DELIVERED_BASELINE_PROBE_SHA256 = "2eacf4d85d377f651a0ff3de99cb407364c9320371deac3594c67e9216a894f2"
+DELIVERED_CANDIDATE_BINARY_SHA256 = "7c21df94759a021d8c096ee032f3783f1c8cd13aa067d545a0b655ba78f25e67"
+DELIVERED_CANDIDATE_PROBE_SHA256 = "db135e3a95abb7416aefdd9016ec2eec6b6cf0267546331a6f8aea87e58239f2"
+COMPARISON_NOTE = "descriptive_same_host_public_fixture_only_not_a_threshold"
 BASELINE_PROBE_SCHEMA = "openxref-search-phase-probe-v2"
 BASELINE_PROBE_SCHEMA_VERSION = 2
 CANDIDATE_PROBE_SCHEMA = "openxref-line-table-probe-v1"
@@ -1408,7 +1419,7 @@ def comparison_stats(
         "line_table_builds_baseline": int(verification["baseline_legacy_unconditional_builds"]),
         "line_table_builds_candidate": int(verification["candidate_line_table_builds"]),
         "line_table_builds_eliminated": int(verification["eliminated_line_table_builds"]),
-        "note": "descriptive_same_host_public_fixture_only_not_a_threshold",
+        "note": COMPARISON_NOTE,
     }
 
 
@@ -2202,22 +2213,53 @@ def _check_parity(parity: Any, context: str) -> None:
 
 def _check_comparison(comparison: Any, context: str, baseline: dict[str, Any], candidate: dict[str, Any], verification: dict[str, Any]) -> None:
     _check_keys(comparison, COMPARISON_KEYS, context)
-    for key in COMPARISON_KEYS - {"note"}:
+    base_wall = baseline["wall_ns"]
+    cand_wall = candidate["wall_ns"]
+    base_norm = baseline["normal_wall_ns"]
+    cand_norm = candidate["normal_wall_ns"]
+    integer_keys = {
+        "wall_p50_delta_ns",
+        "wall_p95_delta_ns",
+        "normal_wall_p50_delta_ns",
+        "normal_wall_p95_delta_ns",
+        "line_table_builds_baseline",
+        "line_table_builds_candidate",
+        "line_table_builds_eliminated",
+    }
+    for key in integer_keys:
         _consistency(
-            not isinstance(comparison[key], bool) and isinstance(comparison[key], (int, float)),
-            f"{context}.{key} must be numeric or null",
+            isinstance(comparison[key], int) and not isinstance(comparison[key], bool),
+            f"{context}.{key} must be integer",
         )
+    expected_ratios = {
+        "wall_p50_ratio": _ratio_or_none(cand_wall["p50"], base_wall["p50"]),
+        "wall_p95_ratio": _ratio_or_none(cand_wall["p95"], base_wall["p95"]),
+        "normal_wall_p50_ratio": _ratio_or_none(cand_norm["p50"], base_norm["p50"]),
+        "normal_wall_p95_ratio": _ratio_or_none(cand_norm["p95"], base_norm["p95"]),
+    }
+    for key, expected_ratio in expected_ratios.items():
+        value = comparison[key]
+        if expected_ratio is None:
+            _consistency(value is None, f"{context}.{key} must be null when baseline p50/p95 is zero")
+        else:
+            _consistency(
+                not isinstance(value, bool)
+                and isinstance(value, (int, float))
+                and math.isfinite(float(value)),
+                f"{context}.{key} must be finite numeric",
+            )
+            _consistency(
+                value == expected_ratio,
+                f"{context}.{key} ratio mismatch (recomputed from both sides)",
+            )
     _consistency(comparison["line_table_builds_baseline"] == verification["baseline_legacy_unconditional_builds"], f"{context} baseline builds mismatch")
     _consistency(comparison["line_table_builds_candidate"] == verification["candidate_line_table_builds"], f"{context} candidate builds mismatch")
     _consistency(comparison["line_table_builds_eliminated"] == verification["eliminated_line_table_builds"], f"{context} eliminated builds mismatch")
-    base_wall = baseline["wall_ns"]
-    cand_wall = candidate["wall_ns"]
     _consistency(comparison["wall_p50_delta_ns"] == cand_wall["p50"] - base_wall["p50"], f"{context} wall p50 delta mismatch")
     _consistency(comparison["wall_p95_delta_ns"] == cand_wall["p95"] - base_wall["p95"], f"{context} wall p95 delta mismatch")
-    base_norm = baseline["normal_wall_ns"]
-    cand_norm = candidate["normal_wall_ns"]
     _consistency(comparison["normal_wall_p50_delta_ns"] == cand_norm["p50"] - base_norm["p50"], f"{context} normal wall p50 delta mismatch")
     _consistency(comparison["normal_wall_p95_delta_ns"] == cand_norm["p95"] - base_norm["p95"], f"{context} normal wall p95 delta mismatch")
+    _consistency(comparison["note"] == COMPARISON_NOTE, f"{context}.note mismatch")
 
 
 def _check_synthetic_fixture(fixture: Any, size: int, seed: int, ratio: float) -> None:
@@ -2302,7 +2344,15 @@ def _check_forbidden_keys_recursive(value: Any, context: str = "report") -> None
             _check_forbidden_keys_recursive(child, f"{context}[{index}]")
 
 
-def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[str, ...] = ()) -> None:
+def validate_public_report(
+    report: Any,
+    forbidden_substrings: list[str] | tuple[str, ...] = (),
+    *,
+    raw_bytes: bytes | None = None,
+    expected_candidate_commit: str | None = None,
+    expected_candidate_binary_sha256: str | None = None,
+    expected_candidate_probe_sha256: str | None = None,
+) -> None:
     _check_keys(report, TOP_KEYS, "report")
     _check_forbidden_keys_recursive(report)
     _consistency(report["schema"] == SCHEMA, "schema mismatch")
@@ -2310,6 +2360,10 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
     _consistency(report["kind"] == KIND, "kind mismatch")
     _consistency(report["tool"] == TOOL, "tool mismatch")
     _consistency(_is_hex64(report["tool_sha256"]), "tool_sha256 invalid")
+    _consistency(
+        report["tool_sha256"] in {current_tool_sha256(), LEGACY_TOOL_SHA256},
+        "tool_sha256 does not match current exact script digest or exact legacy archive digest",
+    )
 
     baseline_binary = report["baseline_binary"]
     candidate_binary = report["candidate_binary"]
@@ -2449,6 +2503,60 @@ def validate_public_report(report: Any, forbidden_substrings: list[str] | tuple[
     _check_keys(report["redaction"], REDACTION_KEYS, "redaction")
     _consistency(report["redaction"]["self_check_ok"] is True, "redaction self_check_ok must be true")
     validate_int(report["redaction"]["private_markers_checked"], "redaction.private_markers_checked", minimum=1)
+    if expected_candidate_commit is not None:
+        _consistency(_is_commit(expected_candidate_commit), "expected candidate commit invalid")
+        _consistency(
+            candidate_binary["build_info"]["commit"] == expected_candidate_commit,
+            "candidate commit does not match explicit expected commit",
+        )
+    if expected_candidate_binary_sha256 is not None:
+        _consistency(_is_hex64(expected_candidate_binary_sha256), "expected candidate binary sha256 invalid")
+        _consistency(
+            candidate_binary["sha256"] == expected_candidate_binary_sha256,
+            "candidate binary sha256 does not match explicit expected digest",
+        )
+    if expected_candidate_probe_sha256 is not None:
+        _consistency(_is_hex64(expected_candidate_probe_sha256), "expected candidate probe sha256 invalid")
+        _consistency(
+            report["candidate_probe"]["sha256"] == expected_candidate_probe_sha256,
+            "candidate probe sha256 does not match explicit expected digest",
+        )
+
+    # Historical tool digest is ONLY valid for the exact frozen #175 archive
+    # bytes and the exact delivered baseline/candidate/probe identities.
+    if report["tool_sha256"] == LEGACY_TOOL_SHA256:
+        if raw_bytes is not None:
+            _consistency(
+                hashlib.sha256(raw_bytes).hexdigest() == ARCHIVE_175_SHA256,
+                "legacy tool_sha256 is only accepted for exact archived #175 report bytes",
+            )
+        else:
+            canonical = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            _consistency(
+                hashlib.sha256(canonical).hexdigest() == ARCHIVE_175_SHA256,
+                "legacy tool_sha256 is only accepted for the exact archived #175 report payload",
+            )
+        _consistency(
+            baseline_binary["sha256"] == DELIVERED_BASELINE_BINARY_SHA256,
+            "archived baseline binary sha256 does not match delivered #175 identity",
+        )
+        _consistency(
+            report["baseline_probe"]["sha256"] == DELIVERED_BASELINE_PROBE_SHA256,
+            "archived baseline probe sha256 does not match delivered #175 identity",
+        )
+        _consistency(
+            candidate_binary["sha256"] == DELIVERED_CANDIDATE_BINARY_SHA256,
+            "archived candidate binary sha256 does not match delivered #175 identity",
+        )
+        _consistency(
+            candidate_binary["build_info"]["commit"] == DELIVERED_CANDIDATE_COMMIT,
+            "archived candidate commit does not match delivered #175 identity",
+        )
+        _consistency(
+            report["candidate_probe"]["sha256"] == DELIVERED_CANDIDATE_PROBE_SHA256,
+            "archived candidate probe sha256 does not match delivered #175 identity",
+        )
+
     if forbidden_substrings:
         serialized = json.dumps(report, ensure_ascii=False, sort_keys=True)
         leaked = [marker for marker in forbidden_substrings if marker and len(marker) >= 4 and marker in serialized]
@@ -2712,12 +2820,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS)
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     parser.add_argument("--out", default="-", help="new tree-external report path or '-' for stdout")
+    parser.add_argument("--verify-report", default="", help="verify an existing path using the strict offline verifier")
+    parser.add_argument("--expect-candidate-commit", default="")
+    parser.add_argument("--expect-candidate-binary-sha256", default="")
+    parser.add_argument("--expect-candidate-probe-sha256", default="")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
+        if args.verify_report:
+            path = Path(args.verify_report)
+            try:
+                raw_bytes = path.read_bytes()
+                report = json.loads(raw_bytes.decode("utf-8"))
+            except Exception:
+                fail("report_schema_invalid", "report is not valid JSON")
+            validate_public_report(
+                report,
+                raw_bytes=raw_bytes,
+                expected_candidate_commit=args.expect_candidate_commit or None,
+                expected_candidate_binary_sha256=args.expect_candidate_binary_sha256 or None,
+                expected_candidate_probe_sha256=args.expect_candidate_probe_sha256 or None,
+            )
+            payload = {
+                "ok": True,
+                "schema": report["schema"],
+                "status": "passed",
+                "sizes": [entry["files"] for entry in report["sizes"]],
+                "queries": sum(len(entry["queries"]) for entry in report["sizes"]),
+                "real_git_queries": len(report["real_git"]["queries"]),
+                "tool_sha256": report["tool_sha256"],
+                "candidate_commit": report["candidate_binary"]["build_info"]["commit"],
+            }
+            sys.stdout.write(json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+            return 0
         run_benchmark(args)
         return 0
     except (BenchError, B166.BenchError) as exc:
