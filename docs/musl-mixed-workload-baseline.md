@@ -17,7 +17,7 @@ worker/admission 默认值或资源限制，也不做部署或正式 SLO 验收�
   （与 #146 公开 provenance 相同；runner 以代码固定常量校验 build commit /
   version / format22 / `dirty=false` / binary digest，verifier 同规则拒绝
   全零 commit、format 1 或改 binary digest；公开归档含
-  `binary.static_musl=true` 与 `snapshot_aggregate={files:103033,symbols:2866964,refs:19139032,mounts:3}`
+  `binary.static_musl=true` 与 `snapshot_aggregate={files:103033,symbols:2866954,refs:19139032,mounts:3}`
   并绑定 #146 公开聚合规模）。
 - 为满足“原 artifact/`CURRENT`/快照目录不变”，独立 loopback `xref serve`
   reader 从既有 immutable artifact 的**临时只读副本**读取（未重新索引或
