@@ -52,6 +52,20 @@ pub const DEFAULT_RETAINED_SERVICE_WORKERS: usize = 2;
 pub const DEFAULT_RETAINED_SERVICE_MAX_QUEUED_REQUESTS: usize = 64;
 pub const DEFAULT_RETAINED_SERVICE_QUEUE_TIMEOUT_MS: u64 = 10_000;
 
+/// Process-wide monotonic service-owner identity. Owner ids are never reused
+/// while the process lives, so a `PreparedRequest` or history session handle
+/// from another `RetainedService` instance (even with the same roots) can
+/// never be confused with this instance's admission/registry/session ledger.
+static NEXT_SERVICE_OWNER: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_service_owner() -> u64 {
+    NEXT_SERVICE_OWNER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .unwrap_or_else(|_| panic!("retained service owner identity exhausted"))
+}
+
 /// Explicit selector for one service-internal request or history session
 /// creation. `Default` atomically captures the registry's current default
 /// pool Arc; `Pinned` captures only a named resident pool (never cold-loads,
@@ -70,6 +84,12 @@ pub enum RetainedServiceError {
     Registry(#[from] PoolRegistryError),
     #[error(transparent)]
     History(#[from] HistoryError),
+    #[error("prepared request belongs to a different retained service instance")]
+    ForeignPreparedRequest,
+    #[error("history session {session_id:?} belongs to a different retained service instance")]
+    ForeignHistorySession {
+        session_id: RetainedHistorySessionId,
+    },
     #[error(
         "explicit generation pin '{generation}' is not resident; request selection never cold-loads or reads CURRENT"
     )]
@@ -165,6 +185,7 @@ impl Default for RetainedServiceOptions {
 /// alive; it never exposes a selector that could be re-resolved later.
 #[derive(Clone)]
 pub struct PreparedRequest {
+    service_owner: u64,
     generation: String,
     snapshot_id: String,
     pool: Arc<SearcherPool>,
@@ -310,11 +331,16 @@ impl<T> RetainedResponse<T> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RetainedHistorySessionId(pub u64);
+pub struct RetainedHistorySessionId {
+    service_owner: u64,
+    serial: u64,
+}
 
 impl RetainedHistorySessionId {
+    /// Local per-service serial (handles from different service instances are
+    /// never interchangeable even when their local serials coincide).
     pub fn get(self) -> u64 {
-        self.0
+        self.serial
     }
 }
 
@@ -357,6 +383,7 @@ struct RetainedHistoryStoreInner {
 }
 
 struct RetainedHistorySessionStore {
+    service_owner: u64,
     limits: FileHistoryPageLimits,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     inner: Mutex<RetainedHistoryStoreInner>,
@@ -401,9 +428,62 @@ struct RetainedHistorySessionState {
     terminal: bool,
 }
 
+struct PendingOpenHistoryParts {
+    history: FileHistorySession,
+    recorded_commit: String,
+    path: String,
+    created_ms: u64,
+}
+
+struct OpenHistoryWorkerResult {
+    page: FileHistoryPage,
+    next: Option<PendingOpenHistoryParts>,
+}
+
+struct HistoryContinuationDelivery {
+    store: Arc<RetainedHistorySessionStore>,
+    session: Arc<RetainedHistorySession>,
+    armed: bool,
+}
+
+impl HistoryContinuationDelivery {
+    fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HistoryContinuationDelivery {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // A continuation page was consumed by the blocking worker but the
+        // async caller never received it (cancelled/failed handoff). Fail the
+        // session closed so the old id is immediately unavailable instead of
+        // silently skipping the consumed page. Already-handed-out response
+        // Arcs keep their pool/lease until dropped.
+        if let Ok(mut state) = self.session.state.lock() {
+            state.history = None;
+            state.terminal = true;
+        }
+        self.store.remove_session(self.session.id, &self.session);
+    }
+}
+
+struct ContinueHistoryWorkerResult {
+    page: FileHistoryPage,
+    session_id: Option<RetainedHistorySessionId>,
+    delivery: Option<HistoryContinuationDelivery>,
+}
+
 impl RetainedHistorySessionStore {
-    fn new(limits: FileHistoryPageLimits, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+    fn new(
+        service_owner: u64,
+        limits: FileHistoryPageLimits,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
         Self {
+            service_owner,
             limits,
             clock,
             inner: Mutex::new(RetainedHistoryStoreInner {
@@ -484,6 +564,9 @@ impl RetainedHistorySessionStore {
         &self,
         session_id: RetainedHistorySessionId,
     ) -> Result<Option<Arc<RetainedHistorySession>>, RetainedServiceError> {
+        if session_id.service_owner != self.service_owner {
+            return Err(RetainedServiceError::ForeignHistorySession { session_id });
+        }
         let now = self.now();
         let mut inner = self
             .inner
@@ -510,7 +593,10 @@ impl RetainedHistorySessionStore {
     }
 
     fn next_session_id(&self) -> RetainedHistorySessionId {
-        RetainedHistorySessionId(self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
+        RetainedHistorySessionId {
+            service_owner: self.service_owner,
+            serial: self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+        }
     }
 
     fn stats(&self) -> RetainedHistorySessionStats {
@@ -536,6 +622,7 @@ impl RetainedHistorySessionStore {
 
 /// Opt-in service-internal retained-generation request/session harness.
 pub struct RetainedService {
+    service_owner: u64,
     index_dir: PathBuf,
     repo_root: PathBuf,
     registry: Arc<RetainedPoolRegistry>,
@@ -594,11 +681,14 @@ impl RetainedService {
             .clamp(1, MAX_WORKERS)
             .min(total_connections);
         let (history_limits, history_clock) = history_options.effective();
+        let service_owner = allocate_service_owner();
         let history = Arc::new(RetainedHistorySessionStore::new(
+            service_owner,
             history_limits,
             history_clock,
         ));
         Ok(Arc::new(Self {
+            service_owner,
             index_dir,
             repo_root,
             registry,
@@ -719,6 +809,7 @@ impl RetainedService {
             });
         }
         Ok(PreparedRequest {
+            service_owner: self.service_owner,
             generation: generation.to_string(),
             snapshot_id: actual,
             pool,
@@ -737,6 +828,7 @@ impl RetainedService {
                 let pool = self.registry.default_pool()?;
                 let snapshot_id = pool.snapshot_id().to_string();
                 Ok(PreparedRequest {
+                    service_owner: self.service_owner,
                     generation: snapshot_id.clone(),
                     snapshot_id,
                     pool,
@@ -816,6 +908,12 @@ impl RetainedService {
         T: Send + 'static,
         F: FnOnce(&Searcher) -> Result<T, RetainedServiceError> + Send + 'static,
     {
+        // Validate ownership before admission: a foreign service handle must
+        // never queue, acquire a permit, run the closure, or touch this
+        // instance's admission/registry ledger.
+        if prepared.service_owner != self.service_owner {
+            return Err(RetainedServiceError::ForeignPreparedRequest);
+        }
         let permit = self.acquire_admission().await?;
         let pool = Arc::clone(&prepared.pool);
         let generation = prepared.generation.clone();
@@ -993,72 +1091,105 @@ impl RetainedService {
             });
         }
         let prepared = self.prepare_request(selector)?;
-        // Reserve capacity before admission waiting; RAII drops the pending
-        // reservation on selection/queue/error/panic or terminal first page.
+        // Reserve capacity before admission waiting; this caller-side RAII is
+        // the sole owner of the pending reservation. Blocking worker output
+        // never contains a reservation, so cancellation drops this future's
+        // reservation and the unpublished worker result independently without
+        // double-decrementing or leaking capacity.
         let mut reservation = self.history.reserve_initial()?;
         let store = Arc::clone(&self.history);
         let repo_root = self.repo_root.clone();
-        let session_pool = Arc::clone(&prepared.pool);
-        let session_generation = prepared.generation.clone();
         let session_snapshot = prepared.snapshot_id.clone();
         let path = path.to_string();
-        self.execute_prepared_raw(prepared, move |searcher| {
-            if searcher.snapshot_id() != session_snapshot {
-                return Err(RetainedServiceError::GenerationSnapshotMismatch {
-                    expected: session_snapshot,
-                    actual: searcher.snapshot_id().to_string(),
-                });
-            }
-            let manifest = super::source_revision_manifest(searcher);
-            let options = FileHistorySessionOptions {
-                max_commits_scanned: store.limits.max_commits_scanned,
-                max_output_bytes: store.limits.max_output_bytes,
-            };
-            let mut history =
-                open_file_history_session_for_snapshot(&repo_root, &manifest, &path, options)?;
-            let recorded_commit = history.recorded_commit().to_string();
-            let history_path = history.path().to_string();
-            let page = history.next_page(page_size)?;
-            if page.recorded_commit != recorded_commit || page.path != history_path {
-                return Err(RetainedServiceError::HistoryIdentityMismatch {
-                    session_id: None,
-                    expected_commit: recorded_commit,
-                    expected_path: history_path,
-                    actual_commit: page.recorded_commit,
-                    actual_path: page.path,
-                });
-            }
-            if page.has_next {
-                let id = store.next_session_id();
-                let now = store.now();
-                let session = Arc::new(RetainedHistorySession {
-                    id,
-                    generation: session_generation.clone(),
-                    snapshot_id: session_snapshot,
-                    recorded_commit,
-                    path: history_path,
-                    page_size,
-                    pool: Arc::clone(&session_pool),
-                    created_ms: now,
-                    state: Mutex::new(RetainedHistorySessionState {
-                        history: Some(history),
-                        last_used_ms: now,
-                        terminal: false,
-                    }),
-                });
-                store.insert_initial_session(&mut reservation, session);
-                Ok(RetainedHistoryPage {
-                    session_id: Some(id),
-                    page,
-                })
-            } else {
-                Ok(RetainedHistoryPage {
-                    session_id: None,
-                    page,
-                })
-            }
+        let raw = self
+            .execute_prepared_raw(prepared, move |searcher| {
+                if searcher.snapshot_id() != session_snapshot {
+                    return Err(RetainedServiceError::GenerationSnapshotMismatch {
+                        expected: session_snapshot,
+                        actual: searcher.snapshot_id().to_string(),
+                    });
+                }
+                let manifest = super::source_revision_manifest(searcher);
+                let options = FileHistorySessionOptions {
+                    max_commits_scanned: store.limits.max_commits_scanned,
+                    max_output_bytes: store.limits.max_output_bytes,
+                };
+                let mut history =
+                    open_file_history_session_for_snapshot(&repo_root, &manifest, &path, options)?;
+                let recorded_commit = history.recorded_commit().to_string();
+                let history_path = history.path().to_string();
+                let page = history.next_page(page_size)?;
+                if page.recorded_commit != recorded_commit || page.path != history_path {
+                    return Err(RetainedServiceError::HistoryIdentityMismatch {
+                        session_id: None,
+                        expected_commit: recorded_commit,
+                        expected_path: history_path,
+                        actual_commit: page.recorded_commit,
+                        actual_path: page.path,
+                    });
+                }
+                if page.has_next {
+                    // Use the existing injectable clock here as well; this call
+                    // happens after the real Git page completed but before the
+                    // result is handed back, so a cancelling caller leaves an
+                    // unpublished result that is dropped without inserting any
+                    // active session.
+                    let created_ms = store.now();
+                    Ok(OpenHistoryWorkerResult {
+                        page,
+                        next: Some(PendingOpenHistoryParts {
+                            history,
+                            recorded_commit,
+                            path: history_path,
+                            created_ms,
+                        }),
+                    })
+                } else {
+                    Ok(OpenHistoryWorkerResult { page, next: None })
+                }
+            })
+            .await?;
+        // No `.await` between the join result and publication/return: dropping
+        // the future before this point drops the unpublished parts (and their
+        // pool Arc) and the caller reservation, never publishing an unowned
+        // active session.
+        let RetainedResponse {
+            value: outcome,
+            body,
+            generation,
+            snapshot_id,
+            ownership,
+        } = raw;
+        let (session_id, page) = if let Some(parts) = outcome.next {
+            let id = self.history.next_session_id();
+            let session = Arc::new(RetainedHistorySession {
+                id,
+                generation: ownership.generation.clone(),
+                snapshot_id: ownership.snapshot_id.clone(),
+                recorded_commit: parts.recorded_commit,
+                path: parts.path,
+                page_size,
+                pool: Arc::clone(&ownership.pool),
+                created_ms: parts.created_ms,
+                state: Mutex::new(RetainedHistorySessionState {
+                    history: Some(parts.history),
+                    last_used_ms: parts.created_ms,
+                    terminal: false,
+                }),
+            });
+            self.history
+                .insert_initial_session(&mut reservation, session);
+            (Some(id), outcome.page)
+        } else {
+            (None, outcome.page)
+        };
+        Ok(RetainedResponse {
+            value: RetainedHistoryPage { session_id, page },
+            body,
+            generation,
+            snapshot_id,
+            ownership,
         })
-        .await
     }
 
     /// Continue one active service history session using its captured fixed
@@ -1073,110 +1204,153 @@ impl RetainedService {
             return Err(RetainedServiceError::HistorySessionUnavailable { session_id });
         };
         let prepared = PreparedRequest {
+            service_owner: self.service_owner,
             generation: session.generation.clone(),
             snapshot_id: session.snapshot_id.clone(),
             pool: Arc::clone(&session.pool),
         };
         let store = Arc::clone(&self.history);
         let session_for_work = Arc::clone(&session);
-        self.execute_prepared_raw(prepared, move |searcher| {
-            if searcher.snapshot_id() != session_for_work.snapshot_id {
-                return Err(RetainedServiceError::GenerationSnapshotMismatch {
-                    expected: session_for_work.snapshot_id.clone(),
-                    actual: searcher.snapshot_id().to_string(),
-                });
-            }
-            let mut state = session_for_work
-                .state
-                .lock()
-                .map_err(|_| RetainedServiceError::HistorySessionPoisoned)?;
-            if state.terminal {
-                return Err(RetainedServiceError::HistorySessionUnavailable { session_id });
-            }
-            let now = store.now();
-            if store.expired(session_for_work.created_ms, state.last_used_ms, now) {
-                state.history = None;
-                state.terminal = true;
-                drop(state);
-                store.remove_session(session_id, &session_for_work);
-                return Err(RetainedServiceError::HistorySessionExpired { session_id });
-            }
-            let Some(history) = state.history.as_mut() else {
-                state.terminal = true;
-                drop(state);
-                store.remove_session(session_id, &session_for_work);
-                return Err(RetainedServiceError::HistorySessionUnavailable { session_id });
-            };
-            if history.recorded_commit() != session_for_work.recorded_commit
-                || history.path() != session_for_work.path
-            {
-                let actual_commit = history.recorded_commit().to_string();
-                let actual_path = history.path().to_string();
-                state.history = None;
-                state.terminal = true;
-                state.last_used_ms = now;
-                drop(state);
-                store.remove_session(session_id, &session_for_work);
-                return Err(RetainedServiceError::HistoryIdentityMismatch {
-                    session_id: Some(session_id),
-                    expected_commit: session_for_work.recorded_commit.clone(),
-                    expected_path: session_for_work.path.clone(),
-                    actual_commit,
-                    actual_path,
-                });
-            }
-            let page_result = history.next_page(session_for_work.page_size);
-            let page = match page_result {
-                Ok(page) => page,
-                Err(error) => {
+        let raw = self
+            .execute_prepared_raw(prepared, move |searcher| {
+                if searcher.snapshot_id() != session_for_work.snapshot_id {
+                    return Err(RetainedServiceError::GenerationSnapshotMismatch {
+                        expected: session_for_work.snapshot_id.clone(),
+                        actual: searcher.snapshot_id().to_string(),
+                    });
+                }
+                let mut state = session_for_work
+                    .state
+                    .lock()
+                    .map_err(|_| RetainedServiceError::HistorySessionPoisoned)?;
+                if state.terminal {
+                    return Err(RetainedServiceError::HistorySessionUnavailable { session_id });
+                }
+                let now = store.now();
+                if store.expired(session_for_work.created_ms, state.last_used_ms, now) {
+                    state.history = None;
+                    state.terminal = true;
+                    drop(state);
+                    store.remove_session(session_id, &session_for_work);
+                    return Err(RetainedServiceError::HistorySessionExpired { session_id });
+                }
+                let Some(history) = state.history.as_mut() else {
+                    state.terminal = true;
+                    drop(state);
+                    store.remove_session(session_id, &session_for_work);
+                    return Err(RetainedServiceError::HistorySessionUnavailable { session_id });
+                };
+                if history.recorded_commit() != session_for_work.recorded_commit
+                    || history.path() != session_for_work.path
+                {
+                    let actual_commit = history.recorded_commit().to_string();
+                    let actual_path = history.path().to_string();
                     state.history = None;
                     state.terminal = true;
                     state.last_used_ms = now;
                     drop(state);
                     store.remove_session(session_id, &session_for_work);
-                    return Err(RetainedServiceError::History(error));
+                    return Err(RetainedServiceError::HistoryIdentityMismatch {
+                        session_id: Some(session_id),
+                        expected_commit: session_for_work.recorded_commit.clone(),
+                        expected_path: session_for_work.path.clone(),
+                        actual_commit,
+                        actual_path,
+                    });
                 }
-            };
-            if page.recorded_commit != session_for_work.recorded_commit
-                || page.path != session_for_work.path
-            {
-                let actual_commit = page.recorded_commit;
-                let actual_path = page.path;
-                state.history = None;
-                state.terminal = true;
-                state.last_used_ms = now;
-                drop(state);
-                store.remove_session(session_id, &session_for_work);
-                return Err(RetainedServiceError::HistoryIdentityMismatch {
-                    session_id: Some(session_id),
-                    expected_commit: session_for_work.recorded_commit.clone(),
-                    expected_path: session_for_work.path.clone(),
-                    actual_commit,
-                    actual_path,
-                });
-            }
-            if page.has_next {
-                // Refresh idle time only after the page work completes, like
-                // the existing HTTP adapter.
-                state.last_used_ms = store.now();
-                drop(state);
-                Ok(RetainedHistoryPage {
-                    session_id: Some(session_id),
-                    page,
-                })
-            } else {
-                state.last_used_ms = now;
-                state.history = None;
-                state.terminal = true;
-                drop(state);
-                store.remove_session(session_id, &session_for_work);
-                Ok(RetainedHistoryPage {
-                    session_id: None,
-                    page,
-                })
-            }
+                let page_result = history.next_page(session_for_work.page_size);
+                let page = match page_result {
+                    Ok(page) => page,
+                    Err(error) => {
+                        state.history = None;
+                        state.terminal = true;
+                        state.last_used_ms = now;
+                        drop(state);
+                        store.remove_session(session_id, &session_for_work);
+                        return Err(RetainedServiceError::History(error));
+                    }
+                };
+                if page.recorded_commit != session_for_work.recorded_commit
+                    || page.path != session_for_work.path
+                {
+                    let actual_commit = page.recorded_commit;
+                    let actual_path = page.path;
+                    state.history = None;
+                    state.terminal = true;
+                    state.last_used_ms = now;
+                    drop(state);
+                    store.remove_session(session_id, &session_for_work);
+                    return Err(RetainedServiceError::HistoryIdentityMismatch {
+                        session_id: Some(session_id),
+                        expected_commit: session_for_work.recorded_commit.clone(),
+                        expected_path: session_for_work.path.clone(),
+                        actual_commit,
+                        actual_path,
+                    });
+                }
+                if page.has_next {
+                    // Refresh idle time only after the page work completes, like
+                    // the existing HTTP adapter.
+                    state.last_used_ms = store.now();
+                    drop(state);
+                    // The page has been consumed from the real history
+                    // session. Only a still-live async caller may receive it;
+                    // if this result is cancelled/dropped before handoff, the
+                    // guard fails the session closed instead of silently
+                    // omitting the consumed page.
+                    let delivery = HistoryContinuationDelivery {
+                        store: Arc::clone(&store),
+                        session: Arc::clone(&session_for_work),
+                        armed: true,
+                    };
+                    Ok(ContinueHistoryWorkerResult {
+                        page,
+                        session_id: Some(session_id),
+                        delivery: Some(delivery),
+                    })
+                } else {
+                    state.last_used_ms = now;
+                    state.history = None;
+                    state.terminal = true;
+                    drop(state);
+                    store.remove_session(session_id, &session_for_work);
+                    Ok(ContinueHistoryWorkerResult {
+                        page,
+                        session_id: None,
+                        delivery: None,
+                    })
+                }
+            })
+            .await?;
+        // No `.await` after this join result: either the caller receives the
+        // page (and commits the delivery guard synchronously) or dropping the
+        // future drops the raw response/guard and fails the session closed.
+        let RetainedResponse {
+            value: outcome,
+            body,
+            generation,
+            snapshot_id,
+            ownership,
+        } = raw;
+        let ContinueHistoryWorkerResult {
+            page,
+            session_id: next_session_id,
+            delivery,
+        } = outcome;
+        debug_assert_eq!(next_session_id.is_some(), delivery.is_some());
+        if let Some(delivery) = delivery {
+            delivery.commit();
+        }
+        Ok(RetainedResponse {
+            value: RetainedHistoryPage {
+                session_id: next_session_id,
+                page,
+            },
+            body,
+            generation,
+            snapshot_id,
+            ownership,
         })
-        .await
     }
 
     /// Explicit cancel/cleanup of one active service history session. Removes

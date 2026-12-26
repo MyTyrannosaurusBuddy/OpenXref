@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -446,6 +446,85 @@ async fn collect_history_sequence(
     ids
 }
 
+struct GateClockState {
+    gate_at: Option<usize>,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    release: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+/// Test clock that can block one chosen `now()` call on a blocking worker,
+/// mirroring the production injectable clock used for deterministic history
+/// timing/cancellation barriers.
+struct GateClock {
+    calls: AtomicUsize,
+    state: Mutex<GateClockState>,
+}
+
+impl GateClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            state: Mutex::new(GateClockState {
+                gate_at: None,
+                entered: None,
+                release: None,
+            }),
+        })
+    }
+
+    fn arm_after(
+        &self,
+        offset: usize,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        assert!(offset >= 1);
+        let target = self.calls.load(Ordering::SeqCst) + offset;
+        let mut state = self.state.lock().unwrap();
+        assert!(state.gate_at.is_none(), "one clock gate at a time");
+        state.gate_at = Some(target);
+        state.entered = Some(entered);
+        state.release = Some(release);
+    }
+
+    fn now(&self) -> u64 {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let gate = {
+            let mut state = self.state.lock().unwrap();
+            if state.gate_at == Some(call) {
+                state.gate_at = None;
+                (state.entered.take(), state.release.take())
+            } else {
+                (None, None)
+            }
+        };
+        if let (Some(entered), Some(release)) = gate {
+            let _ = entered.send(());
+            release.recv().expect("test clock gate release");
+        }
+        0
+    }
+}
+
+async fn wait_admission_idle(service: &Arc<RetainedService>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stats = service.admission_stats();
+        if stats.in_flight_now == 0
+            && stats.executing_now == 0
+            && stats.waiting_now == 0
+            && stats.available_permits == service.max_concurrent_requests()
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "admission did not return to idle: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn assert_reader_lease_protected(plan: &Value, generation: &str) {
     let readers = plan["active_reader_information"]["readers"]
         .as_array()
@@ -466,6 +545,341 @@ fn assert_reader_lease_protected(plan: &Value, generation: &str) {
         reasons.iter().any(|reason| reason == "active_reader_lease"),
         "generation {generation} must list active_reader_lease reason: {reasons:?}"
     );
+}
+
+#[tokio::test]
+async fn foreign_service_prepared_request_and_history_session_handles_fail_closed() {
+    let fx_a = Fixture::new();
+    let fx_b = Fixture::new();
+    let history_options = FileHistoryPagesOptions {
+        page_size_default: 1,
+        page_size_max: 4,
+        ..Default::default()
+    };
+    let service_a = RetainedService::new(
+        &fx_a.index,
+        &fx_a.repo,
+        service_options(1, 1, Duration::from_secs(5), history_options.clone()),
+    )
+    .unwrap();
+    let service_b = RetainedService::new(
+        &fx_b.index,
+        &fx_b.repo,
+        service_options(1, 1, Duration::from_secs(5), history_options.clone()),
+    )
+    .unwrap();
+    // A second service with the exact same roots still has its own owner,
+    // registry, admission ledger and session table.
+    let service_a_other_instance = RetainedService::new(
+        &fx_a.index,
+        &fx_a.repo,
+        service_options(1, 1, Duration::from_secs(5), history_options),
+    )
+    .unwrap();
+    let init_a = service_a.initialize_default(&fx_a.gen_a).unwrap();
+    let init_b = service_b.initialize_default(&fx_b.gen_b).unwrap();
+    let init_same_root = service_a_other_instance
+        .initialize_default(&fx_a.gen_b)
+        .unwrap();
+    drop(init_a);
+    drop(init_b);
+    drop(init_same_root);
+
+    // Cross-service PreparedRequest is rejected before admission, queueing or
+    // closure execution; the same applies even when both services share roots.
+    let stats_a = service_a.admission_stats();
+    let closure_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&closure_calls);
+    let foreign_b = service_b
+        .prepare_request(RequestGenerationSelector::Default)
+        .unwrap();
+    let error = service_a
+        .execute_prepared(foreign_b, move |_searcher| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"foreign": true}))
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RetainedServiceError::ForeignPreparedRequest
+    ));
+    assert_eq!(closure_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(service_a.admission_stats(), stats_a);
+    let foreign_same_root = service_a_other_instance
+        .prepare_request(RequestGenerationSelector::Default)
+        .unwrap();
+    let error = service_a
+        .execute_prepared(
+            foreign_same_root,
+            |_searcher| -> Result<Value, RetainedServiceError> {
+                panic!("foreign same-root closure must never run");
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        RetainedServiceError::ForeignPreparedRequest
+    ));
+    assert_eq!(service_a.admission_stats(), stats_a);
+    assert_eq!(
+        service_a.registry_status().default_generation.as_deref(),
+        Some(fx_a.gen_a.as_str())
+    );
+    assert_eq!(
+        service_b.registry_status().default_generation.as_deref(),
+        Some(fx_b.gen_b.as_str())
+    );
+    // Both services still serve their own raw Git content.
+    let own_a = assert_file_generation(
+        &service_a,
+        RequestGenerationSelector::Default,
+        &fx_a,
+        &fx_a.gen_a,
+        &fx_a.commit_a,
+    )
+    .await;
+    drop(own_a);
+    let own_b = assert_file_generation(
+        &service_b,
+        RequestGenerationSelector::Default,
+        &fx_b,
+        &fx_b.gen_b,
+        &fx_b.commit_b,
+    )
+    .await;
+    drop(own_b);
+
+    // Real first history sessions on A and B both get local serial 1, but the
+    // private service owner makes the handles distinct and non-transferable.
+    let expected_a = fx_a.history_ids(&fx_a.commit_a);
+    let expected_b = fx_b.history_ids(&fx_b.commit_b);
+    let opened_a = service_a
+        .open_history_session(RequestGenerationSelector::Default, TARGET, 1)
+        .await
+        .unwrap();
+    assert_eq!(opened_a.snapshot_id(), fx_a.gen_a);
+    assert_eq!(opened_a.value.page.recorded_commit, fx_a.commit_a);
+    assert_eq!(
+        history_commit_ids(&opened_a.value.page),
+        vec![expected_a[0].clone()]
+    );
+    let id_a = opened_a.value.session_id.expect("A has further pages");
+    drop(opened_a);
+    let opened_b = service_b
+        .open_history_session(RequestGenerationSelector::Default, TARGET, 1)
+        .await
+        .unwrap();
+    assert_eq!(opened_b.snapshot_id(), fx_b.gen_b);
+    assert_eq!(opened_b.value.page.recorded_commit, fx_b.commit_b);
+    assert_eq!(
+        history_commit_ids(&opened_b.value.page),
+        vec![expected_b[0].clone()]
+    );
+    let id_b = opened_b.value.session_id.expect("B has further pages");
+    drop(opened_b);
+    assert_eq!(id_a.get(), 1);
+    assert_eq!(id_b.get(), 1);
+    assert_ne!(id_a, id_b);
+    assert_eq!(service_a.history_stats().active_sessions, 1);
+    assert_eq!(service_b.history_stats().active_sessions, 1);
+
+    let foreign_continue = service_a.continue_history_session(id_b).await.unwrap_err();
+    assert!(matches!(
+        foreign_continue,
+        RetainedServiceError::ForeignHistorySession { session_id } if session_id == id_b
+    ));
+    let foreign_cancel = service_a.cancel_history_session(id_b).unwrap_err();
+    assert!(matches!(
+        foreign_cancel,
+        RetainedServiceError::ForeignHistorySession { session_id } if session_id == id_b
+    ));
+    // A's own same-serial session was never touched by B's handle.
+    assert_eq!(service_a.history_stats().active_sessions, 1);
+    assert_eq!(service_b.history_stats().active_sessions, 1);
+    let next_a = service_a.continue_history_session(id_a).await.unwrap();
+    assert_eq!(next_a.snapshot_id(), fx_a.gen_a);
+    assert_eq!(next_a.value.page.recorded_commit, fx_a.commit_a);
+    assert_eq!(
+        history_commit_ids(&next_a.value.page),
+        vec![expected_a[1].clone()]
+    );
+    drop(next_a);
+    let next_b = service_b.continue_history_session(id_b).await.unwrap();
+    assert_eq!(next_b.snapshot_id(), fx_b.gen_b);
+    assert_eq!(next_b.value.page.recorded_commit, fx_b.commit_b);
+    assert_eq!(
+        history_commit_ids(&next_b.value.page),
+        vec![expected_b[1].clone()]
+    );
+    drop(next_b);
+    assert!(service_a.cancel_history_session(id_a).unwrap());
+    assert!(service_b.cancel_history_session(id_b).unwrap());
+    assert_eq!(service_a.history_stats().active_sessions, 0);
+    assert_eq!(service_b.history_stats().active_sessions, 0);
+}
+
+#[tokio::test]
+async fn cancelled_history_open_and_continuation_fail_closed_without_leaks() {
+    let fx = Fixture::new();
+    let clock = GateClock::new();
+    let clock_for_options = Arc::clone(&clock);
+    let now_ms: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || clock_for_options.now());
+    let service = RetainedService::new(
+        &fx.index,
+        &fx.repo,
+        service_options(
+            1,
+            1,
+            Duration::from_secs(5),
+            FileHistoryPagesOptions {
+                max_active_sessions: 1,
+                page_size_default: 1,
+                page_size_max: 4,
+                now_ms: Some(now_ms),
+                ..Default::default()
+            },
+        ),
+    )
+    .unwrap();
+    let init_a = service.initialize_default(&fx.gen_a).unwrap();
+    drop(init_a);
+    let pinned_b = service.pin_generation(&fx.gen_b).unwrap();
+    drop(pinned_b);
+    let switched = service.switch_default(&fx.gen_a, &fx.gen_b).unwrap();
+    assert!(switched.target_reused_resident);
+    drop(switched);
+    assert_eq!(
+        service.registry_status().default_generation.as_deref(),
+        Some(fx.gen_b.as_str())
+    );
+    assert_eq!(lease_count(&fx.index, &fx.gen_a), 1);
+    assert_eq!(lease_count(&fx.index, &fx.gen_b), 1);
+    let expected_a = fx.history_ids(&fx.commit_a);
+
+    // Cancel an in-flight initial open after the real first Git page completed
+    // but before the blocking worker returns: the clock gate holds the worker
+    // there. Aborting the async caller must drop the unpublished parts and
+    // caller-side reservation without inserting an active session.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // reserve_initial calls now() once, then the worker calls now() after the
+    // real page completes and before returning unpublished parts.
+    clock.arm_after(2, entered_tx, release_rx);
+    let service_open = Arc::clone(&service);
+    let gen_a = fx.gen_a.clone();
+    let open_task = tokio::spawn(async move {
+        service_open
+            .open_history_session(RequestGenerationSelector::Pinned(gen_a), TARGET, 1)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("worker did not reach post-page clock gate")
+        .unwrap();
+    open_task.abort();
+    let join_error = open_task.await.unwrap_err();
+    assert!(join_error.is_cancelled());
+    assert_eq!(service.history_stats().pending_initial, 0);
+    assert_eq!(service.history_stats().active_sessions, 0);
+    release_tx.send(()).unwrap();
+    wait_admission_idle(&service).await;
+    let after_cancel_open = service.history_stats();
+    assert_eq!(after_cancel_open.active_sessions, 0);
+    assert_eq!(after_cancel_open.pending_initial, 0);
+    // A had no leaked session ownership: release returns the lease and C can
+    // be loaded into the freed capacity slot.
+    assert!(service.release_resident(&fx.gen_a).unwrap());
+    assert_eq!(lease_count(&fx.index, &fx.gen_a), 0);
+    let c_loaded = service.pin_generation(&fx.gen_c).unwrap();
+    assert_eq!(lease_count(&fx.index, &fx.gen_c), 1);
+    drop(c_loaded);
+    assert!(service.release_resident(&fx.gen_c).unwrap());
+    assert_eq!(lease_count(&fx.index, &fx.gen_c), 0);
+
+    // Successful initial page still publishes an active session normally.
+    let pinned_a = service.pin_generation(&fx.gen_a).unwrap();
+    drop(pinned_a);
+    let opened = service
+        .open_history_session(
+            RequestGenerationSelector::Pinned(fx.gen_a.clone()),
+            TARGET,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.snapshot_id(), fx.gen_a);
+    assert_eq!(opened.value.page.recorded_commit, fx.commit_a);
+    assert_eq!(
+        history_commit_ids(&opened.value.page),
+        vec![expected_a[0].clone()]
+    );
+    let session_id = opened.value.session_id.expect("A has further pages");
+    drop(opened);
+    assert_eq!(service.history_stats().active_sessions, 1);
+    assert_eq!(service.history_stats().pending_initial, 0);
+
+    // Cancel an in-flight continuation after the worker consumed the real next
+    // Git page. The delivery guard must invalidate the session rather than
+    // silently omit that page or leave capacity/lease held.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // lookup_session now(), worker expiry-check now(), worker post-page now().
+    clock.arm_after(3, entered_tx, release_rx);
+    let service_continue = Arc::clone(&service);
+    let continue_task =
+        tokio::spawn(async move { service_continue.continue_history_session(session_id).await });
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("worker did not reach post-page continuation gate")
+        .unwrap();
+    continue_task.abort();
+    let join_error = continue_task.await.unwrap_err();
+    assert!(join_error.is_cancelled());
+    release_tx.send(()).unwrap();
+    wait_admission_idle(&service).await;
+    assert_eq!(service.history_stats().active_sessions, 0);
+    assert_eq!(service.history_stats().pending_initial, 0);
+    assert!(matches!(
+        service.continue_history_session(session_id).await,
+        Err(RetainedServiceError::HistorySessionUnavailable { .. })
+    ));
+    // Guard removal only fails/removes the session entry; any independent
+    // external owner keeps its pool Arc and required #57 lease until dropped.
+    let external_holder = service
+        .prepare_request(RequestGenerationSelector::Pinned(fx.gen_a.clone()))
+        .unwrap();
+    assert!(matches!(
+        service.release_resident(&fx.gen_a),
+        Err(RetainedServiceError::Registry(
+            PoolRegistryError::PoolStillReferenced { .. }
+        ))
+    ));
+    let held_plan = diagnostic_plan(&fx.index, &[]).unwrap();
+    assert_reader_lease_protected(&held_plan, &fx.gen_a);
+    drop(external_holder);
+    assert!(service.release_resident(&fx.gen_a).unwrap());
+    assert_eq!(lease_count(&fx.index, &fx.gen_a), 0);
+
+    // A fresh explicit open still completes the original full Git sequence;
+    // no page was lost in the now-invalidated cancelled session.
+    let pinned_a = service.pin_generation(&fx.gen_a).unwrap();
+    drop(pinned_a);
+    let fresh_ids = collect_history_sequence(
+        &service,
+        RequestGenerationSelector::Pinned(fx.gen_a.clone()),
+        1,
+        &fx.gen_a,
+        &fx.commit_a,
+    )
+    .await;
+    assert_eq!(fresh_ids, expected_a);
+    assert_eq!(service.history_stats().active_sessions, 0);
+    assert_eq!(service.history_stats().pending_initial, 0);
+    assert!(service.release_resident(&fx.gen_a).unwrap());
+    assert_eq!(lease_count(&fx.index, &fx.gen_a), 0);
+    assert_eq!(lease_count(&fx.index, &fx.gen_b), 1);
 }
 
 #[tokio::test]

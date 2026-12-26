@@ -46,6 +46,15 @@ session store/token 路由是后续独立票的范围。
     释放，任何外部 `Arc`/请求/response/session/checkout holder 存在时返回
     `PoolStillReferenced`；成功时在 registry 锁内完成真实 SQLite/lease drop
     后才归还容量。
+- **service owner 身份**：每个 `RetainedService::new` 分配进程内单调、不复用
+  的私有 `service_owner` id。`PreparedRequest` clone 沿用同一 owner；
+  `execute_prepared`/`execute_prepared_raw` 在 `acquire_admission` 之前校验
+  owner，不匹配返回 typed `ForeignPreparedRequest`，零 admission 计数、零排队、
+  零 closure、零 checkout（即使两个实例使用相同 index/repo root 也不可互用
+  账本）。`RetainedHistorySessionId` 字段私有，包含 owner + 本地 serial；
+  `continue_history_session`/`cancel_history_session` 只接受本实例真实返回的
+  handle，外部实例 handle 返回 typed `ForeignHistorySession` 且不触碰本实例
+  同号会话。
 - `RequestGenerationSelector::{Default, Pinned(String)}` +
   `prepare_request(selector)`：
   - `Default` 在 registry 锁内原子取得默认代 `Arc<SearcherPool>`；`Pinned`
@@ -66,10 +75,24 @@ session store/token 路由是后续独立票的范围。
     service session 表并返回内部 `RetainedHistorySessionId`；无下一页时直接
     返回 terminal page（不占 session slot）。返回 `RetainedHistoryPage` 是
     既有 `FileHistoryPage` + 可选内部 session id，不是 HTTP `fhp1` token。
+    **两阶段发布与取消安全**：`pending_initial` reservation 只由 caller 的
+    async future 持有；blocking worker 只做真实 Git 页读取并返回未发布
+    session parts（history/commit/path/pool Arc 等，不含 reservation、不插入
+    表）。`join.await` 返回后到分配 id/发布/返回之间零 `.await`，由仍存活的
+    caller 同步发布；若 caller 在排队/worker 执行/join 期间被取消，caller
+    reservation drop 归还 pending，未发布 parts/response drop 回收 pool Arc，
+    不会产生无人收到 id 的 active session（不依赖 TTL 清理）。成功初始页
+    仍正常发布并续完真实 Git 序列。
   - `continue_history_session(session_id)`：只使用 session 捕获的固定代
     `Arc<SearcherPool>`/snapshot/recorded commit/path；不接受 generation
     selector、不重新解析默认代、不读 CURRENT。每次续页重新校验 checkout
     snapshot 与 session 捕获的 commit/path；终态/错误/过期时清除 session。
+    **交付 guard**：worker 消费真实下一页后附带未提交 guard；成功交付时
+    async caller 同步 commit，caller 在交付前被取消/丢弃则 guard 立即把
+    session 置 terminal、清 history 并从表移除（旧 id 立刻 typed
+    `HistorySessionUnavailable`，绝不静默漏掉已消费页）；已经交付到外部
+    `RetainedResponse`/`RetainedHistorySession` holder 的 pool/required lease
+    继续保留到其自身 drop，符合 fail-closed 语义。
   - `cancel_history_session(session_id)`：显式取消并移除 session ownership；
     幂等返回是否确实移除。`history_stats()`/`RetainedServiceStatus` 暴露活动
     session、pending initial（含初始页在队列中已预留的容量）、容量/TTL/预算
@@ -122,10 +145,10 @@ session store/token 路由是后续独立票的范围。
 
 ## 真实测试覆盖与边界
 
-集成测试 `crates/xref-server/tests/retained_service_ownership.rs` 使用真实
-临时 Git A/B/C（4 个 prelude 修改 + A/B/C 三个 generation；B manifest 内容
-pack 明确引用 A generation；C 构建后 dirty 工作树/untracked 内容存在）、真实
-只读 SQLite pools/required leases、真实既有 file/xref 查询函数和真实
+集成测试 `crates/xref-server/tests/retained_service_ownership.rs`（5 项）使用
+真实临时 Git A/B/C（4 个 prelude 修改 + A/B/C 三个 generation；B manifest
+内容 pack 明确引用 A generation；C 构建后 dirty 工作树/untracked 内容存在）、
+真实只读 SQLite pools/required leases、真实既有 file/xref 查询函数和真实
 `FileHistorySession`：
 
 - A/B/C 同路径 `src/history.c` 上同名符号 `shared_name` 的原始 Git blob 内容、
@@ -151,7 +174,22 @@ pack 明确引用 A generation；C 构建后 dirty 工作树/untracked 内容存
   max-lifetime 过期清理均有真实时钟控制；
 - 服务全部请求/会话/诊断操作前后对 `CURRENT`、manifest、content packs、
   segments、SQLite 主 DB（排除正常 `.reader-leases` 与 `-wal`/`-shm`
-  sidecar）做字节指纹比较，保持不变。
+  sidecar）做字节指纹比较，保持不变；
+- 双服务负例（`foreign_service_prepared_request_and_history_session_handles_fail_closed`）：
+  两个独立真实 Git/index 根（以及同根第二实例）的 `PreparedRequest` 交给另一
+  实例 `execute_prepared` 返回 typed `ForeignPreparedRequest`，closure 调用数
+  为 0、目标实例 admission 统计完全不变、A/B 默认与 Git blob oracle 不受影响；
+  A/B 真实首个 history session 的本地 serial 均为 1 但 owner 不同，把 B 的真实
+  id 交给 A `continue`/`cancel` 均返回 typed `ForeignHistorySession`，不触碰 A
+  同号 session，两实例各自继续页仍读取各自 raw commit 序列；
+- 取消控制（`cancelled_history_open_and_continuation_fail_closed_without_leaks`）：
+  使用现有 injectable clock 在真实第一页完成后阻塞 blocking worker，abort
+  async caller（JoinError cancelled）后放行：`pending_initial=0`、
+  `active_sessions=0`，A 非同默认代 release 成功/C 可加载；未取消初始页仍能
+  正常续完原 Git 序列。续页在真实下一页消费后阻塞，abort 后放行：旧 id 立即
+  unavailable、active/pending 归零，guard 移除 session 后独立外部 holder 仍
+  拒绝 release 并保持 `active_reader_lease`，drop holder 后 A lease 真实归还；
+  重新 open 可完整取得原 A commit 序列。
 
 **明确未验证/未宣称**：公开 HTTP 热切换、为现有 HTTP 路由按请求选代、
 `GET /api/v1/file/history/pages` 现有 `fhp1` page token/session store 的跨代
