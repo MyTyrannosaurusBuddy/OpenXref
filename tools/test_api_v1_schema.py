@@ -3461,6 +3461,10 @@ def check_xref_data_semantics(data: dict) -> None:
         ), data
     else:
         assert data["primary_symbol_id"] is None, data
+    target_ids = [target["symbol_id"] for target in data["targets"]]
+    assert len(target_ids) == len(set(target_ids)), data
+    if data["primary_symbol_id"] is not None:
+        assert data["primary_symbol_id"] in set(target_ids), data
     if data["candidate_count"] is not None:
         assert data["candidate_count"] == len(data["targets"]), data
         assert data["candidate_count_raw"] >= 0, data
@@ -3468,14 +3472,17 @@ def check_xref_data_semantics(data: dict) -> None:
         assert data["status"] == "unresolved" and not data["via_reference"], data
     for target in data["targets"]:
         assert len(target["origins"]) == len(set(target["origins"])), target
+        expected_definitions = [
+            location
+            for location in target["locations"]
+            if location["role"] == "definition"
+        ]
+        assert target["definitions"] == expected_definitions, target
         if target["definition"] is not None:
             assert len(target["definitions"]) == 1, target
             assert target["definition"] == target["definitions"][0], target
         else:
             assert len(target["definitions"]) != 1, target
-        for definition in target["definitions"]:
-            assert definition in target["locations"], target
-            assert definition["role"] == "definition", target
         for location in target["locations"]:
             assert location["role"] in {"definition", "declaration"}, target
             assert len(location["origins"]) == len(set(location["origins"])), target
@@ -5632,6 +5639,26 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 "via_reference true null raw count",
                 xref_mut(xref_multi, candidate_count_raw=None),
             ),
+            (
+                "ambiguous zero count with nonempty targets",
+                xref_mut(
+                    xref_multi,
+                    status="ambiguous",
+                    primary_symbol_id=None,
+                    refs_for=None,
+                    candidate_count=0,
+                    candidate_count_raw=0,
+                ),
+            ),
+            (
+                "ambiguous positive count with empty targets",
+                xref_mut(
+                    copy.deepcopy(xref_ambig),
+                    targets=[],
+                    candidate_count=1,
+                    candidate_count_raw=1,
+                ),
+            ),
         ):
             invalid(xv, payload, label)
         accept(xv, xref_empty, "legal no-occurrence unresolved")
@@ -5641,6 +5668,10 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         unsupported_control = copy.deepcopy(xref_unres)
         unsupported_control["status"] = "unsupported"
         accept(xv, unsupported_control, "legal unsupported control")
+        ambiguous_zero = copy.deepcopy(xref_unres)
+        ambiguous_zero["status"] = "ambiguous"
+        accept(xv, ambiguous_zero, "legal ambiguous zero-candidate control")
+        check_xref_data_semantics(ambiguous_zero)
         invalid(
             xv,
             xref_mut(unsupported_control, candidate_count=1),
@@ -5846,6 +5877,28 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             with_target(target),
             "one definitions with null definition",
         )
+        target = copy.deepcopy(base_target)
+        target["definitions"] = []
+        target["definition"] = None
+        invalid(
+            xv,
+            with_target(target),
+            "definition location with empty definitions and null definition",
+        )
+        bad_definitions = with_target(target)
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad_definitions)
+        target = copy.deepcopy(base_target)
+        target["locations"] = [
+            location
+            for location in target["locations"]
+            if location["role"] != "definition"
+        ]
+        invalid(
+            xv,
+            with_target(target),
+            "definitions present without definition location",
+        )
         # definitions/locations maxItems 4096 static bound.
         target = copy.deepcopy(xref_ndef["targets"][0])
         target["definitions"] = [
@@ -5864,14 +5917,27 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         target["confidence_scope"] = "import"
         accept(xv, with_target(target), "legal confidence_scope import")
         target = copy.deepcopy(base_target)
-        target["locations"][0]["role"] = "declaration"
-        accept(xv, with_target(target), "legal declaration location role")
+        target["locations"] = [target["locations"][1]]
+        target["definitions"] = []
+        target["definition"] = None
+        target["role"] = "declaration"
+        accept(xv, with_target(target), "legal declaration-only evidence")
 
-        # Cross-field xref invariants not expressible in JSON Schema: equality
-        # refs_for==primary_symbol_id, definition==definitions[0], definitions
-        # subset of locations, coordinate ordering.
+        # Cross-field xref invariants not expressible in JSON Schema: primary
+        # identity membership, unique target ids, strict definitions ==
+        # locations filter (order/content), refs_for==primary_symbol_id,
+        # definition==definitions[0], coordinate ordering.
         bad = copy.deepcopy(xref_multi)
         bad["refs_for"] = bad["primary_symbol_id"] + 1
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_multi)
+        bad["primary_symbol_id"] = 101
+        bad["refs_for"] = 101
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_ambig)
+        bad["targets"][0]["symbol_id"] = bad["targets"][1]["symbol_id"]
         with self.assertRaises(AssertionError):
             check_xref_data_semantics(bad)
         bad = copy.deepcopy(xref_multi)
@@ -5884,6 +5950,29 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         )
         extra_definition["path"] = "src/other.c"
         bad["targets"][0]["definitions"].append(extra_definition)
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_ndef)
+        bad["targets"][0]["definitions"].reverse()
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_ndef)
+        extra_definition = copy.deepcopy(
+            bad["targets"][0]["definitions"][0]
+        )
+        extra_definition["path"] = "src/other.c"
+        bad["targets"][0]["definitions"].append(extra_definition)
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_multi)
+        bad.update(
+            status="ambiguous",
+            primary_symbol_id=None,
+            refs_for=None,
+            candidate_count=0,
+            candidate_count_raw=0,
+        )
+        invalid(xv, bad, "ambiguous zero count with nonempty targets schema")
         with self.assertRaises(AssertionError):
             check_xref_data_semantics(bad)
         bad = copy.deepcopy(xref_multi)

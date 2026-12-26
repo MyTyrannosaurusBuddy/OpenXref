@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://openxref.local/api/v1/xref-response.schema.json",
   "title": "OpenXref API v1 point xref response and context xref item data",
-  "description": "Closed shared contract for GET /api/v1/xref 200 responses and successful POST /api/v1/context kind=xref item data (#186). Both handlers share point_xref_json_budgeted: budgeted context execution returns this exact same 10-field JSON object on success and turns budget/deadline exhaustion into an item error instead of a partial success shape. Coordinates are 0-based lines and 0-based UTF-16 character offsets plus 0-based byte offsets; symbol/location ordering is display order, not semantic order. Cross-field numeric/equality invariants (start_byte<=end_byte, start_line<=end_line, refs_for==primary_symbol_id, definition is one of definitions and null iff definitions has length != 1, locations/definitions consistency) are documented in docs/api/schema-contract.md and verified by the real HTTP parity harness.",
+  "description": "Closed shared contract for GET /api/v1/xref 200 responses and successful POST /api/v1/context kind=xref item data (#186). Both handlers share point_xref_json_budgeted: budgeted context execution returns this exact same 10-field JSON object on success and turns budget/deadline exhaustion into an item error instead of a partial success shape. Coordinates are 0-based lines and 0-based UTF-16 character offsets plus 0-based byte offsets; symbol/location ordering is display order, not semantic order. Schema-expressible coupling includes status/count/via_reference, candidate_count zero/nonzero vs empty/nonempty targets, definition vs definitions length, and locations-definition presence vs definitions presence. Cross-field numeric/identity invariants (start_byte<=end_byte, start_line<=end_line, refs_for==primary_symbol_id, primary_symbol_id in target ids, unique target symbol ids, definition == definitions[0] iff length 1, definitions exactly equals the ordered filtered locations[role=definition], candidate_count==len(targets), file window invariants) are documented in docs/api/schema-contract.md and verified by the real HTTP parity harness.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -43,7 +43,8 @@
     "candidate_count": {
       "type": ["integer", "null"],
       "minimum": 0,
-      "maximum": 4294967295
+      "maximum": 4294967295,
+      "description": "Canonical candidate identity count: 0 iff targets is empty; positive iff targets is non-empty; null only for no-occurrence via_reference=false unresolved. Ambiguous with zero candidates is a legal control."
     },
     "candidate_count_raw": {
       "type": ["integer", "null"],
@@ -196,6 +197,37 @@
           "targets": { "maxItems": 0 }
         }
       }
+    },
+    {
+      "if": {
+        "properties": { "candidate_count": { "const": 0 } },
+        "required": ["candidate_count"]
+      },
+      "then": {
+        "properties": { "targets": { "maxItems": 0 } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "candidate_count": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["candidate_count"]
+      },
+      "then": {
+        "properties": { "targets": { "minItems": 1 } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "targets": { "minItems": 1 } },
+        "required": ["targets"]
+      },
+      "then": {
+        "properties": {
+          "candidate_count": { "type": "integer", "minimum": 1 }
+        }
+      }
     }
   ],
   "$defs": {
@@ -308,12 +340,14 @@
         "definitions": {
           "type": "array",
           "maxItems": 4096,
-          "items": { "$ref": "#/$defs/definitionLocation" }
+          "items": { "$ref": "#/$defs/definitionLocation" },
+          "description": "Ordered complete filter of locations where role=definition; schema enforces non-empty presence iff locations contains a definition-role item, while exact content/order equality is checked by the semantic harness."
         },
         "locations": {
           "type": "array",
           "maxItems": 4096,
-          "items": { "$ref": "#/$defs/evidenceLocation" }
+          "items": { "$ref": "#/$defs/evidenceLocation" },
+          "description": "All declaration/definition locations under effective origins; presence of a definition-role item iff definitions is non-empty."
         },
         "via": { "enum": [null, "l1+scip"] },
         "origins": {
@@ -360,6 +394,43 @@
           },
           "then": {
             "properties": { "definition": { "type": "object" } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "locations": {
+                "contains": {
+                  "type": "object",
+                  "properties": { "role": { "const": "definition" } },
+                  "required": ["role"]
+                }
+              }
+            },
+            "required": ["locations"]
+          },
+          "then": {
+            "properties": { "definitions": { "minItems": 1 } }
+          },
+          "else": {
+            "properties": { "definitions": { "maxItems": 0 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "definitions": { "minItems": 1 } },
+            "required": ["definitions"]
+          },
+          "then": {
+            "properties": {
+              "locations": {
+                "contains": {
+                  "type": "object",
+                  "properties": { "role": { "const": "definition" } },
+                  "required": ["role"]
+                }
+              }
+            }
           }
         }
       ]

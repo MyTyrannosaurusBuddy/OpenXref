@@ -554,14 +554,28 @@ invariants are unchanged.
     `unresolved` has null counts and empty targets, and `unsupported` is
     impossible; reference-path (`via_reference=true`) has non-null counts
     (resolved >=1, unresolved/unsupported count 0 and empty targets).
+    `candidate_count` zero iff `targets` is empty (non-null count), positive
+    iff targets is non-empty, and non-empty targets require positive
+    `candidate_count` (null remains legal only for no-occurrence
+    `via_reference=false` unresolved; real ambiguous zero-candidate with
+    empty targets and count 0 remains valid).
     `definition` is non-null iff `definitions` has length exactly 1 (if/then
     in both directions), so real empty-definition (`location=null` external)
     and multiple-definition (`definitions` length >=2, `definition=null`)
     outputs remain valid; per-target `location=null` requires `role=""`.
+    Presence coupling between `locations[role=definition]` and `definitions`
+    is also schema-enforced via `contains`: locations containing a
+    definition-role item iff `definitions` is non-empty (so a definition
+    location with `definitions=[]`/`definition=null`, or non-empty
+    `definitions` without any definition location, is rejected).
   - **Cross-field invariants not expressible in standard JSON Schema** are
     enforced by the real harness and documented here:
-    `refs_for == primary_symbol_id`; `definition == definitions[0]` when
-    non-null; `definitions` is a subset of `locations`; location coordinate
+    `refs_for == primary_symbol_id`; non-null `primary_symbol_id` must be one
+    of the returned target `symbol_id`s; target `symbol_id`s are unique;
+    `definition == definitions[0]` when non-null; `definitions` is exactly the
+    ordered filtered list `[l for l in locations if l["role"] ==
+    "definition"]` (covers subset, missing/extra entries, ordering and the
+    unique-definition copy; not just a one-way subset); location coordinate
     ordering (`start_byte <= end_byte`, `start_line <= end_line`, character
     ordering on same line); for file data
     `start_line <= end_line <= total_lines` and
@@ -570,7 +584,12 @@ invariants are unchanged.
     coordinates match independent raw Git blob oracles. Mutation tests assert
     schema rejection for all expressible required/unknown/type/null/enum/
     static-bound/coupling rules and semantic-helper rejection for these
-    cross-field invariants.
+    cross-field invariants, including real-HTTP-derived mutations that set
+    `primary_symbol_id` and `refs_for` together to a non-target id 101, clear
+    real `definitions`/`definition` while definition locations remain, reorder
+    or add unmatched definitions, duplicate target ids, and change a real
+    non-empty reference to `ambiguous` with `candidate_count=0` while keeping
+    non-empty targets.
 - **Real TCP parity / coverage**: `tools/test_api_v1_schema.py`
   (`ContextBatchHttpSchemaTest`) extends the real public temporary Git
   A/B/SCIP/dirty fixture (dirty worktree + future untracked content excluded,
