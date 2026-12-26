@@ -39,9 +39,11 @@ xref activate -i .xref --expected-current gen-A --generation gen-B --apply --jso
 
 - 复用现有跨进程 `BuildLock`（与 `xref index` / `xref import-scip` 同一个
   `.lock.sqlite` SQLite exclusive 锁，不另造独立锁；对同时起跑导致的 SQLite
-  `BEGIN EXCLUSIVE` 锁升级 livelock 做有界短重试，使并发 contender 恰有一个
-  成功，持续被持有时仍在有界短重试后 fail-fast）；锁内读取 CURRENT 并按字节
-  精确比较 expected，预检目标，替换前再次读取 CURRENT 校验 expected。
+  `BEGIN EXCLUSIVE` 锁升级 livelock 做有界短重试以降低 zero-winner 概率，
+  有限重试不承诺所有调度下必然进展；`activate` 锁内原子 expected 校验保证
+  至多一次实际发布，持续被持有时仍有界失败，不等待持有者完成）；锁内读取
+  CURRENT 并按字节精确比较 expected，预检目标，替换前再次读取 CURRENT 校验
+  expected。
 - 旧 CURRENT 一直保留到替换成功；先在 index 目录内用独占创建
   （`create_new`）生成自己的随机/唯一 staging 临时文件，再原子 `rename` 到
   CURRENT；失败/中断清理自己的临时文件，**不先删除 CURRENT**。

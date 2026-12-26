@@ -644,15 +644,17 @@ impl RetainedPoolRegistry {
         test_hooks::maybe_pause_before_try_unwrap(&self.index_dir, generation);
         match Arc::try_unwrap(pool_arc) {
             Ok(pool) => {
-                state.metrics.releases_total += 1;
                 #[cfg(test)]
                 test_hooks::maybe_pause_before_release_drop(&self.index_dir, generation);
                 // Drop the real pool/SQLite connections/lease while still
                 // holding the registry lock so capacity cannot be reused early.
                 drop(pool);
+                state.metrics.releases_total += 1;
                 Ok(true)
             }
             Err(restored) => {
+                // `restored` still carries the map-side strong reference until
+                // it is reinserted below, so this is registry + external count.
                 let strong_references = Arc::strong_count(&restored);
                 state.resident.insert(generation.to_string(), restored);
                 state.metrics.release_still_referenced_rejections_total += 1;

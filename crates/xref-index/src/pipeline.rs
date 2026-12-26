@@ -2989,8 +2989,11 @@ impl BuildLock {
         // the same instant: both may acquire a SHARED lock before one upgrades
         // to RESERVED and the other attempts EXCLUSIVE, with zero timeout
         // returning BUSY to both (no winner). Retry a small bounded number of
-        // times so simultaneous contenders always elect exactly one winner;
-        // a persistently held lock still fails quickly with the same message.
+        // times to greatly reduce that zero-winner probability; callers such
+        // as activate still enforce their own atomic expected check (at most
+        // one publish), and a persistently held lock still fails quickly with
+        // the same message. Bounded retries do not guarantee progress under
+        // every possible scheduler.
         const MAX_ACQUIRE_ATTEMPTS: u32 = 16;
         for attempt in 0..MAX_ACQUIRE_ATTEMPTS {
             match conn.execute_batch("BEGIN EXCLUSIVE") {

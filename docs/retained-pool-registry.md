@@ -66,6 +66,8 @@ let status = registry.status();
   - 存在外部 `Arc` clone 或 `PooledSearcher` holder（都持有强 `Arc`）时
     `try_unwrap` 失败并原子恢复 map 条目，resident/连接/默认指针/lease/
     gauges 不变，捕获的 Weak upgrade 竞态也会作为外部强引用被同一检查捕获；
+    `PoolStillReferenced.strong_references` 计 registry 侧引用（失败返回的
+    `restored` 在重新插入前仍持原 map 的强引用）加外部强引用数；
   - 即使仅存在 `Weak`，`try_unwrap` 一旦成功就会使所有旧 `Weak` 永久失效
     （之后 `upgrade()` 返回 `None`），旧池无法被“复活”；失败/成功两种竞态
     顺序都由真实索引 barrier 单测覆盖；
