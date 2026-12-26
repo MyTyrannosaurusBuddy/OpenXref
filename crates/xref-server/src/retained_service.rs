@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -432,6 +432,9 @@ struct RetainedHistorySession {
     /// may hold across a real Git `next_page`; reserve is CAS None->token,
     /// clear is CAS token->0 by the owning commit/drop only.
     delivery_pending: AtomicU64,
+    /// Lock-free terminal flag so guard drop/expiry/cancel fail-closed cleanup
+    /// never has to block an async runtime thread on the state mutex.
+    terminal: AtomicBool,
     state: Mutex<RetainedHistorySessionState>,
 }
 
@@ -456,12 +459,19 @@ impl RetainedHistorySession {
     fn has_pending_delivery(&self) -> bool {
         self.delivery_pending.load(Ordering::Acquire) != 0
     }
+
+    fn is_terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
+    }
+
+    fn mark_terminal(&self) {
+        self.terminal.store(true, Ordering::Release);
+    }
 }
 
 struct RetainedHistorySessionState {
     history: Option<FileHistorySession>,
     last_used_ms: u64,
-    terminal: bool,
 }
 
 struct PendingOpenHistoryParts {
@@ -534,14 +544,14 @@ impl Drop for HistoryContinuationDelivery {
         if !self.session.owns_delivery(self.token) {
             return;
         }
-        {
-            let mut state = self
-                .session
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Never block a runtime thread on the state mutex: terminal is a
+        // lock-free atomic flag, clear history opportunistically if the lock
+        // is currently free (otherwise the removed session's last Arc drops
+        // the real FileHistorySession), and always remove the store entry
+        // before releasing our exclusive token.
+        self.session.mark_terminal();
+        if let Ok(mut state) = self.session.state.try_lock() {
             state.history = None;
-            state.terminal = true;
         }
         self.store.remove_session(self.session.id, &self.session);
         self.session.release_delivery(self.token);
@@ -552,6 +562,17 @@ struct ContinueHistoryWorkerResult {
     page: FileHistoryPage,
     session_id: Option<RetainedHistorySessionId>,
     delivery: Option<HistoryContinuationDelivery>,
+}
+
+struct SessionTokenGuard {
+    session: Arc<RetainedHistorySession>,
+    token: u64,
+}
+
+impl Drop for SessionTokenGuard {
+    fn drop(&mut self) {
+        self.session.release_delivery(self.token);
+    }
 }
 
 impl RetainedHistorySessionStore {
@@ -597,11 +618,13 @@ impl RetainedHistorySessionStore {
             if session.has_pending_delivery() {
                 continue;
             }
-            let remove = if let Ok(state) = session.state.try_lock() {
+            let remove = if session.is_terminal() {
+                true
+            } else if let Ok(state) = session.state.try_lock() {
                 if session.has_pending_delivery() {
                     false
                 } else {
-                    state.terminal || self.expired(session.created_ms, state.last_used_ms, now)
+                    self.expired(session.created_ms, state.last_used_ms, now)
                 }
             } else {
                 false
@@ -1271,10 +1294,10 @@ impl RetainedService {
                 pool: Arc::clone(&ownership.pool),
                 created_ms: parts.created_ms,
                 delivery_pending: AtomicU64::new(0),
+                terminal: AtomicBool::new(false),
                 state: Mutex::new(RetainedHistorySessionState {
                     history: Some(parts.history),
                     last_used_ms: parts.created_ms,
-                    terminal: false,
                 }),
             });
             self.history
@@ -1339,7 +1362,7 @@ impl RetainedService {
                     .state
                     .lock()
                     .map_err(|_| RetainedServiceError::HistorySessionPoisoned)?;
-                if state.terminal {
+                if session_for_work.is_terminal() {
                     drop(state);
                     return Err(RetainedServiceError::HistorySessionUnavailable { session_id });
                 }
@@ -1350,13 +1373,13 @@ impl RetainedService {
                 let now = store.now();
                 if store.expired(session_for_work.created_ms, state.last_used_ms, now) {
                     state.history = None;
-                    state.terminal = true;
+                    session_for_work.mark_terminal();
                     drop(state);
                     store.remove_session(session_id, &session_for_work);
                     return Err(RetainedServiceError::HistorySessionExpired { session_id });
                 }
                 let Some(history) = state.history.as_mut() else {
-                    state.terminal = true;
+                    session_for_work.mark_terminal();
                     drop(state);
                     store.remove_session(session_id, &session_for_work);
                     return Err(RetainedServiceError::HistorySessionUnavailable { session_id });
@@ -1367,7 +1390,7 @@ impl RetainedService {
                     let actual_commit = history.recorded_commit().to_string();
                     let actual_path = history.path().to_string();
                     state.history = None;
-                    state.terminal = true;
+                    session_for_work.mark_terminal();
                     state.last_used_ms = now;
                     drop(state);
                     store.remove_session(session_id, &session_for_work);
@@ -1387,7 +1410,7 @@ impl RetainedService {
                     }
                     Err(error) => {
                         state.history = None;
-                        state.terminal = true;
+                        session_for_work.mark_terminal();
                         state.last_used_ms = now;
                         drop(state);
                         store.remove_session(session_id, &session_for_work);
@@ -1400,7 +1423,7 @@ impl RetainedService {
                     let actual_commit = page.recorded_commit;
                     let actual_path = page.path;
                     state.history = None;
-                    state.terminal = true;
+                    session_for_work.mark_terminal();
                     state.last_used_ms = now;
                     drop(state);
                     store.remove_session(session_id, &session_for_work);
@@ -1431,7 +1454,7 @@ impl RetainedService {
                 } else {
                     state.last_used_ms = now;
                     state.history = None;
-                    state.terminal = true;
+                    session_for_work.mark_terminal();
                     drop(state);
                     store.remove_session(session_id, &session_for_work);
                     Ok(ContinueHistoryWorkerResult {
@@ -1483,23 +1506,35 @@ impl RetainedService {
         let Some(session) = self.history.lookup_session(session_id)? else {
             return Ok(false);
         };
-        if session.has_pending_delivery() {
-            // The in-flight continuation guard owns the session's outcome;
-            // check the lock-free token before touching the state mutex so
-            // cancel never blocks the async runtime on a worker's Git page.
+        // Cancel acquires the same lock-free exclusive reservation token as
+        // continuation: CAS 0 -> own token, no check-then-lock window and no
+        // blocking on the state mutex that a blocking worker may hold across
+        // Git work. Concurrent cancel/continue gets typed Busy; the RAII guard
+        // releases our token on every return path.
+        let token = self.history.next_delivery_token();
+        if !session.try_reserve_delivery(token) {
             return Err(RetainedServiceError::HistorySessionBusy { session_id });
         }
-        let mut state = session
-            .state
-            .lock()
-            .map_err(|_| RetainedServiceError::HistorySessionPoisoned)?;
-        if session.has_pending_delivery() {
-            return Err(RetainedServiceError::HistorySessionBusy { session_id });
+        let _reservation = SessionTokenGuard {
+            session: Arc::clone(&session),
+            token,
+        };
+        let mut state = match session.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(RetainedServiceError::HistorySessionBusy { session_id });
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(RetainedServiceError::HistorySessionPoisoned);
+            }
+        };
+        if session.is_terminal() {
+            return Ok(false);
         }
         state.history = None;
-        state.terminal = true;
         state.last_used_ms = self.history.now();
         drop(state);
+        session.mark_terminal();
         self.history.remove_session(session_id, &session);
         Ok(true)
     }

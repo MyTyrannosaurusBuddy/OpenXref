@@ -96,17 +96,25 @@ session store/token 路由是后续独立票的范围。
     不消费下一页/不覆盖 token）；expiry purge 见非零 pending 跳过 session（不把
     已消费未交付页强行丢给清理）。worker 在 blocking 线程拿 state lock 后再次
     校验 token，消费真实下一页后附带 armed guard；caller 成功交付时同步
-    `commit()` 仅用 CAS `my_token -> 0`（不拿 state lock），若在交付前被取消/
-    丢弃则 guard 在仍持有非零 token 时置 terminal、清 history 并从表移除，
+    `commit()` 仅用 CAS `my_token -> 0`（不拿 state lock）；若在交付前被取消/
+    丢弃则 guard 在仍持有非零 token 时用 lock-free `terminal: AtomicBool` 置
+    terminal、对 state `try_lock` 机会式清 history（拿不到也不阻塞 runtime，
+    session 最后 Arc drop 自然释放真实 `FileHistorySession`）、立即从表移除，
     最后 CAS 释放自身 token（旧 id 立刻 typed `HistorySessionUnavailable`，
     绝不静默漏掉已消费页）；admission 前取消且尚未消费页的 guard drop 只 CAS
     释放自身 token，不误删未消费 session；token 比较防 ABA。已经交付到外部
     `RetainedResponse`/`RetainedHistorySession` holder 的 pool/required lease
     继续保留到其自身 drop，符合 fail-closed 语义。
   - `cancel_history_session(session_id)`：显式取消并移除 session ownership；
-    幂等返回是否确实移除。`history_stats()`/`RetainedServiceStatus` 暴露活动
-    session、pending initial（含初始页在队列中已预留的容量）、容量/TTL/预算
-    上限。
+    使用与 continuation 相同的 lock-free atomic token CAS 取得独占 reservation
+    （并发 continue/cancel 立即 typed `HistorySessionBusy`，无 check-then-lock
+    TOCTOU 窗口）；取得后用 `try_lock`，WouldBlock 返回 typed Busy、Poisoned
+    返回 `HistorySessionPoisoned`，绝不在 async caller 阻塞等 state mutex；
+    取得后先判 terminal（已终止返回 false），实际移除/终止的 owner 返回 true
+    并以 RAII token guard 在所有路径释放 token；并发两次 cancel 最多一个
+    `Ok(true)`，后续 cancel 返回 false。`history_stats()`/`RetainedServiceStatus`
+    暴露活动 session、pending initial（含初始页在队列中已预留的容量）、容量/
+    TTL/预算上限。
 
 ## 锁序、排队与读租约计量
 
@@ -211,7 +219,11 @@ session store/token 路由是后续独立票的范围。
   future 成功 commit 并得第 2 条提交，下一 continue 顺序得第 3 条。随后再次
   将 continuation park 在消费第 4 条后，drop 未 poll 的 caller future：guard
   fail-closed 移除 session，active/pending 归零，第二 continue 立即
-  `HistorySessionUnavailable`，cancel 返回 false，A release 成功/lease 归还。
+  `HistorySessionUnavailable`，cancel 返回 false，A release 成功/lease 归还；
+  最后真实双 cancel 控制：第一 cancel 在持有 state lock 刷新 last_used_ms 时被
+  injectable clock 暂停，第二 cancel 在 <100ms 内返回 typed
+  `HistorySessionBusy`（不阻塞 runtime），放行后第一 cancel `Ok(true)`、
+  active=0，随后 cancel `Ok(false)`。
 
 **明确未验证/未宣称**：公开 HTTP 热切换、为现有 HTTP 路由按请求选代、
 `GET /api/v1/file/history/pages` 现有 `fhp1` page token/session store 的跨代

@@ -977,11 +977,17 @@ async fn concurrent_continuation_while_delivery_pending_is_busy_and_fails_closed
         started.elapsed()
     );
     assert_eq!(service.admission_stats(), stats_while_worker_paused);
+    let cancel_started = Instant::now();
     assert!(matches!(
         service.cancel_history_session(session_id),
         Err(RetainedServiceError::HistorySessionBusy { session_id: busy_id })
             if busy_id == session_id
     ));
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(100),
+        "cancel Busy rejection blocked runtime thread: {:?}",
+        cancel_started.elapsed()
+    );
     assert_eq!(service.admission_stats(), stats_while_worker_paused);
     release_tx.send(()).unwrap();
     wait_admission_idle(&service).await;
@@ -1094,6 +1100,59 @@ async fn concurrent_continuation_while_delivery_pending_is_busy_and_fails_closed
     assert!(service.release_resident(&fx.gen_a).unwrap());
     assert_eq!(lease_count(&fx.index, &fx.gen_a), 0);
     assert_eq!(lease_count(&fx.index, &fx.gen_b), 1);
+
+    // Concurrent double cancel: the first cancel pauses while holding the
+    // session state lock (injectable clock at last_used_ms refresh). A second
+    // cancel must fail fast with typed Busy (no runtime block and no second
+    // Ok(true)); after the first finishes removing, a later cancel is false.
+    let pinned_a = service.pin_generation(&fx.gen_a).unwrap();
+    drop(pinned_a);
+    let opened_cancel = service
+        .open_history_session(
+            RequestGenerationSelector::Pinned(fx.gen_a.clone()),
+            TARGET,
+            1,
+        )
+        .await
+        .unwrap();
+    let cancel_session = opened_cancel.value.session_id.expect("A has more pages");
+    drop(opened_cancel);
+    assert_eq!(service.history_stats().active_sessions, 1);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // cancel: lookup_session now(), then state-held last_used_ms now().
+    clock.arm_after(2, entered_tx, release_rx);
+    let service_cancel = Arc::clone(&service);
+    let first_cancel =
+        tokio::task::spawn_blocking(move || service_cancel.cancel_history_session(cancel_session));
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("first cancel did not reach held-lock clock gate")
+        .unwrap();
+    let second_cancel_started = Instant::now();
+    let second_cancel = service.cancel_history_session(cancel_session);
+    assert!(matches!(
+        second_cancel,
+        Err(RetainedServiceError::HistorySessionBusy { session_id: busy_id })
+            if busy_id == cancel_session
+    ));
+    assert!(
+        second_cancel_started.elapsed() < Duration::from_millis(100),
+        "second cancel blocked runtime thread: {:?}",
+        second_cancel_started.elapsed()
+    );
+    assert_eq!(service.history_stats().active_sessions, 1);
+    release_tx.send(()).unwrap();
+    let first_cancel_result = tokio::time::timeout(Duration::from_secs(10), first_cancel)
+        .await
+        .expect("first cancel timed out")
+        .unwrap()
+        .unwrap();
+    assert!(first_cancel_result);
+    assert_eq!(service.history_stats().active_sessions, 0);
+    assert!(!service.cancel_history_session(cancel_session).unwrap());
+    assert!(service.release_resident(&fx.gen_a).unwrap());
+    assert_eq!(lease_count(&fx.index, &fx.gen_a), 0);
 }
 
 #[tokio::test]
