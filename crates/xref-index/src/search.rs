@@ -426,6 +426,12 @@ impl SearcherPool {
         self.idle.lock().unwrap().len()
     }
 
+    /// Whether this explicit retained pool currently holds its #57 reader
+    /// lease (required constructors fail closed; advisory open can degrade).
+    pub fn has_reader_lease(&self) -> bool {
+        self._reader_lease.is_some()
+    }
+
     /// Number of idle connections currently available in the pool.
     pub fn available_connections(&self) -> usize {
         self.idle.lock().unwrap_or_else(|e| e.into_inner()).len()

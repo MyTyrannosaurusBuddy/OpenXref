@@ -6,6 +6,7 @@ pub mod facts;
 pub mod file_literal;
 pub mod history;
 pub mod pipeline;
+pub mod pool_registry;
 pub mod repo;
 pub mod resolver;
 pub mod retention;
@@ -29,6 +30,12 @@ pub use file_literal::{
 };
 pub use pipeline::{
     build_index, IndexOptions, IndexReport, BINARY_SNIFF_BYTES, DEFAULT_MAX_FILE_SIZE,
+};
+pub use pool_registry::{
+    DefaultSwitchReport, PoolRegistryError, PoolRegistryStatus, ResidentPoolStatus,
+    RetainedPoolRegistry, RetainedPoolRegistryOptions, DEFAULT_MAX_RESIDENT_GENERATIONS,
+    DEFAULT_WORKERS_PER_GENERATION, HARD_MAX_RESIDENT_GENERATIONS,
+    HARD_MAX_TOTAL_SQLITE_CONNECTIONS, HARD_MAX_WORKERS_PER_GENERATION,
 };
 pub use search::{
     byte_to_utf16_position, utf16_to_byte_col, AstCandidatePlan, AstPlanBudgetKind,
