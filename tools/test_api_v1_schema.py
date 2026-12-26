@@ -416,35 +416,39 @@ def expected_workspace_from_manifest(
     }
 
 
+WORKSPACE_FULL_CAPTURE_FIELDS = {
+    "captured_files",
+    "matched_head_blobs",
+    "modified_in_index_count",
+    "modified_in_index",
+    "modified_in_index_truncated",
+    "untracked_in_index_count",
+    "untracked_in_index",
+    "untracked_in_index_truncated",
+    "worktree_dirty_count",
+    "worktree_dirty_sample",
+    "worktree_dirty_sample_truncated",
+    "head_before",
+    "head_after",
+    "head_changed_during_capture",
+    "worktree_changed_during_capture",
+    "source_fingerprint",
+}
+
+
 def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
+    if not isinstance(source.get("capture"), dict):
+        return
     capture = source["capture"]
-    if "matched_head_blobs" not in capture:
-        # unverified mount: minimal capture
-        assert set(capture) == {"captured_files", "source_fingerprint"}, capture
-        assert source["kind"] == "unknown" and source["status"] == "unknown", source
-        assert source["commit"] is None and source["observed_head"] is None, source
-        assert source["dirty"] is None, source
-        if expected_files is not None:
+    if not WORKSPACE_FULL_CAPTURE_FIELDS.issubset(capture.keys()):
+        # Minimal unverified mount capture, or a loadable intermediate/partial
+        # manifest capture cloned verbatim by normalized_source_revision. Only
+        # enforce the captured-file count if present; strict capture checks
+        # below apply to the full production build_source_revision shape, and
+        # exact manifest oracle equality catches tampering in either case.
+        if expected_files is not None and "captured_files" in capture:
             assert capture["captured_files"] == expected_files, capture
         return
-    assert set(capture) == {
-        "captured_files",
-        "matched_head_blobs",
-        "modified_in_index_count",
-        "modified_in_index",
-        "modified_in_index_truncated",
-        "untracked_in_index_count",
-        "untracked_in_index",
-        "untracked_in_index_truncated",
-        "worktree_dirty_count",
-        "worktree_dirty_sample",
-        "worktree_dirty_sample_truncated",
-        "head_before",
-        "head_after",
-        "head_changed_during_capture",
-        "worktree_changed_during_capture",
-        "source_fingerprint",
-    }, capture
     if expected_files is not None:
         assert capture["captured_files"] == expected_files, capture
     for sample_field, count_field, trunc_field, limit in (
@@ -463,8 +467,10 @@ def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
     assert capture["head_changed_during_capture"] is (
         capture["head_before"] != capture["head_after"]
     ), capture
-    kind = source["kind"]
-    status = source["status"]
+    kind = source.get("kind")
+    status = source.get("status")
+    if not all(key in source for key in ("commit", "observed_head", "dirty")):
+        return
     if status == "clean":
         assert kind == "git", source
         assert source["commit"] is not None and source["commit"] == source["observed_head"], source
@@ -512,26 +518,19 @@ def check_workspace_data_semantics(
     mounts: list[str] = []
     for repo in repositories:
         source = repo["source_revision"]
-        assert repo["revision_status"] == source["status"], repo
-        expected_revision = source["commit"] if source["status"] == "clean" else "unknown"
+        status = (
+            source.get("status") if isinstance(source.get("status"), str) else "unknown"
+        )
+        assert repo["revision_status"] == status, repo
+        expected_revision = (
+            source.get("commit")
+            if status == "clean" and isinstance(source.get("commit"), str)
+            else "unknown"
+        )
         assert repo["revision"] == expected_revision, repo
         assert repo["observed_head"] == source.get("observed_head"), repo
         assert repo["dirty"] == source.get("dirty"), repo
         assert repo["reason"] == source.get("reason"), repo
-        if source["status"] == "clean":
-            assert source["kind"] == "git", source
-            assert source["commit"] is not None and source["commit"] == source["observed_head"], source
-            assert source["dirty"] is False, source
-            assert repo["revision"] == source["commit"], repo
-            assert repo["observed_head"] == source["commit"], repo
-            assert repo["dirty"] is False, repo
-        elif source["status"] == "dirty":
-            assert source["kind"] == "git", source
-            assert source["commit"] is None, source
-            assert source["observed_head"] is not None, source
-            assert source["dirty"] is True, source
-        else:
-            assert source["commit"] is None and source["dirty"] is None, source
         if "capture" in source:
             _workspace_check_capture(source, repo["files"])
         if repo["mount"] is not None:
@@ -12386,6 +12385,55 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
                 },
             ),
         )
+        # Real loadable intermediate/partial captured shapes: production
+        # normalized_source_revision clones header-valid v1 objects verbatim.
+        cls.intermediate_capture_index = root / "ws-intermediate-capture"
+        copy_index_tree(cls.ws_a_copy, cls.intermediate_capture_index)
+
+        def _make_intermediate_capture(m: dict) -> None:
+            top = m["source_revision"]
+            partial_capture = {
+                key: top["capture"][key]
+                for key in (
+                    "captured_files",
+                    "matched_head_blobs",
+                    "modified_in_index_count",
+                    "head_before",
+                    "head_after",
+                )
+            }
+            partial_capture["future_capture_field"] = {"kept": True}
+            new_top = {
+                key: top[key]
+                for key in (
+                    "schema_version",
+                    "kind",
+                    "status",
+                    "commit",
+                    "observed_head",
+                    "dirty",
+                    "reason",
+                )
+            }
+            new_top["capture"] = partial_capture
+            new_top["future_revision_field"] = {"kept": True}
+            m["source_revision"] = new_top
+            for entry in m["workspace_repositories"]["repositories"]:
+                if entry.get("mount") == "mount-one":
+                    # Header-only captured revision (all optional fields absent).
+                    entry["source_revision"] = {
+                        "schema_version": 1,
+                        "kind": "git",
+                        "status": "clean",
+                    }
+                    return
+            raise AssertionError("mount-one missing")
+
+        cls._edit_manifest(
+            cls.intermediate_capture_index,
+            cls.snap_a,
+            _make_intermediate_capture,
+        )
         cls.loader_reject_index = root / "ws-loader-reject"
         copy_index_tree(cls.ws_a_copy, cls.loader_reject_index)
         cls._edit_manifest(
@@ -12790,6 +12838,45 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         )
         self.assertEqual(bad_selection["source_revision"]["kind"], "directory")
 
+        # Real loadable intermediate capture/header-only shapes are cloned
+        # verbatim and accepted by the permissive captured schema/oracle.
+        intermediate = fetch_expected(
+            self.intermediate_capture_index, self.ws_repo
+        )
+        self.assertEqual(
+            intermediate["source_revision"]["future_revision_field"],
+            {"kept": True},
+        )
+        self.assertEqual(
+            intermediate["source_revision"]["capture"]["future_capture_field"],
+            {"kept": True},
+        )
+        self.assertEqual(
+            set(intermediate["source_revision"]["capture"])
+            & {
+                "modified_in_index",
+                "untracked_in_index",
+                "worktree_dirty_sample",
+                "source_fingerprint",
+            },
+            set(),
+        )
+        intermediate_repos = {
+            repo["mount"]: repo for repo in intermediate["repositories"]
+        }
+        self.assertEqual(
+            intermediate_repos["mount-one"]["source_revision"],
+            {"schema_version": 1, "kind": "git", "status": "clean"},
+        )
+        self.assertEqual(intermediate_repos["mount-one"]["revision_status"], "clean")
+        self.assertEqual(intermediate_repos["mount-one"]["revision"], "unknown")
+        self.assertIsNone(intermediate_repos["mount-one"]["observed_head"])
+        self.assertIsNone(intermediate_repos["mount-one"]["dirty"])
+        self.assertIsNone(intermediate_repos["mount-one"]["reason"])
+        self.assertEqual(
+            intermediate_repos["mount-two"]["revision"], self.commit_m2
+        )
+
         # Real CLI loader precondition rejection (incompatible format) is
         # distinct from loadable metadata degradation above.
         loader = subprocess.run(
@@ -12823,12 +12910,19 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
                 base_raw, expected=expected_base, expected_captured_files=captured_base
             )
         with XrefServe(self.legacy_index, self.ws_repo) as server_legacy:
-            _e, _, _c = self._expected(server_legacy, self.legacy_index)
+            expected_legacy, _, captured_legacy = self._expected(
+                server_legacy, self.legacy_index
+            )
             status, _headers, _body, legacy_raw = self.workspace_get(
                 server_legacy.port
             )
             self.assertEqual(status, 200, legacy_raw)
             validator.validate(legacy_raw)
+            check_workspace_data_semantics(
+                legacy_raw,
+                expected=expected_legacy,
+                expected_captured_files=captured_legacy,
+            )
         with XrefServe(self.plain_clean_index, self.plain_repo) as server_clean:
             expected_clean, _, captured_clean = self._expected(
                 server_clean, self.plain_clean_index
@@ -12857,6 +12951,24 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         def expect_invalid(label: str, payload: object) -> None:
             with self.assertRaises(ValidationError, msg=label):
                 validator.validate(payload)
+
+        def expect_rejected(
+            label: str,
+            payload: object,
+            *,
+            expected: dict,
+            captured: int,
+        ) -> None:
+            try:
+                validator.validate(payload)
+            except ValidationError:
+                return
+            with self.assertRaises(AssertionError, msg=label):
+                check_workspace_data_semantics(
+                    payload,
+                    expected=expected,
+                    expected_captured_files=captured,
+                )
 
         # Top-level closed required/type/extra mutations.
         for field in list(base):
@@ -12899,7 +13011,12 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         ):
             bad = copy.deepcopy(clean_base)
             mutate(bad["source_revision"])
-            expect_invalid(f"source {label}", bad)
+            expect_rejected(
+                f"source {label}",
+                bad,
+                expected=expected_clean,
+                captured=captured_clean,
+            )
         for label, mutate in (
             ("capture missing field", lambda c: c.pop("matched_head_blobs")),
             ("capture extra field", lambda c: c.__setitem__("extra", 1)),
@@ -12911,7 +13028,12 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         ):
             bad = copy.deepcopy(clean_base)
             mutate(bad["source_revision"]["capture"])
-            expect_invalid(f"capture {label}", bad)
+            expect_rejected(
+                f"capture {label}",
+                bad,
+                expected=expected_clean,
+                captured=captured_clean,
+            )
         minimal_repo_index = next(
             i
             for i, repo in enumerate(base["repositories"])
@@ -12928,7 +13050,12 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
                 mutate(bad["repositories"][minimal_repo_index]["source_revision"])
             else:
                 mutate(bad["repositories"][minimal_repo_index]["source_revision"]["capture"])
-            expect_invalid(f"source {label}", bad)
+            expect_rejected(
+                f"source {label}",
+                bad,
+                expected=expected_base,
+                captured=captured_base,
+            )
         unknown_source = legacy_raw["source_revision"]
         self.assertNotIn("capture", unknown_source)
         for label, mutate in (
@@ -12940,7 +13067,12 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         ):
             bad = copy.deepcopy(legacy_raw)
             mutate(bad["source_revision"])
-            expect_invalid(f"source {label}", bad)
+            expect_rejected(
+                f"source {label}",
+                bad,
+                expected=expected_legacy,
+                captured=captured_legacy,
+            )
 
         # Repository fields and clean/dirty/unknown coupling.
         base_clean_repo_index = next(
@@ -12988,7 +13120,12 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         ):
             bad = copy.deepcopy(base)
             mutate(bad["repositories"][base_clean_repo_index])
-            expect_invalid(f"repo {label}", bad)
+            expect_rejected(
+                f"repo {label}",
+                bad,
+                expected=expected_base,
+                captured=captured_base,
+            )
         for label, override in (
             ("override empty declared", {"source": "local_manifest", "form": "extend_project", "declared_revision": ""}),
             ("override wrong source", {"source": "main_manifest", "form": "extend_project", "declared_revision": "x"}),
@@ -13177,8 +13314,14 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
             "declared_revision"
         ]
         bad["repositories"][override_index]["revision"] = declared
-        with self.assertRaises(ValidationError, msg="override as revision schema"):
-            validator.validate(bad)
+        validator.validate(bad)
+        with self.subTest(workspace_semantic_negative="override as actual revision"):
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(
+                    bad,
+                    expected=expected_base,
+                    expected_captured_files=captured_base,
+                )
 
         # OpenAPI/schema contract assertions (path set 10 -> 11 for #190).
         spec = openapi_spec()

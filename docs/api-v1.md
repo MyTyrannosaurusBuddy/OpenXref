@@ -4582,29 +4582,32 @@ body），文档如实记录而非 405。
   `version/commit/dirty/index_format`（与同进程 `/api/v1/capabilities.build`
   对拍），明确不是语料 revision，不得冒充 `source_revision`。
 - **`source_revision` 联合**（顶层与每 repository 共用）：
-  - `unknownSourceRevision`（7 字段、无 `capture`）：`schema_version=1`、
+  - `unknownSourceRevision`（7 闭集字段、无 `capture`）：描述
+    `unknown_source_revision` 构造结果：`schema_version=1`、
     `kind/status="unknown"`、commit/observed_head/dirty=null、非空 reason；
     legacy manifest 缺块与 unsupported/missing 块降级到此。
-  - `capturedRevision`（9 字段）：`schema_version=1`、kind
-    `git|directory|unknown`、status `clean|dirty|unknown`、nullable commit/
-    observed_head（仅 full Git id：40 或 64 hex）、nullable dirty、非空 reason、
-    `capture` 为完整 16 字段 `build_source_revision` capture 或 2 字段
-    unverified mount capture。schema 耦合：git clean 必 commit+observed_head+
-    dirty=false+full capture；git dirty 必 commit=null+observed_head+dirty=
-    true+full capture；git unknown 必 commit=null+dirty=null+full capture；
-    directory 必 unknown/commit observed dirty null+full capture；kind unknown
-    必 unknown/commit observed dirty null+minimal capture。full capture 闭集
-    含 sample 上限（50/50/20）、sample/count/truncation 等式、commit 形状的
-    head_before/head_after、64 位 lowercase hex blake3 source_fingerprint。
+  - `capturedRevision` 有意宽松：生产 `normalized_source_revision` 只校验
+    `schema_version == 1` 且 kind/status 为 string，随后原样 `v.clone()`
+    透传，不补全/裁剪/校验其余字段。因此 schema 仅要求这三个 header 字段，并
+    对可选已知字段做类型约束（commit/observed_head string|null、dirty
+    bool|null、reason string|null、capture 为 object 且已知 capture 字段可选
+    类型约束）；revision/capture 层 `additionalProperties:true` 以保留可加载
+    的 forward 字段与 partial/intermediate capture；根联合用 `anyOf`（header
+    合法的 unknown 形状也可被透传分支接受）。清洁/脏提交
+    commit==observed_head、full 16/minimal 2 capture 形状、sample 上限/等式、
+    commit 格式与 blake3 fingerprint 由 semantic helper/独立 manifest/Git
+    oracle 对受支持 builder 形状强制（真实可加载 intermediate 5 字段
+    capture+extra 字段及 header-only repository source 控制证明不误拒）。
 - **`repositories[]` 10 闭集字段**：`name` 非空、`mount` 非空 string 或 null
-  （null 仅 legacy fallback）、`files` u64、`revision` full commit id 或
-  `"unknown"`（仅 clean source 暴露实际 commit）、`revision_status=clean|dirty|
-  unknown`、nullable commit-shaped `observed_head`、nullable `dirty`/`reason`、
-  `revision_override` null 或闭集 `{source:"local_manifest", form:
+  （null 仅 legacy fallback）、`files` u64、`revision` string（`"unknown"` 或
+  实际捕获 commit，严格 Git 身份由 raw Git oracle 校验）、
+  `revision_status=clean|dirty|unknown`、nullable `observed_head`/`dirty`/
+  `reason`、`revision_override` null 或闭集 `{source:"local_manifest", form:
   "extend_project", declared_revision:非空<=1024码点}`（parser 另限 UTF-8 字节
   /无控制字符，仅声明元数据绝不成为实际 revision/commit/observed_head）、
-  `source_revision` 联合。schema 耦合 status 与 revision/observed/dirty/
-  source_revision 的 kind/status/commit/dirty。
+  `source_revision` 联合。`revision_status`/`revision`/observed/dirty/reason
+  从 `source_revision` 的生产派生关系由 helper 对所有 payload 校验，独立期望
+  oracle 拒绝错误 clean/dirty commit、override 冒充实际身份、同名 mount 篡改。
 - **`selection`**：null 或闭集 5 字段 `schema_version=1`、`kind=
   "openxref-manifest-mount-subset"`、`mode="explicit_mounts"`、非空 unique
   `selected_mounts[]` string、u64 `captured_files`；无选区/legacy/畸形或
@@ -4634,13 +4637,18 @@ body），文档如实记录而非 405。
   workspace_repositories -> repo_counts fallback mount null/unknown/legacy
   reason）、unsupported source_revision version+malformed capture、unsupported
   workspace_repositories block、malformed entry、unsupported revision_override、
-  missing per-repo source_revision、bad selection -> null 等真实可加载降级；
+  missing per-repo source_revision、bad selection -> null，以及真实可加载的
+  intermediate top-level captured revision（partial 5 字段 capture+forward extra
+  字段）与 header-only repository captured revision（缺可选字段 -> status clean/
+  revision unknown/observed_head dirty reason null）等真实可加载降级；
   实际 `format=21` 复制 index 被 CLI serve loader 以 incompatible format 21
   (expected 22) 拒绝（与可加载降级区分）；无 pin/正确 pin、empty/whitespace/
   wrong/padded pin typed 409 无路径泄漏、GET-only HEAD 默认 200/409 空 body；
-  schema/helper 双向 mutation 覆盖缺/多字段/type/null/enum/静态范围、capture
-  字段/样本/fingerprint、selection unique/bounds、override/runtime_build、
-  clean-dirty-unknown 耦合及上述动态 oracle 负控。既有 45+ Python schema suite、
+  schema/helper 双向 mutation 覆盖缺/多字段/type/null/enum/静态范围（selection
+  unique/bounds、override/runtime_build、repository 闭集字段/enum）、透传
+  captured 字段/commit/capture 形状的 schema-or-helper 拒绝、capture 字段/
+  样本/fingerprint/head 标记、clean-dirty-unknown 派生关系及上述动态 oracle
+  负控。既有 45+ Python schema suite、
   请求/MCP/transport 与所有响应 shape 不变；继续只做本 endpoint 契约，不宣称
   capabilities/snapshots/跨项目 federation 或远程 transport。
 

@@ -904,34 +904,39 @@ as GET with an empty body.
   manifest/Git/runtime-build oracle; `runtime_build` (binary version/commit/
   dirty/index_format) is verified against the same process's
   `/api/v1/capabilities.build` and is never a corpus revision.
-- **`source_revision` union** (closed object variants; top-level and
-  per-repository):
-  - `unknownSourceRevision` (7 fields, no `capture`): const `schema_version=1`,
+- **`source_revision` union** (top-level and per-repository):
+  - `unknownSourceRevision` (7 closed fields, no `capture`) documents the exact
+    shape constructed by `unknown_source_revision`: const `schema_version=1`,
     `kind="unknown"`, `status="unknown"`, null commit/observed_head/dirty and
     non-empty reason. Used by legacy manifests and unsupported/missing blocks.
-  - `capturedRevision` (9 fields): `schema_version=1`, kind in
-    `git|directory|unknown`, status in `clean|dirty|unknown`, nullable commit/
-    observed_head (full Git object id pattern 40/64 hex only), nullable dirty,
-    non-empty reason and `capture` either full 16-field build_source_revision
-    capture or 2-field unverified mount capture. Schema coupling: git clean
-    requires commit+observed_head+dirty=false+full capture; git dirty requires
-    commit=null+observed_head+dirty=true+full capture; git unknown requires
-    commit=null+dirty=null+full capture; directory requires unknown/commit null/
-    observed/dirty null/full capture; kind unknown requires unknown/commit/
-    observed/dirty null/minimal capture. Full capture closes all 16 fields,
-    sample array bounds (50/50/20), exact sample/count/truncation relations,
-    commit-id-shaped head_before/head_after and 64-lowercase-hex blake3 source
-    fingerprint; minimal capture closes captured_files + source_fingerprint.
+  - `capturedRevision` is intentionally permissive because production
+    `normalized_source_revision` validates only `schema_version == 1` plus
+    string `kind`/`status`, then returns the manifest object verbatim (`v.clone`)
+    without normalizing, filling or stripping anything. Schema requires those
+    three header fields and type-constrains known optional fields (`commit`/
+    `observed_head` string|null, `dirty` bool|null, `reason` string|null,
+    `capture` object with optional typed known fields); `additionalProperties:
+    true` at revision/capture level preserves loadable forward-compatible fields
+    and partial/intermediate capture shapes. The root union is `anyOf` because
+    a header-valid unknown-shaped object is also a valid pass-through. Strict
+    clean/dirty/commit==observed_head, full 16-field/minimal 2-field capture
+    shape, sample bounds/equations, commit-id format and blake3 fingerprint
+    checks are enforced by the semantic helper/oracle on supported production
+    builder shapes and by exact manifest comparison, not by rejecting loadable
+    pass-through fields statically; real intermediate 5-field capture + extra
+    field and header-only repository source fixtures prove acceptance.
 - **`repositories[]`** (closed 10 fields): `name` non-empty, `mount` non-empty
-  string or null (null only legacy fallback), `files` u64, `revision` full
-  commit id or `"unknown"` (only clean source exposes its commit), enum
-  `revision_status=clean|dirty|unknown`, nullable commit-id-shaped
-  `observed_head`, nullable `dirty`/`reason`, `revision_override` null or
-  closed `{source:"local_manifest", form:"extend_project",
-  declared_revision:non-empty <=1024 code points}` (parser enforces UTF-8
-  bytes/no control characters and it never feeds actual revision), and the
-  `source_revision` union. Schema couples clean/dirty/unknown status to
-  revision/observed/dirty/source_revision status/kind/commit/dirty.
+  string or null (null only legacy fallback), `files` u64, `revision` string
+  (`"unknown"` or actual captured commit; strict Git identity checked against
+  raw Git oracle), enum `revision_status=clean|dirty|unknown`, nullable
+  `observed_head`/`dirty`/`reason`, `revision_override` null or closed
+  `{source:"local_manifest", form:"extend_project", declared_revision:non-empty
+  <=1024 code points}` (parser enforces UTF-8 bytes/no control characters and
+  it never feeds actual revision), and the `source_revision` union. The
+  production derivation of `revision_status`/`revision`/observed/dirty/reason
+  from `source_revision` is enforced by the semantic helper for all payloads
+  and exact expected oracle rejects wrong clean/dirty commits, override
+  masquerading as actual revision and tampered mount identities.
 - **`selection`**: null, or closed 5 fields const `schema_version=1`,
   `kind="openxref-manifest-mount-subset"`, `mode="explicit_mounts"`,
   non-empty unique `selected_mounts[]` strings and u64 `captured_files`.
@@ -972,15 +977,21 @@ as GET with an empty body.
   capture and unsupported workspace_repositories block degradation, malformed
   workspace_repositories entry degradation, unsupported revision_override
   degradation, missing per-repository source_revision degradation, bad
-  selection -> null, and real CLI serve loader rejection (`format=21` ->
-  incompatible index format 21, expected 22). GET no-pin/correct-pin parity,
-  empty/whitespace/wrong/padded pin typed 409 with no path leakage, GET-only
-  HEAD default 200/409 empty-body behavior, and schema/helper mutations cover
-  missing/extra/type/null/enum/static bounds (capture counts/samples/
-  fingerprint, selection uniqueness/bounds, override fields, runtime_build
-  fields, clean/dirty/unknown coupling) plus schema-valid oracle negative
-  controls (cross-generation, same-name mount swap, counts, wrong clean
-  commit, runtime_build commit as source, capture count/truncation/head flags,
-  selection count, override as revision). The existing 45+ Python schema
-  suite, request/MCP/transport semantics and all response shapes remain
-  unchanged.
+  selection -> null, real loadable intermediate top-level captured revision
+  (partial 5-field capture + extra forward fields) and header-only repository
+  captured revision (missing optional fields -> revision_status clean/revision
+  unknown/observed_head/dirty/reason null), and real CLI serve loader rejection
+  (`format=21` -> incompatible index format 21, expected 22). GET
+  no-pin/correct-pin parity, empty/whitespace/wrong/padded pin typed 409 with
+  no path leakage, GET-only HEAD default 200/409 empty-body behavior, and
+  schema/helper mutations cover missing/extra/type/null/enum/static bounds
+  (selection uniqueness/bounds, override fields, runtime_build fields,
+  repository closed fields/types/enums/override) plus schema-or-helper rejected
+  pass-through mutations (clean missing/commit/capture/hex/dirty coupling,
+  capture counts/samples/fingerprint/head flags, legacy extra capture/kind/
+  observed/dirty/reason, clean-dirty-unknown repository coupling) and
+  schema-valid oracle negative controls (cross-generation, same-name mount swap,
+  counts, wrong clean commit, runtime_build commit as source, capture count/
+  truncation/head flags, selection count, override as revision). The existing
+  45+ Python schema suite, request/MCP/transport semantics and all response
+  shapes remain unchanged.
