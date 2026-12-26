@@ -2404,6 +2404,16 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   包含 file/xref/refs/relationships 第一页，不包含 search、graph、分页续页、
   边推断/跳转；MCP 适配器由 #132 单独以固定 `openxref_context` 工具包装此
   单一 POST 端点（见 §12），HTTP 契约本身不新增其它 batch。
+- **正式 machine-readable 契约（#183）**：`POST /api/v1/context` 已加入 OpenAPI
+  3.1（第 7 条 path；原 6 条 path 未改），请求/HTTP 200 envelope/item wrapper
+  分别见 `docs/api/schemas/context-request.schema.json`、
+  `context-response.schema.json`；失败 item 继续原样复用未改动的
+  `context-item-error.schema.json`。成功 item `data` 只约束为 JSON object，
+  嵌套 file/xref/refs/relationships 单路由 data 模型留待后续票；跨字段算式
+  （`items_requested`/partition、`items_processed`、`response_bytes` 实际字节、
+  `index` 顺序、`used` 语义）、JSON wire 浮点整数词法、64-bit usize 范围、
+  UTF-8 字节边界与 200 typed partial/detail 不转 HTTP 错误/不伪造 408/405
+  的边界详见 `docs/api/schema-contract.md`。
 - 测试：`crates/xref-server/tests/context_refs.rs` 4 项 HTTP fixture 用例覆盖
   混合 file/xref/refs 顺序/独立错误/单路由逐字段对拍、跨 origin 与 limit
   clamp、密集未定向 refs 行预算 partial 原样保留、多个 refs items 触发共享

@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/context-request.schema.json",
+  "title": "OpenXref API v1 POST /api/v1/context closed request",
+  "description": "Machine-readable HTTP request structure parsed by the existing Rust serde/request parser for POST /api/v1/context (#42/#66/#128/#150/#183). This is the HTTP wire-parse boundary, not the stricter MCP local tool schema. Closed top-level/enum tag/unions and request-level vs item-local error boundaries are represented; raw JSON values are intentionally accepted where the server captures them for item-local errors: refs.exact_path (including null/non-string), and refs.limit/refs.offset whenever exact_path is present. Standard JSON Schema cannot distinguish JSON wire lexemes: Rust serde rejects floating-point/1.0/exponent forms where an integer is required and enforces the platform usize/i64/u32 ranges (64-bit CI); the real HTTP harness verifies those wire details. Byte-length limits (snapshot_id whitespace, 256 KiB body, 4096 UTF-8 byte exact_path, 8 MiB source work, 2 MiB response) and batch/item-local validation constraints are documented in docs/api/schema-contract.md; item-local errors are HTTP 200 item errors, not request-schema rejection.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["snapshot_id", "items"],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "Raw top-level snapshot pin (never trimmed for comparison); whitespace-only/empty is rejected at request level with 400 before any item work, and a non-matching pin is 409 snapshot_mismatch."
+    },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/item" },
+      "description": "Ordered 1..=16 context items; 0 or 17+ items and JSON syntax/unknown-field/structural errors are request-level 400 before any item work."
+    }
+  },
+  "$defs": {
+    "usize": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "description": "JSON unsigned integer representable as Rust usize on 64-bit targets (no trim/clamp at parse time)."
+    },
+    "i64": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "item": {
+      "oneOf": [
+        { "$ref": "#/$defs/fileItem" },
+        { "$ref": "#/$defs/xrefItem" },
+        { "$ref": "#/$defs/refsItem" },
+        { "$ref": "#/$defs/relationshipsItem" }
+      ]
+    },
+    "fileItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path"],
+      "properties": {
+        "kind": { "const": "file" },
+        "path": {
+          "type": "string",
+          "description": "Literal index-relative file path; invalid/missing/range errors are item-local typed errors in the 200 response, not request rejection."
+        },
+        "start_line": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/usize" }],
+          "description": "Optional inclusive start line; null/absent means 0. Missing/huge/negative/wrong-type values are request-level parse errors; start>end/out-of-range are item-local bad_request."
+        },
+        "end_line": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/usize" }],
+          "description": "Optional exclusive end line; null/absent uses default 2000 and clamps to start+5000. Range errors are item-local bad_request."
+        }
+      }
+    },
+    "xrefItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path", "line", "character"],
+      "properties": {
+        "kind": { "const": "xref" },
+        "path": { "type": "string" },
+        "line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Required 0-based line number parsed as Rust u32 (wire integer range)."
+        },
+        "character": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Required 0-based UTF-16 character offset parsed as Rust u32 (wire integer range)."
+        },
+        "origin": {
+          "oneOf": [{ "type": "null" }, { "type": "string" }],
+          "description": "Optional origin filter; null/absent means unfiltered."
+        }
+      }
+    },
+    "refsItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "symbol_id"],
+      "properties": {
+        "kind": { "const": "refs" },
+        "symbol_id": { "$ref": "#/$defs/i64" },
+        "origin": {
+          "oneOf": [{ "type": "null" }, { "type": "string" }],
+          "description": "Optional origin filter; null/absent means unfiltered."
+        },
+        "limit": {
+          "description": "Legacy (exact_path absent): absent/null, or non-negative JSON integer representable as usize (1..=1000 is clamped, 0/>1000 clamp; negative/float/wrong-type/out-of-range is request-level 400). Exact_path present (including null/non-string): any raw JSON value is accepted by the HTTP parser and validated as an item-local typed bad_request (strict 1..=1000, no clamp) in the 200 response."
+        },
+        "exact_path": {
+          "description": "Optional literal exact-path refs switch. The mere presence of this JSON field (even null/non-string) enters exact mode and keeps siblings; malformed/wrong-type values are item-local typed bad_request in the 200 response. Legal values are literal UTF-8 index-relative paths of at most 4096 UTF-8 bytes (never trimmed/normalized/percent-decoded); illegal values are item-local bad_request. Absent keeps the legacy refs schema."
+        },
+        "offset": {
+          "description": "Accepted by the HTTP parser only to produce an item-local typed bad_request when exact_path is present; when exact_path is absent any present offset is a request-level 400 unknown field (forbidden by the conditional below). No batch continuation/cursor is supported."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "not": { "required": ["exact_path"] }
+          },
+          "then": {
+            "properties": {
+              "limit": {
+                "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/usize" }]
+              }
+            },
+            "not": { "required": ["offset"] }
+          }
+        }
+      ]
+    },
+    "relationshipsItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "symbol_id", "direction"],
+      "properties": {
+        "kind": { "const": "relationships" },
+        "symbol_id": { "$ref": "#/$defs/i64" },
+        "direction": {
+          "type": "string",
+          "description": "Required direction string; invalid/empty values are item-local typed bad_request in the 200 response."
+        },
+        "origin": {
+          "oneOf": [{ "type": "null" }, { "type": "string" }],
+          "description": "Optional origin filter; null/absent means unfiltered."
+        },
+        "limit": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/usize" }],
+          "description": "Optional strict limit (default 20, hard max 100, never clamped); 0/101 are item-local bad_request; negative/float/wrong-type/out-of-range is request-level 400."
+        }
+      }
+    }
+  }
+}

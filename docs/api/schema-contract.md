@@ -1,4 +1,4 @@
-# API v1 contract slice: search + file/spans + fixed-snapshot file find + paged history
+# API v1 contract slice: search + file/spans + fixed find + context + paged history
 
 `docs/api/openapi-v1.yaml` and `docs/api/schemas/*.schema.json` are a
 **validation slice of the existing HTTP v1 implementation**, not a new API or
@@ -8,12 +8,23 @@ a change to any response:
 - `GET /api/v1/file` → `file-response.schema.json`
 - `GET /api/v1/file/find` → `file-find-response.schema.json` (#156)
 - `GET /api/v1/xref/spans` → `spans-response.schema.json`
+- `POST /api/v1/context` → `context-request.schema.json` (closed request) and
+  `context-response.schema.json` (closed HTTP 200 envelope/item wrapper) (#183);
+  failed item errors reuse the unchanged closed
+  `context-item-error.schema.json`
 - `GET /api/v1/file/history/pages` and
   `GET /api/v1/directory/history/pages` → shared
   `history-pages-response.schema.json` (#180), closed
   `history-pages-entry.schema.json`, and structured
   `history-pages-query.schema.json`
-- shared typed error envelope → `error.schema.json` (unchanged by #180)
+- shared typed error envelope → `error.schema.json` (unchanged by #183; it
+  still does not include batch item-local codes)
+
+The six pre-existing OpenAPI paths above are unchanged; #183 only adds the
+seventh existing endpoint path `POST /api/v1/context` with the models above.
+No production request execution logic, response shape, MCP local schema,
+default HTTP/1/H2 transport, or public Tomcat proxy behavior (still 405) is
+changed.
 
 `/api/v1/file/find` (#156) is a thin read-only adapter over #154
 `Searcher::file_literal_find`: strict four-parameter query whitelist
@@ -118,6 +129,14 @@ only independent booleans:
   items; real HTTP context batches compare valid exact-path refs item data
   field-for-field with single GET `/api/v1/refs` and validate item-local
   exact-path validation/409 error objects against the closed schema;
+- #183 real TCP Git A/B + dirty/Unicode + two-origin SCIP context fixtures
+  validate `context-request.schema.json` legal/structural negatives and
+  `context-response.schema.json` on mixed four-kind batches, item-local raw
+  exact_path/limit/offset sibling errors, legacy request-level 400s, old
+  origin/posting item errors, 1/16/17 items, Content-Type/256 KiB boundary,
+  real 8 MiB work / 2 MiB response caps, and real-response bidirectional
+  mutations (plus synthetic controlled-deadline schema validation distinct
+  from real TCP);
 - deliberate mismatches (missing `hits`, wrong field type, invalid span
   `status`) must raise `ValidationError`;
 - spans contradictory flags (e.g. `complete=true, partial_reason=null` while
@@ -347,20 +366,117 @@ router/TCP tests in `crates/xref-server/tests/file_history_pages.rs` and
 
 ## Covered and intentionally uncovered
 
-Covered: the six paths and schemas above (`search`, `file`, `file/find`,
-`xref/spans`, `file/history/pages`, `directory/history/pages`), their query
-constraints and clamp/strict semantics documented in OpenAPI and
-`history-pages-query.schema.json`, the shared typed error envelope, snapshot
-pin semantics, the spans/search completeness flags, the #156 literal find
-three-outcome/typed-error contract (including `file_content_unavailable` and
-fixed 8 MiB `scan_budget_bytes`), and the #180 shared closed paged-history
+Covered: the seven paths and schemas above (`search`, `file`, `file/find`,
+`xref/spans`, `context`, `file/history/pages`, `directory/history/pages`),
+their request/query constraints and clamp/strict semantics documented in
+OpenAPI and `history-pages-query.schema.json`, the shared typed error envelope,
+snapshot pin semantics, the spans/search completeness flags, the #156 literal
+find three-outcome/typed-error contract (including
+`file_content_unavailable` and fixed 8 MiB `scan_budget_bytes`), the #183
+context batch closed request/HTTP 200 envelope/item wrapper and item-local vs
+request-level error boundary, and the #180 shared closed paged-history
 model/query oneOf/route error contract.
 
 Uncovered in this slice: `/api/v1/xref`, `/refs`, `/symbols`, `/files`,
 `/file/symbols`, `/include`, `/tree`, `/stats`, `/workspace`,
 `/snapshots`, `/capabilities`, `/file/history`, `/directory/history` (one-shot
 routes); response headers other than `Retry-After` documentation; CLI JSON,
-the Agent Context response-envelope schema, MCP local token/argument rules and
+nested per-route `data` shapes inside context success items (file/xref/refs/
+relationships data are constrained only to be JSON objects here; a separate
+follow-up contract will cover those), MCP local token/argument rules and
 full-schema generation. No compatible v1 response or handler was changed to
-fit a schema; #180 only adds OpenAPI/JSON Schema contract files and validation
-tests, leaving #156 and #179 behavior untouched.
+fit a schema; #180/#183 only add OpenAPI/JSON Schema contract files and
+validation tests, leaving #156/#179 behavior untouched.
+
+## Context batch request/response contract (#183)
+
+`POST /api/v1/context` is modeled at the **HTTP wire-parse boundary**, not the
+stricter MCP local tool schema:
+
+- **Closed request** (`context-request.schema.json`): top-level closed object
+  with raw non-whitespace-only `snapshot_id` and 1..=16 ordered `items`;
+  request-level malformed JSON, missing/unknown fields, wrong structural
+  types, unknown `kind`, 0/17+ items, whitespace-only/empty `snapshot_id`,
+  legacy refs non-`usize` `limit`, legacy refs `offset`/`cursor`, non-u32 xref
+  line/character, non-i64 `symbol_id`, non-`usize` relationships limit and
+  non-null/string origin are typed HTTP 400 `bad_request` before item work.
+  Wrong/padded raw pin is HTTP 409 `snapshot_mismatch` (never trimmed);
+  missing/unsupported `Content-Type` is 415 `unsupported_media_type` before
+  body read; Content-Length/actual body over 256 KiB is 413
+  `request_too_large`; body read timeout constant is 5000 ms (400
+  `bad_request`, independent of admission; the existing Rust unit test covers
+  the timeout path with a controlled short timeout rather than a real 5 s TCP
+  sleep); internal failure is 500 `internal`; admission queue timeout is 503
+  `busy` with `Retry-After` (`retryable=true`).
+  Every item branch is closed with `additionalProperties:false`: `file`
+  (`path`, optional null/usize `start_line`/`end_line`), `xref` (`path`,
+  required u32 `line`/`character`, optional null/string `origin`), `refs`
+  (`symbol_id` i64, optional null/string `origin`) and `relationships`
+  (`symbol_id` i64, required string `direction`, optional null/string
+  `origin`, optional null/usize `limit`).
+- **Raw item-local refs values**: the presence of `exact_path` (including
+  JSON `null` or non-string values) enters exact mode. `exact_path`, `limit`
+  and `offset` are therefore allowed as arbitrary raw JSON values by the
+  request schema when `exact_path` is present; the server parses them and
+  returns isolated HTTP 200 item-local typed `bad_request` errors while
+  keeping siblings (legal constraints: `exact_path` is a literal UTF-8
+  index-relative path of at most 4096 UTF-8 bytes, never trimmed/normalized/
+  percent-decoded; exact `limit` is a strict integer 1..=1000 without clamp;
+  `offset` is not allowed). Without `exact_path`, legacy `limit` is
+  absent/null or non-negative JSON integer representable as `usize` (default
+  100, clamped 1..=1000; negative/float/wrong-type/overflow is request-level
+  400) and any present `offset` is request-level 400. No batch continuation
+  or cursor is supported. Relationships invalid/empty `direction`, limit
+  0/>100, missing symbol and old missing-origin-index are also HTTP 200
+  item-local typed errors; file/xref invalid ranges/out-of-range coordinates/
+  missing files are item-local too.
+- **Closed HTTP 200 envelope** (`context-response.schema.json`): exactly
+  `schema_version=1`, `snapshot_id`, ordered `items`, `complete`,
+  `partial_reason`, `limit_status`, `response_bytes`, `work`. `complete=true`
+  requires `partial_reason=null` and `limit_status.hit=false` with
+  `kind/limit/used` all null; `complete=false` requires a non-empty
+  `partial_reason` and one of the three true `limit_status` structures:
+  `kind=deadline/limit=5000`, `kind=request_work_bytes/limit=8388608`, or
+  `kind=response_bytes/limit=2097152`, each with non-negative `used`.
+  `items[]` is a closed oneOf of success
+  `{index,kind,ok:true,data:<object>}` and error
+  `{index,kind,ok:false,error:<context-item-error.schema.json>}` for
+  `file/xref/refs/relationships`, with no `data` on error and no `error` on
+  success. `data` is constrained only to a JSON object here; nested per-route
+  data fields are intentionally not claimed by this slice. `work` closes
+  `items_requested/items_processed/successful_items/failed_items/
+  skipped_items/file_items_ok/xref_items_ok/refs_items_ok/
+  relationships_items_ok/file_bytes_read/budget`, with fixed constants
+  `budget={items:16,request_bytes:262144,response_bytes:2097152,
+  work_file_bytes:8388608,deadline_ms:5000}`, counts bounded 0..16 and
+  `file_bytes_read` 0..8388608. Item-local failures, old posting/origin
+  unavailability, and refs inner page partial (`data.complete=false` /
+  `next_cursor`) are valid inside a `complete=true` batch; only cumulative
+  batch limits make `complete=false`. The 200 response is never converted to
+  an HTTP batch error for item-local errors, and no 408/405 is invented.
+- **Standard JSON Schema limits handled in the real harness**: JSON wire
+  integer lexemes (e.g. `1.0`/exponents are accepted as integral by Draft2020
+  but rejected by Rust serde where an integer is required), platform `usize`
+  range (64-bit CI tested; >`u64` is request-level 400), UTF-8 byte lengths
+  (snapshot pin pattern, 4096-byte exact path, 256 KiB body, 2 MiB response)
+  versus code-point `minLength`, cross-field numeric equations
+  (`items_requested=len(items)=successful+failed+skipped`,
+  `items_processed=successful+failed`, per-kind ok counts,
+  `response_bytes` equals actual serialized JSON byte length, `index` is
+  0..n-1 order, `limit_status.used` per-kind semantics, and `complete`/
+  `limit_status` coupling) are verified by the real HTTP harness, not claimed
+  expressible in standard JSON Schema.
+- **Coverage split**: real Git A/B + dirty/Unicode + two-origin SCIP fixed B
+  pin (with stale A pin 409), all four legal item kinds with direct-route
+  field parity, dirty/future isolation, mixed item-local exact raw/null/offset/
+  relationships/range errors with sibling preservation, legacy wrong-type
+  request 400s, old missing origin-index/posting item errors, 1/16/17 item
+  boundaries, 256 KiB body exact/over boundary, Content-Type 415 matrix,
+  real TCP 8 MiB source-work cap with skipped items and real TCP 2 MiB
+  response cap, plus real-response bidirectional mutations, are tested in
+  `tools/test_api_v1_schema.py` (`ContextBatchHttpSchemaTest`). The controlled
+  cooperative deadline transfer (`batch_deadline_exceeded`, retryable true,
+  `limit.kind=deadline,limit=5000`) is exercised by the existing injected-
+  deadline Rust unit tests and schema-level deadline response validation; it
+  is not claimed to be a real 5-second TCP sleep. Existing 27 HTTP schema
+  tests, 17 MCP tools, and the six original OpenAPI paths remain intact.

@@ -25,6 +25,17 @@ info:
     `x-query-schema` extension carries the authoritative oneOf shape; see
     `docs/api/schema-contract.md` for raw transport/byte-length/cross-field
     limitations.
+
+    `POST /api/v1/context` carries the closed `context-request.schema.json`
+    request model (HTTP wire-parse boundary, including raw item-local fields)
+    and the closed `context-response.schema.json` HTTP 200 envelope/item
+    wrapper model; failed item error objects reuse the unchanged
+    `context-item-error.schema.json`. Successful item `data` is constrained
+    only to a JSON object in this slice; nested per-route data models are a
+    separate follow-up contract. Batch cumulative budget/deadline partials and
+    item-local validation/detail errors stay HTTP 200 JSON, while request
+    framing/snapshot/Content-Type/size/admission failures use the declared
+    typed HTTP error statuses.
 servers:
   - url: /
 paths:
@@ -261,6 +272,147 @@ paths:
           $ref: "#/components/responses/SnapshotMismatch"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/context:
+    post:
+      operationId: contextBatch
+      summary: Bounded mixed Agent context batch with pinned snapshot
+      description: >-
+        Existing bounded read-only mixed context batch (file window, point
+        xref, first-page refs with optional exact_path, and first-page one-hop
+        relationships). Request and HTTP 200 response/item-wrapper shapes are
+        the closed Draft2020-12 context-request.schema.json and
+        context-response.schema.json models; item error objects reuse the
+        unchanged context-item-error.schema.json. Explicit raw snapshot_id
+        pin is required and compared exactly; 1..16 items; body is limited to
+        256 KiB and a 5000 ms read timeout independent of worker admission;
+        fixed batch budgets are 16 items, 256 KiB request, 2 MiB response,
+        8 MiB actual source-file read work and a 5000 ms cooperative deadline.
+        Unknown fields, bad JSON, legacy refs wrong-type limit/offset,
+        missing/blank snapshot_id and 0/17+ items are request-level 400 before
+        item work; item-local validation/detail errors (including raw
+        exact_path/limit/offset values when exact_path is present) and batch
+        budget/deadline partials stay HTTP 200 JSON. `complete=false` only
+        describes batch cumulative limits, never refs inner page partials or
+        item-local errors. Successful item `data` is only required to be a
+        JSON object in this contract slice (nested per-route data models are
+        not specified here). No batch continuation/offset/cursor, new context
+        kind, graph traversal, or public proxy exposure is added; public HTTP1
+        proxy still returns 405.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "./schemas/context-request.schema.json"
+      responses:
+        "200":
+          description: >-
+            Closed context batch envelope with ordered item success/error
+            wrappers. Item-local errors and refs inner partial pages are
+            normal 200 results; cumulative work/response/deadline limits set
+            complete=false, non-null partial_reason and limit_status.hit=true
+            plus typed batch_limit_exceeded/batch_deadline_exceeded item errors.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/context-response.schema.json"
+        "400":
+          description: >-
+            Typed request-level 400 bad_request (retryable=false): invalid or
+            unsupported context JSON/body shape, unknown top-level/item field,
+            missing/blank snapshot_id, 0 or 17+ items, legacy refs wrong-type
+            limit/offset, JSON syntax error after successful Content-Type/body
+            read, or 5000 ms body read timeout. Never used for item-local
+            errors, which are HTTP 200 typed item errors.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: bad_request
+                      retryable:
+                        const: false
+        "409":
+          description: >-
+            Typed 409 snapshot_mismatch (retryable=false): raw snapshot_id
+            does not match the loaded snapshot; rejected before any item read,
+            never re-pinned/fallback to another generation.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: snapshot_mismatch
+                      retryable:
+                        const: false
+        "413":
+          description: >-
+            Typed 413 request_too_large (retryable=false): Content-Length
+            exceeds 256 KiB or streamed/actual body exceeds 256 KiB; no items
+            are read.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: request_too_large
+                      retryable:
+                        const: false
+        "415":
+          description: >-
+            Typed 415 unsupported_media_type (retryable=false): missing or
+            unsupported Content-Type (application/json case-insensitive with
+            optional parameters is accepted) before reading the body.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: unsupported_media_type
+                      retryable:
+                        const: false
+        "500":
+          description: >-
+            Typed 500 internal (retryable=false): worker/internal failure or
+            final response-byte invariant failure; never a fabricated partial
+            HTTP error for item-local failures.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: internal
+                      retryable:
+                        const: false
+        "503":
+          description: >-
+            Typed 503 busy (retryable=true): admission queue timeout; client
+            may retry after Retry-After.
+          headers:
+            Retry-After:
+              schema:
+                type: string
+              description: Seconds to wait before retrying (currently "1").
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: busy
+                      retryable:
+                        const: true
   /api/v1/file/history/pages:
     get:
       operationId: fileHistoryPages

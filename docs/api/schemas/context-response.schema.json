@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/context-response.schema.json",
+  "title": "OpenXref API v1 POST /api/v1/context HTTP 200 response envelope",
+  "description": "Closed HTTP 200 envelope for the existing bounded POST /api/v1/context batch (#42/#66/#128/#150/#183): schema_version=1, snapshot_id, ordered item success/error wrappers (existing context-item-error.schema.json reused unchanged), complete/partial_reason, limit_status, response_bytes and work/budget totals. Successful item data is constrained only to be a JSON object here; nested per-route data models (file/xref/refs/relationships) are a separate follow-up contract and are not claimed by this schema. Cross-field numeric equations (items_requested=len(items)=sum of partitions, items_processed=successful+failed, response_bytes=serialized byte length of this response, index 0..n-1, used/limit semantics, per-kind counts) and batch-vs refs-inner-partial distinctions are documented in docs/api/schema-contract.md and verified by the real HTTP harness.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "snapshot_id",
+    "items",
+    "complete",
+    "partial_reason",
+    "limit_status",
+    "response_bytes",
+    "work"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/item" }
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True only when no batch cumulative budget/deadline limit was hit; item-local errors and refs inner partial pages do not make complete=false."
+    },
+    "partial_reason": {
+      "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }]
+    },
+    "limit_status": { "$ref": "#/$defs/limitStatus" },
+    "response_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2097152,
+      "description": "Actual serialized byte length of this JSON response (compact serde_json output); equals the final response bytes, bounded by the fixed 2 MiB response cap."
+    },
+    "work": { "$ref": "#/$defs/work" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "partial_reason": { "type": "null" },
+          "limit_status": {
+            "properties": { "hit": { "const": false } },
+            "required": ["hit"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "complete": { "const": false } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "partial_reason": { "type": "string", "minLength": 1 },
+          "limit_status": {
+            "properties": { "hit": { "const": true } },
+            "required": ["hit"]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "kind": {
+      "type": "string",
+      "enum": ["file", "xref", "refs", "relationships"]
+    },
+    "item": {
+      "oneOf": [
+        { "$ref": "#/$defs/successItem" },
+        { "$ref": "#/$defs/errorItem" }
+      ]
+    },
+    "successItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "kind", "ok", "data"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "kind": { "$ref": "#/$defs/kind" },
+        "ok": { "const": true },
+        "data": {
+          "type": "object",
+          "description": "Successful item's route-shaped data object. Only object-ness is asserted by this contract slice; nested file/xref/refs/relationships fields are intentionally not constrained here."
+        }
+      }
+    },
+    "errorItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "kind", "ok", "error"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "kind": { "$ref": "#/$defs/kind" },
+        "ok": { "const": false },
+        "error": { "$ref": "./context-item-error.schema.json" }
+      }
+    },
+    "limitStatus": {
+      "description": "Exactly one of four structures: hit=false with all three fields null, or hit=true with kind deadline/request_work_bytes/response_bytes and its fixed batch limit constant.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": false },
+            "kind": { "type": "null" },
+            "limit": { "type": "null" },
+            "used": { "type": "null" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": true },
+            "kind": { "const": "deadline" },
+            "limit": { "const": 5000 },
+            "used": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": true },
+            "kind": { "const": "request_work_bytes" },
+            "limit": { "const": 8388608 },
+            "used": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": true },
+            "kind": { "const": "response_bytes" },
+            "limit": { "const": 2097152 },
+            "used": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items_requested",
+        "items_processed",
+        "successful_items",
+        "failed_items",
+        "skipped_items",
+        "file_items_ok",
+        "xref_items_ok",
+        "refs_items_ok",
+        "relationships_items_ok",
+        "file_bytes_read",
+        "budget"
+      ],
+      "properties": {
+        "items_requested": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "items_processed": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "successful_items": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "failed_items": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "skipped_items": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "file_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "xref_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "refs_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "relationships_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "file_bytes_read": { "type": "integer", "minimum": 0, "maximum": 8388608 },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "items",
+            "request_bytes",
+            "response_bytes",
+            "work_file_bytes",
+            "deadline_ms"
+          ],
+          "properties": {
+            "items": { "const": 16 },
+            "request_bytes": { "const": 262144 },
+            "response_bytes": { "const": 2097152 },
+            "work_file_bytes": { "const": 8388608 },
+            "deadline_ms": { "const": 5000 }
+          }
+        }
+      }
+    }
+  }
+}

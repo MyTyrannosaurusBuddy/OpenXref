@@ -80,6 +80,8 @@ SCHEMAS = {
     "spans": load_schema("spans-response.schema.json"),
     "health": load_schema("health-response.schema.json"),
     "context_item_error": load_schema("context-item-error.schema.json"),
+    "context_request": load_schema("context-request.schema.json"),
+    "context_response": load_schema("context-response.schema.json"),
     "history_pages": load_schema("history-pages-response.schema.json"),
     "history_pages_entry": load_schema("history-pages-entry.schema.json"),
     "history_pages_query": load_schema("history-pages-query.schema.json"),
@@ -516,10 +518,41 @@ class ApiSchemaTest(unittest.TestCase):
                 "/api/v1/file",
                 "/api/v1/file/find",
                 "/api/v1/xref/spans",
+                "/api/v1/context",
                 "/api/v1/file/history/pages",
                 "/api/v1/directory/history/pages",
             },
         )
+        context_op = spec["paths"]["/api/v1/context"]["post"]
+        self.assertEqual(context_op["operationId"], "contextBatch")
+        self.assertEqual(
+            context_op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/context-request.schema.json",
+        )
+        self.assertEqual(
+            context_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/context-response.schema.json",
+        )
+        self.assertEqual(
+            set(context_op["responses"]),
+            {"200", "400", "409", "413", "415", "500", "503"},
+        )
+        self.assertNotIn("408", context_op["responses"])
+        self.assertNotIn("405", context_op["responses"])
+        for status, code, retryable in (
+            ("400", "bad_request", False),
+            ("409", "snapshot_mismatch", False),
+            ("413", "request_too_large", False),
+            ("415", "unsupported_media_type", False),
+            ("500", "internal", False),
+            ("503", "busy", True),
+        ):
+            response_schema = context_op["responses"][status]["content"][
+                "application/json"
+            ]["schema"]
+            typed = response_schema["allOf"][1]["properties"]
+            self.assertEqual(typed["code"]["const"], code, status)
+            self.assertEqual(typed["retryable"]["const"], retryable, status)
         find_op = spec["paths"]["/api/v1/file/find"]["get"]
         find_params = {p["name"]: p for p in find_op["parameters"]}
         for required_param in ("snapshot_id", "path", "needle"):
@@ -1751,6 +1784,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/xref/spans",
+            "/api/v1/context",
             "/api/v1/file/history/pages",
             "/api/v1/directory/history/pages",
         }
@@ -3243,6 +3277,1689 @@ class HistoryPagesHttpSchemaTest(unittest.TestCase):
                 f"bad reasons {bad_reasons!r}",
                 mutated(shallow=False, truncated=False, complete=False, incomplete_reasons=bad_reasons),
             )
+
+
+def pb_varint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError("negative varint")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def pb_tag(field: int, wire: int) -> bytes:
+    return pb_varint((field << 3) | wire)
+
+
+def pb_bytes(field: int, value: bytes) -> bytes:
+    return pb_tag(field, 2) + pb_varint(len(value)) + value
+
+
+def pb_string(field: int, value: str) -> bytes:
+    return pb_bytes(field, value.encode("utf-8"))
+
+
+def pb_int(field: int, value: int) -> bytes:
+    return pb_tag(field, 0) + pb_varint(value)
+
+
+def pb_bool(field: int, value: bool) -> bytes:
+    return pb_int(field, 1 if value else 0)
+
+
+def pb_packed_ints(field: int, values: list[int]) -> bytes:
+    return pb_bytes(field, b"".join(pb_varint(v) for v in values))
+
+
+def pb_occurrence(line: int, start: int, end: int, symbol: str, role: int) -> bytes:
+    return (
+        pb_packed_ints(1, [line, start, end])
+        + pb_string(2, symbol)
+        + pb_int(3, role)
+    )
+
+
+def pb_relationship(
+    symbol: str,
+    *,
+    is_reference: bool = False,
+    is_implementation: bool = False,
+    is_type_definition: bool = False,
+    is_definition: bool = False,
+) -> bytes:
+    return (
+        pb_string(1, symbol)
+        + pb_bool(2, is_reference)
+        + pb_bool(3, is_implementation)
+        + pb_bool(4, is_type_definition)
+        + pb_bool(5, is_definition)
+    )
+
+
+def pb_symbol_information(symbol: str, relationships: list[bytes]) -> bytes:
+    return pb_string(1, symbol) + b"".join(pb_bytes(4, rel) for rel in relationships)
+
+
+def pb_document(
+    rel_path: str, occurrences: list[bytes], symbols: list[bytes] | None = None
+) -> bytes:
+    parts = [pb_string(1, rel_path), pb_string(4, "cpp"), pb_int(6, 1)]
+    parts.extend(pb_bytes(2, occ) for occ in occurrences)
+    parts.extend(pb_bytes(3, sym) for sym in (symbols or []))
+    return b"".join(parts)
+
+
+def pb_index(project_root: str, documents: list[bytes]) -> bytes:
+    metadata = pb_string(3, project_root)
+    return b"".join(
+        [pb_bytes(1, metadata), *(pb_bytes(2, doc) for doc in documents)]
+    )
+
+
+def build_context_scip(repo: Path, which: str) -> bytes:
+    source_symbol = "cxx . demo/ Source#"
+    occurrence = pb_occurrence(0, 4, 10, source_symbol, 1)
+    if which == "A":
+        relationships = [
+            pb_relationship("cxx . demo/ Target#", is_reference=True),
+            pb_relationship("local 0", is_type_definition=True),
+        ]
+    else:
+        relationships = [
+            pb_relationship("cxx . demo/ Other#", is_type_definition=True),
+            pb_relationship("local 0", is_implementation=True),
+        ]
+    document = pb_document(
+        "src/demo.c",
+        [occurrence],
+        [pb_symbol_information(source_symbol, relationships)],
+    )
+    return pb_index(f"file://{repo}", [document])
+
+
+def import_context_scip(index: Path, scip_path: Path, origin: str) -> None:
+    result = subprocess.run(
+        [
+            str(BINARY),
+            "import-scip",
+            str(scip_path),
+            "-i",
+            str(index),
+            "--origin",
+            origin,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"xref import-scip {origin} failed: {result.stdout}\n{result.stderr}"
+        )
+
+
+def copy_index_tree(src: Path, dst: Path) -> None:
+    import shutil
+
+    shutil.copytree(src, dst)
+
+
+@unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+class ContextBatchHttpSchemaTest(unittest.TestCase):
+    """Real TCP/Git A/B/SCIP context contract matrix and caps (#183)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.repo = root / "repo"
+        cls.index_a = root / "index-a"
+        cls.index_b = root / "index-b"
+        cls.scip_dir = root / "scip"
+        cls.scip_dir.mkdir()
+        branch = init_git_repo(cls.repo)
+        cls.unicode_path = "src/中文 空格%文件.c"
+        cls.a_h = "int helper(void);\n"
+        cls.a_c_b = (
+            '#include "a.h"\n'
+            "int helper(void) { return 2; }\n"
+            "int caller(void) { return helper() + missing_name; }\n"
+            "int caller2(void) { return helper(); }\n"
+            "int caller3(void) { return helper(); }\n"
+        )
+        cls.utf16 = (
+            "/* 😀 */ int alpha(void) { return 1; }\n"
+            "int beta(void) { return alpha(); }\n"
+        )
+        cls.demo = "int Source(void) { return 1; }\n"
+        cls.unicode_b = "int 中文_marker(void) { return 8; }\n"
+        write_repo_file(cls.repo, "src/a.h", cls.a_h)
+        write_repo_file(
+            cls.repo,
+            "src/a.c",
+            (
+                '#include "a.h"\n'
+                "int helper(void) { return 1; }\n"
+                "int caller(void) { return helper() + missing_name; }\n"
+            ),
+        )
+        write_repo_file(cls.repo, "src/utf16.c", cls.utf16)
+        write_repo_file(cls.repo, cls.unicode_path, "int 中文_marker(void) { return 7; }\n")
+        write_repo_file(cls.repo, "src/demo.c", cls.demo)
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "context A")
+        cls.commit_a = git_run(cls.repo, "rev-parse", "HEAD")
+        cls.snapshot_a_raw = build_xref_index(cls.repo, cls.index_a)
+        scip_a = cls.scip_dir / "origin-A.scip"
+        scip_b = cls.scip_dir / "origin-B.scip"
+        scip_a.write_bytes(build_context_scip(cls.repo, "A"))
+        scip_b.write_bytes(build_context_scip(cls.repo, "B"))
+        import_context_scip(cls.index_a, scip_a, "origin-A")
+        import_context_scip(cls.index_a, scip_b, "origin-B")
+        snapshot_a = (cls.index_a / "CURRENT").read_text(encoding="utf-8").strip()
+
+        time.sleep(0.02)
+        write_repo_file(cls.repo, "src/a.c", cls.a_c_b)
+        write_repo_file(cls.repo, cls.unicode_path, cls.unicode_b)
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "context B")
+        cls.commit_b = git_run(cls.repo, "rev-parse", "HEAD")
+        build_xref_index(cls.repo, cls.index_b)
+        import_context_scip(cls.index_b, scip_a, "origin-A")
+        import_context_scip(cls.index_b, scip_b, "origin-B")
+        snapshot_b = (cls.index_b / "CURRENT").read_text(encoding="utf-8").strip()
+        assert snapshot_a != snapshot_b, (snapshot_a, snapshot_b)
+        cls.snapshot_a = snapshot_a
+        cls.snapshot_b = snapshot_b
+
+        # Real dirty worktree + untracked future content after fixed B build.
+        write_repo_file(
+            cls.repo,
+            "src/a.c",
+            "int dirty_marker(void) { return 99; }\n",
+        )
+        write_repo_file(
+            cls.repo, "src/dirty_only.c", "int dirty_only_marker(void) { return 98; }\n"
+        )
+        assert git_run(cls.repo, "status", "--porcelain") != ""
+
+        # Old-format copy for item-local origin/posting unavailable errors.
+        cls.old_index = root / "index-old"
+        copy_index_tree(cls.index_b, cls.old_index)
+        current_b = snapshot_b
+        db_b = cls.old_index / "generations" / current_b / "index.sqlite"
+        con = sqlite3.connect(db_b)
+        try:
+            con.execute("DELETE FROM meta WHERE key='ref_origin_occurrence_keys'")
+            con.execute("DROP TABLE ref_origin_occurrence_keys")
+            con.execute("DROP INDEX idx_relationships_source_origin")
+            con.execute("DROP INDEX idx_relationships_target_origin")
+            con.commit()
+        finally:
+            con.close()
+
+        # Discover stable fixture symbol ids from the fixed B snapshot DB.
+        db_main = cls.index_b / "generations" / snapshot_b / "index.sqlite"
+        con = sqlite3.connect(f"file:{db_main}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "SELECT id FROM symbols WHERE name='helper' AND kind='function' LIMIT 1"
+            ).fetchone()
+            assert row is not None, "helper symbol missing"
+            cls.helper_symbol = row[0]
+            row = con.execute(
+                "SELECT source_symbol_id FROM symbol_relationships "
+                "WHERE origin='origin-A' AND source_symbol_id IS NOT NULL LIMIT 1"
+            ).fetchone()
+            assert row is not None, "SCIP relationship source symbol missing"
+            cls.relationship_source = row[0]
+        finally:
+            con.close()
+
+        cls.server = XrefServe(cls.index_b, cls.repo)
+        cls.port = cls.server.port
+        cls.snapshot = cls.server.snapshot_id()
+        assert cls.snapshot == snapshot_b, (cls.snapshot, snapshot_b)
+        cls.caller_line = "int caller(void) { return helper() + missing_name; }"
+        cls.helper_char = cls.caller_line.index("helper") + 1
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "server"):
+            cls.server.close()
+        if hasattr(cls, "tmp"):
+            cls.tmp.cleanup()
+
+    @classmethod
+    def post_context_raw(
+        cls,
+        raw_body: bytes,
+        content_type: str | None = "application/json",
+        timeout: float = 20.0,
+    ) -> tuple[int, bytes, object]:
+        connection = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=timeout)
+        try:
+            headers = {}
+            if content_type is not None:
+                headers["Content-Type"] = content_type
+            connection.request("POST", "/api/v1/context", body=raw_body, headers=headers)
+            response = connection.getresponse()
+            body = response.read()
+            payload = json.loads(body) if body else None
+            return response.status, body, payload
+        finally:
+            connection.close()
+
+    @classmethod
+    def post_context(
+        cls, payload: object, content_type: str | None = "application/json"
+    ) -> tuple[int, bytes, object]:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return cls.post_context_raw(raw, content_type=content_type)
+
+    def assert_context_response(
+        self, raw_body: bytes, payload: object, *, complete: bool | None = None
+    ) -> dict:
+        self.assertIsInstance(payload, dict)
+        validate("context_response", payload)
+        self.assertEqual(payload["response_bytes"], len(raw_body))
+        self.assertEqual(payload["schema_version"], 1)
+        work = payload["work"]
+        self.assertEqual(work["items_requested"], len(payload["items"]))
+        self.assertEqual(
+            work["successful_items"] + work["failed_items"] + work["skipped_items"],
+            work["items_requested"],
+        )
+        self.assertEqual(
+            work["items_processed"],
+            work["successful_items"] + work["failed_items"],
+        )
+        self.assertEqual(
+            work["budget"],
+            {
+                "items": 16,
+                "request_bytes": 262144,
+                "response_bytes": 2097152,
+                "work_file_bytes": 8388608,
+                "deadline_ms": 5000,
+            },
+        )
+        kind_ok = {"file": 0, "xref": 0, "refs": 0, "relationships": 0}
+        for index, item in enumerate(payload["items"]):
+            self.assertEqual(item["index"], index)
+            if item["ok"]:
+                self.assertNotIn("error", item)
+                self.assertIsInstance(item["data"], dict)
+                kind_ok[item["kind"]] += 1
+            else:
+                self.assertNotIn("data", item)
+                VALIDATORS["context_item_error"].validate(item["error"])
+        self.assertEqual(work["file_items_ok"], kind_ok["file"])
+        self.assertEqual(work["xref_items_ok"], kind_ok["xref"])
+        self.assertEqual(work["refs_items_ok"], kind_ok["refs"])
+        self.assertEqual(work["relationships_items_ok"], kind_ok["relationships"])
+        self.assertEqual(
+            sum(kind_ok.values()), work["successful_items"]
+        )
+        self.assertGreaterEqual(payload["response_bytes"], 1)
+        self.assertLessEqual(payload["response_bytes"], 2097152)
+        if complete is not None:
+            self.assertIs(payload["complete"], complete)
+        if payload["complete"]:
+            self.assertIsNone(payload["partial_reason"])
+            self.assertEqual(
+                payload["limit_status"],
+                {"hit": False, "kind": None, "limit": None, "used": None},
+            )
+        else:
+            self.assertIsInstance(payload["partial_reason"], str)
+            self.assertTrue(payload["partial_reason"])
+            status = payload["limit_status"]
+            self.assertIs(status["hit"], True)
+            self.assertEqual(
+                status["limit"],
+                {
+                    "deadline": 5000,
+                    "request_work_bytes": 8388608,
+                    "response_bytes": 2097152,
+                }[status["kind"]],
+            )
+            self.assertGreaterEqual(status["used"], 0)
+            if status["kind"] != "deadline":
+                self.assertLessEqual(status["used"], status["limit"])
+        return payload
+
+    def assert_context_error(self, status: int, payload: object, code: str) -> None:
+        self.assertIsInstance(payload, dict)
+        validate("error", payload)
+        self.assertEqual(payload["code"], code)
+        self.assertFalse(payload["retryable"])
+
+    def assert_real_response_mutations(self, real: dict) -> None:
+        """Mutate a real HTTP 200 response in both directions (#183)."""
+        validator = VALIDATORS["context_response"]
+        validator.validate(real)
+
+        def mutated(**updates: object) -> dict:
+            payload = copy.deepcopy(real)
+            payload.update(updates)
+            return payload
+
+        def expect_invalid(label: str, payload: object) -> None:
+            with self.assertRaises(ValidationError, msg=label):
+                validator.validate(payload)
+
+        for field in list(real):
+            bad = copy.deepcopy(real)
+            bad.pop(field)
+            expect_invalid(f"real missing {field}", bad)
+        for extra in ("extra", "error", "data"):
+            bad = copy.deepcopy(real)
+            bad[extra] = {}
+            expect_invalid(f"real extra {extra}", bad)
+        for field, value in (
+            ("schema_version", 2),
+            ("snapshot_id", ""),
+            ("complete", "true"),
+            ("response_bytes", 0),
+            ("response_bytes", 2097153),
+            ("work", []),
+        ):
+            expect_invalid(f"real wrong {field}", mutated(**{field: value}))
+        success_index = next(
+            index for index, item in enumerate(real["items"]) if item["ok"]
+        )
+        success_bad = copy.deepcopy(real)
+        success_bad["items"][success_index].pop("data")
+        expect_invalid("real success missing data", success_bad)
+        success_bad = copy.deepcopy(real)
+        success_bad["items"][success_index]["data"] = []
+        expect_invalid("real success data array", success_bad)
+        success_bad = copy.deepcopy(real)
+        success_bad["items"][success_index]["error"] = {
+            "error": "x",
+            "code": "bad_request",
+            "retryable": False,
+        }
+        expect_invalid("real success plus error", success_bad)
+        success_bad = copy.deepcopy(real)
+        success_bad["items"][success_index]["ok"] = False
+        expect_invalid("real success ok false", success_bad)
+        error_item = next((item for item in real["items"] if not item["ok"]), None)
+        if error_item is not None:
+            error_index = error_item["index"]
+            error_bad = copy.deepcopy(real)
+            error_bad["items"][error_index]["data"] = {}
+            expect_invalid("real error plus data", error_bad)
+            error_bad = copy.deepcopy(real)
+            error_bad["items"][error_index]["error"]["code"] = "made_up"
+            expect_invalid("real error enum", error_bad)
+            error_bad = copy.deepcopy(real)
+            error_bad["items"][error_index]["error"].pop("error")
+            expect_invalid("real error missing message", error_bad)
+            error_bad = copy.deepcopy(real)
+            error_bad["items"][error_index]["ok"] = True
+            expect_invalid("real error ok true", error_bad)
+        if real["complete"]:
+            expect_invalid(
+                "real complete true with null-reason incomplete coupling",
+                mutated(complete=False),
+            )
+            expect_invalid(
+                "real complete true with hit true",
+                mutated(
+                    limit_status={
+                        "hit": True,
+                        "kind": "deadline",
+                        "limit": 5000,
+                        "used": 0,
+                    }
+                ),
+            )
+        else:
+            expect_invalid(
+                "real complete false null partial_reason",
+                mutated(partial_reason=None),
+            )
+            expect_invalid(
+                "real complete false hit false",
+                mutated(
+                    limit_status={
+                        "hit": False,
+                        "kind": None,
+                        "limit": None,
+                        "used": None,
+                    }
+                ),
+            )
+            bad = copy.deepcopy(real)
+            bad["limit_status"]["kind"] = (
+                "deadline"
+                if real["limit_status"]["kind"] != "deadline"
+                else "request_work_bytes"
+            )
+            expect_invalid("real limit_status kind/limit mismatch", bad)
+        budget_bad = copy.deepcopy(real)
+        budget_bad["work"]["budget"]["response_bytes"] = 1024
+        expect_invalid("real budget constant wrong", budget_bad)
+        work_bad = copy.deepcopy(real)
+        work_bad["work"].pop("relationships_items_ok")
+        expect_invalid("real work missing field", work_bad)
+
+    def test_context_real_tcp_four_kind_batch_parity_dirty_pin_and_limits(self) -> None:
+        # Direct route parity for all four kinds on the real fixed B snapshot.
+        unicode_query = query_encode(self.unicode_path)
+        status, _h, direct_unicode = self.server.get(
+            f"/api/v1/file?path={unicode_query}&start_line=0&end_line=2"
+            f"&snapshot_id={query_encode(self.snapshot)}"
+        )
+        self.assertEqual(status, 200, direct_unicode)
+        status, _h, direct_utf16 = self.server.get(
+            f"/api/v1/file?path=src/utf16.c&start_line=0&end_line=2"
+            f"&snapshot_id={query_encode(self.snapshot)}"
+        )
+        self.assertEqual(status, 200, direct_utf16)
+        status, _h, direct_xref = self.server.get(
+            f"/api/v1/xref?path=src/a.c&line=2&character={self.helper_char}"
+            f"&origin=l1&snapshot_id={query_encode(self.snapshot)}"
+        )
+        self.assertEqual(status, 200, direct_xref)
+        legacy_query = urllib.parse.urlencode(
+            {
+                "snapshot_id": self.snapshot,
+                "symbol_id": self.helper_symbol,
+                "limit": 1,
+            }
+        )
+        status, _h, direct_refs_legacy = self.server.get(f"/api/v1/refs?{legacy_query}")
+        self.assertEqual(status, 200, direct_refs_legacy)
+        self.assertFalse(
+            direct_refs_legacy["complete"],
+            f"fixture must exercise refs inner partial: {direct_refs_legacy}",
+        )
+        exact_query = urllib.parse.urlencode(
+            {
+                "snapshot_id": self.snapshot,
+                "symbol_id": self.helper_symbol,
+                "limit": 10,
+                "exact_path": "src/a.c",
+            }
+        )
+        status, _h, direct_refs_exact = self.server.get(f"/api/v1/refs?{exact_query}")
+        self.assertEqual(status, 200, direct_refs_exact)
+        rel_a_query = urllib.parse.urlencode(
+            {
+                "snapshot_id": self.snapshot,
+                "symbol_id": self.relationship_source,
+                "direction": "outgoing",
+                "origin": "origin-A",
+                "limit": 20,
+            }
+        )
+        status, _h, direct_rel_a = self.server.get(
+            f"/api/v1/relationships?{rel_a_query}"
+        )
+        self.assertEqual(status, 200, direct_rel_a)
+        self.assertGreaterEqual(len(direct_rel_a["edges"]), 1)
+        rel_b_query = urllib.parse.urlencode(
+            {
+                "snapshot_id": self.snapshot,
+                "symbol_id": self.relationship_source,
+                "direction": "outgoing",
+                "origin": "origin-B",
+                "limit": 20,
+            }
+        )
+        status, _h, direct_rel_b = self.server.get(
+            f"/api/v1/relationships?{rel_b_query}"
+        )
+        self.assertEqual(status, 200, direct_rel_b)
+        self.assertGreaterEqual(len(direct_rel_b["edges"]), 1)
+
+        items = [
+            {
+                "kind": "file",
+                "path": self.unicode_path,
+                "start_line": 0,
+                "end_line": 2,
+            },
+            {"kind": "file", "path": "src/utf16.c", "start_line": 0, "end_line": 2},
+            {
+                "kind": "xref",
+                "path": "src/a.c",
+                "line": 2,
+                "character": self.helper_char,
+                "origin": "l1",
+            },
+            {"kind": "refs", "symbol_id": self.helper_symbol, "limit": 1},
+            {
+                "kind": "refs",
+                "symbol_id": self.helper_symbol,
+                "limit": 10,
+                "exact_path": "src/a.c",
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.relationship_source,
+                "direction": "outgoing",
+                "origin": "origin-A",
+                "limit": 20,
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.relationship_source,
+                "direction": "outgoing",
+                "origin": "origin-B",
+            },
+        ]
+        legal_request = {"snapshot_id": self.snapshot, "items": items}
+        VALIDATORS["context_request"].validate(legal_request)
+        status, raw, batch = self.post_context(legal_request)
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_context_response(raw, batch, complete=True)
+        self.assert_real_response_mutations(batch)
+        self.assertEqual(batch["snapshot_id"], self.snapshot)
+        self.assertFalse(batch["limit_status"]["hit"])
+        self.assertEqual(len(batch["items"]), len(items))
+        self.assertTrue(all(item["ok"] for item in batch["items"]), batch["items"])
+        self.assertEqual(batch["items"][0]["data"], direct_unicode)
+        self.assertEqual(batch["items"][1]["data"], direct_utf16)
+        self.assertEqual(batch["items"][2]["data"], direct_xref)
+        self.assertEqual(batch["items"][3]["data"], direct_refs_legacy)
+        self.assertFalse(batch["items"][3]["data"]["complete"])
+        self.assertEqual(batch["items"][4]["data"], direct_refs_exact)
+        self.assertEqual(batch["items"][5]["data"], direct_rel_a)
+        self.assertEqual(batch["items"][6]["data"], direct_rel_b)
+        # Dirty worktree / stale A generation are not visible under fixed B pin.
+        self.assertNotIn("dirty_marker", json.dumps(batch, ensure_ascii=False))
+        self.assertEqual(
+            batch["items"][0]["data"]["lines"],
+            ["int 中文_marker(void) { return 8; }", ""],
+        )
+        self.assertEqual(
+            batch["items"][2]["data"]["snapshot_id"], self.snapshot
+        )
+        work = batch["work"]
+        self.assertEqual(work["items_requested"], 7)
+        self.assertEqual(work["items_processed"], 7)
+        self.assertEqual(work["successful_items"], 7)
+        self.assertEqual(work["failed_items"], 0)
+        self.assertEqual(work["skipped_items"], 0)
+        self.assertEqual(work["file_items_ok"], 2)
+        self.assertEqual(work["xref_items_ok"], 1)
+        self.assertEqual(work["refs_items_ok"], 2)
+        self.assertEqual(work["relationships_items_ok"], 2)
+        self.assertGreater(work["file_bytes_read"], 0)
+        self.assertLessEqual(work["file_bytes_read"], 8388608)
+
+        # Dirty-only file is isolated item-local not_found; dirty content not visible.
+        status, raw, dirty_batch = self.post_context(
+            {
+                "snapshot_id": self.snapshot,
+                "items": [
+                    {"kind": "file", "path": "src/a.c"},
+                    {"kind": "file", "path": "src/dirty_only.c"},
+                ],
+            }
+        )
+        self.assertEqual(status, 200, dirty_batch)
+        dirty_batch = self.assert_context_response(raw, dirty_batch, complete=True)
+        self.assertTrue(dirty_batch["items"][0]["ok"])
+        self.assertEqual(
+            dirty_batch["items"][0]["data"]["lines"],
+            self.a_c_b.split("\n"),
+        )
+        self.assertFalse(dirty_batch["items"][1]["ok"])
+        self.assertEqual(dirty_batch["items"][1]["error"]["code"], "not_found")
+
+        # Raw pin/whitespace boundary and stale A pin.
+        for pin, expected_status, code in (
+            (self.snapshot_a, 409, "snapshot_mismatch"),
+            (f" {self.snapshot}", 409, "snapshot_mismatch"),
+            ("  \t", 400, "bad_request"),
+            ("", 400, "bad_request"),
+        ):
+            status, _raw, err = self.post_context(
+                {"snapshot_id": pin, "items": [{"kind": "file", "path": "src/a.c"}]}
+            )
+            self.assertEqual(status, expected_status, (pin, err))
+            self.assert_context_error(status, err, code)
+
+        # 1 and 16 items boundaries succeed; 17 items request-level 400.
+        for count, expect_ok in ((1, True), (16, True), (17, False)):
+            payload = {
+                "snapshot_id": self.snapshot,
+                "items": [{"kind": "file", "path": "src/a.c"}] * count,
+            }
+            status, raw, body = self.post_context(payload)
+            if expect_ok:
+                self.assertEqual(status, 200, body)
+                body = self.assert_context_response(raw, body, complete=True)
+                self.assertEqual(body["work"]["items_requested"], count)
+                self.assertEqual(len(body["items"]), count)
+            else:
+                self.assertEqual(status, 400, body)
+                self.assert_context_error(status, body, "bad_request")
+
+    def test_context_real_tcp_item_local_errors_legacy_rejections_and_body_limits(self) -> None:
+        items = [
+            {"kind": "file", "path": "src/a.c"},
+            {"kind": "refs", "symbol_id": self.helper_symbol, "exact_path": None},
+            {"kind": "refs", "symbol_id": self.helper_symbol, "exact_path": 5},
+            {
+                "kind": "refs",
+                "symbol_id": self.helper_symbol,
+                "exact_path": "src/a.c",
+                "limit": "bad",
+            },
+            {
+                "kind": "refs",
+                "symbol_id": self.helper_symbol,
+                "exact_path": "src/a.c",
+                "limit": 0,
+            },
+            {
+                "kind": "refs",
+                "symbol_id": self.helper_symbol,
+                "exact_path": "src/a.c",
+                "offset": None,
+            },
+            {
+                "kind": "refs",
+                "symbol_id": self.helper_symbol,
+                "exact_path": "src/a.c",
+                "limit": 1,
+            },
+            {"kind": "refs", "symbol_id": self.helper_symbol, "limit": None},
+            {"kind": "refs", "symbol_id": self.helper_symbol, "limit": 0},
+            {
+                "kind": "relationships",
+                "symbol_id": self.relationship_source,
+                "direction": "sideways",
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.relationship_source,
+                "direction": "outgoing",
+                "limit": 0,
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": -999999,
+                "direction": "outgoing",
+            },
+            {
+                "kind": "xref",
+                "path": "src/a.c",
+                "line": 9999,
+                "character": 0,
+            },
+            {"kind": "file", "path": "src/missing.c"},
+            {"kind": "file", "path": "src/a.c"},
+            {"kind": "file", "path": "src/utf16.c"},
+        ]
+        self.assertEqual(len(items), 16)
+        raw_item_local_request = {"snapshot_id": self.snapshot, "items": items}
+        VALIDATORS["context_request"].validate(raw_item_local_request)
+        status, raw, batch = self.post_context(raw_item_local_request)
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_context_response(raw, batch, complete=True)
+        self.assert_real_response_mutations(batch)
+        out = batch["items"]
+        self.assertEqual(len(out), 16)
+        success_indices = {0, 6, 7, 8, 14, 15}
+        for index, item in enumerate(out):
+            self.assertEqual(item["index"], index)
+            if index in success_indices:
+                self.assertTrue(item["ok"], (index, item))
+            else:
+                self.assertFalse(item["ok"], (index, item))
+                self.assertIn(
+                    item["error"]["code"], {"bad_request", "not_found"}, item
+                )
+                self.assertFalse(item["error"]["retryable"])
+        self.assertEqual(out[1]["error"]["code"], "bad_request")
+        self.assertEqual(out[2]["error"]["code"], "bad_request")
+        self.assertEqual(out[3]["error"]["code"], "bad_request")
+        self.assertEqual(out[4]["error"]["code"], "bad_request")
+        self.assertEqual(out[5]["error"]["code"], "bad_request")
+        self.assertEqual(out[9]["error"]["code"], "bad_request")
+        self.assertEqual(out[10]["error"]["code"], "bad_request")
+        self.assertEqual(out[11]["error"]["code"], "not_found")
+        self.assertEqual(out[12]["error"]["code"], "bad_request")
+        self.assertEqual(out[13]["error"]["code"], "not_found")
+        work = batch["work"]
+        self.assertEqual(work["items_requested"], 16)
+        self.assertEqual(work["items_processed"], 16)
+        self.assertEqual(work["successful_items"], 6)
+        self.assertEqual(work["failed_items"], 10)
+        self.assertEqual(work["skipped_items"], 0)
+        self.assertEqual(work["file_items_ok"], 3)
+        self.assertEqual(work["refs_items_ok"], 3)
+        self.assertEqual(work["xref_items_ok"], 0)
+        self.assertEqual(work["relationships_items_ok"], 0)
+
+        # Content-Type: missing/unsupported -> 415; case-insensitive parameters
+        # accepted -> 200 with schema validation.
+        valid_body = json.dumps(
+            {
+                "snapshot_id": self.snapshot,
+                "items": [{"kind": "file", "path": "src/a.c"}],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        for content_type in (None, "", "text/plain", "application/json-patch+json"):
+            status, _raw, err = self.post_context_raw(
+                valid_body, content_type=content_type
+            )
+            self.assertEqual(status, 415, (content_type, err))
+            self.assert_context_error(status, err, "unsupported_media_type")
+        status, raw, ok = self.post_context_raw(
+            valid_body, content_type="APPLICATION/JSON; charset=UTF-8"
+        )
+        self.assertEqual(status, 200, ok)
+        self.assert_context_response(raw, ok, complete=True)
+
+        # Legacy wrong-type / offset / cursor / unknown fields / malformed
+        # shapes are request-level 400 (never item-local 200).
+        invalid_requests: list[tuple[str, object]] = [
+            ("missing snapshot", {"items": [{"kind": "file", "path": "src/a.c"}]}),
+            ("missing items", {"snapshot_id": self.snapshot}),
+            (
+                "unknown top field",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [{"kind": "file", "path": "src/a.c"}],
+                    "extra": 1,
+                },
+            ),
+            ("items not array", {"snapshot_id": self.snapshot, "items": {}}),
+            ("items empty", {"snapshot_id": self.snapshot, "items": []}),
+            (
+                "unknown kind",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [{"kind": "search", "path": "src/a.c"}],
+                },
+            ),
+            (
+                "item unknown field",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [{"kind": "file", "path": "src/a.c", "extra": 1}],
+                },
+            ),
+            (
+                "legacy refs limit string",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {"kind": "refs", "symbol_id": self.helper_symbol, "limit": "1"}
+                    ],
+                },
+            ),
+            (
+                "legacy refs limit negative",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {"kind": "refs", "symbol_id": self.helper_symbol, "limit": -1}
+                    ],
+                },
+            ),
+            (
+                "legacy refs limit float",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {"kind": "refs", "symbol_id": self.helper_symbol, "limit": 1.5}
+                    ],
+                },
+            ),
+            (
+                "legacy refs offset",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {"kind": "refs", "symbol_id": self.helper_symbol, "offset": 1}
+                    ],
+                },
+            ),
+            (
+                "refs cursor unknown",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {"kind": "refs", "symbol_id": self.helper_symbol, "cursor": "x"}
+                    ],
+                },
+            ),
+            (
+                "file start_line string",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {"kind": "file", "path": "src/a.c", "start_line": "0"}
+                    ],
+                },
+            ),
+            (
+                "xref line string",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {
+                            "kind": "xref",
+                            "path": "src/a.c",
+                            "line": "2",
+                            "character": 0,
+                        }
+                    ],
+                },
+            ),
+            (
+                "relationships limit string",
+                {
+                    "snapshot_id": self.snapshot,
+                    "items": [
+                        {
+                            "kind": "relationships",
+                            "symbol_id": self.relationship_source,
+                            "direction": "outgoing",
+                            "limit": "20",
+                        }
+                    ],
+                },
+            ),
+        ]
+        for label, payload in invalid_requests:
+            with self.assertRaises(ValidationError, msg=f"request schema {label}"):
+                VALIDATORS["context_request"].validate(payload)
+            status, _raw, err = self.post_context(payload)
+            self.assertEqual(status, 400, (label, err))
+            self.assert_context_error(status, err, "bad_request")
+            status, _raw, err = self.post_context_raw(
+                json.dumps(payload).encode("utf-8"), content_type="application/json"
+            )
+            self.assertEqual(status, 400, (label, err))
+            self.assert_context_error(status, err, "bad_request")
+
+        # JSON wire lexical boundary not expressible in standard JSON Schema:
+        # serde rejects 1.0 for required integer fields while schema treats it
+        # as an integral JSON number.
+        wire_float = (
+            '{"snapshot_id":'
+            + json.dumps(self.snapshot)
+            + ',"items":[{"kind":"xref","path":"a.c","line":1.0,"character":0}]}'
+        ).encode("utf-8")
+        status, _raw, err = self.post_context_raw(wire_float)
+        self.assertEqual(status, 400, err)
+        self.assert_context_error(status, err, "bad_request")
+
+        # Malformed JSON syntax -> request-level 400.
+        status, _raw, err = self.post_context_raw(b"{not-json")
+        self.assertEqual(status, 400, err)
+        self.assert_context_error(status, err, "bad_request")
+
+        # 256 KiB body cap exact boundary: 262144 bytes accepted, 262145 rejected.
+        template = json.dumps(
+            {
+                "snapshot_id": self.snapshot,
+                "items": [{"kind": "file", "path": ""}],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        pad = 262144 - len(template)
+        self.assertGreater(pad, 0)
+        exact_body = template.replace(b'""', b'"' + b"x" * pad + b'"', 1)
+        self.assertEqual(len(exact_body), 262144)
+        status, raw, body = self.post_context_raw(exact_body)
+        self.assertEqual(status, 200, body)
+        body = self.assert_context_response(raw, body, complete=True)
+        self.assertFalse(body["items"][0]["ok"])
+        self.assertEqual(body["items"][0]["error"]["code"], "not_found")
+        over_body = exact_body[:-4] + b"x" + exact_body[-4:]
+        self.assertEqual(len(over_body), 262145)
+        status, _raw, err = self.post_context_raw(over_body)
+        self.assertEqual(status, 413, err)
+        self.assert_context_error(status, err, "request_too_large")
+
+    def test_context_real_tcp_old_origin_posting_item_errors(self) -> None:
+        with XrefServe(self.old_index, self.repo) as old_server:
+            snapshot = old_server.snapshot_id()
+            self.assertEqual(snapshot, self.snapshot)
+            payload = {
+                "snapshot_id": snapshot,
+                "items": [
+                    {"kind": "file", "path": "src/a.c"},
+                    {
+                        "kind": "refs",
+                        "symbol_id": self.helper_symbol,
+                        "origin": "origin-A",
+                        "exact_path": "src/a.c",
+                    },
+                    {
+                        "kind": "refs",
+                        "symbol_id": self.helper_symbol,
+                        "origin": "origin-A",
+                        "limit": 5,
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": self.relationship_source,
+                        "direction": "outgoing",
+                        "origin": "origin-A",
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": self.relationship_source,
+                        "direction": "outgoing",
+                    },
+                    {"kind": "file", "path": "src/utf16.c"},
+                ],
+            }
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{old_server.port}/api/v1/context",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                status = response.status
+                raw = response.read()
+                batch = json.loads(raw)
+            self.assertEqual(status, 200, batch)
+            batch = self.assert_context_response(raw, batch, complete=True)
+            out = batch["items"]
+            self.assertTrue(out[0]["ok"])
+            self.assertFalse(out[1]["ok"])
+            self.assertEqual(
+                out[1]["error"]["code"], "refs_exact_path_unavailable"
+            )
+            self.assertFalse(out[1]["error"]["retryable"])
+            self.assertTrue(out[2]["ok"], out[2])
+            self.assertFalse(out[3]["ok"])
+            self.assertEqual(
+                out[3]["error"]["code"], "relationship_origin_index_missing"
+            )
+            self.assertIn("idx_relationships_source_origin", out[3]["error"]["error"])
+            self.assertFalse(out[3]["error"]["retryable"])
+            self.assertTrue(out[4]["ok"], out[4])
+            self.assertTrue(out[5]["ok"])
+            self.assertEqual(batch["work"]["items_requested"], 6)
+            self.assertEqual(batch["work"]["successful_items"], 4)
+            self.assertEqual(batch["work"]["failed_items"], 2)
+            self.assertEqual(batch["work"]["refs_items_ok"], 1)
+            self.assertEqual(batch["work"]["relationships_items_ok"], 1)
+
+    @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+    def test_context_real_tcp_work_and_response_caps_distinct_from_router_deadline(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            big_size = 4_300_000
+            big_text = ("0123456789" * 10 + "\n") * (big_size // 101 + 1)
+            big_bytes = big_text.encode("utf-8")[:big_size]
+            # Keep valid UTF-8/newline boundary; size is what work accounting uses.
+            big_bytes = big_bytes[:-1] + b"x" if big_bytes.endswith(b"\n") else big_bytes
+            (corpus / "big.txt").write_bytes(big_bytes)
+            write_lf(
+                corpus / "huge.txt",
+                "".join("z" * 100 + "\n" for _ in range(5000)),
+            )
+            write_lf(corpus / "a.c", "int a(void) { return 1; }\n")
+            index = root / "index"
+            snapshot = build_xref_index(corpus, index)
+            with XrefServe(index, corpus) as server:
+                # 8 MiB actual source-read work cap on real TCP.
+                payload = {
+                    "snapshot_id": snapshot,
+                    "items": [
+                        {
+                            "kind": "file",
+                            "path": "big.txt",
+                            "start_line": 0,
+                            "end_line": 1,
+                        },
+                        {
+                            "kind": "file",
+                            "path": "big.txt",
+                            "start_line": 0,
+                            "end_line": 1,
+                        },
+                        {"kind": "file", "path": "a.c"},
+                    ],
+                }
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.port}/api/v1/context",
+                    data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    status = response.status
+                    raw = response.read()
+                    limited = json.loads(raw)
+                self.assertEqual(status, 200, limited)
+                limited = self.assert_context_response(raw, limited, complete=False)
+                self.assert_real_response_mutations(limited)
+                self.assertEqual(limited["limit_status"]["hit"], True)
+                self.assertEqual(limited["limit_status"]["kind"], "request_work_bytes")
+                self.assertEqual(limited["limit_status"]["limit"], 8388608)
+                self.assertEqual(limited["limit_status"]["used"], len(big_bytes))
+                self.assertTrue(limited["items"][0]["ok"])
+                self.assertFalse(limited["items"][1]["ok"])
+                self.assertEqual(
+                    limited["items"][1]["error"]["code"], "batch_limit_exceeded"
+                )
+                self.assertEqual(
+                    limited["items"][1]["error"]["limit"],
+                    {
+                        "kind": "request_work_bytes",
+                        "limit": 8388608,
+                        "used": len(big_bytes),
+                    },
+                )
+                self.assertFalse(limited["items"][2]["ok"])
+                self.assertEqual(
+                    limited["items"][2]["error"]["code"], "batch_limit_exceeded"
+                )
+                work = limited["work"]
+                self.assertEqual(work["items_requested"], 3)
+                self.assertEqual(work["items_processed"], 2)
+                self.assertEqual(work["successful_items"], 1)
+                self.assertEqual(work["failed_items"], 1)
+                self.assertEqual(work["skipped_items"], 1)
+                self.assertEqual(work["file_bytes_read"], len(big_bytes))
+                self.assertGreater(work["file_bytes_read"], 4 * 1024 * 1024)
+                self.assertLessEqual(work["file_bytes_read"], 8388608)
+
+                # 2 MiB cumulative response cap on real TCP (existing huge fixture).
+                payload = {
+                    "snapshot_id": snapshot,
+                    "items": [
+                        {"kind": "file", "path": "huge.txt", "start_line": 0, "end_line": 5000} for _ in range(5)
+                    ],
+                }
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.port}/api/v1/context",
+                    data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    status = response.status
+                    raw = response.read()
+                    cap = json.loads(raw)
+                self.assertEqual(status, 200, cap)
+                cap = self.assert_context_response(raw, cap, complete=False)
+                self.assert_real_response_mutations(cap)
+                self.assertEqual(cap["limit_status"]["hit"], True)
+                self.assertEqual(cap["limit_status"]["kind"], "response_bytes")
+                self.assertEqual(cap["limit_status"]["limit"], 2097152)
+                self.assertLessEqual(cap["limit_status"]["used"], 2097152)
+                self.assertLessEqual(cap["response_bytes"], 2097152)
+                self.assertEqual(cap["response_bytes"], len(raw))
+                self.assertTrue(
+                    any(
+                        not item["ok"]
+                        and item["error"]["code"] == "batch_limit_exceeded"
+                        and item["error"]["limit"]["kind"] == "response_bytes"
+                        for item in cap["items"]
+                    )
+                )
+                self.assertGreaterEqual(
+                    cap["work"]["successful_items"], 1
+                )
+                self.assertGreaterEqual(cap["work"]["failed_items"], 1)
+                self.assertEqual(
+                    cap["work"]["successful_items"]
+                    + cap["work"]["failed_items"]
+                    + cap["work"]["skipped_items"],
+                    cap["work"]["items_requested"],
+                )
+
+            # Controlled deadline is a router/library injected-deadline test,
+            # not a real 5s TCP sleep: schema-level validation of the exact
+            # 200 typed partial shape (existing Rust unit test exercises the
+            # injected deadline; real TCP work/response caps above stay distinct).
+            deadline_item = {
+                "index": 0,
+                "kind": "file",
+                "ok": False,
+                "error": {
+                    "error": "context batch deadline reached before item was processed",
+                    "code": "batch_deadline_exceeded",
+                    "retryable": True,
+                    "limit": {"kind": "deadline", "limit": 5000, "used": 5001},
+                },
+            }
+            deadline_response = ContextBatchContractTest()._valid_response(
+                limit_status={
+                    "hit": True,
+                    "kind": "deadline",
+                    "limit": 5000,
+                    "used": 5001,
+                }
+            )
+            deadline_response["items"] = [deadline_item]
+            deadline_response["work"] = {
+                "items_requested": 1,
+                "items_processed": 0,
+                "successful_items": 0,
+                "failed_items": 0,
+                "skipped_items": 1,
+                "file_items_ok": 0,
+                "xref_items_ok": 0,
+                "refs_items_ok": 0,
+                "relationships_items_ok": 0,
+                "file_bytes_read": 0,
+                "budget": {
+                    "items": 16,
+                    "request_bytes": 262144,
+                    "response_bytes": 2097152,
+                    "work_file_bytes": 8388608,
+                    "deadline_ms": 5000,
+                },
+            }
+            deadline_response["response_bytes"] = len(
+                json.dumps(
+                    deadline_response, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+            )
+            VALIDATORS["context_response"].validate(deadline_response)
+            VALIDATORS["context_item_error"].validate(deadline_item["error"])
+
+
+class ContextBatchContractTest(unittest.TestCase):
+    """Draft2020-12 request/response contract and mutation controls (#183)."""
+
+    def _valid_response(self, *, limit_status=None) -> dict:
+        if limit_status is None:
+            limit_status = {"hit": False, "kind": None, "limit": None, "used": None}
+        complete = not limit_status["hit"]
+        partial_reason = (
+            None
+            if complete
+            else f"context batch limit reached: {limit_status['kind']} "
+            f"(used {limit_status['used']}, limit {limit_status['limit']})"
+        )
+        items = [
+            {"index": 0, "kind": "file", "ok": True, "data": {}},
+            {
+                "index": 1,
+                "kind": "refs",
+                "ok": True,
+                # Inner refs page partial is legal data and must not be
+                # confused with batch complete.
+                "data": {"complete": False, "next_cursor": "opaque-page-token"},
+            },
+            {
+                "index": 2,
+                "kind": "file",
+                "ok": False,
+                "error": {
+                    "error": "file not found: missing.c",
+                    "code": "not_found",
+                    "retryable": False,
+                },
+            },
+        ]
+        if not complete:
+            items.append(
+                {
+                    "index": 3,
+                    "kind": "relationships",
+                    "ok": False,
+                    "error": {
+                        "error": "context batch limit reached",
+                        "code": (
+                            "batch_deadline_exceeded"
+                            if limit_status["kind"] == "deadline"
+                            else "batch_limit_exceeded"
+                        ),
+                        "retryable": limit_status["kind"] == "deadline",
+                        "limit": {
+                            "kind": limit_status["kind"],
+                            "limit": limit_status["limit"],
+                            "used": limit_status["used"],
+                        },
+                    },
+                }
+            )
+        requested = len(items)
+        failed = sum(1 for item in items if not item["ok"])
+        successful = requested - failed
+        return {
+            "schema_version": 1,
+            "snapshot_id": "gen-contract",
+            "items": items,
+            "complete": complete,
+            "partial_reason": partial_reason,
+            "limit_status": limit_status,
+            "response_bytes": 123,
+            "work": {
+                "items_requested": requested,
+                "items_processed": requested,
+                "successful_items": successful,
+                "failed_items": failed,
+                "skipped_items": 0,
+                "file_items_ok": 1,
+                "xref_items_ok": 0,
+                "refs_items_ok": 1,
+                "relationships_items_ok": 0,
+                "file_bytes_read": 0,
+                "budget": {
+                    "items": 16,
+                    "request_bytes": 262144,
+                    "response_bytes": 2097152,
+                    "work_file_bytes": 8388608,
+                    "deadline_ms": 5000,
+                },
+            },
+        }
+
+    def test_context_request_schema_legal_and_structural_negatives(self) -> None:
+        validator = VALIDATORS["context_request"]
+
+        def legal(payload: dict, label: str = "") -> None:
+            self.assertIsNone(
+                next(iter(validator.iter_errors(payload)), None),
+                f"legal request rejected {label}: {payload}",
+            )
+
+        def invalid(payload: object, label: str) -> None:
+            with self.assertRaises(ValidationError, msg=label):
+                validator.validate(payload)
+
+        legal({"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c"}]})
+        legal(
+            {
+                "snapshot_id": " gen-a raw ",
+                "items": [
+                    {
+                        "kind": "file",
+                        "path": "",
+                        "start_line": None,
+                        "end_line": 18446744073709551615,
+                    },
+                    {
+                        "kind": "xref",
+                        "path": "a.c",
+                        "line": 0,
+                        "character": 4294967295,
+                        "origin": None,
+                    },
+                    {
+                        "kind": "refs",
+                        "symbol_id": -9223372036854775808,
+                        "origin": "l1",
+                        "limit": 0,
+                    },
+                    {"kind": "refs", "symbol_id": 7, "limit": None},
+                    {
+                        "kind": "refs",
+                        "symbol_id": 9223372036854775807,
+                        "limit": 18446744073709551615,
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": 0,
+                        "direction": "sideways",
+                        "origin": None,
+                        "limit": 101,
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": 1,
+                        "direction": "outgoing",
+                        "limit": None,
+                    },
+                ],
+            },
+            "all kinds/null/max values",
+        )
+        # Exact branch raw values: presence of exact_path (including null or
+        # arbitrary JSON) keeps siblings and allows raw limit/offset values.
+        for exact_path in (None, 5, True, [], {}, "", "a.c"):
+            for limit in (None, "bad", 1.5, -1, 0, 1001, [], {}):
+                for offset in (None, "x", 1.5, 1, [], {}):
+                    legal(
+                        {
+                            "snapshot_id": "gen-a",
+                            "items": [
+                                {
+                                    "kind": "refs",
+                                    "symbol_id": 1,
+                                    "exact_path": exact_path,
+                                    "limit": limit,
+                                    "offset": offset,
+                                }
+                            ],
+                        },
+                        f"exact raw {exact_path!r}/{limit!r}/{offset!r}",
+                    )
+        legal(
+            {
+                "snapshot_id": "gen-a",
+                "items": [{"kind": "file", "path": f"f{i}.c"} for i in range(16)],
+            },
+            "16 items boundary",
+        )
+
+        for label, payload in (
+            ("missing snapshot_id", {"items": [{"kind": "file", "path": "a.c"}]}),
+            ("missing items", {"snapshot_id": "gen-a"}),
+            ("unknown top-level", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c"}], "extra": 1}),
+            ("top-level array", []),
+            ("snapshot empty", {"snapshot_id": "", "items": [{"kind": "file", "path": "a.c"}]}),
+            ("snapshot whitespace", {"snapshot_id": " \t\n", "items": [{"kind": "file", "path": "a.c"}]}),
+            ("snapshot nonstring", {"snapshot_id": 1, "items": [{"kind": "file", "path": "a.c"}]}),
+            ("items nonarray", {"snapshot_id": "gen-a", "items": {}}),
+            ("items empty", {"snapshot_id": "gen-a", "items": []}),
+            ("items 17", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c"}] * 17}),
+            ("item nonobject", {"snapshot_id": "gen-a", "items": ["file"]}),
+            ("item missing kind", {"snapshot_id": "gen-a", "items": [{"path": "a.c"}]}),
+            ("item unknown kind", {"snapshot_id": "gen-a", "items": [{"kind": "search", "path": "a.c"}]}),
+            ("item kind nonstring", {"snapshot_id": "gen-a", "items": [{"kind": 1, "path": "a.c"}]}),
+            ("file missing path", {"snapshot_id": "gen-a", "items": [{"kind": "file"}]}),
+            ("file path nonstring", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": 1}]}),
+            ("file extra field", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c", "extra": 1}]}),
+            ("file negative start", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c", "start_line": -1}]}),
+            ("file float start", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c", "start_line": 1.5}]}),
+            ("file string start", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c", "start_line": "0"}]}),
+            ("file bool end", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c", "end_line": True}]}),
+            ("file huge end", {"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c", "end_line": 18446744073709551616}]}),
+            ("xref missing line", {"snapshot_id": "gen-a", "items": [{"kind": "xref", "path": "a.c", "character": 0}]}),
+            ("xref negative line", {"snapshot_id": "gen-a", "items": [{"kind": "xref", "path": "a.c", "line": -1, "character": 0}]}),
+            ("xref >u32 char", {"snapshot_id": "gen-a", "items": [{"kind": "xref", "path": "a.c", "line": 0, "character": 4294967296}]}),
+            ("xref null origin ok? no nonstring", {"snapshot_id": "gen-a", "items": [{"kind": "xref", "path": "a.c", "line": 0, "character": 0, "origin": 5}]}),
+            ("xref extra field", {"snapshot_id": "gen-a", "items": [{"kind": "xref", "path": "a.c", "line": 0, "character": 0, "extra": 1}]}),
+            ("refs missing symbol", {"snapshot_id": "gen-a", "items": [{"kind": "refs"}]}),
+            ("refs symbol string", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": "1"}]}),
+            ("refs symbol float", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1.5}]}),
+            ("refs symbol >i64", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 9223372036854775808}]}),
+            ("refs symbol <i64", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": -9223372036854775809}]}),
+            ("refs origin nonstring", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "origin": 5}]}),
+            ("refs legacy limit negative", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "limit": -1}]}),
+            ("refs legacy limit float", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "limit": 1.5}]}),
+            ("refs legacy limit string", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "limit": "1"}]}),
+            ("refs legacy limit bool", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "limit": True}]}),
+            ("refs legacy limit array", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "limit": []}]}),
+            ("refs legacy limit huge", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "limit": 18446744073709551616}]}),
+            ("refs legacy offset present", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "offset": None}]}),
+            ("refs legacy cursor unknown", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "cursor": "x"}]}),
+            ("refs exact extra cursor", {"snapshot_id": "gen-a", "items": [{"kind": "refs", "symbol_id": 1, "exact_path": "a.c", "cursor": "x"}]}),
+            ("relationships missing direction", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1}]}),
+            ("relationships direction int", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1, "direction": 1}]}),
+            ("relationships origin int", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1, "direction": "outgoing", "origin": 1}]}),
+            ("relationships limit negative", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1, "direction": "outgoing", "limit": -1}]}),
+            ("relationships limit string", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1, "direction": "outgoing", "limit": "20"}]}),
+            ("relationships limit float", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1, "direction": "outgoing", "limit": 1.5}]}),
+            ("relationships extra offset", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1, "direction": "outgoing", "offset": 0}]}),
+            ("relationships extra cursor", {"snapshot_id": "gen-a", "items": [{"kind": "relationships", "symbol_id": 1, "direction": "outgoing", "cursor": "x"}]}),
+        ):
+            invalid(payload, label)
+
+    def test_context_response_schema_legal_and_mutations(self) -> None:
+        validator = VALIDATORS["context_response"]
+        legal_payloads = [
+            self._valid_response(),
+            self._valid_response(
+                limit_status={"hit": True, "kind": "deadline", "limit": 5000, "used": 5001}
+            ),
+            self._valid_response(
+                limit_status={
+                    "hit": True,
+                    "kind": "request_work_bytes",
+                    "limit": 8388608,
+                    "used": 8388608,
+                }
+            ),
+            self._valid_response(
+                limit_status={
+                    "hit": True,
+                    "kind": "response_bytes",
+                    "limit": 2097152,
+                    "used": 2097150,
+                }
+            ),
+        ]
+        for index, payload in enumerate(legal_payloads):
+            validator.validate(payload)
+
+        def mutated(**updates: object) -> dict:
+            payload = copy.deepcopy(legal_payloads[0])
+            payload.update(updates)
+            return payload
+
+        def expect_invalid(label: str, payload: object) -> None:
+            with self.assertRaises(ValidationError, msg=label):
+                validator.validate(payload)
+
+        for field in list(legal_payloads[0]):
+            bad = copy.deepcopy(legal_payloads[0])
+            bad.pop(field)
+            expect_invalid(f"missing {field}", bad)
+        for extra in ("extra", "error", "data"):
+            bad = copy.deepcopy(legal_payloads[0])
+            bad[extra] = {}
+            expect_invalid(f"extra top {extra}", bad)
+        for field, value in (
+            ("schema_version", 0),
+            ("schema_version", 2),
+            ("schema_version", True),
+            ("snapshot_id", ""),
+            ("snapshot_id", 1),
+            ("items", []),
+            ("items", {}),
+            ("complete", "true"),
+            ("complete", 1),
+            ("partial_reason", 1),
+            ("limit_status", []),
+            ("response_bytes", 0),
+            ("response_bytes", 2097153),
+            ("response_bytes", "1"),
+            ("work", []),
+        ):
+            expect_invalid(f"wrong {field}={value!r}", mutated(**{field: value}))
+        seventeen = copy.deepcopy(legal_payloads[0])
+        seventeen["items"] = [
+            {"index": 0, "kind": "file", "ok": True, "data": {}} for _ in range(17)
+        ]
+        expect_invalid("17 items", seventeen)
+
+        # Item wrapper success/error closed oneOf and data/error exclusivity.
+        for label, update in (
+            ("success missing ok", {"ok": None}),
+            ("success ok false", {"ok": False}),
+            ("success missing data", {"data": None}),
+            ("success data null", {"data": None}),
+            ("success data array", {"data": []}),
+            ("success extra error", {"error": {"error": "x", "code": "bad_request", "retryable": False}}),
+            ("success index negative", {"index": -1}),
+            ("success index 16", {"index": 16}),
+            ("success kind bad", {"kind": "search"}),
+            ("success extra field", {"extra": 1}),
+        ):
+            bad = copy.deepcopy(legal_payloads[0])
+            if update.get("data", "keep") is None and "data" in update:
+                if label == "success missing data":
+                    bad["items"][0].pop("data")
+                else:
+                    bad["items"][0]["data"] = None
+            elif update.get("ok", "keep") is None and "ok" in update:
+                bad["items"][0].pop("ok")
+            else:
+                for key, value in update.items():
+                    if key == "data" and value is None:
+                        continue
+                    bad["items"][0][key] = value
+            expect_invalid(label, bad)
+
+        for label, update in (
+            ("error missing error", {"error": None}),
+            ("error extra data", {"data": {}}),
+            ("error ok true", {"ok": True}),
+            ("error index 16", {"index": 16}),
+            ("error kind bad", {"kind": "search"}),
+            ("error extra field", {"extra": 1}),
+            ("error bad code", {"error": {"error": "x", "code": "made_up", "retryable": False}}),
+            ("error nonbool retryable", {"error": {"error": "x", "code": "not_found", "retryable": "no"}}),
+            ("error extra field nested", {"error": {"error": "x", "code": "not_found", "retryable": False, "extra": 1}}),
+            ("error batch limit missing limit", {"error": {"error": "x", "code": "batch_limit_exceeded", "retryable": False}}),
+            ("error deadline wrong retryable", {"error": {"error": "x", "code": "batch_deadline_exceeded", "retryable": False, "limit": {"kind": "deadline", "limit": 5000, "used": 1}}}),
+            ("error deadline wrong kind", {"error": {"error": "x", "code": "batch_deadline_exceeded", "retryable": True, "limit": {"kind": "response_bytes", "limit": 5000, "used": 1}}}),
+        ):
+            bad = copy.deepcopy(legal_payloads[0])
+            if label == "error missing error":
+                bad["items"][2].pop("error")
+            else:
+                for key, value in update.items():
+                    bad["items"][2][key] = value
+            expect_invalid(label, bad)
+
+        # complete/partial_reason/limit_status coupling.
+        for limit_status in legal_payloads[1:]:
+            incomplete = self._valid_response(limit_status=limit_status["limit_status"])
+            for label, change in (
+                ("complete true with partial", {"complete": True}),
+                ("complete true with hit", {"complete": True, "partial_reason": None}),
+                ("complete false with null reason", {"partial_reason": None}),
+                ("complete false with empty reason", {"partial_reason": ""}),
+                ("complete false with hit false", {"limit_status": {"hit": False, "kind": None, "limit": None, "used": None}}),
+            ):
+                bad = copy.deepcopy(incomplete)
+                bad.update(change)
+                expect_invalid(label, bad)
+        complete_true = self._valid_response()
+        for label, limit_status in (
+            ("true hit false wrong kind", {"hit": False, "kind": "deadline", "limit": None, "used": None}),
+            ("true hit false wrong limit", {"hit": False, "kind": None, "limit": 0, "used": None}),
+            ("true hit false wrong used", {"hit": False, "kind": None, "limit": None, "used": 0}),
+            ("true hit false extra", {"hit": False, "kind": None, "limit": None, "used": None, "x": 1}),
+            ("true hit true missing used", {"hit": True, "kind": "deadline", "limit": 5000}),
+            ("true hit true wrong kind", {"hit": True, "kind": "unknown", "limit": 5000, "used": 0}),
+            ("true hit true deadline wrong limit", {"hit": True, "kind": "deadline", "limit": 2097152, "used": 0}),
+            ("true hit true work wrong limit", {"hit": True, "kind": "request_work_bytes", "limit": 5000, "used": 0}),
+            ("true hit true response wrong limit", {"hit": True, "kind": "response_bytes", "limit": 8388608, "used": 0}),
+            ("true hit true negative used", {"hit": True, "kind": "deadline", "limit": 5000, "used": -1}),
+            ("true hit true extra", {"hit": True, "kind": "deadline", "limit": 5000, "used": 0, "x": 1}),
+            ("true hit nonbool", {"hit": "false", "kind": None, "limit": None, "used": None}),
+        ):
+            expect_invalid(label, mutated(complete=False, partial_reason="x", limit_status=limit_status))
+        expect_invalid(
+            "complete false hit true with true fixture ok but missing fields",
+            mutated(limit_status={"hit": True, "kind": "deadline", "limit": 5000, "used": 0}),
+        )
+
+        # work/budget closed fields, bounds, constants.
+        for field, value in (
+            ("items_requested", 0),
+            ("items_requested", 17),
+            ("items_processed", -1),
+            ("items_processed", 17),
+            ("successful_items", -1),
+            ("failed_items", 17),
+            ("skipped_items", -1),
+            ("file_items_ok", 17),
+            ("xref_items_ok", -1),
+            ("refs_items_ok", 17),
+            ("relationships_items_ok", -1),
+            ("file_bytes_read", -1),
+            ("file_bytes_read", 8388609),
+            ("file_bytes_read", "0"),
+            ("budget", {}),
+        ):
+            bad = copy.deepcopy(legal_payloads[0])
+            bad["work"][field] = value
+            expect_invalid(f"work {field}={value!r}", bad)
+        for field in list(legal_payloads[0]["work"]):
+            bad = copy.deepcopy(legal_payloads[0])
+            bad["work"].pop(field)
+            expect_invalid(f"work missing {field}", bad)
+        bad = copy.deepcopy(legal_payloads[0])
+        bad["work"]["extra"] = 1
+        expect_invalid("work extra", bad)
+        for field, value in (
+            ("items", 15),
+            ("items", 17),
+            ("request_bytes", 262143),
+            ("response_bytes", 2097151),
+            ("work_file_bytes", 8388607),
+            ("deadline_ms", 5001),
+        ):
+            bad = copy.deepcopy(legal_payloads[0])
+            bad["work"]["budget"][field] = value
+            expect_invalid(f"budget {field}={value}", bad)
+        for field in list(legal_payloads[0]["work"]["budget"]):
+            bad = copy.deepcopy(legal_payloads[0])
+            bad["work"]["budget"].pop(field)
+            expect_invalid(f"budget missing {field}", bad)
+        bad = copy.deepcopy(legal_payloads[0])
+        bad["work"]["budget"]["extra"] = 1
+        expect_invalid("budget extra", bad)
+
+    def test_context_openapi_error_and_schema_refs(self) -> None:
+        spec = openapi_spec()
+        self.assertEqual(
+            set(spec["paths"]),
+            {
+                "/api/v1/search",
+                "/api/v1/file",
+                "/api/v1/file/find",
+                "/api/v1/xref/spans",
+                "/api/v1/context",
+                "/api/v1/file/history/pages",
+                "/api/v1/directory/history/pages",
+            },
+        )
+        op = spec["paths"]["/api/v1/context"]["post"]
+        self.assertEqual(
+            op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/context-request.schema.json",
+        )
+        self.assertEqual(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/context-response.schema.json",
+        )
+        self.assertNotIn("408", op["responses"])
+        self.assertNotIn("405", op["responses"])
+        self.assertEqual(
+            op["responses"]["503"]["headers"]["Retry-After"]["schema"]["type"],
+            "string",
+        )
+        # Existing six paths remain present unchanged in count; the new
+        # context path is the only added path.
+        for route in (
+            "/api/v1/search",
+            "/api/v1/file",
+            "/api/v1/file/find",
+            "/api/v1/xref/spans",
+            "/api/v1/file/history/pages",
+            "/api/v1/directory/history/pages",
+        ):
+            self.assertIn(route, spec["paths"])
+        # Error envelope schema itself is not extended with batch item codes.
+        self.assertNotIn("batch_limit_exceeded", SCHEMAS["error"]["properties"]["code"]["enum"])
+        self.assertNotIn("batch_deadline_exceeded", SCHEMAS["error"]["properties"]["code"]["enum"])
+        # context-item-error.schema.json remains the closed reused item error.
+        self.assertFalse(SCHEMAS["context_item_error"]["additionalProperties"])
+        self.assertEqual(
+            set(SCHEMAS["context_item_error"]["required"]),
+            {"error", "code", "retryable"},
+        )
 
 
 if __name__ == "__main__":
