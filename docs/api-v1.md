@@ -4742,8 +4742,9 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `limits={truncated, complete=!truncated, returned_edges}`，`response` 与同 pin
     HTTP JSON 逐字段相等（保留 `edges[]` 顺序、`relationship_id`、`origin`、
     producer raw spelling `source_symbol`/`target_symbol`、`source_symbol_id`/
-    `target_symbol_id`、`source_file_id`/`source_file`（可空，null 原样保留）、四个
-    SCIP flags 与 `truncated`）。空结果是 `edges=[]`+`truncated=false` 的 confirmed
+    `target_symbol_id`、`source_file_id`（必填非 null i64）/`source_file`
+    （可为 null，null 原样保留）、四个 SCIP flags 与 `truncated`）。空结果是
+    `edges=[]`+`truncated=false` 的 confirmed
     empty；`truncated=true` 不冒充全量；不推断 callers/callees/动态分派/span、
     不做跨 origin 合并、图遍历或分页。错误保留后端 typed envelope：未知 handle
     `404 not_found`、非法 direction/limit `400 bad_request`、错 pin `409
