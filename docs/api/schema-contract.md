@@ -921,23 +921,31 @@ as GET with an empty body.
     unknown null/identity/observed-head and capture sample/count/trunc/head
     equations plus 40/64-hex commit ids and 64-lowercase-hex blake3
     fingerprint are enforced by production. The semantic helper and exact
-    manifest/raw-Git oracle additionally enforce formats and full expected
-    payload equality. Note: the permissive `capturedRevision` definition in
-    `workspace-response.schema.json` is the #190 transitional schema, to be
-    tightened by #190 acceptance; real 200 responses no longer pass through
-    pseudo-clean/partial shapes.
-- **`repositories[]`** (closed 10 fields): `name` non-empty, `mount` non-empty
-  string or null (null only legacy fallback), `files` u64, `revision` string
-  (`"unknown"` or actual captured commit; strict Git identity checked against
-  raw Git oracle), enum `revision_status=clean|dirty|unknown`, nullable
-  `observed_head`/`dirty`/`reason`, `revision_override` null or closed
-  `{source:"local_manifest", form:"extend_project", declared_revision:non-empty
-  <=1024 code points}` (parser enforces UTF-8 bytes/no control characters and
-  it never feeds actual revision), and the `source_revision` union. The
-  production derivation of `revision_status`/`revision`/observed/dirty/reason
-  from `source_revision` is enforced by the semantic helper for all payloads
-  and exact expected oracle rejects wrong clean/dirty commits, override
-  masquerading as actual revision and tampered mount identities.
+    manifest/raw-Git oracle additionally enforce dynamic equations and full
+    expected payload equality. The committed strict schema mirrors the #192
+    supported shapes: capturedRevision is a closed oneOf of exact clean/dirty/
+    unknown Git, directory unknown and minimal unverified branches with
+    kind/status enums, static null/identity/zero coupling, 40/64-hex OID and
+    64-lowercase blake3 patterns and sample maxItems; header-only/partial/extra
+    pseudo-clean shapes are rejected directly by the schema, while dynamic
+    equality/count/sample equations remain helper/oracle checks.
+- **`repositories[]`** (closed 10 fields): `name` non-empty (helper also
+  rejects control characters), `mount` non-empty string or null (null only
+  legacy fallback; helper requires normalized workspace-relative mount), `files`
+  u64, `revision` `"unknown"` or 40/64-hex Git object id (strict Git identity
+  checked against raw Git oracle), enum `revision_status=clean|dirty|unknown`,
+  nullable `observed_head` (Git object id or null)/`dirty`, non-empty `reason`
+  string, `revision_override` null or closed `{source:"local_manifest",
+  form:"extend_project", declared_revision:non-empty <=1024 code points}`
+  (parser/helper additionally enforce UTF-8 bytes<=1024, non-blank and no
+  control characters; it never feeds actual revision), and the
+  `source_revision` union. The production derivation of `revision_status`/
+  `revision`/observed/dirty/reason from `source_revision` is enforced by the
+  semantic helper for all payloads and exact expected oracle rejects wrong
+  clean/dirty commits, override masquerading as actual revision and tampered
+  mount identities. Helper unconditionally validates strict source shapes
+  (including captured_files==repository files and stable-false exact
+  worktree sample length) without requiring an expected copy.
 - **`selection`**: null, or closed 5 fields const `schema_version=1`,
   `kind="openxref-manifest-mount-subset"`, `mode="explicit_mounts"`,
   non-empty unique `selected_mounts[]` strings and u64 `captured_files`.
@@ -957,19 +965,18 @@ as GET with an empty body.
   sample=[],count=1,truncated=true; reduction before=[early.c] after=[] ->
   sample len=1,count=1,truncated=false; both real wrapper fixtures tested;
   worktree_changed=false requires exact len==min(count,20), with stable dirty
-  short-sample mutations rejected);
-  terminal-LF mutations in commit/observed_head/head_before/head_after/
-  source_fingerprint and consistent identity pollution are rejected by helper
-  length/character checks; repository mount uniqueness; selection mounts sorted
-  unique and exactly equal repository mounts, sum(files)==captured_files and
-  captured_files==fixed snapshot total file_count; minimal/full capture
-  captured_files agree with fixed-snapshot per-mount ownership counts
-  (precomputed once at snapshot load from immutable file metadata + manifest
-  mount prefixes; no per-request tree scan) and top-level captured file count;
-  workspace_repositories block requires mode=repo_manifest_mounts
-  (unknown/missing mode falls back to legacy); non-selection workspace may
-  legally have unowned root files (sum(repo.files) < total). Deep equality
-  rejects cross-generation identity,
+  short-sample mutations rejected); terminal-LF and OID/fingerprint format
+  mutations (including consistent identity pollution) are rejected by strict
+  schema patterns/lengths and helper checks; repository mount uniqueness;
+  selection mounts sorted unique and exactly equal repository mounts,
+  sum(files)==captured_files and captured_files==fixed snapshot total
+  file_count; minimal/full capture captured_files agree with fixed-snapshot
+  per-mount ownership counts (precomputed once at snapshot load from immutable
+  file metadata + manifest mount prefixes; no per-request tree scan) and
+  top-level captured file count; workspace_repositories block requires
+  mode=repo_manifest_mounts (unknown/missing mode falls back to legacy);
+  non-selection workspace may legally have unowned root files
+  (sum(repo.files) < total). Deep equality rejects cross-generation identity,
   same-name mount substitution, override masquerading as actual revision,
   runtime_build commit substituted as source commit, wrong clean/dirty commit,
   count/selection tampering and any expected-vs-actual provenance mismatch.

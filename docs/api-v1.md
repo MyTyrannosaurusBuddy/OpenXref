@@ -4597,19 +4597,25 @@ body），文档如实记录而非 405。
     等于实际索引文件数 `file_count`）；clean/dirty/unknown 的 null/identity/
     observed-head、capture sample/count/trunc/head 等式及 40/64-hex commit 与
     64-lowercase blake3 fingerprint 由生产严格校验；semantic helper/独立
-    manifest/Git oracle 另做格式与预期响应逐字段对拍。注：
-    `workspace-response.schema.json` 的宽松 `capturedRevision` 定义是 #190
-    过渡 schema，待 #190 验收收紧；生产 200 已不再透传伪 clean/partial。
+    manifest/Git oracle 另做动态等式与预期响应逐字段对拍。`workspace-response.
+    schema.json` 已同步收紧为 exact 7-field unknown / exact 8+full16 /
+    exact 8+minimal2 closed 分支：kind/status enum 与 clean/dirty/unknown/
+    directory 静态 null/identity/zero 耦合、40/64-hex OID 与 64-lowercase
+    blake3 模式、sample maxItems 均由 schema 直接拒绝伪 clean/header-only/
+    partial/extra；动态 commit==observed/head_before==head_after、count 等式、
+    stable-false 精确 sample 长度等由 helper/oracle 校验。
 - **`repositories[]` 10 闭集字段**：`name` 非空、`mount` 非空 string 或 null
-  （null 仅 legacy fallback）、`files` u64、`revision` string（`"unknown"` 或
-  实际捕获 commit，严格 Git 身份由 raw Git oracle 校验）、
-  `revision_status=clean|dirty|unknown`、nullable `observed_head`/`dirty`/
-  `reason`、`revision_override` null 或闭集 `{source:"local_manifest", form:
-  "extend_project", declared_revision:非空<=1024码点}`（parser 另限 UTF-8 字节
-  /无控制字符，仅声明元数据绝不成为实际 revision/commit/observed_head）、
-  `source_revision` 联合。`revision_status`/`revision`/observed/dirty/reason
-  从 `source_revision` 的生产派生关系由 helper 对所有 payload 校验，独立期望
-  oracle 拒绝错误 clean/dirty commit、override 冒充实际身份、同名 mount 篡改。
+  （null 仅 legacy fallback）、`files` u64、`revision` 为 `"unknown"` 或
+  40/64-hex Git object id（严格身份由 raw Git oracle 校验）、
+  `revision_status=clean|dirty|unknown`、nullable `observed_head`（OID 或
+  null）/`dirty`、非空 `reason` string、`revision_override` null 或闭集
+  `{source:"local_manifest", form:"extend_project", declared_revision:非空
+  <=1024码点}`（parser/helper 另限 UTF-8 字节<=1024、非空白/无控制字符，仅
+  声明元数据绝不成为实际 revision/commit/observed_head）、`source_revision`
+  联合。`revision_status`/`revision`/observed/dirty/reason 从
+  `source_revision` 的生产派生关系由 helper 对所有 payload 校验，独立期望
+  oracle 拒绝错误 clean/dirty commit、override 冒充实际身份、同名 mount 篡改；
+  helper 另拒绝非规范化 mount、空/控制字符 name 与非法 override 声明。
 - **`selection`**：null 或闭集 5 字段 `schema_version=1`、`kind=
   "openxref-manifest-mount-subset"`、`mode="explicit_mounts"`、非空 unique
   `selected_mounts[]` string、u64 `captured_files`；合法选区还要求 mount 严格
@@ -4630,11 +4636,13 @@ body），文档如实记录而非 405。
   max(before,after)，真实 before→after 状态增长可合法产出空/短 sample +
   count>len + truncated=true（减少控制 sample=count/truncated=false；稳定
   changed=false 时要求 len==min(count,20)，稳定 dirty 短 sample 变异由 helper
-  拒绝），两者有真实 Git wrapper 捕获期变化控制；commit/observed/head/fingerprint 的
-  terminal-LF 与一致 identity 污染由 helper 长度/字符校验拒绝。负控覆盖跨代
-  identity、同名 mount 互换/替换、clean commit 错误、override 冒充 revision、
-  runtime_build commit 冒充 source、capture count/trunc/head_changed 篡改、
-  selection count/重复 mount 等。
+  拒绝），两者有真实 Git wrapper 捕获期变化控制；commit/observed/head/
+  fingerprint 的 terminal-LF 与一致 identity 污染由严格 schema 的 OID/
+  fingerprint 模式及 helper 长度/字符校验双重拒绝。负控覆盖 header-only/
+  partial/extra 伪 clean、跨代 identity、同名 mount 互换/替换、clean commit
+  错误、override 冒充 revision/UTF8 字节/控制字符/空白声明、runtime_build
+  commit 冒充 source、clean capture count/head coupling、capture trunc/head_
+  changed 篡改、selection count/重复 mount 等。
 - **真实 TCP/Git/.repo 测试**（`WorkspaceContractHttpSchemaTest`）：真实临时
   workspace（标准 `.repo/manifest.xml` include stub + manifests/default.xml、
   `shared/project` 同名两 mount 同相对路径不同 raw blob/commit、unique 项目

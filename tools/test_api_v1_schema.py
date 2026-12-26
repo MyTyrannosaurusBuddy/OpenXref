@@ -955,11 +955,10 @@ def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
         return
     capture = source["capture"]
     if not WORKSPACE_FULL_CAPTURE_FIELDS.issubset(capture.keys()):
-        # Minimal unverified mount capture, or a loadable intermediate/partial
-        # manifest capture cloned verbatim by normalized_source_revision. Only
-        # enforce the captured-file count if present; strict capture checks
-        # below apply to the full production build_source_revision shape, and
-        # exact manifest oracle equality catches tampering in either case.
+        # Minimal unverified mount capture. Only enforce the captured-file count
+        # when present; strict capture checks below apply to the full production
+        # build_source_revision shape, and exact manifest oracle equality
+        # catches tampering in either case.
         if expected_files is not None and "captured_files" in capture:
             assert capture["captured_files"] == expected_files, capture
         return
@@ -980,7 +979,9 @@ def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
     # build_source_revision samples the *before* worktree status (first 20)
     # while count=max(before.len, after.len), so capture-time growth can yield
     # truncated=true with fewer than 20 sample entries (e.g. before=[],
-    # after=[late.c] => sample=[], count=1, truncated=true).
+    # after=[late.c] => sample=[], count=1, truncated=true). When status did
+    # not change during capture (before==after), the sample must still be the
+    # exact min(count, 20) prefix; only changed=true permits a shorter sample.
     dirty_sample = capture["worktree_dirty_sample"]
     dirty_count = capture["worktree_dirty_count"]
     dirty_truncated = capture["worktree_dirty_sample_truncated"]
@@ -992,6 +993,11 @@ def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
     )
     if not dirty_truncated:
         assert dirty_count == len(dirty_sample), (dirty_count, len(dirty_sample))
+    if not capture["worktree_changed_during_capture"]:
+        assert len(dirty_sample) == min(dirty_count, 20), (
+            dirty_count,
+            len(dirty_sample),
+        )
     assert capture["head_changed_during_capture"] is (
         capture["head_before"] != capture["head_after"]
     ), capture
@@ -1045,9 +1051,23 @@ def check_workspace_data_semantics(
     repositories = data["repositories"]
     mounts: list[str] = []
     top_source = data["source_revision"]
+    assert _workspace_valid_source_revision(
+        top_source, expected_captured_files
+    ), top_source
     _workspace_check_revision_formats(top_source)
     for repo in repositories:
+        assert _workspace_valid_repository_name(repo["name"]), repo
+        if repo["mount"] is not None:
+            assert _workspace_valid_mount(repo["mount"]), repo
+        if repo["revision_override"] is not None:
+            assert _workspace_valid_revision_override(
+                repo["revision_override"]
+            ), repo
         source = repo["source_revision"]
+        assert _workspace_valid_source_revision(source, repo["files"]), (
+            repo,
+            source,
+        )
         _workspace_check_revision_formats(source)
         status = (
             source.get("status") if isinstance(source.get("status"), str) else "unknown"
@@ -1082,6 +1102,7 @@ def check_workspace_data_semantics(
     selection = data["selection"]
     if selection is not None:
         selected = selection["selected_mounts"]
+        assert all(_workspace_valid_mount(mount) for mount in selected), selected
         assert selected == sorted(set(selected)), selected
         repo_mounts = [repo["mount"] for repo in repositories]
         assert all(isinstance(mount, str) for mount in repo_mounts), repo_mounts
@@ -14195,6 +14216,19 @@ fn main() {
                 expected=expected_subset,
                 expected_captured_files=captured_subset,
             )
+        with XrefServe(self.plain_dirty_index, self.plain_repo) as server_dirty:
+            expected_dirty, _, captured_dirty = self._expected(
+                server_dirty, self.plain_dirty_index
+            )
+            status, _headers, _body, dirty_raw = self.workspace_get(
+                server_dirty.port
+            )
+            self.assertEqual(status, 200, dirty_raw)
+            dirty_base = self.assert_workspace_response(
+                dirty_raw,
+                expected=expected_dirty,
+                expected_captured_files=captured_dirty,
+            )
 
         def expect_invalid(label: str, payload: object) -> None:
             with self.assertRaises(ValidationError, msg=label):
@@ -14328,6 +14362,40 @@ fn main() {
             for i, repo in enumerate(base["repositories"])
             if repo["mount"] == "mount-one"
         )
+        # #190 post-#192 strict schema: header-only/partial/extra captured
+        # shapes are no longer accepted as legal contract (production also
+        # normalizes them to the exact 7-field unknown fallback). Directory
+        # clean-zero coupling is static too; dynamic count/equality controls
+        # below remain helper/oracle responsibilities.
+        partial_capture_source = copy.deepcopy(clean_base["source_revision"])
+        partial_capture_source["capture"].pop("matched_head_blobs")
+        extra_capture_source = copy.deepcopy(clean_base["source_revision"])
+        extra_capture_source["capture"]["future_capture_field"] = 1
+        extra_source_field = copy.deepcopy(clean_base["source_revision"])
+        extra_source_field["future_revision_field"] = {"kept": True}
+        for label, source_value in (
+            (
+                "header-only clean",
+                {"schema_version": 1, "kind": "git", "status": "clean"},
+            ),
+            ("partial full capture", partial_capture_source),
+            ("extra capture field", extra_capture_source),
+            ("extra source field", extra_source_field),
+        ):
+            bad = copy.deepcopy(clean_base)
+            bad["source_revision"] = copy.deepcopy(source_value)
+            expect_invalid(f"strict top source {label}", bad)
+            bad = copy.deepcopy(base)
+            bad["repositories"][base_clean_repo_index][
+                "source_revision"
+            ] = copy.deepcopy(source_value)
+            expect_invalid(f"strict repo source {label}", bad)
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["modified_in_index_truncated"] = True
+        expect_invalid("strict directory truncation flag", bad)
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["head_changed_during_capture"] = True
+        expect_invalid("strict directory head-change flag", bad)
         repo_base = copy.deepcopy(base["repositories"][base_clean_repo_index])
         for field in list(repo_base):
             bad = copy.deepcopy(base)
@@ -14385,6 +14453,20 @@ fn main() {
             bad = copy.deepcopy(base)
             bad["repositories"][base_clean_repo_index]["revision_override"] = override
             expect_invalid(f"repo {label}", bad)
+        # Schema maxLength counts code points and cannot express UTF-8 bytes,
+        # blank-only or Cc controls; the semantic helper must reject those
+        # schema-valid override declarations without needing an expected copy.
+        for label, override in (
+            ("override declared blank", {"source": "local_manifest", "form": "extend_project", "declared_revision": "   "}),
+            ("override declared control", {"source": "local_manifest", "form": "extend_project", "declared_revision": "local/\u0007rev"}),
+            ("override declared utf8 bytes", {"source": "local_manifest", "form": "extend_project", "declared_revision": "é" * 513}),
+        ):
+            bad = copy.deepcopy(base)
+            bad["repositories"][base_clean_repo_index]["revision_override"] = override
+            validator.validate(bad)
+            with self.subTest(workspace_override_negative=label):
+                with self.assertRaises(AssertionError):
+                    check_workspace_data_semantics(bad)
         # Legacy repository mount=null / unknown source remains legal.
         bad = copy.deepcopy(base)
         bad["repositories"][base_clean_repo_index]["mount"] = None
@@ -14510,15 +14592,22 @@ fn main() {
         validator.validate(bad)
         semantic_mutations.append(("top capture count mismatch", bad, expected_base, captured_base))
 
-        bad = copy.deepcopy(base)
-        bad["source_revision"]["capture"]["modified_in_index_truncated"] = True
+        # Schema-valid clean capture count/head coupling is still rejected by
+        # the helper/oracle (schema cannot compare dynamic values).
+        bad = copy.deepcopy(clean_base)
+        bad["source_revision"]["capture"]["captured_files"] += 1
         validator.validate(bad)
-        semantic_mutations.append(("capture truncation flag mismatch", bad, expected_base, captured_base))
+        semantic_mutations.append(("clean capture count mismatch", bad, expected_clean, captured_clean))
 
-        bad = copy.deepcopy(base)
-        bad["source_revision"]["capture"]["head_changed_during_capture"] = True
+        bad = copy.deepcopy(clean_base)
+        bad["source_revision"]["capture"]["matched_head_blobs"] += 1
         validator.validate(bad)
-        semantic_mutations.append(("capture head-change flag mismatch", bad, expected_base, captured_base))
+        semantic_mutations.append(("clean matched count mismatch", bad, expected_clean, captured_clean))
+
+        bad = copy.deepcopy(clean_base)
+        bad["source_revision"]["capture"]["head_before"] = "0" * 40
+        validator.validate(bad)
+        semantic_mutations.append(("clean capture head mismatch", bad, expected_clean, captured_clean))
 
         bad = copy.deepcopy(base)
         clean_repo_index = next(
@@ -14549,9 +14638,33 @@ fn main() {
                         expected=expected,
                         expected_captured_files=captured,
                     )
-        # Pass-through schema is intentionally type-only for captured strings,
-        # so the helper must independently reject non-Git ids/non-Blake3 hex
-        # without needing expected_edges-style full expected payloads.
+        # Stable dirty real payload: before==after status, so count/sample
+        # must be the exact min(count,20) prefix. A schema-valid mutation to
+        # sample=[] + truncated=true (keeping count and changed=false) must be
+        # rejected by the helper with and without an expected payload; the
+        # changed=true grow/reduce fixtures above remain legal short samples.
+        dirty_capture = dirty_base["source_revision"]["capture"]
+        self.assertIs(dirty_capture["worktree_changed_during_capture"], False)
+        self.assertEqual(
+            len(dirty_capture["worktree_dirty_sample"]),
+            min(dirty_capture["worktree_dirty_count"], 20),
+        )
+        bad = copy.deepcopy(dirty_base)
+        bad["source_revision"]["capture"]["worktree_dirty_sample"] = []
+        bad["source_revision"]["capture"][
+            "worktree_dirty_sample_truncated"
+        ] = True
+        validator.validate(bad)
+        with self.subTest(workspace_semantic_negative="stable dirty short sample"):
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(
+                    bad, expected_captured_files=captured_dirty
+                )
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(bad)
+        # Strict schema rejects bad OID/fingerprint formats and terminal-LF
+        # pollution directly (including terminal-LF with consistent identity
+        # pollution); no schema-regex $ pass-through loophole remains.
         format_mutations = []
         bad = copy.deepcopy(base)
         source = bad["repositories"][base_clean_repo_index]["source_revision"]
@@ -14559,33 +14672,29 @@ fn main() {
         source["observed_head"] = "deadbeef"
         bad["repositories"][base_clean_repo_index]["revision"] = "deadbeef"
         bad["repositories"][base_clean_repo_index]["observed_head"] = "deadbeef"
-        validator.validate(bad)
+        expect_invalid("short source commit format", bad)
         format_mutations.append(("short source commit format", bad))
         bad = copy.deepcopy(base)
         source = bad["repositories"][base_clean_repo_index]["source_revision"]
         source["observed_head"] = "z" * 40
         bad["repositories"][base_clean_repo_index]["observed_head"] = "z" * 40
-        validator.validate(bad)
+        expect_invalid("nonhex observed_head format", bad)
         format_mutations.append(("nonhex observed_head format", bad))
         bad = copy.deepcopy(base)
         bad["source_revision"]["capture"]["head_before"] = "deadbeef"
-        validator.validate(bad)
+        expect_invalid("short capture head format", bad)
         format_mutations.append(("short capture head format", bad))
         bad = copy.deepcopy(base)
         bad["source_revision"]["capture"]["source_fingerprint"] = "not-blake3"
-        validator.validate(bad)
+        expect_invalid("bad source fingerprint format", bad)
         format_mutations.append(("bad source fingerprint format", bad))
-        # Terminal-LF mutations (Python/schema regex $ pitfalls): schema is
-        # intentionally type-only for pass-through captured strings, while the
-        # helper length/character checks reject LF pollution even when
-        # commit/observed_head/head_before/head_after are consistently altered.
         bad = copy.deepcopy(clean_base)
         top_source = bad["source_revision"]
         top_source["commit"] += "\n"
         top_source["observed_head"] += "\n"
         top_source["capture"]["head_before"] += "\n"
         top_source["capture"]["head_after"] += "\n"
-        validator.validate(bad)
+        expect_invalid("LF polluted clean top source", bad)
         format_mutations.append(("LF polluted clean top source", bad))
         bad = copy.deepcopy(base)
         repo_clean = bad["repositories"][base_clean_repo_index]
@@ -14594,19 +14703,19 @@ fn main() {
         repo_source["observed_head"] += "\n"
         repo_clean["revision"] += "\n"
         repo_clean["observed_head"] += "\n"
-        validator.validate(bad)
+        expect_invalid("LF polluted clean repository source", bad)
         format_mutations.append(("LF polluted clean repository source", bad))
         bad = copy.deepcopy(base)
         bad["source_revision"]["capture"]["source_fingerprint"] += "\n"
-        validator.validate(bad)
+        expect_invalid("LF polluted source fingerprint", bad)
         format_mutations.append(("LF polluted source fingerprint", bad))
         for label, payload in format_mutations:
             with self.subTest(workspace_format_negative=label):
-                with self.assertRaises(AssertionError, msg=label):
-                    check_workspace_data_semantics(payload)
+                with self.assertRaises(ValidationError, msg=label):
+                    validator.validate(payload)
 
-        # Override declaration masquerading as actual revision cannot pass
-        # schema commit pattern and/or expected oracle.
+        # Override declaration can never masquerade as actual revision: now
+        # rejected statically by the strict revision OID/unknown union.
         bad = copy.deepcopy(base)
         override_index = next(
             i
@@ -14617,14 +14726,7 @@ fn main() {
             "declared_revision"
         ]
         bad["repositories"][override_index]["revision"] = declared
-        validator.validate(bad)
-        with self.subTest(workspace_semantic_negative="override as actual revision"):
-            with self.assertRaises(AssertionError):
-                check_workspace_data_semantics(
-                    bad,
-                    expected=expected_base,
-                    expected_captured_files=captured_base,
-                )
+        expect_invalid("override as actual revision", bad)
 
         # OpenAPI/schema contract assertions (path set 10 -> 11 for #190).
         spec = openapi_spec()
