@@ -3711,6 +3711,9 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 "real complete true with null-reason incomplete coupling",
                 mutated(complete=False),
             )
+            skipped_bad = copy.deepcopy(real)
+            skipped_bad["work"]["skipped_items"] = 1
+            expect_invalid("real complete true skipped_items 1", skipped_bad)
             expect_invalid(
                 "real complete true with hit true",
                 mutated(
@@ -3745,6 +3748,14 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 else "request_work_bytes"
             )
             expect_invalid("real limit_status kind/limit mismatch", bad)
+            if real["limit_status"]["kind"] != "deadline":
+                limit = real["limit_status"]["limit"]
+                over_used = copy.deepcopy(real)
+                over_used["limit_status"]["used"] = limit + 1
+                expect_invalid("real limit_status used over cap", over_used)
+                at_limit = copy.deepcopy(real)
+                at_limit["limit_status"]["used"] = limit
+                validator.validate(at_limit)
         budget_bad = copy.deepcopy(real)
         budget_bad["work"]["budget"]["response_bytes"] = 1024
         expect_invalid("real budget constant wrong", budget_bad)
@@ -3930,6 +3941,37 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             )
             self.assertEqual(status, expected_status, (pin, err))
             self.assert_context_error(status, err, code)
+
+        # Schema validator vs real HTTP parity for the exact Rust White_Space
+        # trim set: every whitespace-only char (and combinations) is schema
+        # invalid and HTTP 400. Non-White_Space U+001C..001F/U+FEFF raw pins
+        # are schema-valid request syntax and byte-literally 409 mismatch.
+        rust_whitespace = [
+            chr(c)
+            for c in list(range(0x09, 0x0E))
+            + [0x20, 0x85, 0xA0, 0x1680]
+            + list(range(0x2000, 0x200B))
+            + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+        ]
+        for ws in rust_whitespace + ["\t \u3000", "\u2000\u200A\u2028"]:
+            payload = {
+                "snapshot_id": ws,
+                "items": [{"kind": "file", "path": "src/a.c"}],
+            }
+            with self.assertRaises(ValidationError, msg=repr(ws)):
+                VALIDATORS["context_request"].validate(payload)
+            status, _raw, err = self.post_context(payload)
+            self.assertEqual(status, 400, (repr(ws), err))
+            self.assert_context_error(status, err, "bad_request")
+        for raw_pin in ("\u001c", "\u001d", "\u001e", "\u001f", "\ufeff"):
+            payload = {
+                "snapshot_id": raw_pin,
+                "items": [{"kind": "file", "path": "src/a.c"}],
+            }
+            VALIDATORS["context_request"].validate(payload)
+            status, _raw, err = self.post_context(payload)
+            self.assertEqual(status, 409, (repr(raw_pin), err))
+            self.assert_context_error(status, err, "snapshot_mismatch")
 
         # 1 and 16 items boundaries succeed; 17 items request-level 400.
         for count, expect_ok in ((1, True), (16, True), (17, False)):
@@ -4584,6 +4626,32 @@ class ContextBatchContractTest(unittest.TestCase):
                 validator.validate(payload)
 
         legal({"snapshot_id": "gen-a", "items": [{"kind": "file", "path": "a.c"}]})
+        rust_whitespace = [
+            chr(c)
+            for c in list(range(0x09, 0x0E))
+            + [0x20, 0x85, 0xA0, 0x1680]
+            + list(range(0x2000, 0x200B))
+            + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+        ]
+        # Non-White_Space controls and U+FEFF are NOT trimmed by Rust and pass
+        # the request schema as raw pins (server returns 409 snapshot_mismatch).
+        for raw_pin in [
+            "\u001c",
+            "\u001d",
+            "\u001e",
+            "\u001f",
+            "\ufeff",
+            "\u001c\u001d",
+            "\ufeff ",
+            " gen-a raw ",
+        ]:
+            legal(
+                {
+                    "snapshot_id": raw_pin,
+                    "items": [{"kind": "file", "path": "a.c"}],
+                },
+                f"raw pin {raw_pin!r}",
+            )
         legal(
             {
                 "snapshot_id": " gen-a raw ",
@@ -4665,6 +4733,25 @@ class ContextBatchContractTest(unittest.TestCase):
             ("top-level array", []),
             ("snapshot empty", {"snapshot_id": "", "items": [{"kind": "file", "path": "a.c"}]}),
             ("snapshot whitespace", {"snapshot_id": " \t\n", "items": [{"kind": "file", "path": "a.c"}]}),
+            *[
+                (
+                    f"snapshot Rust White_Space only U+{ord(ws):04X}",
+                    {"snapshot_id": ws, "items": [{"kind": "file", "path": "a.c"}]},
+                )
+                for ws in rust_whitespace
+            ],
+            *[
+                (
+                    f"snapshot mixed Rust White_Space {tuple(hex(ord(c)) for c in combo)}",
+                    {"snapshot_id": combo, "items": [{"kind": "file", "path": "a.c"}]},
+                )
+                for combo in (
+                    "\t \u3000",
+                    "\u2000\u200A",
+                    "\u0085\u00A0\u1680",
+                    "\u2028\u2029\u202F\u205F",
+                )
+            ],
             ("snapshot nonstring", {"snapshot_id": 1, "items": [{"kind": "file", "path": "a.c"}]}),
             ("items nonarray", {"snapshot_id": "gen-a", "items": {}}),
             ("items empty", {"snapshot_id": "gen-a", "items": []}),
@@ -4733,6 +4820,22 @@ class ContextBatchContractTest(unittest.TestCase):
                     "kind": "response_bytes",
                     "limit": 2097152,
                     "used": 2097150,
+                }
+            ),
+            self._valid_response(
+                limit_status={
+                    "hit": True,
+                    "kind": "response_bytes",
+                    "limit": 2097152,
+                    "used": 2097152,
+                }
+            ),
+            self._valid_response(
+                limit_status={
+                    "hit": True,
+                    "kind": "deadline",
+                    "limit": 5000,
+                    "used": 999999999,
                 }
             ),
         ]
@@ -4862,6 +4965,27 @@ class ContextBatchContractTest(unittest.TestCase):
         expect_invalid(
             "complete false hit true with true fixture ok but missing fields",
             mutated(limit_status={"hit": True, "kind": "deadline", "limit": 5000, "used": 0}),
+        )
+
+        # complete=true may contain item-local errors/refs inner partial but
+        # never skipped_items; complete=false does not require skipped>0.
+        complete_with_skipped = copy.deepcopy(legal_payloads[0])
+        complete_with_skipped["work"]["skipped_items"] = 1
+        expect_invalid("complete true skipped_items 1", complete_with_skipped)
+        for limit_status, used in (
+            ({"hit": True, "kind": "request_work_bytes", "limit": 8388608, "used": 8388609}, 8388609),
+            ({"hit": True, "kind": "response_bytes", "limit": 2097152, "used": 2097153}, 2097153),
+        ):
+            expect_invalid(
+                f"limit_status used over cap {limit_status['kind']}",
+                self._valid_response(limit_status=limit_status),
+            )
+        # complete=false with skipped_items=0 is legal (last item hits a cap).
+        self.assertEqual(
+            self._valid_response(
+                limit_status={"hit": True, "kind": "deadline", "limit": 5000, "used": 5001}
+            )["work"]["skipped_items"],
+            0,
         )
 
         # work/budget closed fields, bounds, constants.

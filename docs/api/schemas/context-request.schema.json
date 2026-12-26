@@ -9,8 +9,8 @@
   "properties": {
     "snapshot_id": {
       "type": "string",
-      "pattern": "\\S",
-      "description": "Raw top-level snapshot pin (never trimmed for comparison); whitespace-only/empty is rejected at request level with 400 before any item work, and a non-matching pin is 409 snapshot_mismatch."
+      "pattern": "^(?=[\\s\\S]*[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])[\\s\\S]*$",
+      "description": "Raw top-level snapshot pin (never trimmed for comparison). The pattern requires at least one character outside the Rust/Unicode White_Space set (U+0009..000D, U+0020, U+0085, U+00A0, U+1680, U+2000..200A, U+2028, U+2029, U+202F, U+205F, U+3000), matching str::trim().is_empty() exactly; empty or any combination of those whitespace characters is rejected at request level with 400 before item work. Other non-whitespace-only raw values (including U+001C..001F or U+FEFF alone) are valid request syntax and are compared byte-literally, returning 409 snapshot_mismatch if they do not equal the loaded snapshot id."
     },
     "items": {
       "type": "array",

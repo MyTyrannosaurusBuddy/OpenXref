@@ -26,7 +26,7 @@
     },
     "complete": {
       "type": "boolean",
-      "description": "True only when no batch cumulative budget/deadline limit was hit; item-local errors and refs inner partial pages do not make complete=false."
+      "description": "True only when no batch cumulative budget/deadline limit was hit and work.skipped_items=0; item-local errors and refs inner partial pages do not make complete=false. complete=false does not require skipped_items>0 (the last item may hit a limit)."
     },
     "partial_reason": {
       "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }]
@@ -52,6 +52,10 @@
           "limit_status": {
             "properties": { "hit": { "const": false } },
             "required": ["hit"]
+          },
+          "work": {
+            "properties": { "skipped_items": { "const": 0 } },
+            "required": ["skipped_items"]
           }
         }
       }
@@ -141,7 +145,7 @@
             "hit": { "const": true },
             "kind": { "const": "request_work_bytes" },
             "limit": { "const": 8388608 },
-            "used": { "type": "integer", "minimum": 0 }
+            "used": { "type": "integer", "minimum": 0, "maximum": 8388608 }
           }
         },
         {
@@ -152,7 +156,7 @@
             "hit": { "const": true },
             "kind": { "const": "response_bytes" },
             "limit": { "const": 2097152 },
-            "used": { "type": "integer", "minimum": 0 }
+            "used": { "type": "integer", "minimum": 0, "maximum": 2097152 }
           }
         }
       ]

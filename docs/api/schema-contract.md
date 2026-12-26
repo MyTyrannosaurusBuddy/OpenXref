@@ -394,7 +394,12 @@ validation tests, leaving #156/#179 behavior untouched.
 stricter MCP local tool schema:
 
 - **Closed request** (`context-request.schema.json`): top-level closed object
-  with raw non-whitespace-only `snapshot_id` and 1..=16 ordered `items`;
+  with raw `snapshot_id` requiring at least one character outside the exact
+  Rust/Unicode White_Space set (`U+0009..000D`, `U+0020`, `U+0085`, `U+00A0`,
+  `U+1680`, `U+2000..200A`, `U+2028`, `U+2029`, `U+202F`, `U+205F`, `U+3000`)
+  matching `str::trim().is_empty()`; other raw values such as U+001C..001F or
+  U+FEFF alone are valid request syntax and compare byte-literally (409
+  `snapshot_mismatch` if not the loaded id), and 1..=16 ordered `items`;
   request-level malformed JSON, missing/unknown fields, wrong structural
   types, unknown `kind`, 0/17+ items, whitespace-only/empty `snapshot_id`,
   legacy refs non-`usize` `limit`, legacy refs `offset`/`cursor`, non-u32 xref
@@ -433,11 +438,14 @@ stricter MCP local tool schema:
 - **Closed HTTP 200 envelope** (`context-response.schema.json`): exactly
   `schema_version=1`, `snapshot_id`, ordered `items`, `complete`,
   `partial_reason`, `limit_status`, `response_bytes`, `work`. `complete=true`
-  requires `partial_reason=null` and `limit_status.hit=false` with
-  `kind/limit/used` all null; `complete=false` requires a non-empty
-  `partial_reason` and one of the three true `limit_status` structures:
-  `kind=deadline/limit=5000`, `kind=request_work_bytes/limit=8388608`, or
-  `kind=response_bytes/limit=2097152`, each with non-negative `used`.
+  requires `partial_reason=null`, `limit_status.hit=false` with
+  `kind/limit/used` all null, and `work.skipped_items=0`; `complete=false`
+  requires a non-empty `partial_reason` and one of the three true
+  `limit_status` structures: `kind=deadline/limit=5000` (no upper bound on
+  `used`, representing elapsed ms), `kind=request_work_bytes/limit=8388608`
+  (`used<=8388608`), or `kind=response_bytes/limit=2097152`
+  (`used<=2097152`), each with non-negative `used`. `complete=false` does not
+  require `skipped_items>0` (the last item may itself hit a limit).
   `items[]` is a closed oneOf of success
   `{index,kind,ok:true,data:<object>}` and error
   `{index,kind,ok:false,error:<context-item-error.schema.json>}` for
