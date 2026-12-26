@@ -448,6 +448,7 @@ impl AdmissionMetrics {
 mod directory_history_pages;
 mod file_history_pages;
 mod h2c_search_cancel;
+mod retained_service;
 
 pub use directory_history_pages::{
     DirectoryHistoryPagesOptions, DEFAULT_DIRECTORY_HISTORY_PAGES_IDLE_TIMEOUT_MS,
@@ -458,6 +459,13 @@ pub use file_history_pages::{
     FileHistoryPagesOptions, DEFAULT_FILE_HISTORY_PAGES_IDLE_TIMEOUT_MS,
     DEFAULT_FILE_HISTORY_PAGES_MAX_ACTIVE_SESSIONS, DEFAULT_FILE_HISTORY_PAGES_MAX_LIFETIME_MS,
     FILE_HISTORY_PAGES_ENDPOINT,
+};
+pub use retained_service::{
+    PoolCheckoutLease, PreparedRequest, RequestGenerationSelector, RetainedHistoryPage,
+    RetainedHistorySessionId, RetainedHistorySessionStats, RetainedResponse, RetainedService,
+    RetainedServiceError, RetainedServiceOptions, RetainedServiceStatus,
+    DEFAULT_RETAINED_SERVICE_MAX_QUEUED_REQUESTS, DEFAULT_RETAINED_SERVICE_QUEUE_TIMEOUT_MS,
+    DEFAULT_RETAINED_SERVICE_WORKERS,
 };
 
 #[derive(Debug, Clone)]

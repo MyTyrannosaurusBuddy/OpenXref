@@ -99,7 +99,7 @@ impl Default for FileHistoryPageLimits {
 }
 
 impl FileHistoryPagesOptions {
-    fn effective(self) -> (FileHistoryPageLimits, Arc<dyn Fn() -> u64 + Send + Sync>) {
+    pub(crate) fn effective(self) -> (FileHistoryPageLimits, Arc<dyn Fn() -> u64 + Send + Sync>) {
         let page_size_max = self.page_size_max.clamp(1, MAX_HISTORY_PAGE_SIZE);
         let page_size_default = self.page_size_default.clamp(1, page_size_max);
         let limits = FileHistoryPageLimits {

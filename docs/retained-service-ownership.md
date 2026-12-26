@@ -1,0 +1,153 @@
+# 服务内固定代请求选择与单文件历史会话 ownership（#188 / #34）
+
+`crates/xref-server/src/retained_service.rs` 建立 **service-internal opt-in**
+的固定代请求选择与单文件历史会话 ownership 基础。它不是新的 HTTP 路由，
+也不修改默认 `AppState`/`serve()`、任何公开 HTTP 响应格式、现有
+`POST /api/v1/context`/`GET /api/v1/file/history/pages` 请求/token 协议、
+MCP、transport、Web、CURRENT 发布、GC/删除或部署行为。该模块目前只由服务
+内部 harness/库调用方显式构造使用；未来如何把请求按代接入具体 HTTP/
+session store/token 路由是后续独立票的范围。
+
+## 接口与固定根
+
+- `RetainedService::new(index_dir, repo_root, RetainedServiceOptions)`：
+  - `index_dir` 固定一个已存在的 index root，交给 #185
+    `RetainedPoolRegistry`（`RetainedPoolRegistryOptions` 原样复用）；模块
+    自身从不读写 `CURRENT`，也不会按请求接受另一个 root/路径来定位别的
+    index。
+  - `repo_root` 固定一个已授权本地 repository root；单文件历史会话只使用
+    该固定根与选定 generation 的 manifest `source_revision`，不从请求参数
+    选择别的仓库/HEAD/工作树。
+  - `workers` 是请求准入并发上限，构造时钳制到 `1..=MAX_WORKERS` 且不超过
+    registry 硬总 SQLite 连接上限（`max_resident_generations ×
+    workers_per_generation`）；`max_queued_requests` 是等待准入的显式有限
+    队列上限；`queue_timeout` 是等待超时。零并发/零队列/零超时/空 repo root
+    在构造时返回 typed `InvalidOptions`。
+  - `history: FileHistoryPagesOptions` 原样复用 #84/#183 的容量、TTL、页大小
+    与扫描/输出预算规则（包括 `effective()` 的 `.max(1)`/clamp 及测试时钟），
+    不新造 TTL 或分页预算。
+- 操作员/本地显式控制（均委托 #185 registry）：
+  - `initialize_default(generation)`：一次性初始化内存默认代，返回固定该代的
+    `PreparedRequest` ownership。
+  - `switch_default(expected, target)`：显式 CAS；目标已驻留时复用同一
+    `Arc<SearcherPool>`，不重新加载/不 churn lease；冷加载失败或 expected
+    不匹配保持旧默认、resident/gauges/容量不变。
+  - `pin_generation(generation)`：唯一允许显式 cold-load 的 pinned 路径，仍受
+    registry `max_resident_generations`/hard connections 与
+    `LoadInProgress`/`CapacityExceeded`/`LoadFailed` 有界约束。
+  - `release_resident(generation)`：沿用 #185 fail-closed 语义；默认代不可
+    释放，任何外部 `Arc`/请求/response/session/checkout holder 存在时返回
+    `PoolStillReferenced`；成功时在 registry 锁内完成真实 SQLite/lease drop
+    后才归还容量。
+- `RequestGenerationSelector::{Default, Pinned(String)}` +
+  `prepare_request(selector)`：
+  - `Default` 在 registry 锁内原子取得默认代 `Arc<SearcherPool>`；`Pinned`
+    只在 **已驻留** 代中原子 clone 同一 `Arc`。未知格式/不存在/已释放/非驻留
+    pin 返回 typed `InvalidGeneration` 或 `PinNotResident`，绝不自动 cold-load、
+    不读 CURRENT、不回落默认代。
+  - 返回 `PreparedRequest` 是固定代 ownership guard；其 `acquire_checkout()`
+    返回真实 `PooledSearcher` checkout（`PoolCheckoutLease`）并保持该代 Arc。
+- 请求执行：`execute_prepared`/`execute_request`、现有服务侧查询函数
+  `file_window_json`（调用既有 `file_window_json`）和 `point_xref_json`
+  （调用既有 `point_xref_json`），输出与对应服务端查询函数同形 JSON；
+  `RetainedResponse` 持有 `PreparedRequest` 直至 response drop，确保排队、
+  checkout/执行、序列化以及调用方消化 response 期间不会按默认代重新选择。
+- 真实单文件历史会话：
+  - `open_history_session(selector, path, page_size)`：选择固定代，复用
+    `open_file_history_session_for_snapshot` + `FileHistorySession::next_page`
+    真实 #83/#84 读逻辑返回第一页；`has_next=true` 时把 session 存入有界
+    service session 表并返回内部 `RetainedHistorySessionId`；无下一页时直接
+    返回 terminal page（不占 session slot）。返回 `RetainedHistoryPage` 是
+    既有 `FileHistoryPage` + 可选内部 session id，不是 HTTP `fhp1` token。
+  - `continue_history_session(session_id)`：只使用 session 捕获的固定代
+    `Arc<SearcherPool>`/snapshot/recorded commit/path；不接受 generation
+    selector、不重新解析默认代、不读 CURRENT。每次续页重新校验 checkout
+    snapshot 与 session 捕获的 commit/path；终态/错误/过期时清除 session。
+  - `cancel_history_session(session_id)`：显式取消并移除 session ownership；
+    幂等返回是否确实移除。`history_stats()`/`RetainedServiceStatus` 暴露活动
+    session、pending initial（含初始页在队列中已预留的容量）、容量/TTL/预算
+    上限。
+
+## 锁序、排队与读租约计量
+
+- **不持 registry 锁跨请求/会话**：registry 锁只覆盖
+  initialize/pin/switch/default_pool/get_resident/release 的短临界区；请求
+  选择完成后立即释放。队列等待、`spawn_blocking` 执行、JSON 序列化、response
+  持有和 Git 历史分页均在 registry 锁外。
+- **请求准入**：复用现有 `AdmissionMetrics`、`WaitGuard`、`PermitGuard`、
+  `AdmittedLease` 与 `ExecutionGuard` 的计数/RAII 语义（`admission_stats()`
+  与现有 `AdmissionStats` 字段/单位一致）。全局最多 `workers` 个已准入请求；
+  等待者由 `max_queued_requests` 显式限制，超限立即 typed `QueueSaturated`
+  并计 `status().queue_saturated_rejections_total`，等待超过 `queue_timeout`
+  返回 typed `QueueTimeout`（现有 queue timeout 计数同步递增），不会无限
+  排队。每个执行只做一次 `SearcherPool::acquire()`；`AdmittedLease` 保证先归还
+  SQLite connection 再释放 admission permit，正常/错误/panic unwind 都清理。
+  单个 worker checkout 被外部/测试持有时，另一请求得到 typed
+  `NoIdleConnection`，不抢占、不新建 pool、不绕过连接上限；请求 closure
+  panic 被捕获为 typed `ExecutionPanicked`，permit/checkout/ownership 仍
+  全部释放。默认 `serve()`/`AppState` 队列与输出格式完全未改。
+- **会话容量/TTL**：沿用现有 `FileHistoryPagesOptions.effective()` 的真实
+  `.max(1)`/clamp、`max_active_sessions`、`idle_timeout_ms`、
+  `max_lifetime_ms`、`page_size_*`、`max_commits_scanned`、
+  `max_output_bytes`。初始会话在进入请求队列前用 RAII 预留
+  `sessions.len() + pending_initial < max_active_sessions` 容量；队列拒绝/
+  超时/取消/错误/panic 时 Drop 归还 pending；初始页 terminal 不插入 session；
+  插入时 pending 转 active。过期判定与现有 adapter 相同：
+  `now-created >= max_lifetime` 或 `now-last_used >= idle_timeout`；lookup/
+  reserve/status 的清理只对可 `try_lock` 的 session 生效，不阻塞在途 Git
+  操作，在途 continuation 取得 session 锁后会再次检查过期。续页成功后刷新
+  `last_used_ms`（不把 Git 处理时长计为客户端 idle），terminal/error 清除历史。
+- **读租约与 checkout**：每个 session 持有 `Arc<SearcherPool>`（因此持有其
+  required #57 `ReaderLease` 与 generation 身份）以及真实
+  `FileHistorySession`，但**不**在页间永久持有 `PooledSearcher`/SQLite
+  checkout；只有打开/续页的阻塞执行期间通过正常请求准入取得 checkout 并在
+  返回前归还。默认代、显式 pin、活动 session、未 drop 的 response/checkout
+  都会使 `release_resident` fail-closed；`diagnostic_plan`/`gc-plan` 可见
+  `active_reader_information.readers[].generation` 与
+  `protected_generations[].reasons` 中的 `active_reader_lease`。显式取消、
+  终态/错误 drop、TTL 过期清理或最后 holder 释放后，session/response Arc 均
+  被 drop，registry 才能完成真实连接/lease 归还并允许 C 显式加载。
+- **会话所有权不变量**：session 创建前固定 generation/snapshot/recorded
+  commit/path；continuation 只能取得该 session 捕获的代，不能借 session
+  handle 或继续页切到当前默认/未来代；opaque session id 不编码 token，也不
+  承诺 HTTP token 跨代迁移。真实 `FileHistorySession` 的顺序、累计扫描/输出
+  预算、错误永久失败态和 partial 规则原样保留。
+
+## 真实测试覆盖与边界
+
+集成测试 `crates/xref-server/tests/retained_service_ownership.rs` 使用真实
+临时 Git A/B/C（4 个 prelude 修改 + A/B/C 三个 generation；B manifest 内容
+pack 明确引用 A generation；C 构建后 dirty 工作树/untracked 内容存在）、真实
+只读 SQLite pools/required leases、真实既有 file/xref 查询函数和真实
+`FileHistorySession`：
+
+- A/B/C 同路径 `src/history.c` 上同名符号 `shared_name` 的原始 Git blob 内容、
+  UTF-16/byte/line 定义坐标与 file window 行序列独立 oracle；
+- 请求在选代/checkout 后 barrier 暂停时执行真实 CAS A→B：暂停请求返回 A 的
+  原始 coords；默认/显式 B 请求返回 B；B→A 回滚复用原 A `Arc`、无重新加载/
+  lease churn；B→A→B 后 C 容量拒绝、无 C lease；未知/释放后 pin typed
+  `PinNotResident`，load attempt 不增加；
+- 并发 A/B 请求在 barrier 同时持有各自固定代 checkout；单 worker checkout
+  被持有时另一请求 typed `NoIdleConnection`、permit/checkout 全部回收；
+  bounded queue 满 typed `QueueSaturated`、等待超时 typed `QueueTimeout`；
+  closure panic 返回 typed `ExecutionPanicked` 后 permit/checkout/ownership
+  归零；
+- 活动 session 不占页间 checkout（可正常 acquire/释放）；请求 response、
+  checkout、session 任一方持有 A 时 `release_resident(A)` 均
+  `PoolStillReferenced`，`gc-plan` 含 A/B `active_reader_lease`；显式 cancel
+  后 session 不可 continue、A 真实连接/lease 释放、C 才可显式 pin/load；
+- A history session 在请求队列中预留 pending initial 容量（容量满时第二个
+  open typed `HistoryCapacityReached`）、其初始打开在真实 CAS A→B 期间排队后
+  仍取得 A 的第一页并跨默认切换完成 A 全序列；A/B/C session 的完整 commit
+  序列与 raw Git `git log --format=%H <commit> -- src/history.c` oracle 逐项
+  相等；活跃容量上限/幂等显式 cancel、复用 TTL 的 idle 过期与绝对
+  max-lifetime 过期清理均有真实时钟控制；
+- 服务全部请求/会话/诊断操作前后对 `CURRENT`、manifest、content packs、
+  segments、SQLite 主 DB（排除正常 `.reader-leases` 与 `-wal`/`-shm`
+  sidecar）做字节指纹比较，保持不变。
+
+**明确未验证/未宣称**：公开 HTTP 热切换、为现有 HTTP 路由按请求选代、
+`GET /api/v1/file/history/pages` 现有 `fhp1` page token/session store 的跨代
+迁移、管理 HTTP/新路由、自动 watcher/GC/安全删除、目录/多文件历史、file diff
+pair、跨项目或完整 context 多代迁移、远程部署。任何改变公开接口/路由/token
+协议的事项另开票；本票仅提供最小可复用的服务内部接口与所有权基础。

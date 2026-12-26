@@ -301,3 +301,6 @@ let status = registry.status();
 - 真实 Linux/Windows/macOS CI 由 `.github/workflows/ci.yml` 与
   `.github/workflows/ci-macos.yml` 运行；CI 取消不视为通过，实际结果以对应
   提交 SHA 的 CI run 为准。
+- 后续服务内固定代请求选择与单文件历史会话 ownership 基础见
+  `docs/retained-service-ownership.md`（#188；仍不接默认 `AppState`/公开
+  HTTP 路由/token 协议）。
