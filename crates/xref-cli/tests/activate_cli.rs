@@ -1447,6 +1447,237 @@ fn activate_cli_rejects_uncheckpointed_wal_and_recovers_after_checkpoint() {
     let _ = commit_b;
 }
 
+#[cfg(unix)]
+#[test]
+fn activate_cli_unix_sidecar_permissions_and_missing_sidecar_dir_checks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let uid_is_root = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "0")
+        .unwrap_or(false);
+    if uid_is_root {
+        eprintln!(
+            "skipping Unix non-root permission negative checks because effective uid is root"
+        );
+        return;
+    }
+
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    write(
+        repo.path(),
+        "src/a.c",
+        "int alpha_wal(void) {\n    return 41;\n}\n",
+    );
+    let commit_a = commit_all(repo.path(), "perm-A");
+    write(
+        repo.path(),
+        "src/a.c",
+        "int alpha_wal(void) {\n    return 42;\n}\n",
+    );
+    let commit_b = commit_all(repo.path(), "perm-B");
+    let base = tempfile::tempdir().unwrap();
+    checkout(repo.path(), &commit_a);
+    let gen_a = build_generation(repo.path(), base.path());
+    checkout(repo.path(), &commit_b);
+    let gen_b = build_generation(repo.path(), base.path());
+
+    // Ensure the normal build/read path has real checkpointed sidecars on A:
+    // zero-length WAL + readable SHM (as left by the fixed build and normal
+    // active read-only readers).
+    let reader = Searcher::open_generation(Path::new(""), base.path(), &gen_a).unwrap();
+    assert_eq!(reader.snapshot_id(), gen_a);
+    drop(reader);
+    let base_a = base.path().join("generations").join(&gen_a);
+    let base_wal = base_a.join("index.sqlite-wal");
+    let base_shm = base_a.join("index.sqlite-shm");
+    let wal_meta = fs::symlink_metadata(&base_wal).expect("fixture A zero-length WAL");
+    assert_eq!(wal_meta.len(), 0);
+    let shm_meta = fs::symlink_metadata(&base_shm).expect("fixture A readable SHM");
+    assert!(shm_meta.file_type().is_file());
+
+    let make_case = || {
+        let case = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), case.path());
+        case
+    };
+    let case_s = |case: &tempfile::TempDir| case.path().to_str().unwrap().to_string();
+    let check_cli_search = |index: &Path| {
+        let out = run_cli(&[
+            "search",
+            "alpha_wal",
+            "-i",
+            index.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "normal CLI search failed after permission recovery: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            !body["hits"]
+                .as_array()
+                .map(|hits| hits.is_empty())
+                .unwrap_or(true),
+            "search hits must be non-empty: {body}"
+        );
+    };
+    let assert_failed_activation_leaves_index = |case: &Path, needle_a: &str, needle_b: &str| {
+        let current_b = gen_b.as_bytes().to_vec();
+        let tree_before = tree_snapshot_excluding(case, &[".lock.sqlite"]);
+        let idx_s = case.to_str().unwrap();
+        let out = run_cli(&[
+            "activate",
+            "-i",
+            idx_s,
+            "--expected-current",
+            &gen_b,
+            "--generation",
+            &gen_a,
+            "--apply",
+        ]);
+        assert!(
+            !out.status.success(),
+            "activation must fail for unreadable sidecar state"
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle_a) && stderr.contains(needle_b),
+            "stderr {stderr:?} must contain {needle_a:?} and {needle_b:?}"
+        );
+        assert_eq!(fs::read(case.join("CURRENT")).unwrap(), current_b);
+        assert_eq!(
+            tree_snapshot_excluding(case, &[".lock.sqlite"]),
+            tree_before,
+            "failed activation must leave CURRENT/sidecars/generation files byte-identical"
+        );
+        assert!(temp_staging_files(case).is_empty());
+    };
+    let recover_and_activate = |case: &Path| {
+        let idx_s = case.to_str().unwrap();
+        let out = run_cli(&[
+            "activate",
+            "-i",
+            idx_s,
+            "--expected-current",
+            &gen_b,
+            "--generation",
+            &gen_a,
+            "--apply",
+        ]);
+        assert!(
+            out.status.success(),
+            "activation after permission restore failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(case.join("CURRENT")).unwrap(), gen_a.as_bytes());
+        check_cli_search(case);
+    };
+
+    // Case 1: zero-length WAL with chmod 000 -> activation fails closed;
+    // restore -> activation and normal CLI search succeed.
+    let case1 = make_case();
+    let wal1 = case1
+        .path()
+        .join("generations")
+        .join(&gen_a)
+        .join("index.sqlite-wal");
+    let wal1_original = fs::metadata(&wal1).unwrap().permissions();
+    fs::set_permissions(&wal1, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_failed_activation_leaves_index(
+        case1.path(),
+        "index.sqlite-wal",
+        "not readable by the current effective user",
+    );
+    assert_eq!(fs::metadata(&wal1).unwrap().permissions().mode() & 0o777, 0);
+    fs::set_permissions(&wal1, wal1_original).unwrap();
+    recover_and_activate(case1.path());
+
+    // Case 2: zero-length/readable SHM semantics: SHM chmod 000 fails closed;
+    // restore -> activation and normal CLI search succeed.
+    let case2 = make_case();
+    let shm2 = case2
+        .path()
+        .join("generations")
+        .join(&gen_a)
+        .join("index.sqlite-shm");
+    let shm2_original = fs::metadata(&shm2).unwrap().permissions();
+    fs::set_permissions(&shm2, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_failed_activation_leaves_index(
+        case2.path(),
+        "index.sqlite-shm",
+        "not readable by the current effective user",
+    );
+    assert_eq!(fs::metadata(&shm2).unwrap().permissions().mode() & 0o777, 0);
+    fs::set_permissions(&shm2, shm2_original).unwrap();
+    recover_and_activate(case2.path());
+
+    // Case 3: WAL/SHM absent and generation directory chmod 0555 (normal
+    // READ_ONLY reader would need to create sidecars) -> activation fails
+    // closed under the real effective UID; restore -> succeed.
+    let case3 = make_case();
+    let dir3 = case3.path().join("generations").join(&gen_a);
+    let dir3_original = fs::metadata(&dir3).unwrap().permissions();
+    for name in ["index.sqlite-wal", "index.sqlite-shm"] {
+        let sidecar = dir3.join(name);
+        if fs::symlink_metadata(&sidecar).is_ok() {
+            fs::remove_file(&sidecar).unwrap();
+        }
+    }
+    fs::set_permissions(&dir3, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_failed_activation_leaves_index(
+        case3.path(),
+        "directory is not writable/searchable by the current effective user",
+        "missing WAL/SHM sidecars",
+    );
+    assert_eq!(
+        fs::metadata(&dir3).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    fs::set_permissions(&dir3, dir3_original).unwrap();
+    recover_and_activate(case3.path());
+
+    // Case 4 positive control: readable zero-length WAL chmod 0444 succeeds.
+    let case4 = make_case();
+    let wal4 = case4
+        .path()
+        .join("generations")
+        .join(&gen_a)
+        .join("index.sqlite-wal");
+    let wal4_original = fs::metadata(&wal4).unwrap().permissions();
+    fs::set_permissions(&wal4, fs::Permissions::from_mode(0o444)).unwrap();
+    let out = run_cli(&[
+        "activate",
+        "-i",
+        &case_s(&case4),
+        "--expected-current",
+        &gen_b,
+        "--generation",
+        &gen_a,
+        "--apply",
+    ]);
+    assert!(
+        out.status.success(),
+        "readable 0444 zero WAL positive control failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(case4.path().join("CURRENT")).unwrap(),
+        gen_a.as_bytes()
+    );
+    check_cli_search(case4.path());
+    fs::set_permissions(&wal4, wal4_original).unwrap();
+    let _ = commit_a;
+    let _ = commit_b;
+}
+
 #[test]
 fn activate_cli_real_cross_process_lock_and_expected_race() {
     let root = tempfile::tempdir().unwrap();

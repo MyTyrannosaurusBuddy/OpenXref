@@ -1579,6 +1579,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "ignore",
+ "libc",
  "memmap2",
  "memory-stats",
  "protobuf",

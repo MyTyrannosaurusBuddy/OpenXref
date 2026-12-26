@@ -9,7 +9,7 @@
 //! rename happens to provide it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -153,13 +153,27 @@ fn require_existing_index(index_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_existing_sidecar_readable(path: &Path, description: &str) -> Result<()> {
+    let mut file = File::open(path).with_context(|| {
+        format!(
+            "{description} is not readable by the current effective user ({})",
+            path.display()
+        )
+    })?;
+    let mut probe = [0u8; 1];
+    file.read(&mut probe)
+        .with_context(|| format!("{description} read probe failed ({})", path.display()))?;
+    Ok(())
+}
+
 /// Production readers open SQLite with plain READ_ONLY (which reads a
 /// non-empty WAL), while the immutable preflight loader uses
 /// `mode=ro&immutable=1` (which ignores WAL). To keep preflight and normal
 /// readers on the same checkpointed view without writing/checkpointing WAL or
 /// SHM, accept only an absent or zero-length WAL; any non-empty WAL, symlink,
-/// non-regular entry or unreadable metadata fails closed in-lock.
-fn reject_uncheckpointed_generation_wal(generation_dir: &Path, generation: &str) -> Result<()> {
+/// non-regular entry or unreadable metadata fails closed in-lock. Returns
+/// whether a WAL exists (for the missing-sidecar directory check below).
+fn reject_uncheckpointed_generation_wal(generation_dir: &Path, generation: &str) -> Result<bool> {
     let wal_path = generation_dir.join("index.sqlite-wal");
     match fs::symlink_metadata(&wal_path) {
         Ok(meta) => {
@@ -175,9 +189,13 @@ fn reject_uncheckpointed_generation_wal(generation_dir: &Path, generation: &str)
                     "generation '{generation}' has a non-empty uncheckpointed index.sqlite-wal ({len} bytes); refusing to activate because the immutable preflight view may differ from normal read-only readers; close/checkpoint writers first"
                 );
             }
-            Ok(())
+            check_existing_sidecar_readable(
+                &wal_path,
+                &format!("generation '{generation}' index.sqlite-wal"),
+            )?;
+            Ok(true)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| {
             format!(
                 "stat generation '{generation}' index.sqlite-wal {}",
@@ -185,6 +203,95 @@ fn reject_uncheckpointed_generation_wal(generation_dir: &Path, generation: &str)
             )
         }),
     }
+}
+
+fn check_generation_shm_readable(generation_dir: &Path, generation: &str) -> Result<bool> {
+    let shm_path = generation_dir.join("index.sqlite-shm");
+    match fs::symlink_metadata(&shm_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "generation '{generation}' has an unsafe index.sqlite-shm (must be a regular file or absent; symlinks/non-files rejected): {}",
+                    shm_path.display()
+                );
+            }
+            check_existing_sidecar_readable(
+                &shm_path,
+                &format!("generation '{generation}' index.sqlite-shm"),
+            )?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "stat generation '{generation}' index.sqlite-shm {}",
+                shm_path.display()
+            )
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn directory_allows_sidecar_creation(dir: &Path) -> Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("directory path contains NUL: {}", dir.display()))?;
+    // Real kernel access check under the current process credentials (not a
+    // mode-bit or root-role guess); no probe file is created.
+    Ok(unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 })
+}
+
+#[cfg(windows)]
+fn directory_allows_sidecar_creation(dir: &Path) -> Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Open a directory handle requesting file-add access without creating any
+    // probe file; this performs the same effective-user ACL check as a writer.
+    match OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+    {
+        Ok(_handle) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        Err(error) => Err(error)
+            .with_context(|| format!("check directory sidecar access for {}", dir.display())),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn directory_allows_sidecar_creation(dir: &Path) -> Result<bool> {
+    Ok(fs::metadata(dir)
+        .map(|meta| !meta.permissions().readonly())
+        .unwrap_or(false))
+}
+
+/// Validate existing WAL/SHM sidecars for normal-reader compatibility and, when
+/// a sidecar is missing, require that the target generation directory is
+/// writable/searchable by the current effective local user because a plain
+/// SQLite READ_ONLY reader may need to create the missing sidecars. This
+/// deliberately does not probe by creating WAL/SHM files and does not claim
+/// anything about a different service UID's permissions.
+fn ensure_generation_sqlite_sidecars_usable(generation_dir: &Path, generation: &str) -> Result<()> {
+    let wal_present = reject_uncheckpointed_generation_wal(generation_dir, generation)?;
+    let shm_present = check_generation_shm_readable(generation_dir, generation)?;
+    if !wal_present || !shm_present {
+        let allowed = directory_allows_sidecar_creation(generation_dir).with_context(|| {
+            format!(
+                "check sidecar creation access for generation '{generation}' directory {}",
+                generation_dir.display()
+            )
+        })?;
+        if !allowed {
+            bail!(
+                "generation '{generation}' directory is not writable/searchable by the current effective user ({}); normal SQLite readers may need to create missing WAL/SHM sidecars; refusing to activate (different service UID permissions are outside local preflight)",
+                generation_dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn preflight_target_generation(index_dir: &Path, generation: &str) -> Result<()> {
@@ -202,7 +309,7 @@ fn preflight_target_generation(index_dir: &Path, generation: &str) -> Result<()>
         &target_dir.join("index.sqlite"),
         &format!("generation '{generation}' index.sqlite"),
     )?;
-    reject_uncheckpointed_generation_wal(&target_dir, generation)?;
+    ensure_generation_sqlite_sidecars_usable(&target_dir, generation)?;
 
     let manifest: Value = serde_json::from_slice(
         &fs::read(&manifest_path)
@@ -468,7 +575,7 @@ pub fn activate_generation(opts: &ActivationOptions) -> Result<ActivationReport>
             opts.expected_current
         );
     }
-    reject_uncheckpointed_generation_wal(
+    ensure_generation_sqlite_sidecars_usable(
         &opts.index_dir.join("generations").join(&opts.generation),
         &opts.generation,
     )?;

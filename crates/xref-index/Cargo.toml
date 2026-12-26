@@ -32,3 +32,8 @@ tempfile.workspace = true
 [dev-dependencies.rusqlite]
 version = "0.43"
 features = ["bundled"]
+
+# #184 local effective-user directory access check for missing SQLite sidecars
+# (kernel access() rather than mode-bit/root inference).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

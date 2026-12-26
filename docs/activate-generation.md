@@ -64,12 +64,23 @@ xref activate -i .xref --expected-current gen-A --generation gen-B --apply --jso
   `mode=ro&immutable=1`）验证目标可真实打开：manifest/SQLite format、SQLite
   `meta.generation` 与文件身份绑定、segment 负载、content pack 存在与范围等；
   证明可打开固定 generation 而不是回落到旧 CURRENT。
-- **WAL 视图一致性**：生产 reader 使用普通 SQLite READ_ONLY（会读取未 checkpoint
-  的 WAL），而不可写预检 loader 使用 `mode=ro&immutable=1`（忽略 WAL）；为避免
-  预检与实际 reader 判定不一致，锁内要求目标 `index.sqlite-wal` 不存在或为
-  **零长度普通文件**（活跃只读 reader 正常产生的空 WAL/SHM 可接受），非空
-  未 checkpoint WAL、symlink/非普通文件或不可读元数据一律 fail-closed；不会
-  运行 checkpoint 或写 WAL/SHM。替换前再次检查 expected 与该 WAL 条件。
+- **WAL/SHM 视图与可读性一致性**：生产 reader 使用普通 SQLite READ_ONLY（会读取未
+  checkpoint 的 WAL，并可能在缺少 sidecar 时创建 WAL/SHM），而不可写预检 loader
+  使用 `mode=ro&immutable=1`（忽略 WAL）；为避免预检与实际 reader 判定不一致：
+  - 锁内要求目标 `index.sqlite-wal` 不存在或为**零长度普通文件**（活跃只读
+    reader 正常产生的空 WAL/SHM 可接受），非空未 checkpoint WAL、symlink/
+    非普通文件或不可读元数据一律 fail-closed；不会运行 checkpoint 或写
+    WAL/SHM。
+  - 对存在的 WAL/SHM 做普通文件 + **实际只读打开/读取探针**（`File::open` +
+    read，不写、不创建），不可读（例如 chmod 000）fail-closed。
+  - 当 WAL 或 SHM 缺失时，普通 READ_ONLY reader 可能需要在该 generation 目录
+    创建 sidecar；预检在当前有效本地用户下做真实 OS 访问检查（Unix 使用
+    `access(W_OK|X_OK)`，Windows 使用目录 `FILE_ADD_FILE` 访问检查；不是仅读
+    mode bits 或角色推断），不具备必需目录访问权限（例如 chmod 0555）则
+    fail-closed，不创建任何探针文件。
+  - 预检只保证**当前有效本地用户**；若服务进程以不同 UID 运行，其文件系统
+    权限不在本地预检保证内，由部署方负责。
+  - 替换前再次检查 expected 与上述 WAL/SHM/目录访问条件。
 - 预检失败不会创建/修改 WAL/SHM、manifest、pack、SQLite 或 generation 文件，
   也不要求读取源代码工作区。**这是结构/可读性预检，不是逐字节全库语义校验**；
   不新增全量内容 hash 扫描、不构建索引、不触发自动 retention/GC。
@@ -96,4 +107,7 @@ xref activate -i .xref --expected-current gen-A --generation gen-B --apply --jso
 missing/corrupt manifest/错 SQLite binding/缺 pack/非法路径/symlink/无权限/
 rename 失败负控、A→A no-op 原字节、真实跨进程 BuildLock 竞争（与真实
 `xref activate`/`xref index`/`xref import-scip` 子进程）及真实并发
-`xref activate` expected-current 竞态。
+`xref activate` expected-current 竞态。Unix 非 root 真实权限 fixture 另覆盖
+不可读 WAL(chmod 000)、不可读 SHM(chmod 000)、缺失 WAL/SHM 且 generation
+目录只读(chmod 0555) 三组 fail-closed，以及恢复权限/可读 0444 空 WAL 正控下
+activation 与正常 CLI search 成功。
