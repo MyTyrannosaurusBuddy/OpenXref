@@ -79,6 +79,7 @@ SCHEMAS = {
     "file_find": load_schema("file-find-response.schema.json"),
     "xref": load_schema("xref-response.schema.json"),
     "refs": load_schema("refs-response.schema.json"),
+    "relationships": load_schema("relationships-response.schema.json"),
     "spans": load_schema("spans-response.schema.json"),
     "health": load_schema("health-response.schema.json"),
     "context_item_error": load_schema("context-item-error.schema.json"),
@@ -540,6 +541,7 @@ class ApiSchemaTest(unittest.TestCase):
                 "/api/v1/file/find",
                 "/api/v1/xref",
                 "/api/v1/refs",
+                "/api/v1/relationships",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -1814,6 +1816,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/file/find",
             "/api/v1/xref",
             "/api/v1/refs",
+            "/api/v1/relationships",
             "/api/v1/xref/spans",
             "/api/v1/context",
             "/api/v1/file/history/pages",
@@ -3469,6 +3472,91 @@ def build_refs_contract_scip(repo: Path, which: str) -> bytes:
     return pb_index(f"file://{repo}", documents)
 
 
+REL_SOURCE_RAW = "cxx . src/rel.c/ shared_name#"
+REL_TARGET_BETA_RAW = "cxx . src/rel.c/ target_beta#"
+REL_TARGET_RAW = "cxx . external/ Target#"
+REL_UNICODE_TARGET_RAW = "cxx . external/ Unicode目标#"
+REL_NOFLAG_RAW = "cxx . external/ NoFlag#"
+REL_LOCAL_RAW = "local 0"
+REL_REL_DUP_PATH = "src/rel_dup.c"
+REL_UNICODE_PATH = "src/中文 空格%.c"
+REL_UNICODE_SOURCE_RAW = f"cxx . {REL_UNICODE_PATH}/ 关系源#"
+REL_UNICODE_EDGE_TARGET_RAW = "cxx . external/ Unicode边#"
+
+
+def build_relationships_contract_scip(repo: Path, which: str) -> bytes:
+    """Real SCIP input for #189; two origins plus duplicate/conflicting edges."""
+    source_occurrence = pb_occurrence(0, 4, 15, REL_SOURCE_RAW, 1)
+    target_occurrence = pb_occurrence(1, 4, 11, REL_TARGET_BETA_RAW, 1)
+    target_info = pb_symbol_information(REL_TARGET_BETA_RAW, [])
+    if which == "A":
+        source_relationships = [
+            pb_relationship(REL_TARGET_RAW, is_reference=True),
+            # Same endpoints/raw symbols with different flags remain a
+            # distinct stored edge (UNIQUE includes all four flags).
+            pb_relationship(REL_TARGET_RAW, is_definition=True),
+            pb_relationship(
+                REL_TARGET_BETA_RAW,
+                is_reference=True,
+                is_implementation=True,
+            ),
+            pb_relationship(REL_UNICODE_TARGET_RAW, is_type_definition=True),
+            pb_relationship(REL_LOCAL_RAW, is_definition=True),
+            # All flags false is still retained raw SCIP evidence.
+            pb_relationship(REL_NOFLAG_RAW),
+        ]
+        source_info = pb_symbol_information(REL_SOURCE_RAW, source_relationships)
+        rel_doc = pb_document(
+            "src/rel.c",
+            [source_occurrence, target_occurrence],
+            [source_info, target_info],
+        )
+        # Same source/target/flags reported by a second document: storage
+        # deduplicates to one row with deterministic minimum source_file_id.
+        dup_doc = pb_document(
+            REL_REL_DUP_PATH,
+            [],
+            [
+                pb_symbol_information(
+                    REL_SOURCE_RAW,
+                    [pb_relationship(REL_TARGET_RAW, is_reference=True)],
+                )
+            ],
+        )
+        unicode_doc = pb_document(
+            REL_UNICODE_PATH,
+            [],
+            [
+                pb_symbol_information(
+                    REL_UNICODE_SOURCE_RAW,
+                    [
+                        pb_relationship(
+                            REL_UNICODE_EDGE_TARGET_RAW,
+                            is_reference=True,
+                            is_definition=True,
+                        )
+                    ],
+                )
+            ],
+        )
+        documents = [rel_doc, dup_doc, unicode_doc]
+    else:
+        source_relationships = [
+            pb_relationship(REL_TARGET_RAW, is_reference=True),
+            pb_relationship(REL_LOCAL_RAW, is_definition=True),
+            pb_relationship(REL_TARGET_BETA_RAW, is_type_definition=True),
+        ]
+        source_info = pb_symbol_information(REL_SOURCE_RAW, source_relationships)
+        documents = [
+            pb_document(
+                "src/rel.c",
+                [source_occurrence, target_occurrence],
+                [source_info, target_info],
+            )
+        ]
+    return pb_index(f"file://{repo}", documents)
+
+
 def build_multi_ext_scip(repo: Path) -> bytes:
     """SCIP origin with two definitions of one symbol and one external ref."""
     multi_symbol = "cxx . src/multi_def.c/ multi_def#"
@@ -3905,6 +3993,61 @@ def check_refs_data_semantics(
             )
         elif data["next_offset"] is not None:
             assert not data["complete"], data
+
+
+def check_relationships_data_semantics(
+    data: dict,
+    *,
+    expected_snapshot: str,
+    expected_symbol_id: int,
+    expected_direction: str,
+    expected_origin: str | None = None,
+    expected_limit: int | None = None,
+    expected_edges: list[dict] | None = None,
+    expected_truncated: bool | None = None,
+) -> None:
+    """Cross-field stored-relationship invariants not expressible in schema."""
+    validate("relationships", data)
+    limit = 20 if expected_limit is None else expected_limit
+    assert 1 <= limit <= 100, limit
+    assert data["snapshot_id"] == expected_snapshot, (
+        data["snapshot_id"],
+        expected_snapshot,
+    )
+    assert data["symbol_id"] == expected_symbol_id, (
+        data["symbol_id"],
+        expected_symbol_id,
+    )
+    assert data["direction"] == expected_direction, (
+        data["direction"],
+        expected_direction,
+    )
+    assert data["origin"] == expected_origin, (data["origin"], expected_origin)
+    assert data["limit"] == limit, (data["limit"], limit)
+    edges = data["edges"]
+    assert isinstance(edges, list), data
+    assert len(edges) <= limit, (len(edges), limit, data)
+    ids = [edge["relationship_id"] for edge in edges]
+    for previous, current in zip(ids, ids[1:]):
+        assert previous < current, (
+            "relationship edges must be strictly ascending by relationship_id",
+            ids,
+        )
+    if data["truncated"]:
+        assert len(edges) == limit and limit >= 1, (
+            "truncated=true requires len(edges) == limit",
+            len(edges),
+            limit,
+        )
+    else:
+        assert len(edges) <= limit, (len(edges), limit)
+    if expected_truncated is not None:
+        assert data["truncated"] is expected_truncated, (
+            data["truncated"],
+            expected_truncated,
+        )
+    if expected_edges is not None:
+        assert edges == expected_edges, (edges, expected_edges)
 
 
 def check_refs_cumulative_pages(
@@ -5612,8 +5755,8 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 self.assertNotIn("data", batch["items"][1])
 
         # Item-local file/xref errors stay in the item error branch while
-        # valid siblings (refs validated by shared schema, relationships
-        # object-only data) remain.
+        # valid siblings (file/xref/refs/relationships validated by shared
+        # schemas) remain.
         items = [
             {"kind": "file", "path": "src/a.c"},
             {
@@ -5691,6 +5834,8 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 elif item["kind"] == "xref":
                     validate("xref", item["data"])
                     check_xref_data_semantics(item["data"])
+                elif item["kind"] == "relationships":
+                    validate("relationships", item["data"])
             else:
                 self.assertFalse(item["ok"], item)
                 self.assertNotIn("data", item)
@@ -6415,9 +6560,9 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check_xref_data_semantics(bad)
 
-        # Context response wrapper: file/xref/refs nested schemas are referenced
-        # only for ok=true; relationships stays object-only; item error stays
-        # unchanged and exclusive.
+        # Context response wrapper: file/xref/refs/relationships nested schemas
+        # are referenced only for ok=true; item error stays unchanged and
+        # exclusive.
         status, raw_file_batch, batch_file = self.post_context_on(
             port, snap, [{"kind": "file", "path": self.crlf_path}]
         )
@@ -6495,8 +6640,9 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             bad = copy.deepcopy(batch_xref)
             mutate_batch(bad)
             invalid(cv, bad, label)
-        # #187: refs success data now uses the shared closed refs-response
-        # schema, while relationships remains object-only.
+        # #187: refs success data uses the shared closed refs-response schema;
+        # #189: relationships success data uses the shared closed
+        # relationships-response schema.
         status, raw_refs_batch, batch_refs = self.post_context_on(
             port,
             snap,
@@ -6532,10 +6678,50 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             bad = copy.deepcopy(batch_refs)
             mutate_refs(bad["items"][0]["data"])
             invalid(cv, bad, label)
+        status, raw_rel_batch, batch_rel = self.post_context_on(
+            port,
+            snap,
+            [
+                {
+                    "kind": "relationships",
+                    "symbol_id": self.relationship_source,
+                    "direction": "outgoing",
+                    "origin": "origin-A",
+                    "limit": 20,
+                }
+            ],
+        )
+        self.assertEqual(status, 200, batch_rel)
+        validate("context_response", batch_rel)
+        self.assertTrue(batch_rel["items"][0]["ok"], batch_rel)
+        validate("relationships", batch_rel["items"][0]["data"])
+        for label, mutate_rel in (
+            ("nested relationships empty object", lambda d: d.clear()),
+            ("nested relationships extra field", lambda d: d.update(extra=1)),
+            (
+                "nested relationships wrong direction",
+                lambda d: d.update(direction="both"),
+            ),
+            (
+                "nested relationships wrong limit",
+                lambda d: d.update(limit=101),
+            ),
+            (
+                "nested relationships edge extra field",
+                lambda d: d["edges"][0].update(extra=1),
+            ),
+            (
+                "nested relationships edge wrong source_file_id",
+                lambda d: d["edges"][0].update(source_file_id="1"),
+            ),
+        ):
+            bad = copy.deepcopy(batch_rel)
+            mutate_rel(bad["items"][0]["data"])
+            invalid(cv, bad, label)
         bad = copy.deepcopy(batch_xref)
         bad["items"][0]["kind"] = "relationships"
         bad["items"][0]["data"] = {"any": {"nested": [1, 2, 3]}}
-        accept(cv, bad, "relationships object-only positive")
+        invalid(cv, bad, "relationships object-only payload now invalid")
         for bad_data in ([], None, "x"):
             bad = copy.deepcopy(batch_xref)
             bad["items"][0]["kind"] = "relationships"
@@ -9623,7 +9809,8 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             check_refs_cumulative_pages(list(reversed(copy.deepcopy(real_pages))), expected_count=6)
 
         # Context wrapper: refs legacy/exact validate through the closed shared
-        # refs schema; relationships stays object-only; error branch has no data.
+        # refs schema; relationships validates through the shared relationships
+        # schema; error branch has no data.
         status, raw_batch, batch = self.post_context_items(
             port,
             snap,
@@ -9663,7 +9850,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             raw_files=raw,
             expected_raw_token="foo",
         )
-        self.assertIsInstance(batch["items"][2]["data"], dict)
+        validate("relationships", batch["items"][2]["data"])
         cv = VALIDATORS["context_response"]
         for label, mutate in (
             (
@@ -9688,6 +9875,18 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 "wrapper refs legacy extra field",
                 lambda b: b["items"][0]["data"].update(extra=1),
             ),
+            (
+                "wrapper relationships wrong direction",
+                lambda b: b["items"][2]["data"].update(direction="both"),
+            ),
+            (
+                "wrapper relationships missing edges",
+                lambda b: b["items"][2]["data"].pop("edges"),
+            ),
+            (
+                "wrapper relationships extra field",
+                lambda b: b["items"][2]["data"].update(extra=1),
+            ),
         ):
             bad = copy.deepcopy(batch)
             mutate(bad)
@@ -9695,7 +9894,8 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 cv.validate(bad)
         bad = copy.deepcopy(batch)
         bad["items"][2]["data"] = {"any": {"nested": [1, 2, 3]}}
-        cv.validate(bad)
+        with self.assertRaises(ValidationError, msg="relationships object-only invalid"):
+            cv.validate(bad)
         for bad_data in ([], None, "x"):
             bad = copy.deepcopy(batch)
             bad["items"][2]["data"] = bad_data
@@ -9717,6 +9917,1552 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
         bad["items"][2]["data"] = {}
         with self.assertRaises(ValidationError, msg="error item with data"):
             cv.validate(bad)
+
+
+@unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
+    """Real TCP/Git/SCIP relationships contract matrix (#189)."""
+
+    @classmethod
+    def _db_path(cls, index: Path) -> Path:
+        current = (index / "CURRENT").read_text(encoding="utf-8").strip()
+        return index / "generations" / current / "index.sqlite"
+
+    @classmethod
+    def _query(cls, index: Path, sql: str, params: tuple = ()):
+        con = sqlite3.connect(f"file:{cls._db_path(index)}?mode=ro", uri=True)
+        try:
+            rows = con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+        return rows
+
+    @staticmethod
+    def _local_scip_key(raw: str, origin: str, document: str) -> str:
+        return (
+            f"scip|o{len(origin.encode('utf-8'))}:{origin}"
+            f"|d{len(document.encode('utf-8'))}:{document}|{raw}"
+        )
+
+    @classmethod
+    def _symbol_id(
+        cls, index: Path, raw: str, *, origin: str | None = None, doc: str | None = None
+    ) -> int:
+        key = raw
+        if raw.startswith("local "):
+            assert origin is not None and doc is not None, (raw, origin, doc)
+            key = cls._local_scip_key(raw, origin, doc)
+        rows = cls._query(
+            index,
+            "SELECT id FROM symbols WHERE scheme='scip' AND key=? LIMIT 1",
+            (key,),
+        )
+        assert rows, (index, raw, key)
+        return rows[0][0]
+
+    @classmethod
+    def _file_id(cls, index: Path, path: str) -> int:
+        rows = cls._query(index, "SELECT id FROM files WHERE path=? LIMIT 1", (path,))
+        assert rows, (index, path)
+        return rows[0][0]
+
+    @classmethod
+    def _expected_facts(cls) -> list[dict]:
+        facts: list[dict] = []
+
+        def add(
+            origin: str,
+            source_symbol: str,
+            target_symbol: str,
+            *,
+            docs: tuple[str, ...],
+            is_reference: bool = False,
+            is_implementation: bool = False,
+            is_type_definition: bool = False,
+            is_definition: bool = False,
+        ) -> None:
+            facts.append(
+                {
+                    "origin": origin,
+                    "source_symbol": source_symbol,
+                    "target_symbol": target_symbol,
+                    "docs": docs,
+                    "is_reference": is_reference,
+                    "is_implementation": is_implementation,
+                    "is_type_definition": is_type_definition,
+                    "is_definition": is_definition,
+                }
+            )
+
+        # Origin A: 6 stored edges from REL_SOURCE_RAW (one duplicated across
+        # src/rel.c and src/rel_dup.c, one conflicting-flags row) plus one
+        # Unicode-source edge.
+        add(
+            "origin-A",
+            REL_SOURCE_RAW,
+            REL_TARGET_RAW,
+            docs=("src/rel.c", REL_REL_DUP_PATH),
+            is_reference=True,
+        )
+        add(
+            "origin-A",
+            REL_SOURCE_RAW,
+            REL_TARGET_RAW,
+            docs=("src/rel.c",),
+            is_definition=True,
+        )
+        add(
+            "origin-A",
+            REL_SOURCE_RAW,
+            REL_TARGET_BETA_RAW,
+            docs=("src/rel.c",),
+            is_reference=True,
+            is_implementation=True,
+        )
+        add(
+            "origin-A",
+            REL_SOURCE_RAW,
+            REL_UNICODE_TARGET_RAW,
+            docs=("src/rel.c",),
+            is_type_definition=True,
+        )
+        add(
+            "origin-A",
+            REL_SOURCE_RAW,
+            REL_LOCAL_RAW,
+            docs=("src/rel.c",),
+            is_definition=True,
+        )
+        add(
+            "origin-A",
+            REL_SOURCE_RAW,
+            REL_NOFLAG_RAW,
+            docs=("src/rel.c",),
+        )
+        add(
+            "origin-A",
+            REL_UNICODE_SOURCE_RAW,
+            REL_UNICODE_EDGE_TARGET_RAW,
+            docs=(REL_UNICODE_PATH,),
+            is_reference=True,
+            is_definition=True,
+        )
+        # Origin B: same raw source/target spellings and flags as A rows but a
+        # distinct origin and per-origin local identity.
+        add(
+            "origin-B",
+            REL_SOURCE_RAW,
+            REL_TARGET_RAW,
+            docs=("src/rel.c",),
+            is_reference=True,
+        )
+        add(
+            "origin-B",
+            REL_SOURCE_RAW,
+            REL_LOCAL_RAW,
+            docs=("src/rel.c",),
+            is_definition=True,
+        )
+        add(
+            "origin-B",
+            REL_SOURCE_RAW,
+            REL_TARGET_BETA_RAW,
+            docs=("src/rel.c",),
+            is_type_definition=True,
+        )
+        return facts
+
+    @classmethod
+    def _oracle_rows(cls, index: Path) -> list[dict]:
+        """Validate stored rows against raw SCIP facts; return API edge oracle."""
+        facts = cls._expected_facts()
+        by_key = {}
+        for fact in facts:
+            key = (
+                fact["origin"],
+                fact["source_symbol"],
+                fact["target_symbol"],
+                fact["is_reference"],
+                fact["is_implementation"],
+                fact["is_type_definition"],
+                fact["is_definition"],
+            )
+            assert key not in by_key, key
+            by_key[key] = fact
+        rows = cls._query(
+            index,
+            "SELECT r.id, r.origin, r.source_raw_symbol, r.target_raw_symbol, "
+            "r.source_symbol_id, r.target_symbol_id, r.source_file_id, f.path, "
+            "r.is_reference, r.is_implementation, r.is_type_definition, "
+            "r.is_definition "
+            "FROM symbol_relationships r LEFT JOIN files f ON f.id=r.source_file_id "
+            "ORDER BY r.id",
+        )
+        assert len(rows) == len(facts), (len(rows), len(facts), rows)
+        edges: list[dict] = []
+        seen_ids: list[int] = []
+        for row in rows:
+            (
+                row_id,
+                origin,
+                source_raw,
+                target_raw,
+                row_source_id,
+                row_target_id,
+                row_file_id,
+                row_file_path,
+                is_reference,
+                is_implementation,
+                is_type_definition,
+                is_definition,
+            ) = row
+            key = (
+                origin,
+                source_raw,
+                target_raw,
+                bool(is_reference),
+                bool(is_implementation),
+                bool(is_type_definition),
+                bool(is_definition),
+            )
+            fact = by_key.pop(key, None)
+            assert fact is not None, ("unexpected stored relationship", row)
+            file_candidates = sorted(
+                (cls._file_id(index, path), path) for path in fact["docs"]
+            )
+            expected_file_id, expected_file_path = file_candidates[0]
+            assert row_file_id == expected_file_id, (row, expected_file_id)
+            assert row_file_path == expected_file_path, (row, expected_file_path)
+            endpoint_doc = fact["docs"][0]
+            expected_source_id = cls._symbol_id(
+                index,
+                source_raw,
+                origin=origin,
+                doc=endpoint_doc,
+            )
+            expected_target_id = cls._symbol_id(
+                index,
+                target_raw,
+                origin=origin,
+                doc=endpoint_doc,
+            )
+            assert row_source_id == expected_source_id, (row, expected_source_id)
+            assert row_target_id == expected_target_id, (row, expected_target_id)
+            seen_ids.append(row_id)
+            edges.append(
+                {
+                    "relationship_id": row_id,
+                    "origin": origin,
+                    "source_symbol": source_raw,
+                    "target_symbol": target_raw,
+                    "source_symbol_id": expected_source_id,
+                    "target_symbol_id": expected_target_id,
+                    "source_file_id": expected_file_id,
+                    "source_file": expected_file_path,
+                    "is_reference": fact["is_reference"],
+                    "is_implementation": fact["is_implementation"],
+                    "is_type_definition": fact["is_type_definition"],
+                    "is_definition": fact["is_definition"],
+                }
+            )
+        assert not by_key, ("missing stored relationships", list(by_key.values()))
+        assert all(a < b for a, b in zip(seen_ids, seen_ids[1:])), seen_ids
+        edges.sort(key=lambda edge: edge["relationship_id"])
+        return edges
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.repo = root / "repo"
+        cls.index_a = root / "index-a"
+        cls.index_b = root / "index-b"
+        cls.old_index = root / "index-old"
+        cls.nullable_index = root / "index-nullable"
+        cls.scip_dir = root / "scip"
+        cls.scip_dir.mkdir()
+        init_git_repo(cls.repo)
+        cls.unicode_path = REL_UNICODE_PATH
+        cls.rel_a = (
+            "int shared_name(void) { return 11; }\n"
+            "int rel_use(void) { return shared_name(); }\n"
+        )
+        cls.rel_b = (
+            "int shared_name(void) { return 22; }\n"
+            "int rel_use(void) { return shared_name(); }\n"
+        )
+        write_repo_file(cls.repo, "src/rel.c", cls.rel_a)
+        write_repo_file(cls.repo, REL_REL_DUP_PATH, "int rel_dup(void) { return 0; }\n")
+        write_repo_file(cls.repo, cls.unicode_path, "int unicode_fn(void) { return 1; }\n")
+        write_repo_file(cls.repo, "src/l1_only.c", "int l1_only(void) { return 3; }\n")
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "relationships contract A")
+        cls.commit_a = git_run(cls.repo, "rev-parse", "HEAD")
+        cls.snapshot_a = build_xref_index(cls.repo, cls.index_a)
+        scip_a_path = cls.scip_dir / "relationships-origin-A.scip"
+        scip_b_path = cls.scip_dir / "relationships-origin-B.scip"
+        scip_a_path.write_bytes(build_relationships_contract_scip(cls.repo, "A"))
+        scip_b_path.write_bytes(build_relationships_contract_scip(cls.repo, "B"))
+        import_context_scip(cls.index_a, scip_a_path, "origin-A")
+        import_context_scip(cls.index_a, scip_b_path, "origin-B")
+        cls.snapshot_a = (cls.index_a / "CURRENT").read_text(encoding="utf-8").strip()
+
+        write_repo_file(cls.repo, "src/rel.c", cls.rel_b)
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "relationships contract B")
+        cls.commit_b = git_run(cls.repo, "rev-parse", "HEAD")
+        build_xref_index(cls.repo, cls.index_b)
+        import_context_scip(cls.index_b, scip_a_path, "origin-A")
+        import_context_scip(cls.index_b, scip_b_path, "origin-B")
+        cls.snapshot_b = (cls.index_b / "CURRENT").read_text(encoding="utf-8").strip()
+        assert cls.snapshot_a != cls.snapshot_b, (cls.snapshot_a, cls.snapshot_b)
+
+        # Future C + dirty worktree after the fixed B generation must never
+        # leak into either fixed snapshot.
+        write_repo_file(
+            cls.repo,
+            "src/future_only.c",
+            "int future_only(void) { return 77; }\n",
+        )
+        write_repo_file(cls.repo, "src/rel.c", "int shared_name(void) { return 99; }\n")
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "relationships contract C future")
+        cls.commit_c = git_run(cls.repo, "rev-parse", "HEAD")
+        write_repo_file(
+            cls.repo,
+            "src/dirty_only.c",
+            "int dirty_only_marker(void) { return 98; }\n",
+        )
+        write_repo_file(cls.repo, "src/rel.c", "int shared_name(void) { return 88; }\n")
+        assert git_run(cls.repo, "status", "--porcelain") != ""
+
+        cls.tree_a = cls._git_tree(cls.repo, cls.commit_a)
+        cls.tree_b = cls._git_tree(cls.repo, cls.commit_b)
+        assert "src/rel.c" in cls.tree_a and "src/rel.c" in cls.tree_b
+        assert cls.unicode_path in cls.tree_b
+        for future_path in ("src/future_only.c", "src/dirty_only.c"):
+            assert future_path not in cls.tree_b
+        raw_rel_a = git_blob(cls.repo, cls.commit_a, "src/rel.c")
+        raw_rel_b = git_blob(cls.repo, cls.commit_b, "src/rel.c")
+        assert b"return 11" in raw_rel_a and b"return 22" not in raw_rel_a
+        assert b"return 22" in raw_rel_b and b"return 11" not in raw_rel_b
+        assert b"return 88" not in raw_rel_b and b"return 99" not in raw_rel_b
+
+        # Old format-22 copy missing only the explicit-origin composite indexes.
+        copy_index_tree(cls.index_b, cls.old_index)
+        old_db = cls._db_path(cls.old_index)
+        con = sqlite3.connect(old_db)
+        try:
+            con.execute("DROP INDEX idx_relationships_source_origin")
+            con.execute("DROP INDEX idx_relationships_target_origin")
+            con.commit()
+        finally:
+            con.close()
+
+        # Legacy/corrupt provenance copy: dangling source_file_id means SQL
+        # LEFT JOIN exposes source_file=null while source_file_id remains i64.
+        copy_index_tree(cls.index_b, cls.nullable_index)
+        nullable_db = cls._db_path(cls.nullable_index)
+        con = sqlite3.connect(nullable_db)
+        try:
+            con.execute("PRAGMA foreign_keys=OFF")
+            con.execute(
+                "UPDATE symbol_relationships SET source_file_id=999999 "
+                "WHERE origin='origin-A' AND target_raw_symbol=? "
+                "AND is_reference=1 AND is_implementation=0 "
+                "AND is_type_definition=0 AND is_definition=0",
+                (REL_TARGET_RAW,),
+            )
+            assert con.total_changes == 1, con.total_changes
+            con.commit()
+        finally:
+            con.close()
+
+        cls.oracle_a = cls._oracle_rows(cls.index_a)
+        cls.oracle_b = cls._oracle_rows(cls.index_b)
+        assert len(cls.oracle_b) == 10, cls.oracle_b
+        assert {edge["origin"] for edge in cls.oracle_b} == {"origin-A", "origin-B"}
+
+        cls.source_b = cls._symbol_id(cls.index_b, REL_SOURCE_RAW)
+        cls.source_a = cls._symbol_id(cls.index_a, REL_SOURCE_RAW)
+        cls.target_external_b = cls._symbol_id(cls.index_b, REL_TARGET_RAW)
+        cls.target_external_a = cls._symbol_id(cls.index_a, REL_TARGET_RAW)
+        cls.unicode_source_b = cls._symbol_id(cls.index_b, REL_UNICODE_SOURCE_RAW)
+        cls.unicode_source_a = cls._symbol_id(cls.index_a, REL_UNICODE_SOURCE_RAW)
+        cls.local_a_b = cls._symbol_id(
+            cls.index_b,
+            REL_LOCAL_RAW,
+            origin="origin-A",
+            doc="src/rel.c",
+        )
+        cls.local_b_b = cls._symbol_id(
+            cls.index_b,
+            REL_LOCAL_RAW,
+            origin="origin-B",
+            doc="src/rel.c",
+        )
+        assert cls.local_a_b != cls.local_b_b
+        assert cls.source_b != cls.unicode_source_b
+        l1_rows = cls._query(
+            cls.index_b,
+            "SELECT s.id, s.name, s.scheme FROM symbols s "
+            "JOIN symbol_locations l ON l.symbol_id=s.id "
+            "JOIN files f ON f.id=l.file_id "
+            "WHERE s.scheme='l1' AND s.name='shared_name' AND f.path='src/rel.c' "
+            "LIMIT 1",
+        )
+        assert l1_rows, "L1 shared_name missing"
+        cls.l1_shared_b, l1_name, l1_scheme = l1_rows[0]
+        assert (l1_name, l1_scheme) == ("shared_name", "l1")
+        source_row = cls._query(
+            cls.index_b,
+            "SELECT name, scheme, raw_symbol FROM symbols WHERE id=?",
+            (cls.source_b,),
+        )[0]
+        assert source_row[1] == "scip" and source_row[2] == REL_SOURCE_RAW, source_row
+        assert cls.l1_shared_b != cls.source_b
+        l1_only_rows = cls._query(
+            cls.index_b,
+            "SELECT s.id FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id "
+            "JOIN files f ON f.id=l.file_id "
+            "WHERE s.scheme='l1' AND s.name='l1_only' AND f.path='src/l1_only.c' LIMIT 1",
+        )
+        assert l1_only_rows
+        cls.l1_only_b = l1_only_rows[0][0]
+        # External relationship-only endpoint has no fabricated location.
+        assert (
+            cls._query(
+                cls.index_b,
+                "SELECT COUNT(*) FROM symbol_locations WHERE symbol_id=?",
+                (cls.target_external_b,),
+            )[0][0]
+            == 0
+        )
+        cls.unknown_symbol_id = 9223372036854775807
+        assert (
+            cls._query(
+                cls.index_b,
+                "SELECT COUNT(*) FROM symbols WHERE id=?",
+                (cls.unknown_symbol_id,),
+            )[0][0]
+            == 0
+        )
+        cls.server_a = XrefServe(cls.index_a, cls.repo)
+        cls.server_b = XrefServe(cls.index_b, cls.repo)
+        assert cls.server_a.snapshot_id() == cls.snapshot_a
+        assert cls.server_b.snapshot_id() == cls.snapshot_b
+
+    @staticmethod
+    def _git_tree(root: Path, commit: str) -> list[str]:
+        result = subprocess.run(
+            ["git", "ls-tree", "-r", "-z", "--name-only", commit],
+            cwd=root,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return [name for name in result.stdout.decode("utf-8").split("\0") if name]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        for server in (getattr(cls, "server_a", None), getattr(cls, "server_b", None)):
+            if server is not None:
+                server.close()
+        if hasattr(cls, "tmp"):
+            cls.tmp.cleanup()
+
+    def relationships_get(
+        self,
+        port: int,
+        snapshot: str | None,
+        symbol_id: int,
+        direction: str,
+        *,
+        origin: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[int, object]:
+        parts: list[str] = []
+        if snapshot is not None:
+            parts.append(f"snapshot_id={query_encode(snapshot)}")
+        parts.append(f"symbol_id={query_encode(str(symbol_id))}")
+        parts.append(f"direction={query_encode(direction)}")
+        if origin is not None:
+            parts.append(f"origin={query_encode(origin)}")
+        if limit is not None:
+            parts.append(f"limit={query_encode(str(limit))}")
+        target = "/api/v1/relationships?" + "&".join(parts)
+        status, _headers, body = http_raw(port, "GET", target)
+        return status, json.loads(body) if body else None
+
+    def post_context_items(
+        self, port: int, snapshot: str, items: list[dict]
+    ) -> tuple[int, bytes, object]:
+        return http_post_json(
+            port,
+            "/api/v1/context",
+            {"snapshot_id": snapshot, "items": items},
+        )
+
+    def assert_batch_envelope(
+        self, raw: bytes, batch: object, *, complete: bool = True
+    ) -> dict:
+        self.assertIsInstance(batch, dict)
+        validate("context_response", batch)
+        self.assertEqual(batch["response_bytes"], len(raw))
+        self.assertEqual(batch["schema_version"], 1)
+        work = batch["work"]
+        self.assertEqual(work["items_requested"], len(batch["items"]))
+        self.assertEqual(
+            work["successful_items"] + work["failed_items"] + work["skipped_items"],
+            work["items_requested"],
+        )
+        self.assertEqual(
+            work["items_processed"],
+            work["successful_items"] + work["failed_items"],
+        )
+        kind_ok = {"file": 0, "xref": 0, "refs": 0, "relationships": 0}
+        for index, item in enumerate(batch["items"]):
+            self.assertEqual(item["index"], index)
+            if item["ok"]:
+                self.assertNotIn("error", item)
+                kind_ok[item["kind"]] += 1
+            else:
+                self.assertNotIn("data", item)
+                VALIDATORS["context_item_error"].validate(item["error"])
+        self.assertEqual(work["file_items_ok"], kind_ok["file"])
+        self.assertEqual(work["xref_items_ok"], kind_ok["xref"])
+        self.assertEqual(work["refs_items_ok"], kind_ok["refs"])
+        self.assertEqual(work["relationships_items_ok"], kind_ok["relationships"])
+        self.assertIs(batch["complete"], complete)
+        if complete:
+            self.assertIsNone(batch["partial_reason"])
+            self.assertEqual(
+                batch["limit_status"],
+                {"hit": False, "kind": None, "limit": None, "used": None},
+            )
+        return batch
+
+    @staticmethod
+    def expected_page(
+        oracle: list[dict],
+        symbol_id: int,
+        direction: str,
+        origin: str | None,
+        limit: int | None,
+    ) -> tuple[list[dict], bool, int]:
+        rows = []
+        for edge in oracle:
+            if direction == "outgoing" and edge["source_symbol_id"] != symbol_id:
+                continue
+            if direction == "incoming" and edge["target_symbol_id"] != symbol_id:
+                continue
+            if origin is not None and edge["origin"] != origin:
+                continue
+            rows.append(edge)
+        rows.sort(key=lambda edge: edge["relationship_id"])
+        effective_limit = 20 if limit is None else limit
+        truncated = len(rows) > effective_limit
+        return copy.deepcopy(rows[:effective_limit]), truncated, effective_limit
+
+    def assert_relationships_parity(
+        self,
+        port: int,
+        snapshot: str,
+        symbol_id: int,
+        direction: str,
+        *,
+        origin: str | None = None,
+        limit: int | None = None,
+        oracle: list[dict] | None = None,
+        expected_edges_override: list[dict] | None = None,
+    ) -> tuple[dict, dict]:
+        if oracle is None:
+            oracle = self.oracle_b
+        expected_edges, expected_truncated, expected_limit = self.expected_page(
+            oracle, symbol_id, direction, origin, limit
+        )
+        if expected_edges_override is not None:
+            expected_edges = expected_edges_override
+        status, direct = self.relationships_get(
+            port,
+            snapshot,
+            symbol_id,
+            direction,
+            origin=origin,
+            limit=limit,
+        )
+        self.assertEqual(status, 200, direct)
+        validate("relationships", direct)
+        check_relationships_data_semantics(
+            direct,
+            expected_snapshot=snapshot,
+            expected_symbol_id=symbol_id,
+            expected_direction=direction,
+            expected_origin=origin,
+            expected_limit=limit,
+            expected_edges=expected_edges,
+            expected_truncated=expected_truncated,
+        )
+        self.assertEqual(
+            set(direct),
+            {
+                "snapshot_id",
+                "symbol_id",
+                "direction",
+                "origin",
+                "limit",
+                "edges",
+                "truncated",
+            },
+        )
+        for edge in direct["edges"]:
+            self.assertEqual(
+                set(edge),
+                {
+                    "relationship_id",
+                    "origin",
+                    "source_symbol",
+                    "target_symbol",
+                    "source_symbol_id",
+                    "target_symbol_id",
+                    "source_file_id",
+                    "source_file",
+                    "is_reference",
+                    "is_implementation",
+                    "is_type_definition",
+                    "is_definition",
+                },
+            )
+        item: dict[str, object] = {
+            "kind": "relationships",
+            "symbol_id": symbol_id,
+            "direction": direction,
+        }
+        if origin is not None:
+            item["origin"] = origin
+        if limit is not None:
+            item["limit"] = limit
+        status, raw, batch = self.post_context_items(port, snapshot, [item])
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_batch_envelope(raw, batch, complete=True)
+        out = batch["items"][0]
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["kind"], "relationships")
+        self.assertEqual(out["data"], direct)
+        validate("relationships", out["data"])
+        check_relationships_data_semantics(
+            out["data"],
+            expected_snapshot=snapshot,
+            expected_symbol_id=symbol_id,
+            expected_direction=direction,
+            expected_origin=origin,
+            expected_limit=limit,
+            expected_edges=expected_edges,
+            expected_truncated=expected_truncated,
+        )
+        return direct, batch
+
+    def test_relationships_real_tcp_git_scip_oracle_parity_and_head(self) -> None:
+        snap = self.snapshot_b
+        # Independent raw SCIP facts -> stored rows -> API payloads on B.
+        cases = [
+            (self.source_b, "outgoing", "origin-A", None, 6, False, 20),
+            (self.source_b, "outgoing", "origin-B", 20, 3, False, 20),
+            (self.source_b, "outgoing", None, None, 9, False, 20),
+            (self.source_b, "outgoing", "origin-A", 2, 2, True, 2),
+            (self.source_b, "outgoing", "origin-A", 6, 6, False, 6),
+            (self.source_b, "outgoing", "origin-A", 8, 6, False, 8),
+            (self.source_b, "outgoing", None, 9, 9, False, 9),
+            (self.source_b, "outgoing", None, 8, 8, True, 8),
+            (self.source_b, "outgoing", None, 100, 9, False, 100),
+            (self.target_external_b, "incoming", None, None, 3, False, 20),
+            (self.target_external_b, "incoming", "origin-A", None, 2, False, 20),
+            (self.target_external_b, "incoming", "origin-B", None, 1, False, 20),
+            (self.local_a_b, "incoming", None, None, 1, False, 20),
+            (self.local_b_b, "incoming", None, None, 1, False, 20),
+            (self.local_a_b, "incoming", "origin-B", None, 0, False, 20),
+            (self.local_a_b, "outgoing", None, None, 0, False, 20),
+            (self.l1_shared_b, "outgoing", None, None, 0, False, 20),
+            (self.l1_shared_b, "outgoing", "origin-A", None, 0, False, 20),
+            (self.l1_shared_b, "incoming", None, None, 0, False, 20),
+            (self.l1_only_b, "outgoing", None, None, 0, False, 20),
+            (self.l1_only_b, "incoming", None, None, 0, False, 20),
+            (self.source_b, "outgoing", "unknown-origin", None, 0, False, 20),
+            (self.unicode_source_b, "outgoing", "origin-A", None, 1, False, 20),
+            (self.unicode_source_b, "outgoing", None, None, 1, False, 20),
+        ]
+        for symbol_id, direction, origin, limit, count, truncated, effective_limit in cases:
+            with self.subTest(
+                symbol_id=symbol_id,
+                direction=direction,
+                origin=origin,
+                limit=limit,
+            ):
+                oracle = self.oracle_b if symbol_id in {
+                    self.source_b,
+                    self.target_external_b,
+                    self.local_a_b,
+                    self.local_b_b,
+                    self.unicode_source_b,
+                    self.l1_shared_b,
+                    self.l1_only_b,
+                } else self.oracle_b
+                expected_edges, expected_truncated, _ = self.expected_page(
+                    oracle, symbol_id, direction, origin, limit
+                )
+                self.assertEqual(len(expected_edges), count)
+                self.assertEqual(expected_truncated, truncated)
+                direct, _batch = self.assert_relationships_parity(
+                    self.server_b.port,
+                    snap,
+                    symbol_id,
+                    direction,
+                    origin=origin,
+                    limit=limit,
+                    oracle=oracle,
+                )
+                self.assertEqual(direct["limit"], effective_limit)
+                self.assertEqual(len(direct["edges"]), count)
+                self.assertIs(direct["truncated"], truncated)
+                # API output must not leak future/dirty files.
+                serialized = json.dumps(direct, ensure_ascii=False)
+                self.assertNotIn("future_only", serialized)
+                self.assertNotIn("dirty_only", serialized)
+                self.assertNotIn("start_byte", serialized)
+                self.assertNotIn("evidence", serialized)
+        # Identity / provenance invariants derived independently of the API.
+        origin_a = [edge for edge in self.oracle_b if edge["origin"] == "origin-A"]
+        origin_b = [edge for edge in self.oracle_b if edge["origin"] == "origin-B"]
+        self.assertEqual(len(origin_a), 7)
+        self.assertEqual(len(origin_b), 3)
+        duplicate_edges = [
+            edge
+            for edge in origin_a
+            if edge["target_symbol"] == REL_TARGET_RAW
+            and edge["is_reference"] is True
+            and edge["is_definition"] is False
+        ]
+        self.assertEqual(len(duplicate_edges), 1)
+        rel_file_id = self._file_id(self.index_b, "src/rel.c")
+        dup_file_id = self._file_id(self.index_b, REL_REL_DUP_PATH)
+        expected_min_file = (
+            "src/rel.c" if rel_file_id < dup_file_id else REL_REL_DUP_PATH
+        )
+        self.assertEqual(duplicate_edges[0]["source_file"], expected_min_file)
+        conflict_edges = [
+            edge for edge in origin_a if edge["target_symbol"] == REL_TARGET_RAW
+        ]
+        self.assertEqual(len(conflict_edges), 2)
+        self.assertEqual(
+            {(edge["is_reference"], edge["is_definition"]) for edge in conflict_edges},
+            {(True, False), (False, True)},
+        )
+        local_edges = [
+            edge
+            for edge in self.oracle_b
+            if edge["target_symbol"] == REL_LOCAL_RAW
+        ]
+        self.assertEqual(len(local_edges), 2)
+        self.assertEqual(
+            {edge["origin"] for edge in local_edges},
+            {"origin-A", "origin-B"},
+        )
+        self.assertNotEqual(
+            local_edges[0]["target_symbol_id"], local_edges[1]["target_symbol_id"]
+        )
+        for edge in self.oracle_b:
+            self.assertIn(edge["source_file"], self.tree_b)
+        unicode_edges = [
+            edge
+            for edge in self.oracle_b
+            if edge["source_symbol"] == REL_UNICODE_SOURCE_RAW
+        ]
+        self.assertEqual(len(unicode_edges), 1)
+        self.assertEqual(unicode_edges[0]["source_file"], self.unicode_path)
+        self.assertEqual(unicode_edges[0]["target_symbol"], REL_UNICODE_EDGE_TARGET_RAW)
+        self.assertTrue(unicode_edges[0]["is_reference"])
+        self.assertTrue(unicode_edges[0]["is_definition"])
+        self.assertFalse(unicode_edges[0]["is_implementation"])
+        self.assertFalse(unicode_edges[0]["is_type_definition"])
+        # Same-name different identity: L1 shared_name vs SCIP source symbol.
+        self.assertEqual(
+            self._query(
+                self.index_b,
+                "SELECT name FROM symbols WHERE id=?",
+                (self.l1_shared_b,),
+            )[0][0],
+            "shared_name",
+        )
+        self.assertEqual(
+            self._query(
+                self.index_b,
+                "SELECT raw_symbol FROM symbols WHERE id=?",
+                (self.source_b,),
+            )[0][0],
+            REL_SOURCE_RAW,
+        )
+        self.assertIn("shared_name", REL_SOURCE_RAW)
+        self.assertNotEqual(self.l1_shared_b, self.source_b)
+        # A/B fixed generation isolation and wrong-pin errors.
+        direct_a, _ = self.assert_relationships_parity(
+            self.server_a.port,
+            self.snapshot_a,
+            self.source_a,
+            "outgoing",
+            origin="origin-A",
+            oracle=self.oracle_a,
+        )
+        self.assertEqual(len(direct_a["edges"]), 6)
+        self.assertEqual(direct_a["snapshot_id"], self.snapshot_a)
+        self.assertIn("src/rel.c", self.tree_a)
+        self.assertIn(self.unicode_path, self.tree_a)
+        status, wrong_pin = self.relationships_get(
+            self.server_b.port,
+            self.snapshot_a,
+            self.source_b,
+            "outgoing",
+        )
+        self.assertEqual(status, 409, wrong_pin)
+        validate("error", wrong_pin)
+        self.assertEqual(wrong_pin["code"], "snapshot_mismatch")
+        self.assertFalse(wrong_pin["retryable"])
+        self.assertNotIn("data", wrong_pin)
+        status, wrong_pin_a = self.relationships_get(
+            self.server_a.port,
+            self.snapshot_b,
+            self.source_a,
+            "outgoing",
+        )
+        self.assertEqual(status, 409, wrong_pin_a)
+        validate("error", wrong_pin_a)
+        self.assertEqual(wrong_pin_a["code"], "snapshot_mismatch")
+        # GET trims snapshot_id before comparison; context keeps raw pins.
+        status, padded = self.relationships_get(
+            self.server_b.port,
+            f"  {snap}  ",
+            self.source_b,
+            "outgoing",
+            origin="origin-A",
+        )
+        self.assertEqual(status, 200, padded)
+        validate("relationships", padded)
+        self.assertEqual(padded["snapshot_id"], snap)
+        status, raw_pad, pad_batch = self.post_context_items(
+            self.server_b.port,
+            f"  {snap}  ",
+            [
+                {
+                    "kind": "relationships",
+                    "symbol_id": self.source_b,
+                    "direction": "outgoing",
+                }
+            ],
+        )
+        self.assertEqual(status, 409, pad_batch)
+        validate("error", pad_batch)
+        self.assertEqual(pad_batch["code"], "snapshot_mismatch")
+        self.assertNotIn("data", pad_batch)
+        # This route is GET-only: axum default HEAD runs GET semantics and
+        # strips the body (no explicit 405/Allow: GET like refs).
+        valid_target = (
+            "/api/v1/relationships?"
+            + urllib.parse.urlencode(
+                {
+                    "snapshot_id": snap,
+                    "symbol_id": self.source_b,
+                    "direction": "outgoing",
+                    "origin": "origin-A",
+                    "limit": 2,
+                }
+            )
+        )
+        status, get_headers, get_body = http_raw(self.server_b.port, "GET", valid_target)
+        self.assertEqual(status, 200, get_body[:200])
+        head_status, head_headers, head_body = http_raw(
+            self.server_b.port, "HEAD", valid_target
+        )
+        self.assertEqual(head_status, 200, head_headers)
+        self.assertEqual(head_body, b"")
+        self.assertEqual(head_headers.get("content-type"), get_headers.get("content-type"))
+        self.assertEqual(head_headers.get("content-length"), str(len(get_body)))
+        for bad_target, expected_status in (
+            (
+                "/api/v1/relationships?"
+                + urllib.parse.urlencode(
+                    {
+                        "snapshot_id": snap,
+                        "symbol_id": self.source_b,
+                        "direction": "both",
+                    }
+                ),
+                400,
+            ),
+            ("/api/v1/relationships?symbol_id=1&direction=outgoing", 400),
+            (
+                "/api/v1/relationships?"
+                + urllib.parse.urlencode(
+                    {
+                        "snapshot_id": snap,
+                        "symbol_id": self.unknown_symbol_id,
+                        "direction": "outgoing",
+                    }
+                ),
+                404,
+            ),
+        ):
+            head_status, head_headers, head_body = http_raw(
+                self.server_b.port, "HEAD", bad_target
+            )
+            self.assertEqual(head_status, expected_status, head_headers)
+            self.assertEqual(head_body, b"")
+            self.assertEqual(head_headers.get("content-type"), "application/json")
+
+    def test_relationships_real_tcp_errors_old_format_nullable_and_context_isolation(
+        self,
+    ) -> None:
+        port = self.server_b.port
+        snap = self.snapshot_b
+        # GET typed errors without data.
+        for snapshot, symbol_id, direction, origin, limit, expected_status, code in (
+            (None, self.source_b, "outgoing", None, None, 400, "bad_request"),
+            ("   ", self.source_b, "outgoing", None, None, 400, "bad_request"),
+            (snap, self.source_b, "both", None, None, 400, "bad_request"),
+            (snap, self.source_b, "", None, None, 400, "bad_request"),
+            (snap, self.source_b, "outgoing", None, 0, 400, "bad_request"),
+            (snap, self.source_b, "outgoing", None, 101, 400, "bad_request"),
+            (snap, self.unknown_symbol_id, "outgoing", None, None, 404, "not_found"),
+        ):
+            status, payload = self.relationships_get(
+                port,
+                snapshot,
+                symbol_id,
+                direction,
+                origin=origin,
+                limit=limit,
+            )
+            self.assertEqual(status, expected_status, payload)
+            validate("error", payload)
+            self.assertEqual(payload["code"], code)
+            self.assertFalse(payload["retryable"])
+            self.assertNotIn("data", payload)
+        # Malformed limits are rejected by query extraction.
+        for raw_limit in ("-1", "abc", "18446744073709551616"):
+            target = (
+                "/api/v1/relationships?"
+                + f"snapshot_id={query_encode(snap)}&symbol_id={self.source_b}"
+                + f"&direction=outgoing&limit={raw_limit}"
+            )
+            status, _headers, body = http_raw(port, "GET", target)
+            self.assertEqual(status, 400, (raw_limit, body[:300]))
+            payload = json.loads(body)
+            validate("error", payload)
+            self.assertEqual(payload["code"], "bad_request")
+            self.assertNotIn("data", payload)
+        huge_bad_direction = "x" * 512
+        status, payload = self.relationships_get(
+            port, snap, self.source_b, huge_bad_direction
+        )
+        self.assertEqual(status, 400, payload)
+        validate("error", payload)
+        self.assertEqual(payload["error"], "direction must be incoming or outgoing")
+        self.assertNotIn(huge_bad_direction, payload["error"])
+        # Context item errors are isolated, never carry data, and never echo
+        # the unbounded invalid direction into the error message.
+        items = [
+            {
+                "kind": "relationships",
+                "symbol_id": self.source_b,
+                "direction": "outgoing",
+                "origin": "origin-A",
+                "limit": 2,
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.source_b,
+                "direction": "both",
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.source_b,
+                "direction": huge_bad_direction,
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.source_b,
+                "direction": "outgoing",
+                "limit": 0,
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.source_b,
+                "direction": "outgoing",
+                "limit": 101,
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.unknown_symbol_id,
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationships",
+                "symbol_id": self.target_external_b,
+                "direction": "incoming",
+                "origin": "origin-B",
+            },
+        ]
+        status, raw, batch = self.post_context_items(port, snap, items)
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_batch_envelope(raw, batch, complete=True)
+        self.assertTrue(batch["items"][0]["ok"], batch["items"][0])
+        self.assertTrue(batch["items"][6]["ok"], batch["items"][6])
+        validate("relationships", batch["items"][0]["data"])
+        validate("relationships", batch["items"][6]["data"])
+        expected_page, truncated, limit = self.expected_page(
+            self.oracle_b, self.source_b, "outgoing", "origin-A", 2
+        )
+        check_relationships_data_semantics(
+            batch["items"][0]["data"],
+            expected_snapshot=snap,
+            expected_symbol_id=self.source_b,
+            expected_direction="outgoing",
+            expected_origin="origin-A",
+            expected_limit=2,
+            expected_edges=expected_page,
+            expected_truncated=truncated,
+        )
+        for index in (1, 2, 3, 4):
+            item = batch["items"][index]
+            self.assertFalse(item["ok"], item)
+            self.assertNotIn("data", item)
+            validate("context_item_error", item["error"])
+            self.assertEqual(item["error"]["code"], "bad_request")
+            self.assertFalse(item["error"]["retryable"])
+            self.assertNotIn(huge_bad_direction, item["error"]["error"])
+        self.assertEqual(batch["items"][5]["error"]["code"], "not_found")
+        self.assertNotIn("data", batch["items"][5])
+        self.assertEqual(batch["items"][6]["data"]["direction"], "incoming")
+        self.assertEqual(batch["items"][6]["data"]["origin"], "origin-B")
+        self.assertEqual(len(batch["items"][6]["data"]["edges"]), 1)
+
+        # Old format-22 copied snapshot lacking explicit-origin composite
+        # indexes: unfiltered works; explicit origin is typed conflict; context
+        # isolates the item error without data.
+        with XrefServe(self.old_index, self.repo) as old_server:
+            old_snap = old_server.snapshot_id()
+            self.assertEqual(old_snap, snap)
+            status, old_unfiltered = self.relationships_get(
+                old_server.port,
+                old_snap,
+                self.source_b,
+                "outgoing",
+                limit=20,
+            )
+            self.assertEqual(status, 200, old_unfiltered)
+            validate("relationships", old_unfiltered)
+            expected_all, truncated_all, _ = self.expected_page(
+                self.oracle_b, self.source_b, "outgoing", None, 20
+            )
+            check_relationships_data_semantics(
+                old_unfiltered,
+                expected_snapshot=old_snap,
+                expected_symbol_id=self.source_b,
+                expected_direction="outgoing",
+                expected_origin=None,
+                expected_limit=20,
+                expected_edges=expected_all,
+                expected_truncated=truncated_all,
+            )
+            status, old_out = self.relationships_get(
+                old_server.port,
+                old_snap,
+                self.source_b,
+                "outgoing",
+                origin="origin-A",
+            )
+            self.assertEqual(status, 409, old_out)
+            validate("error", old_out)
+            self.assertEqual(old_out["code"], "relationship_origin_index_missing")
+            self.assertFalse(old_out["retryable"])
+            self.assertIn("idx_relationships_source_origin", old_out["error"])
+            self.assertIn("fresh index", old_out["error"])
+            self.assertIn("re-import SCIP", old_out["error"])
+            self.assertNotIn("data", old_out)
+            status, old_in = self.relationships_get(
+                old_server.port,
+                old_snap,
+                self.target_external_b,
+                "incoming",
+                origin="origin-A",
+            )
+            self.assertEqual(status, 409, old_in)
+            validate("error", old_in)
+            self.assertEqual(old_in["code"], "relationship_origin_index_missing")
+            self.assertIn("idx_relationships_target_origin", old_in["error"])
+            status, old_in_ok = self.relationships_get(
+                old_server.port,
+                old_snap,
+                self.target_external_b,
+                "incoming",
+                limit=20,
+            )
+            self.assertEqual(status, 200, old_in_ok)
+            validate("relationships", old_in_ok)
+            status, raw_old, old_batch = self.post_context_items(
+                old_server.port,
+                old_snap,
+                [
+                    {
+                        "kind": "relationships",
+                        "symbol_id": self.source_b,
+                        "direction": "outgoing",
+                        "limit": 2,
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": self.source_b,
+                        "direction": "outgoing",
+                        "origin": "origin-A",
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": self.target_external_b,
+                        "direction": "incoming",
+                        "origin": "origin-A",
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": self.target_external_b,
+                        "direction": "incoming",
+                    },
+                ],
+            )
+            self.assertEqual(status, 200, old_batch)
+            old_batch = self.assert_batch_envelope(raw_old, old_batch, complete=True)
+            self.assertTrue(old_batch["items"][0]["ok"])
+            self.assertTrue(old_batch["items"][3]["ok"])
+            validate("relationships", old_batch["items"][0]["data"])
+            validate("relationships", old_batch["items"][3]["data"])
+            for index in (1, 2):
+                item = old_batch["items"][index]
+                self.assertFalse(item["ok"], item)
+                self.assertNotIn("data", item)
+                validate("context_item_error", item["error"])
+                self.assertEqual(
+                    item["error"]["code"], "relationship_origin_index_missing"
+                )
+                self.assertFalse(item["error"]["retryable"])
+                self.assertIn("fresh index", item["error"]["error"])
+                self.assertIn("re-import SCIP", item["error"]["error"])
+            self.assertEqual(old_batch["work"]["failed_items"], 2)
+            self.assertEqual(old_batch["work"]["relationships_items_ok"], 2)
+
+        # Corrupt/legacy dangling provenance: source_file null with
+        # source_file_id=999999 is legal closed data and GET/context parity.
+        with XrefServe(self.nullable_index, self.repo) as nullable_server:
+            nullable_snap = nullable_server.snapshot_id()
+            self.assertEqual(nullable_snap, snap)
+            expected_edges, expected_truncated, _ = self.expected_page(
+                self.oracle_b, self.source_b, "outgoing", "origin-A", 20
+            )
+            changed = [
+                edge
+                for edge in expected_edges
+                if edge["origin"] == "origin-A"
+                and edge["target_symbol"] == REL_TARGET_RAW
+                and edge["is_reference"] is True
+                and edge["is_definition"] is False
+            ]
+            self.assertEqual(len(changed), 1, changed)
+            for edge in expected_edges:
+                if (
+                    edge["origin"] == "origin-A"
+                    and edge["target_symbol"] == REL_TARGET_RAW
+                    and edge["is_reference"] is True
+                    and edge["is_definition"] is False
+                ):
+                    edge["source_file_id"] = 999999
+                    edge["source_file"] = None
+            direct, _ = self.assert_relationships_parity(
+                nullable_server.port,
+                nullable_snap,
+                self.source_b,
+                "outgoing",
+                origin="origin-A",
+                limit=20,
+                oracle=self.oracle_b,
+                expected_edges_override=expected_edges,
+            )
+            null_edges = [edge for edge in direct["edges"] if edge["source_file"] is None]
+            self.assertEqual(len(null_edges), 1)
+            self.assertEqual(null_edges[0]["source_file_id"], 999999)
+            self.assertIsNone(null_edges[0]["source_file"])
+
+    def test_relationships_schema_mutations_and_semantic_oracle(self) -> None:
+        port = self.server_b.port
+        snap = self.snapshot_b
+        status, full = self.relationships_get(
+            port, snap, self.source_b, "outgoing", origin="origin-A", limit=20
+        )
+        self.assertEqual(status, 200, full)
+        status, limited = self.relationships_get(
+            port, snap, self.source_b, "outgoing", origin="origin-A", limit=2
+        )
+        self.assertEqual(status, 200, limited)
+        status, exact_limit = self.relationships_get(
+            port, snap, self.source_b, "outgoing", origin="origin-A", limit=6
+        )
+        self.assertEqual(status, 200, exact_limit)
+        status, empty = self.relationships_get(
+            port, snap, self.l1_only_b, "outgoing", limit=20
+        )
+        self.assertEqual(status, 200, empty)
+        self.assertEqual(len(full["edges"]), 6)
+        self.assertEqual(len(limited["edges"]), 2)
+        self.assertEqual(len(exact_limit["edges"]), 6)
+        self.assertEqual(empty["edges"], [])
+        validator = VALIDATORS["relationships"]
+        for payload in (full, limited, exact_limit, empty):
+            validator.validate(payload)
+        # Legal null provenance combinations are independent.
+        edge_base = copy.deepcopy(full["edges"][0])
+        for source_file_id, source_file in (
+            (None, None),
+            (None, "src/rel.c"),
+            (7, None),
+            (7, "src/rel.c"),
+        ):
+            legal = copy.deepcopy(empty)
+            legal["limit"] = 1
+            legal["edges"] = [copy.deepcopy(edge_base)]
+            legal["edges"][0]["source_file_id"] = source_file_id
+            legal["edges"][0]["source_file"] = source_file
+            validator.validate(legal)
+        # Truncated=true requires non-empty edges; empty requires false.
+        bad = copy.deepcopy(empty)
+        bad["truncated"] = True
+        with self.assertRaises(ValidationError, msg="truncated true empty"):
+            validator.validate(bad)
+        legal_true = copy.deepcopy(limited)
+        validator.validate(legal_true)
+        legal_false_empty = copy.deepcopy(empty)
+        legal_false_empty["truncated"] = False
+        validator.validate(legal_false_empty)
+        # Required/extra/type/static bounds mutations.
+        for field in list(full):
+            bad = copy.deepcopy(full)
+            bad.pop(field)
+            with self.assertRaises(ValidationError, msg=f"missing top {field}"):
+                validator.validate(bad)
+        for extra in ("extra", "data", "budget", "partial_reason", "next_cursor"):
+            bad = copy.deepcopy(full)
+            bad[extra] = None
+            with self.assertRaises(ValidationError, msg=f"extra top {extra}"):
+                validator.validate(bad)
+        for field, value in (
+            ("snapshot_id", ""),
+            ("snapshot_id", 1),
+            ("symbol_id", "1"),
+            ("symbol_id", True),
+            ("symbol_id", 9223372036854775808),
+            ("direction", "both"),
+            ("direction", []),
+            ("origin", 1),
+            ("origin", True),
+            ("limit", 0),
+            ("limit", 101),
+            ("limit", "20"),
+            ("limit", True),
+            ("edges", {}),
+            ("truncated", "false"),
+            ("truncated", 0),
+        ):
+            bad = copy.deepcopy(full)
+            bad[field] = value
+            with self.assertRaises(
+                ValidationError, msg=f"bad top {field}={value!r}"
+            ):
+                validator.validate(bad)
+        # Legal numeric extremes: full Rust i64 range for ids is not an
+        # artificial positivity assumption; limit bounds 1 and 100 are legal.
+        for field in (
+            "symbol_id",
+            "relationship_id",
+            "source_symbol_id",
+            "target_symbol_id",
+            "source_file_id",
+        ):
+            for value in (-9223372036854775808, 0, 9223372036854775807):
+                legal = copy.deepcopy(full)
+                if field == "symbol_id":
+                    legal["symbol_id"] = value
+                else:
+                    legal["edges"][0][field] = value
+                validator.validate(legal)
+        for limit in (1, 100):
+            legal = copy.deepcopy(empty)
+            legal["limit"] = limit
+            validator.validate(legal)
+        # Edge required/extra/wrong-type mutations.
+        for field in list(edge_base):
+            bad = copy.deepcopy(full)
+            bad["edges"][0].pop(field)
+            with self.assertRaises(ValidationError, msg=f"missing edge {field}"):
+                validator.validate(bad)
+        for extra in ("extra", "start_byte", "end_byte", "start_line", "evidence", "target_file"):
+            bad = copy.deepcopy(full)
+            bad["edges"][0][extra] = 1
+            with self.assertRaises(ValidationError, msg=f"edge extra {extra}"):
+                validator.validate(bad)
+        for field, value in (
+            ("relationship_id", None),
+            ("relationship_id", "1"),
+            ("relationship_id", 9223372036854775808),
+            ("origin", None),
+            ("origin", 1),
+            ("source_symbol", None),
+            ("source_symbol", 1),
+            ("target_symbol", None),
+            ("target_symbol", 1),
+            ("source_symbol_id", None),
+            ("source_symbol_id", "1"),
+            ("target_symbol_id", None),
+            ("target_symbol_id", "1"),
+            ("source_file_id", "1"),
+            ("source_file_id", 9223372036854775808),
+            ("source_file", 1),
+            ("source_file", True),
+            ("is_reference", 0),
+            ("is_reference", "false"),
+            ("is_implementation", 1),
+            ("is_type_definition", None),
+            ("is_definition", 0),
+        ):
+            bad = copy.deepcopy(full)
+            bad["edges"][0][field] = value
+            with self.assertRaises(
+                ValidationError, msg=f"bad edge {field}={value!r}"
+            ):
+                validator.validate(bad)
+        # Semantic helper positive controls.
+        expected_full = full["edges"]
+        expected_limited = limited["edges"]
+        expected_exact = exact_limit["edges"]
+        for payload, expected_edges, truncated in (
+            (full, expected_full, False),
+            (limited, expected_limited, True),
+            (exact_limit, expected_exact, False),
+            (empty, [], False),
+        ):
+            check_relationships_data_semantics(
+                payload,
+                expected_snapshot=snap,
+                expected_symbol_id=payload["symbol_id"],
+                expected_direction=payload["direction"],
+                expected_origin=payload["origin"],
+                expected_limit=payload["limit"],
+                expected_edges=expected_edges,
+                expected_truncated=truncated,
+            )
+        # Semantic helper negative controls: these remain schema-valid where
+        # applicable but must be rejected by the independent helper.
+        semantic_bad = []
+        bad = copy.deepcopy(full)
+        bad["snapshot_id"] = "wrong-snapshot"
+        semantic_bad.append(("snapshot echo", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, False))
+        bad = copy.deepcopy(full)
+        bad["symbol_id"] = self.unknown_symbol_id
+        semantic_bad.append(("symbol echo", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, False))
+        bad = copy.deepcopy(full)
+        bad["direction"] = "incoming"
+        semantic_bad.append(("direction echo", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, False))
+        bad = copy.deepcopy(full)
+        bad["origin"] = "origin-B"
+        semantic_bad.append(("origin echo", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, False))
+        bad = copy.deepcopy(full)
+        bad["limit"] = 50
+        semantic_bad.append(("limit echo", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, False))
+        bad = copy.deepcopy(full)
+        bad["limit"] = 5
+        validator.validate(bad)
+        semantic_bad.append(("len > limit", bad, snap, self.source_b, "outgoing", "origin-A", 5, None, None))
+        bad = copy.deepcopy(limited)
+        bad["limit"] = 3
+        validator.validate(bad)
+        semantic_bad.append(("truncated len != limit", bad, snap, self.source_b, "outgoing", "origin-A", 3, None, True))
+        bad = copy.deepcopy(limited)
+        validator.validate(bad)
+        semantic_bad.append(("truncated expected false", bad, snap, self.source_b, "outgoing", "origin-A", 2, None, False))
+        bad = copy.deepcopy(full)
+        validator.validate(bad)
+        semantic_bad.append(("untruncated expected true", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, True))
+        bad = copy.deepcopy(full)
+        bad["edges"][1]["relationship_id"] = bad["edges"][0]["relationship_id"]
+        validator.validate(bad)
+        semantic_bad.append(("duplicate relationship id", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, False))
+        bad = copy.deepcopy(full)
+        bad["edges"][0], bad["edges"][1] = bad["edges"][1], bad["edges"][0]
+        validator.validate(bad)
+        semantic_bad.append(("reversed relationship order", bad, snap, self.source_b, "outgoing", "origin-A", 20, None, False))
+        for label, payload, exp_snap, exp_sym, exp_dir, exp_origin, exp_limit, exp_edges, exp_trunc in semantic_bad:
+            with self.subTest(semantic_negative=label):
+                with self.assertRaises(AssertionError, msg=label):
+                    check_relationships_data_semantics(
+                        payload,
+                        expected_snapshot=exp_snap,
+                        expected_symbol_id=exp_sym,
+                        expected_direction=exp_dir,
+                        expected_origin=exp_origin,
+                        expected_limit=exp_limit,
+                        expected_edges=exp_edges,
+                        expected_truncated=exp_trunc,
+                    )
+        for field, value in (
+            ("origin", "origin-B"),
+            ("source_symbol", "tampered"),
+            ("target_symbol", "tampered"),
+            ("source_symbol_id", 999),
+            ("target_symbol_id", 999),
+            ("source_file_id", 999),
+            ("source_file", "tampered.c"),
+            ("is_reference", not full["edges"][0]["is_reference"]),
+        ):
+            tampered = copy.deepcopy(expected_full)
+            tampered[0][field] = value
+            with self.subTest(expected_edge_tamper=field):
+                with self.assertRaises(AssertionError, msg=f"expected {field}"):
+                    check_relationships_data_semantics(
+                        full,
+                        expected_snapshot=snap,
+                        expected_symbol_id=self.source_b,
+                        expected_direction="outgoing",
+                        expected_origin="origin-A",
+                        expected_limit=20,
+                        expected_edges=tampered,
+                        expected_truncated=False,
+                    )
+        # Context wrapper nested mutations and error branch no data.
+        status, raw_batch, batch = self.post_context_items(
+            port,
+            snap,
+            [
+                {
+                    "kind": "relationships",
+                    "symbol_id": self.source_b,
+                    "direction": "outgoing",
+                    "origin": "origin-A",
+                    "limit": 2,
+                }
+            ],
+        )
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_batch_envelope(raw_batch, batch, complete=True)
+        validate("relationships", batch["items"][0]["data"])
+        cv = VALIDATORS["context_response"]
+        for label, mutate in (
+            ("nested direction both", lambda b: b["items"][0]["data"].update(direction="both")),
+            ("nested missing edges", lambda b: b["items"][0]["data"].pop("edges")),
+            ("nested extra", lambda b: b["items"][0]["data"].update(extra=1)),
+            ("nested edge extra", lambda b: b["items"][0]["data"]["edges"][0].update(range=[1, 2])),
+            ("nested edge null source_symbol", lambda b: b["items"][0]["data"]["edges"][0].update(source_symbol=None)),
+        ):
+            bad_batch = copy.deepcopy(batch)
+            mutate(bad_batch)
+            with self.assertRaises(ValidationError, msg=label):
+                cv.validate(bad_batch)
+        bad_batch = copy.deepcopy(batch)
+        bad_batch["items"][0] = {
+            "index": 0,
+            "kind": "relationships",
+            "ok": False,
+            "error": {
+                "error": "direction must be incoming or outgoing",
+                "code": "bad_request",
+                "retryable": False,
+            },
+        }
+        cv.validate(bad_batch)
+        bad_batch["items"][0]["data"] = {}
+        with self.assertRaises(ValidationError, msg="error item with data"):
+            cv.validate(bad_batch)
+
+    def test_openapi_relationships_path_and_contract_refs(self) -> None:
+        spec = openapi_spec()
+        self.assertEqual(
+            set(spec["paths"]),
+            {
+                "/api/v1/search",
+                "/api/v1/file",
+                "/api/v1/file/find",
+                "/api/v1/xref",
+                "/api/v1/refs",
+                "/api/v1/relationships",
+                "/api/v1/xref/spans",
+                "/api/v1/context",
+                "/api/v1/file/history/pages",
+                "/api/v1/directory/history/pages",
+            },
+        )
+        op = spec["paths"]["/api/v1/relationships"]["get"]
+        self.assertEqual(op["operationId"], "listRelationships")
+        self.assertIn("GET only", op["description"])
+        self.assertIn("HEAD", op["description"])
+        self.assertIn("no explicit HEAD 405 handler", op["description"])
+        self.assertEqual(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/relationships-response.schema.json",
+        )
+        self.assertEqual(
+            set(op["responses"]),
+            {"200", "400", "404", "409", "500", "503"},
+        )
+        self.assertNotIn("405", op["responses"])
+        self.assertNotIn("413", op["responses"])
+        conflict = op["responses"]["409"]["content"]["application/json"]["schema"]
+        codes = conflict["allOf"][1]["properties"]["code"]["enum"]
+        self.assertEqual(
+            set(codes), {"snapshot_mismatch", "relationship_origin_index_missing"}
+        )
+        self.assertEqual(
+            conflict["allOf"][1]["properties"]["retryable"]["const"], False
+        )
+        params = {param["name"]: param for param in op["parameters"]}
+        self.assertEqual(
+            set(params), {"snapshot_id", "symbol_id", "direction", "origin", "limit"}
+        )
+        for required in ("snapshot_id", "symbol_id", "direction"):
+            self.assertTrue(params[required].get("required"), required)
+        self.assertEqual(
+            params["direction"]["schema"]["enum"], ["incoming", "outgoing"]
+        )
+        self.assertEqual(
+            params["limit"]["schema"],
+            {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+        )
+        self.assertEqual(
+            params["symbol_id"]["schema"]["minimum"], -9223372036854775808
+        )
+        self.assertEqual(
+            params["symbol_id"]["schema"]["maximum"], 9223372036854775807
+        )
+        # Context wrapper references the shared closed schema exactly for
+        # kind=relationships success items.
+        success_item = SCHEMAS["context_response"]["$defs"]["successItem"]
+        relationship_branch = [
+            branch
+            for branch in success_item["allOf"]
+            if branch["if"]["properties"]["kind"]["const"] == "relationships"
+        ]
+        self.assertEqual(len(relationship_branch), 1)
+        self.assertEqual(
+            relationship_branch[0]["then"]["properties"]["data"]["$ref"],
+            "./relationships-response.schema.json",
+        )
+        # OpenAPI and context-response descriptions no longer call
+        # relationships data object-only.
+        self.assertNotIn("object-only", OPENAPI.read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "object-only",
+            (SCHEMA_DIR / "context-response.schema.json").read_text(encoding="utf-8"),
+        )
 
 
 class ContextBatchContractTest(unittest.TestCase):
@@ -10318,6 +12064,7 @@ class ContextBatchContractTest(unittest.TestCase):
                 "/api/v1/file/find",
                 "/api/v1/xref",
                 "/api/v1/refs",
+                "/api/v1/relationships",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -10340,14 +12087,17 @@ class ContextBatchContractTest(unittest.TestCase):
             "string",
         )
         # Existing paths remain present; #186 added only the already-existing
-        # GET /api/v1/xref route (7 -> 8) and #187 adds only the already-existing
-        # GET /api/v1/refs route (8 -> 9) to share the closed schema.
+        # GET /api/v1/xref route (7 -> 8), #187 added only the already-existing
+        # GET /api/v1/refs route (8 -> 9), and #189 adds only the
+        # already-existing GET /api/v1/relationships route (9 -> 10) to share
+        # the closed schemas.
         for route in (
             "/api/v1/search",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/xref",
             "/api/v1/refs",
+            "/api/v1/relationships",
             "/api/v1/xref/spans",
             "/api/v1/file/history/pages",
             "/api/v1/directory/history/pages",

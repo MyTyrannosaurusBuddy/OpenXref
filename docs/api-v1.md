@@ -2243,8 +2243,10 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   `docs/api/schemas/file-response.schema.json`、`kind=xref` 时复用
   `xref-response.schema.json`；#187 起 `kind=refs` 以 `$ref` 复用
   `docs/api/schemas/refs-response.schema.json`（与同 pin 的 GET 响应逐字段
-  一致，legacy 与 exact_path 是闭集 `oneOf` 的两个分支）；只有
-  `kind=relationships` 成功 `data` 仍为 object-only，error item 仍用未改动的
+  一致，legacy 与 exact_path 是闭集 `oneOf` 的两个分支）；#189 起
+  `kind=relationships` 以 `$ref` 复用
+  `docs/api/schemas/relationships-response.schema.json`（与同 pin 的 GET
+  relationships 响应逐字段一致）；error item 仍用未改动的
   `context-item-error.schema.json`，`complete`/`limit_status` 及既有 item
   错误/分页语义不变。`refs`（#66）仅支持 pinned snapshot 中
   已存在 symbol 的**第一页**，字段为 `symbol_id`（必填）、可选 `limit`、
@@ -2431,8 +2433,9 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   `context-item-error.schema.json`。#183 初始 slice 只约束成功 item `data`
   为 JSON object；后续 #186 已让 `kind=file/xref` 复用共享
   `file-response.schema.json`/`xref-response.schema.json`，#187 已让
-  `kind=refs` 复用共享 `refs-response.schema.json`；仅
-  `kind=relationships` 单路由 data 模型留待后续票；跨字段算式
+  `kind=refs` 复用共享 `refs-response.schema.json`，#189 已让
+  `kind=relationships` 复用共享 `relationships-response.schema.json`
+  （四种成功 data 静态切片完成）；跨字段算式
   （`items_requested`/partition、`items_processed`、`response_bytes` 实际字节、
   `index` 顺序、`used` 语义）、JSON wire 浮点整数词法、64-bit usize 范围、
   UTF-8 字节边界与 200 typed partial/detail 不转 HTTP 错误/不伪造 408/405
@@ -3800,7 +3803,10 @@ snapshot_mismatch`；不存在的 `symbol_id` 返回 `404 not_found`；非法
 空结果是 `200` + `edges:[]`、`truncated:false`；截断是 `truncated:true` 且最多
 `limit` 条，按 snapshot 内 relationship id 升序稳定返回。不输出位置/span，
 不把边解释为已证明的调用边/动态分派或跨 origin 合并；调用方需结合 flags 与
-raw 证据读取。
+raw 证据读取。响应 shape 自 #189 起由 `relationships-response.schema.json`
+机器描述并与 context `kind=relationships` data 共享；该 route 仅 `.get()`
+注册，无显式 HEAD 405 handler，axum 对 HEAD 走同一 GET 语义并去 body；
+HEAD 不是 `405 + Allow: GET`。详见 §9.10。
 
 ## 9.2 Web 固定快照 SCIP 单跳关系浏览（#129）
 
@@ -4477,7 +4483,73 @@ shape**，schema 用闭集 `oneOf` 显式分为两个互不混用分支：
   行顺序/坐标、evidence 顺序身份 scalar、跨页重复/缺失/乱序等；保留真实
   零结果、终页、历史 format22 兼容、evidence 部分降级合法控制。OpenAPI 只补
   既有 `GET /api/v1/refs` 一条 path（path set 8→9，不新增 API）；
-  `relationships` 成功 data 仍 object-only，错误分支无 data。
+  `relationships` 成功 data 在 #189 接入共享 schema，错误分支无 data。
+
+## 9.10 `GET /api/v1/relationships` 与 context relationships 成功响应共享契约（#189）
+
+`relationships-response.schema.json` 为既有 `GET /api/v1/relationships` 200
+响应与 `POST /api/v1/context` 中 `ok=true` 的 `kind=relationships` data 提供
+**同一闭集契约**；不改生产 handler/查询/预算/排序/MCP/Web/请求 shape，不增
+路由。OpenAPI 只补已存在且仅 GET 注册的 `/api/v1/relationships`（path set
+9→10）；该 route 没有显式 HEAD 405 handler，axum 对 GET 注册默认接受 HEAD：
+同一参数校验/查询状态码、响应头同 GET、body 为空（不照抄 refs 的显式 405）。
+
+- **唯一共享形状（无分支）**：GET 与 context 都调用同一个
+  `relationship_page_json`。顶层 7 字段闭集：`snapshot_id`（非空 string）、
+  `symbol_id`（Rust i64 全范围）、`direction`（仅 `incoming`/`outgoing`，生产
+  不支持 `both`）、`origin`（string 或 null，过滤回显）、`limit`（严格
+  1..100，默认 20，不 clamp）、`edges[]`（最多 100）、`truncated`（bool）。
+  无 budget/partial/cursor/continuation/total/kind 过滤字段；context
+  budget/deadline 耗尽仍转 item error，绝不返回部分 relationships 成功 data。
+- **edge 12 字段闭集**：`relationship_id`、`origin`、`source_symbol`、
+  `target_symbol`、`source_symbol_id`、`target_symbol_id`、`source_file_id`、
+  `source_file`、`is_reference`、`is_implementation`、
+  `is_type_definition`、`is_definition`。`relationship_id`/endpoint symbol id
+  必填 i64 全范围（SQLite rowid/外键 symbol id 在 schema 校验中不保证正数，
+  不预设 `minimum:1`）；`origin` 与 producer raw `source_symbol`/
+  `target_symbol` 原文必填 string；`source_file_id`（i64 或 null）与
+  `source_file`（string 或 null）各自独立可空（legacy/corrupt provenance，
+  不强制同时 null/非 null），不伪造 target 文件字段；四个 SCIP flags 必填
+  bool。**没有** range/span/location/evidence 数组/坐标字段，不虚构生产未
+  提供的关系种类或位置。
+- **schema 可表达不变量**：闭集 required/`additionalProperties:false`、类型、
+  direction enum、limit 1..100、edges maxItems 100、`truncated=true` 要求
+  edges 非空、空 edges 要求 `truncated=false`。
+- **动态/跨字段不变量（独立语义 helper，不在 schema 硬塞）**：
+  `len(edges) <= limit`；`edges` 按 `relationship_id` **严格升序且无重复**
+  （SQL 显式 `ORDER BY r.id`，`id` 为唯一主键）；`truncated=true ⇔ SQL limit+1
+  探测发现还有更多行`，此时 `len(edges)==limit`；`truncated=false` 允许
+  `len(edges)<=limit`，包括恰好等于 limit 但确无下一行；请求 echo
+  `snapshot_id`/`symbol_id`/`direction`/`origin`/有效 limit；每 edge 的
+  origin/raw source/target/flags 与独立构造的原始 SCIP facts（重复同
+  endpoints+flags 折叠为一行且 provenance 取最小 source file id；同
+  endpoints 不同 flags 保留为不同边）对拍；endpoint symbol id 与独立
+  canonical symbol key 查询一致（含 per-origin local symbol 与同名不同
+  identity 的 L1/SCIP symbol）；`source_file_id`/`source_file` 与固定 Git
+  树路径 oracle 或 copied dangling provenance 的 null 控制一致；外部无位置
+  target 保留 raw 证据但不产出 range；同参数 GET/context 成功 data 全字段
+  相等。
+- **真实 TCP/Git/SCIP 测试**：`tools/test_api_v1_schema.py` 新增
+  `RelationshipsDataContractHttpSchemaTest`：真实临时 Git A/B 固定 snapshot
+  （future C + dirty worktree 不可见）、两个实际 SCIP origin、同名异 identity
+  的 L1/SCIP/local endpoint、incoming/outgoing、origin 过滤与未知 origin
+  空页、L1 空页、默认/显式 limit 与 truncation 边界（含 len==limit 且
+  truncated=false 与 truncated=true）、重复/冲突证据、Unicode raw symbol 与
+  字面 Unicode/空格/`%` source path、external 无位置 target、missing/wrong
+  pin、未知 symbol（GET 404/context item error，绝不空成功）、非法
+  direction（含 `both` 且不回显输入）与 limit 0/101/负数、旧 format-22
+  copied snapshot 缺 origin 复合索引（无 origin GET 仍 200；带 origin GET
+  409 `relationship_origin_index_missing` 带索引名/fresh/re-import 指引，
+  context 隔离 item error 无 data）、copied snapshot dangling
+  `source_file_id` 产生合法 `source_file=null`、GET/context 全字段对拍、
+  context sibling 保留、以及该 GET-only route 的 HEAD 行为（同 GET 状态/
+  响应头、空 body、不返回显式 405）。缺 `symbol_relationships` 表的空成功
+  分支因 `Searcher` 加载前 `verify_relationship_schema` 拒绝而 HTTP 不可达；
+  合法空页仍由 schema/helper 控制覆盖。schema 双向 mutation 覆盖缺/多字段、
+  类型/null/enum/静态边界/truncated-empty 耦合；语义 helper 负控篡改 echo、
+  limit/truncated 关系、行顺序/重复 id、flags/raw/endpoint id、source file
+  provenance 等。既有 41+ Python schema suite、请求/MCP/transport 语义与
+  所有响应 shape 不变。
 
 ## 10. `GET /api/v1/tree`
 

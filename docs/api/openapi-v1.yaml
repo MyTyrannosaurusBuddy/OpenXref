@@ -9,8 +9,9 @@ info:
     v1 responses. Other v1 endpoints (symbols, files, include, outline, tree,
     stats, capabilities, workspace, snapshots, health) are intentionally
     outside this slice; #186 documents only the already-existing GET /api/v1/xref
-    route and #187 documents only the already-existing GET /api/v1/refs route
-    to share their 200 schemas with context xref/refs data. Request bounds are separated from
+    route, #187 documents only the already-existing GET /api/v1/refs route, and
+    #189 documents only the already-existing GET /api/v1/relationships route to
+    share their 200 schemas with context xref/refs/relationships data. Request bounds are separated from
     effective server clamps: search limit and spans cap accept any non-negative
     integer and clamp it; spans byte budgets return 200 with truncated flags
     (no 413 response is emitted by these three paths).
@@ -35,8 +36,8 @@ info:
     `context-item-error.schema.json`. Successful item `data` is always a JSON
     object; kind=file/xref/refs data must match the shared closed
     `file-response.schema.json` / `xref-response.schema.json` /
-    `refs-response.schema.json` schemas (#186/#187), while kind=relationships
-    successful data remains object-only (separate follow-up contract). Batch cumulative budget/deadline partials and
+    `refs-response.schema.json` / `relationships-response.schema.json`
+    schemas (#186/#187/#189). Batch cumulative budget/deadline partials and
     item-local validation/detail errors stay HTTP 200 JSON, while request
     framing/snapshot/Content-Type/size/admission failures use the declared
     typed HTTP error statuses.
@@ -462,6 +463,149 @@ paths:
                 $ref: "./schemas/error.schema.json"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/relationships:
+    get:
+      operationId: listRelationships
+      summary: List bounded stored one-hop SCIP relationship evidence for a symbol
+      description: >-
+        Existing one-hop SCIP relationship route (#189 documentation-only
+        addition of this already-implemented path; no new API surface). It is a
+        thin read-only bridge to Searcher::relationships_one_hop and returns
+        only stored producer evidence: no graph traversal, inferred
+        callers/callees, ranges/spans, locations, evidence arrays, target-side
+        file fields, continuation tokens, totals or cross-origin merging. The
+        successful shape is shared verbatim with POST /api/v1/context
+        kind=relationships success item data via
+        relationships-response.schema.json: exactly 7 closed top-level fields
+        (snapshot_id, symbol_id, direction, origin, limit, edges, truncated)
+        and 12 closed edge fields. direction accepts only incoming|outgoing
+        (both is 400 bad_request with a fixed non-echoing message); limit is
+        strict 1..100 with default 20 and is never clamped (0/>100 is 400).
+        snapshot_id is required and non-empty after trimming; missing/blank is
+        400 bad_request, a different loaded pin is 409 snapshot_mismatch, and
+        an unknown symbol_id is 404 not_found (never an empty success). An
+        explicit origin filters to that exact stored origin; an unknown origin
+        or an L1 symbol with no stored relationship rows is a 200 empty page,
+        while a snapshot lacking the required explicit-origin composite index
+        is 409 relationship_origin_index_missing instead of an empty success
+        or silent slow scan. Edge order is deterministic ascending stored
+        relationship_id; truncated=true means at least one further row exists
+        and len(edges)==limit, while truncated=false may also return exactly
+        limit edges when no further row exists. This path is registered with
+        GET only and has no explicit HEAD 405 handler: axum's GET MethodRouter
+        also matches HEAD, runs the same validation/query behavior and strips
+        the response body (errors remain their typed HTTP status with empty
+        body); it does not return the explicit 405/Allow: GET used by some
+        other routes. Context form has no per-item snapshot/direction/limit
+        field other than the documented request item and uses the batch's
+        already-pinned snapshot; its invalid direction/limit/unknown-symbol/
+        missing-index failures are item-local typed errors without data while
+        siblings remain.
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+          description: >-
+            Required explicit snapshot pin. Missing or blank after str::trim
+            is 400 bad_request; surrounding whitespace is trimmed before exact
+            comparison, and a different loaded snapshot is 409
+            snapshot_mismatch with no fallback/re-pin.
+        - name: symbol_id
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: -9223372036854775808
+            maximum: 9223372036854775807
+          description: >-
+            Existing symbol handle (full Rust i64 range) in the loaded
+            snapshot; missing/malformed is request-level 400; a nonexistent
+            handle is 404 not_found, never an empty page.
+        - name: direction
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [incoming, outgoing]
+          description: >-
+            Stored one-hop direction. Only incoming and outgoing are accepted;
+            any other value (including both) is 400 bad_request with a fixed
+            message that does not echo request input.
+        - name: origin
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Optional exact stored-origin filter; omitted/null means unfiltered.
+            The response echoes this filter or null. No kind filter exists;
+            the four stored SCIP flags are returned per edge verbatim.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: >-
+            Strict page size 1..100, default 20, never clamped. On the HTTP
+            wire non-integer/negative/overflow values fail query parsing and
+            0/>100 fail typed validation, all 400 bad_request.
+      responses:
+        "200":
+          description: >-
+            Closed relationships response model: shared
+            relationships-response.schema.json (same shape as context
+            kind=relationships success data). Empty edges with
+            truncated=false is a valid no-hit result; truncated=true has
+            len(edges)==limit>=1; truncated=false may have len(edges)==limit
+            when no further row exists.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/relationships-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: >-
+            Typed 409 conflict (retryable=false): snapshot_mismatch for a wrong
+            loaded snapshot pin, or relationship_origin_index_missing when an
+            explicit origin filter is requested on a snapshot lacking the
+            required outgoing/incoming composite index (error names the
+            missing index and fresh-index/re-import recovery; never an empty
+            success or silent fallback scan).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - snapshot_mismatch
+                          - relationship_origin_index_missing
+                      retryable:
+                        const: false
+        "500":
+          description: Sanitized internal error (no SQL/source/local paths).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: internal
+                      retryable:
+                        const: false
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/context:
     post:
       operationId: contextBatch
@@ -484,9 +628,9 @@ paths:
         budget/deadline partials stay HTTP 200 JSON. `complete=false` only
         describes batch cumulative limits, never refs inner page partials or
         item-local errors. Successful item `data` is always a JSON object; for
-        kind=file/xref it must match the shared closed file-response /
-        xref-response/refs-response schemas (#186/#187), while kind=relationships
-        successful data remains object-only. No batch
+        kind=file/xref/refs/relationships it must match the shared closed
+        file-response / xref-response / refs-response /
+        relationships-response schemas (#186/#187/#189). No batch
         continuation/offset/cursor, new context
         kind, graph traversal, or public proxy exposure is added; public HTTP1
         proxy still returns 405.
@@ -504,9 +648,8 @@ paths:
             normal 200 results; cumulative work/response/deadline limits set
             complete=false, non-null partial_reason and limit_status.hit=true
             plus typed batch_limit_exceeded/batch_deadline_exceeded item errors.
-            Successful file/xref/refs item data uses the shared GET
-            file/xref/refs schemas; relationships successful data remains
-            object-only.
+            Successful file/xref/refs/relationships item data uses the shared
+            GET file/xref/refs/relationships schemas.
           content:
             application/json:
               schema:

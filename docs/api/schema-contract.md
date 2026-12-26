@@ -12,6 +12,9 @@ a change to any response:
 - `GET /api/v1/refs` → `refs-response.schema.json` (#187; shared closed
   legacy/exact_path contract also used by `POST /api/v1/context` kind=refs
   success item data)
+- `GET /api/v1/relationships` → `relationships-response.schema.json` (#189;
+  shared closed 7-field page / 12-field edge contract also used by
+  `POST /api/v1/context` kind=relationships success item data)
 - `GET /api/v1/xref/spans` → `spans-response.schema.json`
 - `POST /api/v1/context` → `context-request.schema.json` (closed request) and
   `context-response.schema.json` (closed HTTP 200 envelope/item wrapper) (#183);
@@ -31,11 +34,14 @@ adds only the eighth existing endpoint path `GET /api/v1/xref` (documenting
 the already-implemented route) so its 200 response schema can be shared via
 `$ref` with context xref data; #187 adds only the ninth existing endpoint path
 `GET /api/v1/refs` (also documentation-only) so its 200 response schema can be
-shared via `$ref` with context refs data. No other previously undeclared route
-is added. The OpenAPI path-set expectation moves 8 -> 9 exactly for this one
-route. No production request execution logic, response shape, MCP local
-schema, default HTTP/1/H2 transport, or public Tomcat proxy behavior (still
-405) is changed.
+shared via `$ref` with context refs data; #189 adds only the tenth existing
+endpoint path `GET /api/v1/relationships` (also documentation-only, GET-only
+registration with axum's default HEAD handling rather than an explicit HEAD
+405) so its 200 response schema can be shared via `$ref` with context
+relationships data. No other previously undeclared route is added. The OpenAPI
+path-set expectation moves 8 -> 9 for #187 and 9 -> 10 exactly for #189. No
+production request execution logic, response shape, MCP local schema, default
+HTTP/1/H2 transport, or public Tomcat proxy behavior (still 405) is changed.
 
 `/api/v1/file/find` (#156) is a thin read-only adapter over #154
 `Searcher::file_literal_find`: strict four-parameter query whitelist
@@ -381,9 +387,10 @@ router/TCP tests in `crates/xref-server/tests/file_history_pages.rs` and
 
 ## Covered and intentionally uncovered
 
-Covered: the nine paths and schemas above (`search`, `file`, `file/find`,
-`xref`, `refs`, `xref/spans`, `context`, `file/history/pages`,
-`directory/history/pages`), their request/query constraints and clamp/strict
+Covered: the ten paths and schemas above (`search`, `file`, `file/find`,
+`xref`, `refs`, `relationships`, `xref/spans`, `context`,
+`file/history/pages`, `directory/history/pages`), their request/query
+constraints and clamp/strict
 semantics documented in OpenAPI and `history-pages-query.schema.json`, the
 shared typed error envelope, snapshot pin semantics, the spans/search
 completeness flags, the #156 literal find three-outcome/typed-error contract
@@ -391,18 +398,18 @@ completeness flags, the #156 literal find three-outcome/typed-error contract
 the #183 context batch closed request/HTTP 200 envelope/item wrapper and
 item-local vs request-level error boundary, the #186 shared file/xref success
 data contracts (context kind=file/xref success data), the #187 shared refs
-success data contract (GET refs legacy/exact_path and context kind=refs), and
-the #180 shared closed paged-history model/query oneOf/route error contract.
+success data contract (GET refs legacy/exact_path and context kind=refs), the
+#189 shared relationships success data contract (GET relationships and context
+kind=relationships), and the #180 shared closed paged-history model/query
+oneOf/route error contract.
 
 Uncovered in this slice: `/symbols`, `/files`, `/file/symbols`, `/include`,
 `/tree`, `/stats`, `/workspace`, `/snapshots`, `/capabilities`,
 `/file/history`, `/directory/history` (one-shot routes); response headers
-other than `Retry-After` documentation; CLI JSON, context kind=relationships
-nested success data (still constrained only to JSON objects; separate
-follow-up contract), MCP local token/argument rules and full-schema
-generation. No compatible v1 response or handler was changed to fit a schema;
-#180/#183/#186/#187 only add OpenAPI/JSON Schema contract files and validation
-tests, leaving #156/#179 behavior untouched.
+other than `Retry-After` documentation; CLI JSON, MCP local token/argument
+rules and full-schema generation. No compatible v1 response or handler was
+changed to fit a schema; #180/#183/#186/#187/#189 only add OpenAPI/JSON Schema
+contract files and validation tests, leaving #156/#179 behavior untouched.
 
 ## Context batch request/response contract (#183)
 
@@ -468,11 +475,12 @@ stricter MCP local tool schema:
   `file/xref/refs/relationships`, with no `data` on error and no `error` on
   success. `data` is always a JSON object; #186 requires kind=file success
   data to match the shared `file-response.schema.json` and kind=xref success
-  data the shared `xref-response.schema.json`, and #187 requires kind=refs
-  success data to match the shared `refs-response.schema.json` (identical GET
-  data on legal inputs; budget/deadline exhaustion is an item error, not a
-  partial success shape), while kind=relationships success data remains
-  object-only in this slice. `work` closes
+  data the shared `xref-response.schema.json`, #187 requires kind=refs
+  success data to match the shared `refs-response.schema.json`, and #189
+  requires kind=relationships success data to match the shared
+  `relationships-response.schema.json` (identical GET data on legal inputs;
+  budget/deadline exhaustion is an item error, not a partial success shape).
+  `work` closes
   `items_requested/items_processed/successful_items/failed_items/
   skipped_items/file_items_ok/xref_items_ok/refs_items_ok/
   relationships_items_ok/file_bytes_read/budget`, with fixed constants
@@ -517,9 +525,9 @@ stricter MCP local tool schema:
 `context-response.schema.json` constrains successful `data` for
 `kind=file` and `kind=xref` (and only when `ok=true`) by `$ref` to the shared
 GET response schemas (#186; `kind=refs` is likewise constrained by
-`refs-response.schema.json` from #187 below); `kind=relationships` successful
-data remains object-only (`type: object`, arbitrary fields), item error schema
-is reused unchanged, and all #183 `complete`/`limit_status`/batch accounting
+`refs-response.schema.json` from #187 below and `kind=relationships` by
+`relationships-response.schema.json` from #189 below), item error schema is
+reused unchanged, and all #183 `complete`/`limit_status`/batch accounting
 invariants are unchanged.
 
 - **File data = `file-response.schema.json` (existing schema reused as-is)**:
@@ -622,15 +630,16 @@ invariants are unchanged.
   for `candidates_truncated=true` and `unsupported`; GET and context data are
   compared full-field for every legal input, context item errors leave
   siblings intact, 16-item mixed batch includes refs validated by the shared
-  refs schema and relationships positive object-only data, and bidirectional
-  wrapper/target/evidence mutations validate both schemas and the item error
-  branch. The full existing schema suite (including #183's 34+ tests and
-  #156/#180 tests), 17 MCP tools, and all request/MCP/transport semantics
-  remain untouched; the three OpenAPI path-set expectations moved 7 -> 8 for
-  GET `/api/v1/xref` and move 8 -> 9 for GET `/api/v1/refs` (#187), and the
-  #183 synthetic contract fixture's file success data `{}` is updated to a
-  legal file-shaped object and its refs success data to a legal closed refs
-  object for the new nested rules.
+  refs schema and relationships validated by the shared relationships schema,
+  and bidirectional wrapper/target/evidence mutations validate both schemas
+  and the item error branch. The full existing schema suite (including #183's
+  34+ tests and #156/#180 tests), 17 MCP tools, and all request/MCP/transport
+  semantics remain untouched; the OpenAPI path-set expectations moved 7 -> 8
+  for GET `/api/v1/xref`, move 8 -> 9 for GET `/api/v1/refs` (#187), and move
+  9 -> 10 for GET `/api/v1/relationships` (#189); the #183 synthetic contract
+  fixture's file success data `{}` is updated to a legal file-shaped object
+  and its refs/relationships success data to legal closed objects for the new
+  nested rules.
 
 ## Context refs success data and GET `/api/v1/refs` shared contract (#187)
 
@@ -767,8 +776,8 @@ the batch `complete=false`.
   coupling, row scalar/target/confidence coupling, evidence/candidate
   coupling, plus legal zero/terminal/occurrence-partial/page-partial/
   truncated-origins/untargeted-truncated controls and context wrapper
-  (`refs` nested validation; relationships object-only positive and error
-  branch without data). Semantic-helper negative controls tamper response
+  (`refs` nested validation; relationships nested validation from #189 and
+  error branch without data). Semantic-helper negative controls tamper response
   bytes, echoes, exact-path sibling/NFC-NDF row leaks, row counts over the
   requested limit, cursor payload fields/version, reference order/duplicates,
   raw coordinates, evidence order/via_alias/identity/scalar summaries/
@@ -779,3 +788,79 @@ the batch `complete=false`.
   format-22 responses. The existing 37+ Python schema suite, request/MCP/transport
   semantics and all response shapes remain unchanged; OpenAPI path set moves
   8 -> 9 only for the documented existing GET `/api/v1/refs` route.
+
+## Context relationships success data and GET `/api/v1/relationships` shared contract (#189)
+
+`relationships-response.schema.json` is the closed shared contract for `GET
+/api/v1/relationships` HTTP 200 responses and successful `POST
+/api/v1/context` `kind=relationships` item data. It adds no production
+behavior, route, request field, filter, range, or graph inference; it only
+documents the already-existing GET path in OpenAPI (path set 9 -> 10).
+
+- **One shared shape, no branches**: both handlers call the same
+  `relationship_page_json` builder over
+  `Searcher::relationships_one_hop`. It returns exactly 7 closed top-level
+  fields: `snapshot_id` (non-empty string), `symbol_id` (i64, full Rust i64
+  range without assuming positive SQLite rowids), `direction`
+  (`incoming|outgoing`; production does not support `both`), `origin`
+  (string or null filter echo), `limit` (strict integer 1..100, default 20),
+  `edges` (array, max 100) and `truncated` (boolean). There are no
+  budget/partial fields, cursor/continuation/total fields, kind filters or
+  target-side file fields; context deadline/budget exhaustion is an item
+  error, never a partial success data shape.
+- **Closed 12-field edge**: `relationship_id`, `origin`, `source_symbol`,
+  `target_symbol`, `source_symbol_id`, `target_symbol_id`, `source_file_id`,
+  `source_file`, `is_reference`, `is_implementation`, `is_type_definition`,
+  `is_definition`. `relationship_id`, endpoint ids are required i64 (full Rust
+  i64 range; SQLite rowids and FK-referenced symbol ids are not constrained
+  positive by `verify_relationship_schema`); `origin` and both raw producer
+  symbol spellings are required strings; `source_file_id` (i64 or null) and
+  `source_file` (string or null) are independently nullable for
+  legacy/corrupt provenance without coupling their nullness; the four stored
+  SCIP flags are required booleans. There are
+  intentionally no range/span/location fields, no evidence array and no
+  fabricated target file fields.
+- **Schema-expressible invariants** (mutation-tested): closed required/
+  additionalProperties, types, direction enum, strict limit 1..100, edges max
+  100, `truncated=true` requires at least one edge, and empty `edges` requires
+  `truncated=false`.
+- **Cross-field semantics not expressible in standard JSON Schema** are
+  enforced by an independent semantic oracle (`check_relationships_data_semantics`
+  in `tools/test_api_v1_schema.py`) against an independent raw SCIP fact/Git
+  blob fixture: request echo `snapshot_id`/`symbol_id`/`direction`/`origin`/
+  effective `limit` (default 20); `edges` strictly ascending by
+  `relationship_id` with no duplicate ids; `len(edges) <= limit`;
+  `truncated=true` implies `len(edges) == limit` (and SQL limit+1 lookahead
+  proves at least one further row exists), while `truncated=false` permits
+  `len(edges) <= limit` including exactly `limit` when no further row exists;
+  each edge's origin/raw source/target/flags match expected deduped raw SCIP
+  facts (duplicate same endpoints+flags collapse to one row using minimum
+  source file id; same endpoints with different flags remain distinct edges);
+  endpoint symbol ids match independent canonical symbol-key lookup (including
+  per-origin local symbols and same-name different-identity L1/SCIP symbols);
+  `source_file_id`/`source_file` match the fixed Git tree path oracle or the
+  copied dangling-provenance null control; external targets with no location
+  remain raw evidence without fabricated ranges; GET and context success data
+  are full-field identical for the same parameters.
+- **Real TCP/Git/SCIP coverage** (`RelationshipsDataContractHttpSchemaTest`
+  in `tools/test_api_v1_schema.py`): temporary public Git A/B fixed snapshots
+  with two actual SCIP origins, same-name different-identity L1/SCIP/local
+  endpoints, incoming/outgoing, origin filter and unknown-origin empty page,
+  L1 empty page, default/explicit/truncated limit boundaries (including
+  len==limit with truncated=false and truncated=true), duplicate/conflicting
+  evidence, Unicode raw symbol and literal Unicode/space/`%` source path,
+  external no-location target, dirty/future C exclusion, wrong/missing pin,
+  unknown symbol (404/item error, never empty success), invalid direction
+  (including `both`, non-echoing) and invalid limits, old format-22 copied
+  snapshot missing explicit-origin composite indexes (unfiltered GET still
+  200; origin-filtered GET 409 `relationship_origin_index_missing` with
+  index/fresh-index guidance and context isolated item error no data), copied
+  snapshot with dangling `source_file_id` yielding legal `source_file=null`,
+  GET/context full-field parity, context siblings, and HEAD behavior of this
+  GET-only registration (axum default HEAD handling: same status/headers as
+  GET with empty body, no explicit 405/Allow: GET). The missing
+  `symbol_relationships` table empty-success branch in `Store` is unreachable
+  through current `Searcher` load because `verify_relationship_schema` rejects
+  format-22 snapshots without that table; the schema still allows legal empty
+  pages with `truncated=false`. The existing 41+ Python schema suite,
+  request/MCP/transport semantics and all response shapes remain unchanged.

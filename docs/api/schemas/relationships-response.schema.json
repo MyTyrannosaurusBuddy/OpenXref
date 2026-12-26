@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/relationships-response.schema.json",
+  "title": "OpenXref API v1 relationships response and context relationships item data",
+  "description": "Closed shared contract for GET /api/v1/relationships HTTP 200 responses and successful POST /api/v1/context kind=relationships item data (#189). Both handlers call the same relationship_page_json builder over Searcher::relationships_one_hop: exactly 7 closed top-level fields (snapshot_id, symbol_id, direction, origin, limit, edges, truncated) and 12 closed fields per stored edge (relationship_id, origin, source_symbol, target_symbol, source_symbol_id, target_symbol_id, source_file_id, source_file, is_reference, is_implementation, is_type_definition, is_definition). Directions are strictly incoming|outgoing (both is rejected). There are no range/span/location fields, no evidence array, no target-side file fields, no cursor/next token, no budget/partial fields and no pagination fields beyond truncated; the four stored SCIP flags and raw producer symbol strings are exposed verbatim. source_file_id and source_file are independently nullable for legacy/corrupt rows. Context budget/deadline exhaustion is an item error, never a partial relationships data shape. Cross-field invariants not expressible in standard JSON Schema (len(edges)<=limit; truncated=true iff there are more rows and then len(edges)==limit; truncated=false permits len(edges)==limit with no further rows; edge order by relationship_id ascending with unique ids; request snapshot/direction/origin/limit echo; symbol identities and source-file provenance against an independent SCIP/Git oracle; GET/context parity) are documented in docs/api/schema-contract.md and enforced by the real HTTP semantic oracle in tools/test_api_v1_schema.py. The schema itself only enforces static closed fields/types/enums/bounds plus truncated=true requiring at least one edge and empty edges requiring truncated=false.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "symbol_id",
+    "direction",
+    "origin",
+    "limit",
+    "edges",
+    "truncated"
+  ],
+  "properties": {
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "symbol_id": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "Existing symbol handle in snapshot_id echoed as i64 (full Rust i64 range; SQLite rowid aliases are not constrained positive by verify_relationship_schema). Unknown handles are typed errors, never an empty success."
+    },
+    "direction": {
+      "type": "string",
+      "enum": ["incoming", "outgoing"],
+      "description": "Stored one-hop direction. Production supports only incoming and outgoing; both is rejected."
+    },
+    "origin": {
+      "type": ["string", "null"],
+      "description": "Explicit origin filter echo; null when unfiltered."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Strict effective page limit (default 20, hard max 100, never clamped). GET returns HTTP 400 and context returns an item-local bad_request for 0 or >100."
+    },
+    "edges": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "$ref": "#/$defs/edge" },
+      "description": "Up to limit stored one-hop edges in ascending relationship_id order. Empty is a valid no-hit result only when truncated=false; len(edges)<=limit and truncation relations require comparison with the sibling limit field and are enforced by the semantic helper."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff the SQL limit+1 lookahead found at least one more edge; then len(edges)==limit (>=1). False permits len(edges)<=limit, including exactly limit when no further row exists."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": { "edges": { "minItems": 1 } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "edges": { "maxItems": 0 } },
+        "required": ["edges"]
+      },
+      "then": {
+        "properties": { "truncated": { "const": false } }
+      }
+    }
+  ],
+  "$defs": {
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relationship_id",
+        "origin",
+        "source_symbol",
+        "target_symbol",
+        "source_symbol_id",
+        "target_symbol_id",
+        "source_file_id",
+        "source_file",
+        "is_reference",
+        "is_implementation",
+        "is_type_definition",
+        "is_definition"
+      ],
+      "properties": {
+        "relationship_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Stored symbol_relationships.id (SQLite INTEGER PRIMARY KEY rowid alias, echoed as i64 without an artificial positivity assumption)."
+        },
+        "origin": { "type": "string" },
+        "source_symbol": {
+          "type": "string",
+          "description": "Exact producer raw SCIP source symbol spelling, never normalized or rewritten."
+        },
+        "target_symbol": {
+          "type": "string",
+          "description": "Exact producer raw SCIP target symbol spelling, never normalized or rewritten."
+        },
+        "source_symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Referenced symbols.id at the source endpoint, echoed as i64 (full Rust i64 range; schema verification checks the FK reference but not rowid sign)."
+        },
+        "target_symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Referenced symbols.id at the target endpoint, echoed as i64 (full Rust i64 range; schema verification checks the FK reference but not rowid sign)."
+        },
+        "source_file_id": {
+          "type": ["integer", "null"],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Stored source-document file id echoed as i64, or null for legacy/corrupt rows; independently nullable from source_file (full Rust i64 range for the same rowid reason)."
+        },
+        "source_file": {
+          "type": ["string", "null"],
+          "description": "Existing files.path for the relationship's source document; null when legacy/corrupt provenance is unavailable."
+        },
+        "is_reference": { "type": "boolean" },
+        "is_implementation": { "type": "boolean" },
+        "is_type_definition": { "type": "boolean" },
+        "is_definition": { "type": "boolean" }
+      }
+    }
+  }
+}
