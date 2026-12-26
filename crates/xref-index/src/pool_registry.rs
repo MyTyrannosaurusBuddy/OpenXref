@@ -9,7 +9,7 @@
 //! keep their own pool and reader lease alive independently of registry
 //! residency.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -88,6 +88,13 @@ pub enum PoolRegistryError {
     },
     #[error("cannot release resident generation '{generation}' while it is the registry default")]
     CannotReleaseDefault { generation: String },
+    #[error(
+        "cannot release resident generation '{generation}': {strong_references} strong reference(s) still exist; drop external Arc/PooledSearcher holders first"
+    )]
+    PoolStillReferenced {
+        generation: String,
+        strong_references: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +134,9 @@ pub struct PoolRegistryStatus {
     pub switch_committed_total: u64,
     pub switch_noop_total: u64,
     pub releases_total: u64,
+    /// Release attempts refused because external Arc/PooledSearcher holders
+    /// still own the resident pool's connections and #57 reader lease.
+    pub release_still_referenced_rejections_total: u64,
     /// Cumulative wall-clock microseconds spent in cold `SearcherPool` loads
     /// (validation + required reader lease + read-only connection pool open).
     pub cold_load_duration_micros_total: u64,
@@ -157,6 +167,7 @@ struct RegistryMetrics {
     switch_committed_total: u64,
     switch_noop_total: u64,
     releases_total: u64,
+    release_still_referenced_rejections_total: u64,
     cold_load_duration_micros_total: u64,
     cold_load_duration_micros_max: u64,
 }
@@ -165,7 +176,11 @@ struct RegistryMetrics {
 struct RegistryState {
     default_generation: Option<String>,
     resident: BTreeMap<String, Arc<SearcherPool>>,
-    loading: BTreeSet<String>,
+    /// generation -> unique in-flight load reservation id. A generation can
+    /// only have one reservation at a time; the id lets a stale cleanup guard
+    /// never remove a successor reservation (ABA-safe).
+    loading: BTreeMap<String, u64>,
+    next_load_id: u64,
     metrics: RegistryMetrics,
 }
 
@@ -178,31 +193,53 @@ pub struct RetainedPoolRegistry {
     state: Mutex<RegistryState>,
 }
 
-/// Drop guard for one in-flight cold-load slot. Normal completion removes the
-/// slot explicitly before publishing state; this guard only matters on panic
-/// unwinding, where it clears the in-flight reservation so a panicking loader
-/// cannot permanently leak capacity. It never touches the default pointer,
-/// resident pools, or any external reader lease.
+/// Drop guard for one in-flight cold-load slot. Normal completion disarms the
+/// guard while holding the registry lock (after removing only its own
+/// reservation id); this guard only acts on panic unwinding, where it clears
+/// its own in-flight reservation so a panicking loader cannot permanently leak
+/// capacity. It never removes a successor reservation with the same generation
+/// (unique reservation id) and never touches the default pointer, resident
+/// pools, or any external reader lease.
 struct LoadingSlot<'a> {
     registry: &'a RetainedPoolRegistry,
     generation: String,
+    reservation_id: u64,
+    armed: bool,
 }
 
 impl<'a> LoadingSlot<'a> {
-    fn new(registry: &'a RetainedPoolRegistry, generation: &str) -> Self {
+    fn new(registry: &'a RetainedPoolRegistry, generation: &str, reservation_id: u64) -> Self {
         Self {
             registry,
             generation: generation.to_string(),
+            reservation_id,
+            armed: true,
+        }
+    }
+
+    /// Consume this reservation id under the registry lock and disarm the
+    /// guard. Because the guard is disarmed before the lock is released, a
+    /// later successor reservation for the same generation can never be
+    /// removed by this guard's Drop.
+    fn finish_locked(&mut self, state: &mut RegistryState) {
+        if state.loading.get(&self.generation) == Some(&self.reservation_id) {
+            state.loading.remove(&self.generation);
+            self.armed = false;
         }
     }
 }
 
 impl Drop for LoadingSlot<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut state = self.registry.lock_state();
-        let was_loading = state.loading.remove(&self.generation);
-        if was_loading && std::thread::panicking() {
-            state.metrics.load_failures_total += 1;
+        if state.loading.get(&self.generation) == Some(&self.reservation_id) {
+            state.loading.remove(&self.generation);
+            if std::thread::panicking() {
+                state.metrics.load_failures_total += 1;
+            }
         }
     }
 }
@@ -321,7 +358,7 @@ impl RetainedPoolRegistry {
         generation: &str,
     ) -> Result<Arc<SearcherPool>, PoolRegistryError> {
         validate_generation_pin(generation)?;
-        {
+        let reservation_id = {
             let mut state = self.lock_state();
             if let Some(current) = &state.default_generation {
                 return Err(PoolRegistryError::AlreadyInitialized {
@@ -329,56 +366,45 @@ impl RetainedPoolRegistry {
                 });
             }
             if let Some(existing) = state.resident.get(generation).map(Arc::clone) {
-                // Defensive: only possible if a prior initialize failed after
-                // an explicit load somehow inserted this generation.
+                // Adopt an explicitly pinned resident pool without reloading.
                 state.default_generation = Some(generation.to_string());
                 return Ok(existing);
             }
-            if state.loading.contains(generation) {
+            if state.loading.contains_key(generation) {
                 state.metrics.load_in_progress_rejections_total += 1;
                 return Err(PoolRegistryError::LoadInProgress {
                     generation: generation.to_string(),
                 });
             }
-            self.reserve_load_slot_locked(&mut state, generation)?;
-        }
-        let _loading_slot = LoadingSlot::new(self, generation);
+            self.reserve_load_slot_locked(&mut state, generation)?
+        };
+        let mut loading_slot = LoadingSlot::new(self, generation, reservation_id);
         let (pool, duration_micros) = self.load_pool(generation);
         let mut state = self.lock_state();
-        state.loading.remove(generation);
         let pool = match pool {
             Ok(pool) => pool,
             Err(source) => {
-                state.metrics.load_failures_total += 1;
-                state.metrics.cold_load_duration_micros_total = state
-                    .metrics
-                    .cold_load_duration_micros_total
-                    .saturating_add(duration_micros);
-                state.metrics.cold_load_duration_micros_max = state
-                    .metrics
-                    .cold_load_duration_micros_max
-                    .max(duration_micros);
+                loading_slot.finish_locked(&mut state);
+                self.record_load_failure(&mut state, duration_micros);
                 return Err(PoolRegistryError::LoadFailed {
                     generation: generation.to_string(),
                     source,
                 });
             }
         };
-        state.metrics.load_successes_total += 1;
-        state.metrics.cold_load_duration_micros_total = state
-            .metrics
-            .cold_load_duration_micros_total
-            .saturating_add(duration_micros);
-        state.metrics.cold_load_duration_micros_max = state
-            .metrics
-            .cold_load_duration_micros_max
-            .max(duration_micros);
         if let Some(current) = state.default_generation.clone() {
-            state.metrics.load_discarded_total += 1;
+            // Keep the loading reservation/capacity occupied until the losing
+            // pool's real connections and #57 lease are dropped.
             drop(state);
             drop(pool);
+            let mut state = self.lock_state();
+            loading_slot.finish_locked(&mut state);
+            self.record_load_success(&mut state, duration_micros);
+            state.metrics.load_discarded_total += 1;
             return Err(PoolRegistryError::AlreadyInitialized { current });
         }
+        loading_slot.finish_locked(&mut state);
+        self.record_load_success(&mut state, duration_micros);
         state
             .resident
             .insert(generation.to_string(), Arc::clone(&pool));
@@ -394,58 +420,50 @@ impl RetainedPoolRegistry {
     /// alive for as long as any caller-held clone lives.
     pub fn pin_generation(&self, generation: &str) -> Result<Arc<SearcherPool>, PoolRegistryError> {
         validate_generation_pin(generation)?;
-        {
+        let reservation_id = {
             let mut state = self.lock_state();
             if let Some(pool) = state.resident.get(generation) {
                 return Ok(Arc::clone(pool));
             }
-            if state.loading.contains(generation) {
+            if state.loading.contains_key(generation) {
                 state.metrics.load_in_progress_rejections_total += 1;
                 return Err(PoolRegistryError::LoadInProgress {
                     generation: generation.to_string(),
                 });
             }
-            self.reserve_load_slot_locked(&mut state, generation)?;
-        }
-        let _loading_slot = LoadingSlot::new(self, generation);
+            self.reserve_load_slot_locked(&mut state, generation)?
+        };
+        let mut loading_slot = LoadingSlot::new(self, generation, reservation_id);
         let (pool, duration_micros) = self.load_pool(generation);
         let mut state = self.lock_state();
-        state.loading.remove(generation);
         let pool = match pool {
             Ok(pool) => pool,
             Err(source) => {
-                state.metrics.load_failures_total += 1;
-                state.metrics.cold_load_duration_micros_total = state
-                    .metrics
-                    .cold_load_duration_micros_total
-                    .saturating_add(duration_micros);
-                state.metrics.cold_load_duration_micros_max = state
-                    .metrics
-                    .cold_load_duration_micros_max
-                    .max(duration_micros);
+                loading_slot.finish_locked(&mut state);
+                self.record_load_failure(&mut state, duration_micros);
+                drop(state);
+                #[cfg(test)]
+                test_hooks::maybe_pause_after_cleanup(&self.index_dir, generation);
                 return Err(PoolRegistryError::LoadFailed {
                     generation: generation.to_string(),
                     source,
                 });
             }
         };
-        state.metrics.load_successes_total += 1;
-        state.metrics.cold_load_duration_micros_total = state
-            .metrics
-            .cold_load_duration_micros_total
-            .saturating_add(duration_micros);
-        state.metrics.cold_load_duration_micros_max = state
-            .metrics
-            .cold_load_duration_micros_max
-            .max(duration_micros);
         if let Some(current) = state.resident.get(generation).map(Arc::clone) {
             // Defensive: duplicate insertion cannot normally happen because
-            // `loading` reserves the generation.
-            state.metrics.load_discarded_total += 1;
+            // `loading` reserves the generation. Keep the reservation
+            // occupied until the duplicate pool is actually dropped.
             drop(state);
             drop(pool);
+            let mut state = self.lock_state();
+            loading_slot.finish_locked(&mut state);
+            self.record_load_success(&mut state, duration_micros);
+            state.metrics.load_discarded_total += 1;
             return Ok(current);
         }
+        loading_slot.finish_locked(&mut state);
+        self.record_load_success(&mut state, duration_micros);
         state
             .resident
             .insert(generation.to_string(), Arc::clone(&pool));
@@ -495,7 +513,7 @@ impl RetainedPoolRegistry {
     ) -> Result<DefaultSwitchReport, PoolRegistryError> {
         validate_generation_pin(expected)?;
         validate_generation_pin(target)?;
-        let needs_load = {
+        let reservation_id = {
             let mut state = self.lock_state();
             let actual = state.default_generation.clone();
             if actual.as_deref() != Some(expected) {
@@ -539,60 +557,46 @@ impl RetainedPoolRegistry {
                     pool,
                 });
             }
-            if state.loading.contains(target) {
+            if state.loading.contains_key(target) {
                 state.metrics.load_in_progress_rejections_total += 1;
                 return Err(PoolRegistryError::LoadInProgress {
                     generation: target.to_string(),
                 });
             }
-            self.reserve_load_slot_locked(&mut state, target)?;
-            true
+            self.reserve_load_slot_locked(&mut state, target)?
         };
-        debug_assert!(needs_load);
-        let _loading_slot = LoadingSlot::new(self, target);
+        let mut loading_slot = LoadingSlot::new(self, target, reservation_id);
         let (pool, duration_micros) = self.load_pool(target);
         let mut state = self.lock_state();
-        state.loading.remove(target);
         let pool = match pool {
             Ok(pool) => pool,
             Err(source) => {
-                state.metrics.load_failures_total += 1;
-                state.metrics.cold_load_duration_micros_total = state
-                    .metrics
-                    .cold_load_duration_micros_total
-                    .saturating_add(duration_micros);
-                state.metrics.cold_load_duration_micros_max = state
-                    .metrics
-                    .cold_load_duration_micros_max
-                    .max(duration_micros);
+                loading_slot.finish_locked(&mut state);
+                self.record_load_failure(&mut state, duration_micros);
                 return Err(PoolRegistryError::LoadFailed {
                     generation: target.to_string(),
                     source,
                 });
             }
         };
-        state.metrics.load_successes_total += 1;
-        state.metrics.cold_load_duration_micros_total = state
-            .metrics
-            .cold_load_duration_micros_total
-            .saturating_add(duration_micros);
-        state.metrics.cold_load_duration_micros_max = state
-            .metrics
-            .cold_load_duration_micros_max
-            .max(duration_micros);
         let actual = state.default_generation.clone();
         if actual.as_deref() != Some(expected) {
+            // Keep the loading reservation occupied until the unpublished
+            // target pool's real connections and lease are fully dropped.
+            drop(state);
+            drop(pool);
+            let mut state = self.lock_state();
+            loading_slot.finish_locked(&mut state);
+            self.record_load_success(&mut state, duration_micros);
             state.metrics.expected_mismatch_rejections_total += 1;
             state.metrics.load_discarded_total += 1;
-            drop(state);
-            // Dropping the un-published Arc releases only this load's own
-            // reader lease; existing external readers are unaffected.
-            drop(pool);
             return Err(PoolRegistryError::ExpectedDefaultMismatch {
                 expected: expected.to_string(),
                 actual,
             });
         }
+        loading_slot.finish_locked(&mut state);
+        self.record_load_success(&mut state, duration_micros);
         state.resident.insert(target.to_string(), Arc::clone(&pool));
         state.default_generation = Some(target.to_string());
         state.metrics.switch_committed_total += 1;
@@ -608,10 +612,13 @@ impl RetainedPoolRegistry {
         })
     }
 
-    /// Release only the registry's own strong reference to a non-default
-    /// resident pool. Existing external `Arc<SearcherPool>`/`PooledSearcher`
-    /// holders keep the pool and its #57 reader lease alive until their own
-    /// last reference drops. No disk generation/pack/pointer deletion occurs.
+    /// Release the registry's own strong reference to a non-default resident
+    /// pool only when no external `Arc<SearcherPool>`/`PooledSearcher` holder
+    /// remains. Refusing while external holders exist keeps the pool's actual
+    /// connections and #57 reader lease counted against the bounded capacity
+    /// ledger (there is no unbounded retired/out-of-ledger pool). Callers must
+    /// drop external holders first and retry; no disk generation/pack/pointer
+    /// deletion occurs.
     pub fn release_resident(&self, generation: &str) -> Result<bool, PoolRegistryError> {
         validate_generation_pin(generation)?;
         let mut state = self.lock_state();
@@ -620,112 +627,112 @@ impl RetainedPoolRegistry {
                 generation: generation.to_string(),
             });
         }
-        if state.loading.contains(generation) {
+        if state.loading.contains_key(generation) {
             state.metrics.load_in_progress_rejections_total += 1;
             return Err(PoolRegistryError::LoadInProgress {
                 generation: generation.to_string(),
             });
         }
-        let removed = state.resident.remove(generation);
-        if removed.is_some() {
-            state.metrics.releases_total += 1;
+        let Some(pool) = state.resident.get(generation) else {
+            return Ok(false);
+        };
+        let strong_references = Arc::strong_count(pool);
+        if strong_references > 1 {
+            state.metrics.release_still_referenced_rejections_total += 1;
+            return Err(PoolRegistryError::PoolStillReferenced {
+                generation: generation.to_string(),
+                strong_references,
+            });
         }
-        // Drop the registry's Arc outside the lock; external holders, if any,
-        // continue to own the pool and its reader lease.
-        let removed_any = removed.is_some();
+        let removed = state.resident.remove(generation);
+        state.metrics.releases_total += 1;
         drop(state);
         drop(removed);
-        Ok(removed_any)
+        Ok(true)
     }
 
-    /// Snapshot of resource gauges and audit counters. Pool gauges are sampled
-    /// after dropping the registry lock to avoid nesting pool locks.
+    /// Snapshot of resource gauges and audit counters. Samples resident
+    /// connection counts and strong-reference gauges under the registry lock
+    /// without creating temporary `Arc` clones, so `status()` cannot perturb a
+    /// concurrent `release_resident` external-reference check. Pool idle-lock
+    /// operations never call back into the registry.
     pub fn status(&self) -> PoolRegistryStatus {
-        let (default_generation, pools, loading, metrics, max_resident, workers) = {
-            let state = self.lock_state();
-            (
-                state.default_generation.clone(),
-                state
-                    .resident
-                    .iter()
-                    .map(|(generation, pool)| {
-                        (
-                            generation.clone(),
-                            Arc::clone(pool),
-                            state.default_generation.as_deref() == Some(generation.as_str()),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                state.loading.iter().cloned().collect::<Vec<_>>(),
-                RegistryMetrics {
-                    load_attempts_total: state.metrics.load_attempts_total,
-                    load_successes_total: state.metrics.load_successes_total,
-                    load_failures_total: state.metrics.load_failures_total,
-                    load_discarded_total: state.metrics.load_discarded_total,
-                    load_in_progress_rejections_total: state
-                        .metrics
-                        .load_in_progress_rejections_total,
-                    capacity_rejections_total: state.metrics.capacity_rejections_total,
-                    expected_mismatch_rejections_total: state
-                        .metrics
-                        .expected_mismatch_rejections_total,
-                    switch_committed_total: state.metrics.switch_committed_total,
-                    switch_noop_total: state.metrics.switch_noop_total,
-                    releases_total: state.metrics.releases_total,
-                    cold_load_duration_micros_total: state.metrics.cold_load_duration_micros_total,
-                    cold_load_duration_micros_max: state.metrics.cold_load_duration_micros_max,
-                },
-                self.options.max_resident_generations,
-                self.options.workers_per_generation,
-            )
-        };
-        let resident_pools = pools
-            .into_iter()
-            .map(|(generation, pool, is_default)| ResidentPoolStatus {
-                generation,
-                is_default,
+        let state = self.lock_state();
+        let workers = self.options.workers_per_generation;
+        let resident_pools = state
+            .resident
+            .iter()
+            .map(|(generation, pool)| ResidentPoolStatus {
+                generation: generation.clone(),
+                is_default: state.default_generation.as_deref() == Some(generation.as_str()),
                 // Configured per-generation SQLite connection capacity, not
                 // `SearcherPool::workers()` (which reports only idle entries).
                 workers,
                 available_connections: pool.available_connections(),
-                // `pool` is a temporary sampling clone held by this loop;
-                // subtract it so the gauge counts the registry map plus
-                // external holders. This remains a racy point-in-time sample.
-                strong_references: Arc::strong_count(&pool).saturating_sub(1),
+                strong_references: Arc::strong_count(pool),
                 has_reader_lease: pool.has_reader_lease(),
             })
             .collect::<Vec<_>>();
+        let loading_generations: Vec<String> = state.loading.keys().cloned().collect();
         let total_sqlite_connections = resident_pools.len() * workers;
-        let reserved_sqlite_connections = (resident_pools.len() + loading.len()) * workers;
+        let reserved_sqlite_connections =
+            (resident_pools.len() + loading_generations.len()) * workers;
         PoolRegistryStatus {
-            default_generation,
+            default_generation: state.default_generation.clone(),
             resident_pools,
-            loading_generations: loading,
-            max_resident_generations: max_resident,
+            loading_generations,
+            max_resident_generations: self.options.max_resident_generations,
             workers_per_generation: workers,
             max_total_sqlite_connections: self.options.max_total_sqlite_connections(),
             total_sqlite_connections,
             reserved_sqlite_connections,
-            load_attempts_total: metrics.load_attempts_total,
-            load_successes_total: metrics.load_successes_total,
-            load_failures_total: metrics.load_failures_total,
-            load_discarded_total: metrics.load_discarded_total,
-            load_in_progress_rejections_total: metrics.load_in_progress_rejections_total,
-            capacity_rejections_total: metrics.capacity_rejections_total,
-            expected_mismatch_rejections_total: metrics.expected_mismatch_rejections_total,
-            switch_committed_total: metrics.switch_committed_total,
-            switch_noop_total: metrics.switch_noop_total,
-            releases_total: metrics.releases_total,
-            cold_load_duration_micros_total: metrics.cold_load_duration_micros_total,
-            cold_load_duration_micros_max: metrics.cold_load_duration_micros_max,
+            load_attempts_total: state.metrics.load_attempts_total,
+            load_successes_total: state.metrics.load_successes_total,
+            load_failures_total: state.metrics.load_failures_total,
+            load_discarded_total: state.metrics.load_discarded_total,
+            load_in_progress_rejections_total: state.metrics.load_in_progress_rejections_total,
+            capacity_rejections_total: state.metrics.capacity_rejections_total,
+            expected_mismatch_rejections_total: state.metrics.expected_mismatch_rejections_total,
+            switch_committed_total: state.metrics.switch_committed_total,
+            switch_noop_total: state.metrics.switch_noop_total,
+            releases_total: state.metrics.releases_total,
+            release_still_referenced_rejections_total: state
+                .metrics
+                .release_still_referenced_rejections_total,
+            cold_load_duration_micros_total: state.metrics.cold_load_duration_micros_total,
+            cold_load_duration_micros_max: state.metrics.cold_load_duration_micros_max,
         }
+    }
+
+    fn record_load_failure(&self, state: &mut RegistryState, duration_micros: u64) {
+        state.metrics.load_failures_total += 1;
+        state.metrics.cold_load_duration_micros_total = state
+            .metrics
+            .cold_load_duration_micros_total
+            .saturating_add(duration_micros);
+        state.metrics.cold_load_duration_micros_max = state
+            .metrics
+            .cold_load_duration_micros_max
+            .max(duration_micros);
+    }
+
+    fn record_load_success(&self, state: &mut RegistryState, duration_micros: u64) {
+        state.metrics.load_successes_total += 1;
+        state.metrics.cold_load_duration_micros_total = state
+            .metrics
+            .cold_load_duration_micros_total
+            .saturating_add(duration_micros);
+        state.metrics.cold_load_duration_micros_max = state
+            .metrics
+            .cold_load_duration_micros_max
+            .max(duration_micros);
     }
 
     fn reserve_load_slot_locked(
         &self,
         state: &mut RegistryState,
         generation: &str,
-    ) -> Result<(), PoolRegistryError> {
+    ) -> Result<u64, PoolRegistryError> {
         let resident = state.resident.len();
         let loading = state.loading.len();
         if resident + loading >= self.options.max_resident_generations {
@@ -739,9 +746,11 @@ impl RetainedPoolRegistry {
                 max_total_sqlite_connections: self.options.max_total_sqlite_connections(),
             });
         }
-        state.loading.insert(generation.to_string());
+        state.next_load_id = state.next_load_id.wrapping_add(1);
+        let reservation_id = state.next_load_id;
+        state.loading.insert(generation.to_string(), reservation_id);
         state.metrics.load_attempts_total += 1;
-        Ok(())
+        Ok(reservation_id)
     }
 
     fn load_pool(&self, generation: &str) -> (anyhow::Result<Arc<SearcherPool>>, u64) {
@@ -851,6 +860,52 @@ mod test_hooks {
         };
         if armed {
             panic!("injected test-only panic during load of generation '{generation}'");
+        }
+    }
+
+    fn cleanup_slot() -> &'static Mutex<Option<Pause>> {
+        static CLEANUP: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        CLEANUP.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Arm a one-shot pause immediately after a failed pin cleanup releases
+    /// the registry lock and disarms its LoadingSlot. Used to deterministically
+    /// interleave a successor reservation on the same generation (ABA guard).
+    pub(crate) fn arm_cleanup_pause(
+        index_dir: &Path,
+        generation: &str,
+    ) -> (Receiver<()>, SyncSender<()>) {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        *cleanup_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Pause {
+            index_dir: index_dir.to_path_buf(),
+            generation: generation.to_string(),
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+        });
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) fn maybe_pause_after_cleanup(index_dir: &Path, generation: &str) {
+        let pause = {
+            let mut guard = cleanup_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|pause| pause.index_dir == index_dir && pause.generation == generation)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.entered_tx.send(());
+            let receiver = pause.release_rx.lock().unwrap();
+            let _ = receiver.recv();
         }
     }
 }
@@ -1392,12 +1447,32 @@ mod tests {
         assert!(!registry.release_resident(&gen_c).unwrap());
         assert_eq!(registry.status().releases_total, 0);
 
-        // Releasing the registry reference to non-default B leaves the
-        // external Arc's reader lease alive until that last holder drops.
-        assert!(registry.release_resident(&gen_b).unwrap());
-        assert_eq!(registry.status().releases_total, 1);
-        assert!(!registry.release_resident(&gen_b).unwrap());
-        assert!(registry.get_resident(&gen_b).unwrap().is_none());
+        // External Arc holders keep B's real connections and lease counted in
+        // the bounded capacity ledger: release fails closed while they exist.
+        let error = registry
+            .release_resident(&gen_b)
+            .expect_err("external Arc holders must block release");
+        assert!(
+            matches!(
+                &error,
+                PoolRegistryError::PoolStillReferenced {
+                    generation,
+                    strong_references: 3,
+                } if generation == &gen_b
+            ),
+            "{error}"
+        );
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&gen_a),
+            &[gen_a.as_str(), gen_b.as_str()],
+            &[],
+            1,
+        );
+        assert_eq!(status.release_still_referenced_rejections_total, 1);
+        assert_eq!(status.releases_total, 0);
+        assert!(registry.get_resident(&gen_b).unwrap().is_some());
         assert_eq!(lease_files(index.path(), &gen_b).len(), 1);
         let held = external_b
             .acquire()
@@ -1405,8 +1480,43 @@ mod tests {
         assert_eq!(held.snapshot_id(), gen_b);
         drop(held);
         drop(reused_b);
+        let error = registry
+            .release_resident(&gen_b)
+            .expect_err("remaining external Arc must still block release");
+        assert!(
+            matches!(
+                &error,
+                PoolRegistryError::PoolStillReferenced {
+                    generation,
+                    strong_references: 2,
+                } if generation == &gen_b
+            ),
+            "{error}"
+        );
         assert_eq!(lease_files(index.path(), &gen_b).len(), 1);
         drop(external_b);
+        // The registry map still owns the pool (and its lease) even after the
+        // last external holder drops, so it remains counted and readable.
+        assert_eq!(lease_files(index.path(), &gen_b).len(), 1);
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&gen_a),
+            &[gen_a.as_str(), gen_b.as_str()],
+            &[],
+            1,
+        );
+        assert_eq!(status.release_still_referenced_rejections_total, 2);
+        let resident_b = status
+            .resident_pools
+            .iter()
+            .find(|pool| pool.generation == gen_b)
+            .unwrap();
+        assert_eq!(resident_b.strong_references, 1);
+        assert!(registry.release_resident(&gen_b).unwrap());
+        assert_eq!(registry.status().releases_total, 1);
+        assert!(!registry.release_resident(&gen_b).unwrap());
+        assert!(registry.get_resident(&gen_b).unwrap().is_none());
         assert!(lease_files(index.path(), &gen_b).is_empty());
         let status = registry.status();
         assert_status_gauges(&status, Some(&gen_a), &[gen_a.as_str()], &[], 1);
@@ -1425,5 +1535,82 @@ mod tests {
         drop(registry);
         assert!(lease_files(index.path(), &gen_a).is_empty());
         assert!(lease_files(index.path(), &gen_b).is_empty());
+    }
+
+    #[test]
+    fn stale_loading_guard_does_not_remove_successor_reservation_aba() {
+        let _serial = pause_test_serial();
+        let (_root, index, gen_a, _gen_b, gen_c) = build_fixture();
+        let registry = Arc::new(RetainedPoolRegistry::with_default_options(index.path()).unwrap());
+        let _pool_a = registry.initialize_default(&gen_a).unwrap();
+        let missing = "gen-missing";
+
+        // First operation fails normally and pauses after its state cleanup
+        // (LoadingSlot already disarmed) before returning.
+        let (cleanup_entered, cleanup_release) =
+            test_hooks::arm_cleanup_pause(index.path(), missing);
+        let first_registry = Arc::clone(&registry);
+        let first = std::thread::spawn(move || first_registry.pin_generation(missing));
+        cleanup_entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first failure reached post-cleanup pause");
+
+        // Successor reserves the same generation and pauses inside the real
+        // load path. The old operation's guard has not dropped yet.
+        let (load_entered, load_release) = test_hooks::arm_load_pause(index.path(), missing);
+        let second_registry = Arc::clone(&registry);
+        let second = std::thread::spawn(move || second_registry.pin_generation(missing));
+        load_entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("successor entered paused real load");
+        let status = registry.status();
+        assert_status_gauges(&status, Some(&gen_a), &[gen_a.as_str()], &[missing], 1);
+
+        // Let the old failing operation return and drop its disarmed guard.
+        // It must not remove the successor's reservation.
+        cleanup_release.send(()).unwrap();
+        let first_error = expect_error(first.join().unwrap(), "first missing load must fail");
+        assert!(matches!(first_error, PoolRegistryError::LoadFailed { .. }));
+        let status = registry.status();
+        assert_status_gauges(&status, Some(&gen_a), &[gen_a.as_str()], &[missing], 1);
+        let busy = expect_error(
+            registry.pin_generation(missing),
+            "successor reservation must remain typed busy",
+        );
+        assert!(
+            matches!(busy, PoolRegistryError::LoadInProgress { .. }),
+            "{busy}"
+        );
+        let capacity = expect_error(
+            registry.pin_generation(&gen_c),
+            "successor reservation must still count against capacity",
+        );
+        assert!(
+            matches!(
+                capacity,
+                PoolRegistryError::CapacityExceeded {
+                    resident_generations: 1,
+                    loading_generations: 1,
+                    ..
+                }
+            ),
+            "{capacity}"
+        );
+
+        load_release.send(()).unwrap();
+        let second_error = expect_error(second.join().unwrap(), "successor missing load must fail");
+        assert!(matches!(second_error, PoolRegistryError::LoadFailed { .. }));
+        let status = registry.status();
+        assert_status_gauges(&status, Some(&gen_a), &[gen_a.as_str()], &[], 1);
+        assert_eq!(status.load_attempts_total, 3);
+        assert_eq!(status.load_successes_total, 1);
+        assert_eq!(status.load_failures_total, 2);
+        assert_eq!(status.load_discarded_total, 0);
+        assert_eq!(status.load_in_progress_rejections_total, 1);
+        assert_eq!(status.capacity_rejections_total, 1);
+        assert_eq!(lease_files(index.path(), &gen_a).len(), 1);
+        assert!(lease_files(index.path(), missing).is_empty());
+        let pool_c = registry.pin_generation(&gen_c).unwrap();
+        assert_eq!(pool_c.snapshot_id(), gen_c);
     }
 }

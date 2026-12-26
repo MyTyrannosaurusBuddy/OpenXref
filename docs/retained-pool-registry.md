@@ -29,8 +29,10 @@ let pinned_a: Arc<xref_index::search::SearcherPool> =
 let report = registry.switch_default("gen-A", "gen-B")?;
 let default_b = registry.default_pool()?;
 
-// 仅释放 registry 自己持有的非默认驻留引用；外部持有的 pool/reader 继续
-// 存活并保持其 #57 lease。默认代不可直接 release。
+// 仅当该非默认驻留 pool 没有外部 Arc/PooledSearcher holder 时成功释放
+// registry 自己的引用；外部 holder 存在时 fail-closed 返回 PoolStillReferenced，
+// 不让仍存活的 pool 脱出容量账本，也不会提前释放其 #57 lease。默认代不可
+// 直接 release。
 let released: bool = registry.release_resident("gen-A")?;
 
 // 资源/审计计量（快照，point-in-time）。
@@ -50,21 +52,33 @@ let status = registry.status();
 - `pin_generation(generation)`：显式安全 pin 并返回 `Arc<SearcherPool>`；
   已驻留直接复用（同一 `Arc`，无额外加载/lease），未驻留则做一次有界
   cold load，不改默认指针。外部持有的任意 `Arc` clone 或 `PooledSearcher`
-  都让该 pool 与其 #57 reader lease 在 registry 释放/析构后继续存活。
+  都让该 pool 与其 #57 reader lease 在 registry 析构后继续存活，并使
+  `release_resident` fail-closed（保持 resident/容量/lease 不脱账）。
 - `get_resident(generation)` / `default_generation()` / `default_pool()`：
   只读查询；未驻留返回 `None`/typed 错误，绝不回落或隐式加载另一代。
 - `switch_default(expected, target)`：显式默认代 CAS，详见下节。
-- `release_resident(generation)`：只移除 registry 自己的非默认驻留强引用；
-  默认代返回 `CannotReleaseDefault`，未驻留返回 `Ok(false)`。drop 在 registry
-  lock 外发生；外部 `Arc`/`PooledSearcher` 持有的 pool 与 lease 不受影响。
+- `release_resident(generation)`：仅当该非默认驻留 pool 的 `Arc` 强引用只
+  剩 registry map 自己（`strong_references == 1`）时成功移除并 drop（drop
+  在 registry lock 外）；若存在任何外部 `Arc` clone 或 `PooledSearcher`
+  holder（它们都持有 pool `Arc`），返回 typed
+  `PoolStillReferenced { generation, strong_references }`，resident 池、
+  连接、默认指针与 #57 lease 均不变，并递增审计计数
+  `release_still_referenced_rejections_total`。调用方先 drop 所有外部
+  holder 再重试即可成功释放并腾出容量；没有“退役但脱出账本”的 live pool，
+  也不提供 force-release。默认代返回 `CannotReleaseDefault`，未驻留返回
+  `Ok(false)`。
 - `status()`：返回资源计量与审计计数；`ResidentPoolStatus.workers` 是配置的
   每代只读 SQLite 连接容量（注意现有 `SearcherPool::workers()` 返回的是当前
   idle 连接数，registry 不直接把它当容量；容量来自构造 options），
   `available_connections` 是当前空闲连接数，
-  `strong_references` 是 registry map 加外部 holder 的 `Arc` 强引用数
-  （**瞬时采样**；实现会扣除 `status()` 自身采样临时 clone，但并发下仍只是
-  point-in-time 观察），`has_reader_lease` 表示该 pool 是否持有 required
-  reader lease。
+  `strong_references` 是 registry map 加外部 holder 的 `Arc` 强引用数。
+  `status()` 在 registry lock 内采样（`SearcherPool` 的 idle lock 不会回看
+  registry），不创建采样临时 `Arc` clone，因此不会干扰并发
+  `release_resident` 的外部引用检查；并发下仍只是 point-in-time 观察。
+  `has_reader_lease` 表示该 pool 是否持有 required reader lease；
+  `total_sqlite_connections`/`reserved_sqlite_connections` 统计与容量检查使用
+  同一组 resident + loading 槽位，任何仍存活的 registry-created pool 都在账本
+  内。
 
 ### 安全 generation/pin 校验
 
@@ -89,6 +103,11 @@ let status = registry.status();
 
 - 每代驻留 pool 精确拥有 `workers_per_generation` 个只读 SQLite 连接；
   总驻留连接数为驻留代数 × workers，最多等于配置上限（且不超过硬上限 8）。
+  容量占用以真实 live pool 生命周期为准：外部 `Arc`/`PooledSearcher` 持有
+  非默认 pool 时 `release_resident` 必须拒绝，不能把仍存活的 pool 从账本移除
+  后再 cold load 新 pool；因此显式 release/re-pin 循环、并发 release/load 或
+  仅持 `PooledSearcher` 都不能把实际可 checkout 的 SQLite 连接推过硬上限。
+  最终外部 holder drop 后成功 release 才归还槽位与连接配额。
 - 冷加载在 registry lock **之外**调用现有
   `SearcherPool::open_generation_with_required_lease`；同时为在途加载预留
   一个 generation 槽位与连接数（`reserved_sqlite_connections`），因此并发
@@ -109,13 +128,16 @@ let status = registry.status();
 ## 并发与 CAS 语义
 
 - registry mutex 只保护内存状态转换（默认指针、resident map、loading 集合、
-  审计计数）；所有 `SearcherPool` 加载、lease 获取和 drop 都在锁外，`status()`
-  的 pool 内采样也在释放 registry 锁之后进行。每个在途冷加载由 RAII
-  `LoadingSlot` guard 持有到状态转换完成之后：正常/`Err` 路径仍显式清理
-  loading；若加载路径发生 panic unwind，guard 会取得 registry 锁移除该
-  loading 槽位（不持锁调用 Drop，poison-tolerant），保留默认/resident/
-  lease，只将 `load_failures_total` 加一并让 `reserved_sqlite_connections`
-  回落，不会永久泄漏容量。
+  审计计数）；所有 `SearcherPool` 加载、lease 获取和 drop 都在锁外。每个在途
+  冷加载分配唯一 reservation id 并由 RAII `LoadingSlot` guard 持有到状态转换
+  完成之后：正常路径在仍持有 registry 锁时按自己的 reservation id 移除槽位
+  并 disarm guard，因此旧 guard 之后绝不会误删同名 generation 的后继
+  reservation（ABA 安全）；panic unwind 时 armed guard 取得 registry 锁（不
+  持锁调用 Drop，poison-tolerant），仅当槽位仍属于自己 reservation id 时移除
+  并 `load_failures_total += 1`，保留默认/resident/lease，让
+  `reserved_sqlite_connections` 回落。失败/竞态 discard 的未发布 pool 的真实
+  连接与 lease 先完成 drop，之后才释放其 loading 槽位，不会在丢弃旧 pool
+  期间开放同名/容量槽位给新 cold load。
 - 同一 generation 并发加载：已有在途加载时返回 typed
   `LoadInProgress`（`loading_generations` 可见；带 busy 计数）；不阻塞等待、
   不重复加载。并发加载不同 generation 各自占用一个预留容量槽位，受总上限约束。
@@ -145,12 +167,13 @@ let status = registry.status();
   在进入加载时递增。
 - 已有显式 pin 的 `Arc<SearcherPool>`/`PooledSearcher` 永不因默认代切换而
   改针：A→B 后旧 A reader 仍读 A，新 `default_pool()` 才读 B；A→B→A 也复用
-  原 A pool，不会隐式重新 pin 任何外部 reader。显式 `release_resident` 后再次
-  `pin_generation` 同一代则是一次新的 cold load（新 pool/新 lease），这是显式
-  重新获取，不是默认 fallback。
+  原 A pool，不会隐式重新 pin 任何外部 reader。只有在没有外部 holder 时成功
+  `release_resident` 后再次 `pin_generation` 同一代才是一次新的 cold load
+  （新 pool/新 lease），这是显式重新获取，不是默认 fallback；存在外部 holder
+  时 release 被拒绝，该代继续驻留并计入容量。
 - 默认代不可被 `release_resident` 释放，保证默认指针始终指向已驻留 pool；
-  需要替换默认只能通过成功的 `switch_default`。显式释放非默认代后无需主动
-  回收/删除，留待后续票评估。
+  需要替换默认只能通过成功的 `switch_default`。显式释放非默认代（且无外部
+  holder）后无需主动回收/删除，留待后续票评估。
 
 ## Reader lease 与旧代存续条件
 
@@ -159,10 +182,12 @@ let status = registry.status();
   cold load 失败为 `LoadFailed`，不会生成无 lease 的驻留 pool。其他调用方原有
   `SearcherPool::open_generation` 的 advisory 降级行为不变。
 - registry 驻留的旧默认代不会因切到新默认代而自动释放：它的 resident 引用与
-  #57 lease 一直存在，直到显式 `release_resident` 且最后一个外部 `Arc` /
-  `PooledSearcher` 释放；外部 reader 即使先于 registry 释放也继续保有其 pool
-  与 lease。最后一个持有者释放后，`ReaderLease::drop` 按现有协议解锁并删除该
-  lease 文件/空目录。
+  #57 lease 一直存在。存在外部 `Arc` / `PooledSearcher` holder 时
+  `release_resident` 返回 `PoolStillReferenced` 并保持 resident/容量/lease；
+  只有外部 holder 全部 drop 后再次 release 成功，才会 drop registry map 的
+  最后一个 pool 引用并让 `ReaderLease::drop` 按现有协议解锁、删除 lease 文件/
+  空目录。若直接析构 registry，外部 holder 仍继续持有自己的 pool 与 lease，
+  并在 gc-plan 中受保护。
 - `xref gc-plan` 继续观察 `.reader-leases/<generation>/*.lease`：持有中的 A/B
   pool（无论来自 registry 还是外部 `Arc`）都会以 `active_reader_lease` 保护
   对应 generation 及其依赖闭包；registry 不删除任何 generation/pack，也不调用
@@ -202,19 +227,22 @@ let status = registry.status();
 
 ## 验证覆盖
 
-- `crates/xref-index/src/pool_registry.rs` 单元测试（8 项）覆盖：options 默认/
+- `crates/xref-index/src/pool_registry.rs` 单元测试（9 项）覆盖：options 默认/
   硬上限/非法值与缺失 root 不创建目录；真实 `SearcherPool` 加载的同代并发
   typed busy 与加载预留容量；失败初始化/非法 pin 保持空 registry 与审计计数；
   初始化竞态丢弃失败方 pool 与其 lease；冷切换第二次 expected 校验失败丢弃
   未发布目标而保留新默认；`initialize_default` 接管既有显式 pin 不重载；
-  resident 复用、非默认释放、外部 `Arc` 保持 lease、status strong reference
-  精确计数与最后释放后 lease 清理；真实加载路径 panic unwind 时 RAII
-  `LoadingSlot` 清除 loading 槽位（default/resident 不变、attempts 已计、
-  success 未计、failure 计数与 reserved 回落、容量不永久泄漏、同代重试成功）。
-  并发测试的加载暂停/加载 panic 钩子仅 `#[cfg(test)]` 用于驱动真实
-  `SearcherPool` 加载路径（不是 mock pool），按 index root+generation 匹配。
+  resident 复用、外部 `Arc` 存在时 `release_resident` 拒绝并保持 resident/
+  容量/lease、外部全部 drop 后 release 成功并清理 lease、status strong
+  reference 精确计数；真实加载路径 panic unwind 时 RAII `LoadingSlot` 清除
+  loading 槽位（default/resident 不变、attempts 已计、success 未计、failure
+  计数与 reserved 回落、容量不永久泄漏、同代重试成功）；确定性 barrier 测试
+  旧失败操作的 disarmed guard 不会删除同名 generation 后继 reservation
+  （后继 typed busy、容量仍占、结束后计数/lease 正常）。并发测试的加载暂停/
+  cleanup pause/加载 panic 钩子仅 `#[cfg(test)]` 用于驱动真实 `SearcherPool`
+  加载路径（不是 mock pool），按 index root+generation 匹配。
 - `crates/xref-cli/tests/pool_registry_cli.rs` 真实公开临时 Git A/B/C 测试
-  （3 项）覆盖：
+  （4 项）覆盖：
   - B 的 manifest 引用 A 的 content pack、C 引用 B pack；dirty worktree 与未来
     C 内容隔离；使用真实 `SearcherPool` 的 `read_file`/search 与 raw Git blob
     逐字节/标记对拍；
@@ -222,9 +250,17 @@ let status = registry.status();
     新默认 B；A/B 显式 pin 复用同 `Arc`；B→A→B 合格回滚复用驻留 pool；
     noop、wrong expected、C 因默认 2 容量超限拒绝（不因 C 是磁盘 `CURRENT`
     而隐式加载）；
-  - 释放 registry 的 A 引用/析构整个 registry 后外部 A/B reader 继续读取且
-    lease 保留，`xref gc-plan` 以 `active_reader_lease` 保护 A/B；逐个释放最后
-    持有者后 lease 清理、`gc-plan` 回到 registry unavailable；
+  - 外部 A reader 存在时 `release_resident(A)` 以 `PoolStillReferenced`
+    fail-closed 且 A 继续驻留/计入容量/lease 保留；析构整个 registry 后外部
+    A/B reader 继续读取且 lease 保留，`xref gc-plan` 以 `active_reader_lease`
+    保护 A/B；逐个释放最后持有者后 lease 清理、`gc-plan` 回到 registry
+    unavailable；
+  - 真实 2 代 ×4 workers（硬上限 8）容量反例：A 外部 Arc 持有 + release/re-pin
+    4 轮与并发 release refusal/pin 16 轮均不产生新 pool/连接/lease、A 始终
+    驻留计满 8 连接、第 5 个 acquire 为 None、C admission 容量拒绝；仅
+    `PooledSearcher` 持有也拒绝 release；drop 全部外部 holder 后 release 成功
+    归还 4 连接/lease，C 可加载占满 8；drop registry 后外部 B holder 继续持
+    有 lease，最后 drop B 才清理；
   - 损坏 manifest、损坏 SQLite、真实缺失 pack、错 SQLite binding 均经
     `pin_generation` 与 `switch_default` 双入口失败，旧默认/指针/gauges 保持，
     失败/尝试审计计数递增，无坏代 resident/lease；随后有效切换到 B 正常；
@@ -236,9 +272,9 @@ let status = registry.status();
     字节不变。
 - 本地 Windows 实跑命令与结果：
   - `cargo test -p xref-index --lib pool_registry::tests:: -- --test-threads=1`
-    → **8 passed**；
+    → **9 passed**；
   - `cargo test -p xref-cli --test pool_registry_cli -- --test-threads=1`
-    → **3 passed**；
+    → **4 passed**；
   - `cargo clippy --locked --workspace --all-targets -- -D warnings` → 通过。
 - 真实 Linux/Windows/macOS CI 由 `.github/workflows/ci.yml` 与
   `.github/workflows/ci-macos.yml` 运行；CI 取消不视为通过，实际结果以对应

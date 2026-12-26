@@ -745,13 +745,34 @@ fn pool_registry_real_git_abc_switch_paused_reader_rollback_leases_and_gc_plan()
             .any(|reason| reason == "active_reader_lease"));
     }
 
-    // Releasing the registry's A reference must not release the external A
-    // pool/reader lease; B remains the registry default.
-    assert!(registry.release_resident(&fx.gen_a).unwrap());
+    // Releasing the registry's A reference must not drop the external A
+    // pool/connection lease from the bounded capacity ledger: while external
+    // holders exist release fails closed with PoolStillReferenced and A stays
+    // counted as resident.
+    let error = registry
+        .release_resident(&fx.gen_a)
+        .expect_err("external A holders must block release");
+    assert!(
+        matches!(
+            &error,
+            PoolRegistryError::PoolStillReferenced {
+                generation,
+                strong_references,
+            } if generation == &fx.gen_a && *strong_references >= 2
+        ),
+        "{error}"
+    );
     let status = registry.status();
-    assert_status_gauges(&status, Some(&fx.gen_b), &[fx.gen_b.as_str()], &[], 1);
-    assert_eq!(status.releases_total, 1);
-    assert!(registry.get_resident(&fx.gen_a).unwrap().is_none());
+    assert_status_gauges(
+        &status,
+        Some(&fx.gen_b),
+        &[fx.gen_a.as_str(), fx.gen_b.as_str()],
+        &[],
+        1,
+    );
+    assert_eq!(status.releases_total, 0);
+    assert_eq!(status.release_still_referenced_rejections_total, 1);
+    assert!(registry.get_resident(&fx.gen_a).unwrap().is_some());
     assert_eq!(lease_files(idx, &fx.gen_a).len(), 1);
     assert_eq!(lease_files(idx, &fx.gen_b).len(), 1);
     let external_a_reader = pin_a.acquire().expect("external A pool still works");
@@ -1278,6 +1299,303 @@ fn pool_registry_real_git_concurrent_cas_and_worker_connection_bounds() {
     drop(registry);
     assert!(lease_files(idx, &fx.gen_a).is_empty());
     assert!(lease_files(idx, &fx.gen_b).is_empty());
+    assert_eq!(fs::read(idx.join("CURRENT")).unwrap(), current_before);
+    assert_tree_snapshot_eq(
+        &tree_snapshot(&idx.join("generations")),
+        &generations_before,
+    );
+}
+
+#[test]
+fn pool_registry_real_git_release_refuses_external_holders_and_bounds_live_connections() {
+    let fx = build_abc_fixture();
+    let idx = fx.index();
+    let current_before = fs::read(idx.join("CURRENT")).unwrap();
+    let generations_before = tree_snapshot(&idx.join("generations"));
+    let registry = Arc::new(
+        RetainedPoolRegistry::new(
+            idx,
+            RetainedPoolRegistryOptions {
+                max_resident_generations: 2,
+                workers_per_generation: 4,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(registry.options().max_total_sqlite_connections(), 8);
+    let external_a = registry.initialize_default(&fx.gen_a).unwrap();
+    let report_b = registry.switch_default(&fx.gen_a, &fx.gen_b).unwrap();
+    assert!(report_b.target_loaded_cold);
+    assert_eq!(external_a.available_connections(), 4);
+    assert_eq!(report_b.pool.available_connections(), 4);
+    let status = registry.status();
+    assert_status_gauges(
+        &status,
+        Some(&fx.gen_b),
+        &[fx.gen_a.as_str(), fx.gen_b.as_str()],
+        &[],
+        4,
+    );
+    assert_eq!(status.max_total_sqlite_connections, 8);
+    assert_eq!(status.total_sqlite_connections, 8);
+    assert_eq!(status.reserved_sqlite_connections, 8);
+    assert_eq!(status.load_attempts_total, 2);
+    assert_eq!(status.load_successes_total, 2);
+    assert_eq!(status.release_still_referenced_rejections_total, 0);
+    assert_eq!(lease_files(idx, &fx.gen_a).len(), 1);
+    assert_eq!(lease_files(idx, &fx.gen_b).len(), 1);
+
+    // Repeated release/re-pin with an external A Arc never drops A from the
+    // capacity ledger and never reloads or creates extra pools/leases.
+    for expected_rejections in 1..=4u64 {
+        let error = registry
+            .release_resident(&fx.gen_a)
+            .expect_err("external A Arc must block release");
+        assert!(
+            matches!(
+                &error,
+                PoolRegistryError::PoolStillReferenced {
+                    generation,
+                    strong_references,
+                } if generation == &fx.gen_a && *strong_references >= 2
+            ),
+            "{error}"
+        );
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&fx.gen_b),
+            &[fx.gen_a.as_str(), fx.gen_b.as_str()],
+            &[],
+            4,
+        );
+        assert_eq!(
+            status.release_still_referenced_rejections_total,
+            expected_rejections
+        );
+        assert_eq!(status.releases_total, 0);
+        assert_eq!(status.load_attempts_total, 2);
+        let pinned = registry.pin_generation(&fx.gen_a).unwrap();
+        assert!(Arc::ptr_eq(&pinned, &external_a));
+        assert_eq!(lease_files(idx, &fx.gen_a).len(), 1);
+        drop(pinned);
+    }
+
+    // The two real 4-worker pools own exactly eight connections; the fifth
+    // connection attempt on A is None while four are checked out.
+    let a_connections: Vec<_> = (0..4)
+        .map(|_| external_a.acquire().expect("A worker connection"))
+        .collect();
+    assert!(external_a.acquire().is_none());
+    for connection in &a_connections {
+        assert_eq!(connection.read_file("src/a.c").unwrap(), fx.raw_a);
+    }
+    drop(a_connections);
+    assert_eq!(external_a.available_connections(), 4);
+
+    // C admission is rejected while A (externally held) and B are live.
+    let before_capacity = registry.status();
+    let pin_error = match registry.pin_generation(&fx.gen_c) {
+        Ok(_) => panic!("C must be capacity-rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &pin_error,
+            PoolRegistryError::CapacityExceeded {
+                generation,
+                resident_generations: 2,
+                loading_generations: 0,
+                max_resident_generations: 2,
+                workers_per_generation: 4,
+                max_total_sqlite_connections: 8,
+            } if generation == &fx.gen_c
+        ),
+        "{pin_error}"
+    );
+    let switch_error = match registry.switch_default(&fx.gen_b, &fx.gen_c) {
+        Ok(_) => panic!("C switch must be capacity-rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &switch_error,
+            PoolRegistryError::CapacityExceeded { generation, .. }
+                if generation == &fx.gen_c
+        ),
+        "{switch_error}"
+    );
+    let after_capacity = registry.status();
+    assert_status_gauges(
+        &after_capacity,
+        Some(&fx.gen_b),
+        &[fx.gen_a.as_str(), fx.gen_b.as_str()],
+        &[],
+        4,
+    );
+    assert_eq!(
+        after_capacity.capacity_rejections_total,
+        before_capacity.capacity_rejections_total + 2
+    );
+    assert_eq!(after_capacity.load_attempts_total, 2);
+    assert!(lease_files(idx, &fx.gen_c).is_empty());
+
+    // Concurrent release refusal and resident pin/reuse while external A is
+    // held: all releases fail closed, all pins reuse the same pool, and no
+    // capacity/lease/load counters drift.
+    let before_concurrent_rejections = registry.status().release_still_referenced_rejections_total;
+    for _ in 0..16 {
+        let barrier = Arc::new(Barrier::new(2));
+        let release_registry = Arc::clone(&registry);
+        let pin_registry = Arc::clone(&registry);
+        let release_barrier = Arc::clone(&barrier);
+        let pin_barrier = Arc::clone(&barrier);
+        let release_gen = fx.gen_a.clone();
+        let pin_gen = fx.gen_a.clone();
+        let release_thread = thread::spawn(move || {
+            release_barrier.wait();
+            release_registry.release_resident(&release_gen)
+        });
+        let pin_thread = thread::spawn(move || {
+            pin_barrier.wait();
+            pin_registry.pin_generation(&pin_gen)
+        });
+        let release_result = release_thread.join().unwrap();
+        let pin_result = pin_thread.join().unwrap();
+        let release_error = match release_result {
+            Ok(_) => panic!("external A must block concurrent release"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                &release_error,
+                PoolRegistryError::PoolStillReferenced { generation, .. }
+                    if generation == &fx.gen_a
+            ),
+            "{release_error}"
+        );
+        let pinned = match pin_result {
+            Ok(pool) => pool,
+            Err(error) => panic!("resident A pin failed: {error}"),
+        };
+        assert!(Arc::ptr_eq(&pinned, &external_a));
+        drop(pinned);
+    }
+    let after_concurrent = registry.status();
+    assert_status_gauges(
+        &after_concurrent,
+        Some(&fx.gen_b),
+        &[fx.gen_a.as_str(), fx.gen_b.as_str()],
+        &[],
+        4,
+    );
+    assert_eq!(
+        after_concurrent.release_still_referenced_rejections_total,
+        before_concurrent_rejections + 16
+    );
+    assert_eq!(after_concurrent.releases_total, 0);
+    assert_eq!(after_concurrent.load_attempts_total, 2);
+    assert_eq!(after_concurrent.load_successes_total, 2);
+    assert_eq!(lease_files(idx, &fx.gen_a).len(), 1);
+    assert_eq!(lease_files(idx, &fx.gen_b).len(), 1);
+
+    // Even after dropping the returned external A Arc, the registry map still
+    // owns A's pool/lease. A PooledSearcher alone (no direct Arc variable) is
+    // an external holder and must also block release.
+    drop(external_a);
+    assert_eq!(lease_files(idx, &fx.gen_a).len(), 1);
+    let pooled_reader = {
+        let pinned = registry.pin_generation(&fx.gen_a).unwrap();
+        assert_eq!(pinned.available_connections(), 4);
+        pinned.acquire().expect("A pooled reader")
+    };
+    assert_eq!(pooled_reader.snapshot_id(), fx.gen_a);
+    assert_eq!(pooled_reader.read_file("src/a.c").unwrap(), fx.raw_a);
+    let before_pooled_rejections = registry.status().release_still_referenced_rejections_total;
+    let pooled_error = registry
+        .release_resident(&fx.gen_a)
+        .expect_err("PooledSearcher holder must block release");
+    assert!(
+        matches!(
+            &pooled_error,
+            PoolRegistryError::PoolStillReferenced {
+                generation,
+                strong_references: 2,
+            } if generation == &fx.gen_a
+        ),
+        "{pooled_error}"
+    );
+    let status = registry.status();
+    assert_status_gauges(
+        &status,
+        Some(&fx.gen_b),
+        &[fx.gen_a.as_str(), fx.gen_b.as_str()],
+        &[],
+        4,
+    );
+    assert_eq!(
+        status.release_still_referenced_rejections_total,
+        before_pooled_rejections + 1
+    );
+    assert_eq!(status.releases_total, 0);
+    assert!(registry.get_resident(&fx.gen_a).unwrap().is_some());
+    assert_eq!(lease_files(idx, &fx.gen_a).len(), 1);
+
+    // Dropping the last external holder leaves only the registry map; release
+    // now succeeds, frees A's four connections/lease, and C can be admitted.
+    drop(pooled_reader);
+    assert!(registry.release_resident(&fx.gen_a).unwrap());
+    let status = registry.status();
+    assert_status_gauges(&status, Some(&fx.gen_b), &[fx.gen_b.as_str()], &[], 4);
+    assert_eq!(status.total_sqlite_connections, 4);
+    assert_eq!(status.reserved_sqlite_connections, 4);
+    assert_eq!(status.releases_total, 1);
+    assert_eq!(status.load_attempts_total, 2);
+    assert!(registry.get_resident(&fx.gen_a).unwrap().is_none());
+    assert!(lease_files(idx, &fx.gen_a).is_empty());
+    assert_eq!(lease_files(idx, &fx.gen_b).len(), 1);
+
+    let pool_c = registry.pin_generation(&fx.gen_c).unwrap();
+    assert_eq!(pool_c.available_connections(), 4);
+    assert_eq!(pool_c.snapshot_id(), fx.gen_c);
+    let status = registry.status();
+    assert_status_gauges(
+        &status,
+        Some(&fx.gen_b),
+        &[fx.gen_b.as_str(), fx.gen_c.as_str()],
+        &[],
+        4,
+    );
+    assert_eq!(status.total_sqlite_connections, 8);
+    assert_eq!(status.reserved_sqlite_connections, 8);
+    assert_eq!(status.max_total_sqlite_connections, 8);
+    assert_eq!(status.load_attempts_total, 3);
+    assert_eq!(status.load_successes_total, 3);
+    assert_eq!(lease_files(idx, &fx.gen_c).len(), 1);
+
+    drop(pool_c);
+    assert!(registry.release_resident(&fx.gen_c).unwrap());
+    let status = registry.status();
+    assert_status_gauges(&status, Some(&fx.gen_b), &[fx.gen_b.as_str()], &[], 4);
+    assert_eq!(status.total_sqlite_connections, 4);
+    assert_eq!(status.releases_total, 2);
+    assert!(lease_files(idx, &fx.gen_c).is_empty());
+
+    // Dropping the registry while an external B holder remains keeps B's pool
+    // and lease alive; dropping the last external B holder releases them.
+    drop(registry);
+    assert_eq!(lease_files(idx, &fx.gen_b).len(), 1);
+    let held_b = report_b
+        .pool
+        .acquire()
+        .expect("external B connection after registry drop");
+    assert_eq!(held_b.snapshot_id(), fx.gen_b);
+    assert_eq!(held_b.read_file("src/a.c").unwrap(), fx.raw_b);
+    drop(held_b);
+    assert_eq!(lease_files(idx, &fx.gen_b).len(), 1);
+    drop(report_b);
+    assert!(lease_files(idx, &fx.gen_b).is_empty());
+
     assert_eq!(fs::read(idx.join("CURRENT")).unwrap(), current_before);
     assert_tree_snapshot_eq(
         &tree_snapshot(&idx.join("generations")),
