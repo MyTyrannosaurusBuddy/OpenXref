@@ -614,11 +614,15 @@ impl RetainedPoolRegistry {
 
     /// Release the registry's own strong reference to a non-default resident
     /// pool only when no external `Arc<SearcherPool>`/`PooledSearcher` holder
-    /// remains. Refusing while external holders exist keeps the pool's actual
-    /// connections and #57 reader lease counted against the bounded capacity
-    /// ledger (there is no unbounded retired/out-of-ledger pool). Callers must
-    /// drop external holders first and retry; no disk generation/pack/pointer
-    /// deletion occurs.
+    /// remains. The ownership check and teardown are one registry-locked
+    /// critical section: remove the map's `Arc`, consume it with atomic
+    /// `Arc::try_unwrap` (a raced Weak upgrade or external strong holder makes
+    /// `try_unwrap` fail and restores the map entry unchanged), then drop the
+    /// owned `SearcherPool` (real SQLite connections + #57 lease) before
+    /// releasing the registry lock/capacity slot. Therefore no Weak upgrade can
+    /// resurrect a released pool and no concurrent cold load can observe the
+    /// freed capacity before the old connections/lease are actually closed.
+    /// No disk generation/pack/pointer deletion occurs.
     pub fn release_resident(&self, generation: &str) -> Result<bool, PoolRegistryError> {
         validate_generation_pin(generation)?;
         let mut state = self.lock_state();
@@ -633,22 +637,31 @@ impl RetainedPoolRegistry {
                 generation: generation.to_string(),
             });
         }
-        let Some(pool) = state.resident.get(generation) else {
+        let Some(pool_arc) = state.resident.remove(generation) else {
             return Ok(false);
         };
-        let strong_references = Arc::strong_count(pool);
-        if strong_references > 1 {
-            state.metrics.release_still_referenced_rejections_total += 1;
-            return Err(PoolRegistryError::PoolStillReferenced {
-                generation: generation.to_string(),
-                strong_references,
-            });
+        #[cfg(test)]
+        test_hooks::maybe_pause_before_try_unwrap(&self.index_dir, generation);
+        match Arc::try_unwrap(pool_arc) {
+            Ok(pool) => {
+                state.metrics.releases_total += 1;
+                #[cfg(test)]
+                test_hooks::maybe_pause_before_release_drop(&self.index_dir, generation);
+                // Drop the real pool/SQLite connections/lease while still
+                // holding the registry lock so capacity cannot be reused early.
+                drop(pool);
+                Ok(true)
+            }
+            Err(restored) => {
+                let strong_references = Arc::strong_count(&restored);
+                state.resident.insert(generation.to_string(), restored);
+                state.metrics.release_still_referenced_rejections_total += 1;
+                Err(PoolRegistryError::PoolStillReferenced {
+                    generation: generation.to_string(),
+                    strong_references,
+                })
+            }
         }
-        let removed = state.resident.remove(generation);
-        state.metrics.releases_total += 1;
-        drop(state);
-        drop(removed);
-        Ok(true)
     }
 
     /// Snapshot of resource gauges and audit counters. Samples resident
@@ -861,6 +874,77 @@ mod test_hooks {
         if armed {
             panic!("injected test-only panic during load of generation '{generation}'");
         }
+    }
+
+    fn release_before_try_slot() -> &'static Mutex<Option<Pause>> {
+        static RELEASE_BEFORE_TRY: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        RELEASE_BEFORE_TRY.get_or_init(|| Mutex::new(None))
+    }
+
+    fn release_before_drop_slot() -> &'static Mutex<Option<Pause>> {
+        static RELEASE_BEFORE_DROP: OnceLock<Mutex<Option<Pause>>> = OnceLock::new();
+        RELEASE_BEFORE_DROP.get_or_init(|| Mutex::new(None))
+    }
+
+    fn arm_pause_slot(
+        slot: &'static Mutex<Option<Pause>>,
+        index_dir: &Path,
+        generation: &str,
+    ) -> (Receiver<()>, SyncSender<()>) {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Pause {
+            index_dir: index_dir.to_path_buf(),
+            generation: generation.to_string(),
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+        });
+        (entered_rx, release_tx)
+    }
+
+    fn maybe_pause_slot(slot: &'static Mutex<Option<Pause>>, index_dir: &Path, generation: &str) {
+        let pause = {
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|pause| pause.index_dir == index_dir && pause.generation == generation)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.entered_tx.send(());
+            let receiver = pause.release_rx.lock().unwrap();
+            let _ = receiver.recv();
+        }
+    }
+
+    /// Pause release_resident after removing the registry map Arc and before
+    /// the atomic Arc::try_unwrap, while the registry lock is held.
+    pub(crate) fn arm_release_before_try_pause(
+        index_dir: &Path,
+        generation: &str,
+    ) -> (Receiver<()>, SyncSender<()>) {
+        arm_pause_slot(release_before_try_slot(), index_dir, generation)
+    }
+
+    pub(crate) fn maybe_pause_before_try_unwrap(index_dir: &Path, generation: &str) {
+        maybe_pause_slot(release_before_try_slot(), index_dir, generation);
+    }
+
+    /// Pause release_resident after successful Arc::try_unwrap and before
+    /// dropping the real pool/SQLite/lease, while the registry lock is held.
+    pub(crate) fn arm_release_before_drop_pause(
+        index_dir: &Path,
+        generation: &str,
+    ) -> (Receiver<()>, SyncSender<()>) {
+        arm_pause_slot(release_before_drop_slot(), index_dir, generation)
+    }
+
+    pub(crate) fn maybe_pause_before_release_drop(index_dir: &Path, generation: &str) {
+        maybe_pause_slot(release_before_drop_slot(), index_dir, generation);
     }
 
     fn cleanup_slot() -> &'static Mutex<Option<Pause>> {
@@ -1612,5 +1696,221 @@ mod tests {
         assert!(lease_files(index.path(), missing).is_empty());
         let pool_c = registry.pin_generation(&gen_c).unwrap();
         assert_eq!(pool_c.snapshot_id(), gen_c);
+    }
+
+    #[test]
+    fn release_resident_weak_upgrade_before_try_unwrap_restores_map_entry() {
+        let _serial = pause_test_serial();
+        let (_root, index, gen_a, gen_b, gen_c) = build_fixture();
+        let registry = Arc::new(
+            RetainedPoolRegistry::new(
+                index.path(),
+                RetainedPoolRegistryOptions {
+                    max_resident_generations: 2,
+                    workers_per_generation: 4,
+                },
+            )
+            .unwrap(),
+        );
+        let pool_a = registry.initialize_default(&gen_a).unwrap();
+        let report_b = registry.switch_default(&gen_a, &gen_b).unwrap();
+        assert!(report_b.target_loaded_cold);
+        assert_eq!(pool_a.available_connections(), 4);
+        assert_eq!(report_b.pool.available_connections(), 4);
+        let weak_a = Arc::downgrade(&pool_a);
+        drop(pool_a);
+
+        let (entered_rx, release_tx) =
+            test_hooks::arm_release_before_try_pause(index.path(), &gen_a);
+        let release_registry = Arc::clone(&registry);
+        let gen_a_for_thread = gen_a.clone();
+        let release_thread =
+            std::thread::spawn(move || release_registry.release_resident(&gen_a_for_thread));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("release must reach pre-try_unwrap pause");
+        // Weak::upgrade wins before Arc::try_unwrap: it creates a real
+        // external strong holder while the registry lock is held.
+        let upgraded = weak_a
+            .upgrade()
+            .expect("Weak upgrade must win before try_unwrap");
+        assert_eq!(upgraded.snapshot_id(), gen_a);
+        release_tx.send(()).unwrap();
+        let error = release_thread
+            .join()
+            .unwrap()
+            .expect_err("raced Weak must block release");
+        assert!(
+            matches!(
+                &error,
+                PoolRegistryError::PoolStillReferenced {
+                    generation,
+                    strong_references: 2,
+                } if generation == &gen_a
+            ),
+            "{error}"
+        );
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&gen_b),
+            &[gen_a.as_str(), gen_b.as_str()],
+            &[],
+            4,
+        );
+        assert_eq!(status.total_sqlite_connections, 8);
+        assert_eq!(status.releases_total, 0);
+        assert_eq!(status.release_still_referenced_rejections_total, 1);
+        assert!(registry.get_resident(&gen_a).unwrap().is_some());
+        assert_eq!(lease_files(index.path(), &gen_a).len(), 1);
+        assert_eq!(lease_files(index.path(), &gen_b).len(), 1);
+        // A+B already own the full hard cap (2 * 4 = 8); the upgraded Weak
+        // holder blocks release and C admission stays capacity-rejected.
+        let capacity_error = expect_error(
+            registry.pin_generation(&gen_c),
+            "C must be rejected while A+B are live",
+        );
+        assert!(
+            matches!(capacity_error, PoolRegistryError::CapacityExceeded { .. }),
+            "{capacity_error}"
+        );
+        assert!(lease_files(index.path(), &gen_c).is_empty());
+
+        // Dropping the upgraded strong holder allows atomic release; Weak can
+        // never resurrect the pool after try_unwrap succeeds, and C can use the
+        // freed 4-connection slot while staying under the hard cap.
+        drop(upgraded);
+        assert!(registry.release_resident(&gen_a).unwrap());
+        assert!(weak_a.upgrade().is_none());
+        assert!(lease_files(index.path(), &gen_a).is_empty());
+        let status = registry.status();
+        assert_status_gauges(&status, Some(&gen_b), &[gen_b.as_str()], &[], 4);
+        assert_eq!(status.total_sqlite_connections, 4);
+        assert_eq!(status.releases_total, 1);
+        assert_eq!(lease_files(index.path(), &gen_b).len(), 1);
+        let pool_c = registry.pin_generation(&gen_c).unwrap();
+        assert_eq!(pool_c.snapshot_id(), gen_c);
+        assert_eq!(pool_c.available_connections(), 4);
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&gen_b),
+            &[gen_b.as_str(), gen_c.as_str()],
+            &[],
+            4,
+        );
+        assert_eq!(status.total_sqlite_connections, 8);
+        assert_eq!(lease_files(index.path(), &gen_c).len(), 1);
+    }
+
+    #[test]
+    fn release_resident_drop_window_invalidates_weak_and_blocks_admission() {
+        let _serial = pause_test_serial();
+        let (_root, index, gen_a, gen_b, gen_c) = build_fixture();
+        let registry = Arc::new(RetainedPoolRegistry::with_default_options(index.path()).unwrap());
+        let pool_a = registry.initialize_default(&gen_a).unwrap();
+        let _report_b = registry.switch_default(&gen_a, &gen_b).unwrap();
+        let weak_a = Arc::downgrade(&pool_a);
+        drop(pool_a);
+
+        let (entered_rx, release_tx) =
+            test_hooks::arm_release_before_drop_pause(index.path(), &gen_a);
+        let release_registry = Arc::clone(&registry);
+        let gen_a_for_thread = gen_a.clone();
+        let release_thread =
+            std::thread::spawn(move || release_registry.release_resident(&gen_a_for_thread));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("release must reach pre-drop pause");
+        // Arc::try_unwrap already succeeded; old Weak can no longer upgrade.
+        assert!(weak_a.upgrade().is_none());
+        // C admission (and same-generation re-pin) must not observe the freed
+        // capacity until the real SQLite/lease drop completes.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let pin_registry = Arc::clone(&registry);
+        let gen_c_for_thread = gen_c.clone();
+        let pin_thread = std::thread::spawn(move || {
+            let result = pin_registry.pin_generation(&gen_c_for_thread);
+            let _ = done_tx.send(result.is_ok());
+            result
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "cold admission must stay blocked while release drop is in progress"
+        );
+        release_tx.send(()).unwrap();
+        assert!(release_thread.join().unwrap().unwrap());
+        let pool_c = pin_thread
+            .join()
+            .unwrap()
+            .expect("C admission succeeds after release drop completes");
+        assert_eq!(pool_c.snapshot_id(), gen_c);
+        assert!(lease_files(index.path(), &gen_a).is_empty());
+        assert_eq!(lease_files(index.path(), &gen_c).len(), 1);
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&gen_b),
+            &[gen_b.as_str(), gen_c.as_str()],
+            &[],
+            1,
+        );
+        assert_eq!(status.releases_total, 1);
+        assert_eq!(status.release_still_referenced_rejections_total, 0);
+
+        // Same-generation admission during release is also blocked until the
+        // old pool is fully torn down; after release it cold-loads a fresh A
+        // within capacity (B + new A <= 2) and the old Weak still cannot
+        // resurrect the old pool.
+        drop(pool_c);
+        assert!(registry.release_resident(&gen_c).unwrap());
+        let new_a_before_release = registry.pin_generation(&gen_a).unwrap();
+        let weak_new_a = Arc::downgrade(&new_a_before_release);
+        drop(new_a_before_release);
+        let (entered_rx, release_tx) =
+            test_hooks::arm_release_before_drop_pause(index.path(), &gen_a);
+        let release_registry = Arc::clone(&registry);
+        let gen_a_for_thread = gen_a.clone();
+        let release_thread =
+            std::thread::spawn(move || release_registry.release_resident(&gen_a_for_thread));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("second release must reach pre-drop pause");
+        assert!(weak_new_a.upgrade().is_none());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let pin_registry = Arc::clone(&registry);
+        let gen_a_for_thread = gen_a.clone();
+        let pin_thread = std::thread::spawn(move || {
+            let result = pin_registry.pin_generation(&gen_a_for_thread);
+            let snapshot = result
+                .as_ref()
+                .ok()
+                .map(|pool| pool.snapshot_id().to_string());
+            let _ = done_tx.send((result.is_ok(), snapshot));
+            result
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "same-generation admission must stay blocked while release drop is in progress"
+        );
+        release_tx.send(()).unwrap();
+        assert!(release_thread.join().unwrap().unwrap());
+        let new_a = pin_thread
+            .join()
+            .unwrap()
+            .expect("same-generation pin succeeds after release drop completes");
+        assert_eq!(new_a.snapshot_id(), gen_a);
+        assert_eq!(lease_files(index.path(), &gen_a).len(), 1);
+        assert!(weak_a.upgrade().is_none());
+        assert!(weak_new_a.upgrade().is_none());
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&gen_b),
+            &[gen_a.as_str(), gen_b.as_str()],
+            &[],
+            1,
+        );
+        assert_eq!(status.releases_total, 3);
     }
 }
