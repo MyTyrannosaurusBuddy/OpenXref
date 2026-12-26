@@ -956,6 +956,33 @@ async fn concurrent_continuation_while_delivery_pending_is_busy_and_fails_closed
         .await
         .expect("first continuation worker did not reach post-page gate")
         .unwrap();
+    // The blocking worker is paused here while holding the session state
+    // mutex (at the post-page clock call). Async callers must reject via the
+    // lock-free pending token without blocking a Tokio runtime thread or
+    // touching admission/state ledger.
+    let stats_while_worker_paused = service.admission_stats();
+    let started = Instant::now();
+    let busy_while_paused = service
+        .continue_history_session(session_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        busy_while_paused,
+        RetainedServiceError::HistorySessionBusy { session_id: busy_id }
+            if busy_id == session_id
+    ));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "lock-free Busy rejection blocked runtime thread: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(service.admission_stats(), stats_while_worker_paused);
+    assert!(matches!(
+        service.cancel_history_session(session_id),
+        Err(RetainedServiceError::HistorySessionBusy { session_id: busy_id })
+            if busy_id == session_id
+    ));
+    assert_eq!(service.admission_stats(), stats_while_worker_paused);
     release_tx.send(()).unwrap();
     wait_admission_idle(&service).await;
 

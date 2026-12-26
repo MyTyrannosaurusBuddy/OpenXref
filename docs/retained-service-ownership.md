@@ -87,19 +87,22 @@ session store/token 路由是后续独立票的范围。
     `Arc<SearcherPool>`/snapshot/recorded commit/path；不接受 generation
     selector、不重新解析默认代、不读 CURRENT。每次续页重新校验 checkout
     snapshot 与 session 捕获的 commit/path；终态/错误/过期时清除 session。
-    **交付 guard 与 pending owner**：每个 session state 有单一
-    `delivery_pending: Option<u64>` token；caller 在 admission 之前、session
-    state lock 内 CAS 仅当 `None` 时置入自己的唯一 token，占用期间另一个
-    `continue_history_session` 或 `cancel_history_session` 返回 typed
-    `HistorySessionBusy`（不排队/不持 checkout 等待/不消费下一页），expiry
-    purge 也跳过 pending session（不把已消费未交付页强行丢给清理）。worker
-    拿锁后再次校验 token，消费真实下一页后附带 armed guard；caller 成功交付时
-    同步 `commit()` 只清自身 token，若在交付前被取消/丢弃则 guard（仅当自身 token
-    仍匹配）把 session 置 terminal、清 history 并从表移除（旧 id 立刻 typed
-    `HistorySessionUnavailable`，绝不静默漏掉已消费页）；admission 前取消且尚未
-    消费页的 guard drop 只按自身 token 释放 pending，不误删未消费 session；
-    token 比较防 ABA。已经交付到外部 `RetainedResponse`/`RetainedHistorySession`
-    holder 的 pool/required lease 继续保留到其自身 drop，符合 fail-closed 语义。
+    **交付 guard 与 lock-free pending owner**：每个 session 有单一 lock-free
+    `delivery_pending: AtomicU64` token（0=none）；caller 在 admission 之前用
+    CAS `0 -> my_token` 预留，完全不触碰 `std::sync::Mutex` session state，
+    因此即使 blocking worker 在真实 Git `next_page` 期间持 state lock，另一个
+    `continue_history_session` 或 `cancel_history_session` 也立即返回 typed
+    `HistorySessionBusy`（不阻塞 Tokio runtime 线程/不排队/不持 checkout 等待/
+    不消费下一页/不覆盖 token）；expiry purge 见非零 pending 跳过 session（不把
+    已消费未交付页强行丢给清理）。worker 在 blocking 线程拿 state lock 后再次
+    校验 token，消费真实下一页后附带 armed guard；caller 成功交付时同步
+    `commit()` 仅用 CAS `my_token -> 0`（不拿 state lock），若在交付前被取消/
+    丢弃则 guard 在仍持有非零 token 时置 terminal、清 history 并从表移除，
+    最后 CAS 释放自身 token（旧 id 立刻 typed `HistorySessionUnavailable`，
+    绝不静默漏掉已消费页）；admission 前取消且尚未消费页的 guard drop 只 CAS
+    释放自身 token，不误删未消费 session；token 比较防 ABA。已经交付到外部
+    `RetainedResponse`/`RetainedHistorySession` holder 的 pool/required lease
+    继续保留到其自身 drop，符合 fail-closed 语义。
   - `cancel_history_session(session_id)`：显式取消并移除 session ownership；
     幂等返回是否确实移除。`history_stats()`/`RetainedServiceStatus` 暴露活动
     session、pending initial（含初始页在队列中已预留的容量）、容量/TTL/预算
@@ -199,10 +202,12 @@ session store/token 路由是后续独立票的范围。
   重新 open 可完整取得原 A commit 序列；
 - 并发续页/未 poll 交付控制（`concurrent_continuation_while_delivery_pending_is_busy_and_fails_closed`）：
   真实 Git page_size=1，使用 injectable clock 在第一次 continuation 的 worker
-  消费第 2 条提交后阻塞，解除 gate 等真实 worker 执行结束/permit 归还但**不再
-  poll 第一次 caller future**（页面已消费、guard 未 commit 仍持 token）；此时
-  第二 continue 与 cancel 均 typed `HistorySessionBusy`、admission 统计不变、
-  B 默认代请求正常、A 仍因 pending session 拒绝 release；恢复 poll 第一次
+  消费第 2 条提交后阻塞（worker 仍持 state lock）；此时第二 continue 必须在
+  <100ms 内立即 typed `HistorySessionBusy` 且 admission 统计不变（验证 lock-free
+  预留不阻塞 Tokio runtime），cancel 同样立即 Busy；解除 gate 等真实 worker
+  执行结束/permit 归还但**不再 poll 第一次 caller future**（页面已消费、guard
+  未 commit 仍持 token）；B 默认代请求正常、A 仍因 pending session 拒绝
+  release；恢复 poll 第一次
   future 成功 commit 并得第 2 条提交，下一 continue 顺序得第 3 条。随后再次
   将 continuation park 在消费第 4 条后，drop 未 poll 的 caller future：guard
   fail-closed 移除 session，active/pending 归零，第二 continue 立即
