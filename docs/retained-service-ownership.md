@@ -22,7 +22,14 @@ session store/token 路由是后续独立票的范围。
     registry 硬总 SQLite 连接上限（`max_resident_generations ×
     workers_per_generation`）；`max_queued_requests` 是等待准入的显式有限
     队列上限；`queue_timeout` 是等待超时。零并发/零队列/零超时/空 repo root
-    在构造时返回 typed `InvalidOptions`。
+    在构造时返回 typed `InvalidOptions`。**并发上限口径**：`workers` 按全部
+    `max_resident_generations` 驻留时的最坏总连接数预留，不是“当前驻留代的
+    可用连接数”；每个 generation 的实际连接数仍只是
+    `workers_per_generation`。因此当前只驻留一个 generation 而 `workers >
+    workers_per_generation` 时，同一代的超出租约请求会得到 typed
+    `NoIdleConnection`（不抢占、不 per-request 扩池、不突破各有界上限）；
+    跨代并发请求则各自使用对应 generation 的 pool，合计仍受
+    `workers`/总连接硬上限约束。
   - `history: FileHistoryPagesOptions` 原样复用 #84/#183 的容量、TTL、页大小
     与扫描/输出预算规则（包括 `effective()` 的 `.max(1)`/clamp 及测试时钟），
     不新造 TTL 或分页预算。
