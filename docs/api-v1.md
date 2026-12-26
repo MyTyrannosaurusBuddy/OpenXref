@@ -4441,18 +4441,26 @@ shape**，schema 用闭集 `oneOf` 显式分为两个互不混用分支：
   一个指示；`relation=other` 耦合 target/rank/confidence/scope 全 null，非
   other 要求整数 target id，`primary/alias_primary` 要求 `target_rank=0`；
   confidence 与其 scope 成对出现；`origins` 仅在 `origins_truncated=true` 时
-  可为空；非 other 完整行要求非空 evidence；evidence
-  `primary/alias_primary ⇔ status=resolved,rank=0`（candidate 类相反）。
+  可为空；非 other 完整行要求非空 evidence；`references=[] ⇔
+  response_bytes=0`；完整行（`evidence_partial=false`）还可表达 evidence
+  方向/选中关系：other 行证据必须全为 other，alias 行必须含 alias 证据且不得
+  含 direct 证据，direct/mixed 行必须含 direct 证据（direct+alias 必须选
+  direct；partial 前缀不套用）；evidence `primary/alias_primary ⇔
+  status=resolved,rank=0`（candidate 类相反）。
 - **标准 JSON Schema 无法表达的跨字段不变量**由独立语义 oracle
   （`tools/test_api_v1_schema.py` 的 `check_refs_data_semantics` /
   `check_refs_cumulative_pages`）及负控验证：请求 echo
-  （snapshot/symbol/exact_path/origin/limit）；`response_bytes` 等于
-  references 紧凑序列化字节数之和；`refs1:` cursor 解码后的 v1/v2 版本、
+  （snapshot/symbol/exact_path/origin/limit）；exact 分支每行
+  `row.path == data.exact_path`（字面范围隔离）；legacy/exact 返回行数不超过
+  请求有效 limit；`response_bytes` 等于 references 紧凑序列化字节数之和；
+  `refs1:` cursor 解码后的 v1/v2 版本、
   snapshot/symbol/origin/exact_path 与最后 occurrence 坐标绑定；occurrence
   按 `(path,start_byte,end_byte)` 全局严格有序且跨页无重复/无遗漏、末页
   `complete=true`；raw Git blob 的 byte/line/UTF-16 坐标 oracle；evidence
   排序、`via_alias` 与 raw/target id 关系、evidence 相对请求 symbol 的身份、
-  scalar relation/rank/confidence/scope/status 与所选 evidence 汇总一致、
+  complete 行从 evidence 独立推导 requested 优先于单 alias、alias 仅在无
+  direct 时选用、两者皆无才 other（不先信 row target id；partial 不从前缀
+  过度推断）、scalar relation/rank/confidence/scope/status 与所选 evidence 汇总一致、
   origins/untargeted_origins 排序唯一且未截断时等于 evidence 与
   untargeted 来源并集。
 - **真实 TCP 测试与合法控制**：`tools/test_api_v1_schema.py` 新增

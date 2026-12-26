@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://openxref.local/api/v1/refs-response.schema.json",
   "title": "OpenXref API v1 refs response and context refs item data",
-  "description": "Closed shared contract for GET /api/v1/refs 200 responses and successful POST /api/v1/context kind=refs item data (#187). Both handlers share the same low-level response builders: build_refs_page_json for the legacy no-path mode (next_offset/work.ref_rows...) and build_refs_exact_path_page_json plus refs_exact_path_page_in for the explicit literal exact_path mode (exact_path/origin/limit/terminal/work.posting_rows...). The two modes have genuinely different top-level shapes, so this schema is a closed oneOf of legacyResponse and exactPathResponse with a shared closed reference occurrence schema; it never allows mixing fields from the two modes. Context budget/deadline/source-read exhaustion is an item error, not a partial refs success shape; inner page partial flags are legal success data and do not make the context batch complete=false. Schema-expressible invariants cover complete/next_cursor/next_offset/terminal continuation coupling, evidence_budget_reached/partial_reason/evidence_complete coupling, per-row evidence_partial/partial_reason/primary_is_final flag coupling, relation/target/confidence scalar presence, evidence status/relation/rank coupling, and closed field sets. Cross-field invariants not expressible in standard JSON Schema (response_bytes serialized sum, cursor payload binding and cumulative page uniqueness/order, raw Git byte/UTF-16 coordinates, evidence tuple identity/order/completeness and target scalar summaries) are documented in docs/api/schema-contract.md and enforced by the real HTTP semantic oracle in tools/test_api_v1_schema.py.",
+  "description": "Closed shared contract for GET /api/v1/refs 200 responses and successful POST /api/v1/context kind=refs item data (#187). Both handlers share the same low-level response builders: build_refs_page_json for the legacy no-path mode (next_offset/work.ref_rows...) and build_refs_exact_path_page_json plus refs_exact_path_page_in for the explicit literal exact_path mode (exact_path/origin/limit/terminal/work.posting_rows...). The two modes have genuinely different top-level shapes, so this schema is a closed oneOf of legacyResponse and exactPathResponse with a shared closed reference occurrence schema; it never allows mixing fields from the two modes. Context budget/deadline/source-read exhaustion is an item error, not a partial refs success shape; inner page partial flags are legal success data and do not make the context batch complete=false. Schema-expressible invariants cover complete/next_cursor/next_offset/terminal continuation coupling, evidence_budget_reached/partial_reason/evidence_complete coupling, empty references iff response_bytes=0, per-row evidence_partial/partial_reason/primary_is_final flag coupling, relation/target/confidence scalar presence, complete-row evidence direction/selected-relation coupling (direct evidence beats alias; other only without direct/alias evidence), evidence status/relation/rank coupling, and closed field sets. Cross-field invariants not expressible in standard JSON Schema (response_bytes serialized sum, cursor payload binding and cumulative page uniqueness/order, exact branch row.path==exact_path, len(references)<=requested limit, requested>alias>other selection and target scalar summaries derived from evidence, raw Git byte/UTF-16 coordinates, evidence tuple identity/order/roles) are documented in docs/api/schema-contract.md and enforced by the real HTTP semantic oracle in tools/test_api_v1_schema.py.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/legacyResponse" },
@@ -116,6 +116,24 @@
             }
           }
         }
+      }
+    },
+    {
+      "if": {
+        "properties": { "references": { "maxItems": 0 } },
+        "required": ["references"]
+      },
+      "then": {
+        "properties": { "response_bytes": { "const": 0 } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "response_bytes": { "const": 0 } },
+        "required": ["response_bytes"]
+      },
+      "then": {
+        "properties": { "references": { "maxItems": 0 } }
       }
     }
   ],
@@ -606,6 +624,108 @@
           },
           "then": {
             "properties": { "evidence": { "minItems": 1 } }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": { "evidence_partial": { "const": false } },
+                "required": ["evidence_partial"]
+              },
+              {
+                "properties": { "relation": { "const": "other" } },
+                "required": ["relation"]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "items": {
+                  "properties": { "relation": { "const": "other" } },
+                  "required": ["relation"]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": { "evidence_partial": { "const": false } },
+                "required": ["evidence_partial"]
+              },
+              {
+                "properties": {
+                  "relation": {
+                    "enum": [
+                      "alias_primary",
+                      "alias_candidate",
+                      "alias_mixed"
+                    ]
+                  }
+                },
+                "required": ["relation"]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "contains": {
+                  "properties": {
+                    "relation": {
+                      "enum": ["alias_primary", "alias_candidate"]
+                    }
+                  },
+                  "required": ["relation"]
+                },
+                "items": {
+                  "not": {
+                    "properties": {
+                      "relation": {
+                        "enum": ["primary", "candidate"]
+                      }
+                    },
+                    "required": ["relation"]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": { "evidence_partial": { "const": false } },
+                "required": ["evidence_partial"]
+              },
+              {
+                "properties": {
+                  "relation": {
+                    "enum": ["primary", "candidate", "mixed"]
+                  }
+                },
+                "required": ["relation"]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "contains": {
+                  "properties": {
+                    "relation": {
+                      "enum": ["primary", "candidate"]
+                    }
+                  },
+                  "required": ["relation"]
+                }
+              }
+            }
           }
         }
       ]

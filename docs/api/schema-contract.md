@@ -698,14 +698,28 @@ the batch `complete=false`.
   require `target_rank=0`; nullable `confidence` and `confidence_scope` are
   present/absent together; `origins` may be empty only with
   `origins_truncated=true`; non-other complete rows require non-empty
-  `evidence`. Each evidence item couples `primary`/`alias_primary` to
+  `evidence`. For complete rows (`evidence_partial=false`), evidence
+  direction/selected-relation coupling is also schema-enforced without
+  dynamic IDs: `relation=other` requires every evidence item to be
+  `relation=other`; alias row relations require at least one
+  `alias_primary`/`alias_candidate` evidence item and no direct
+  `primary`/`candidate` evidence item; direct/mixed row relations require at
+  least one direct `primary`/`candidate` evidence item (so direct+alias coexists
+  must select direct and a complete row cannot relabel retained direct
+  evidence as other). Partial rows (`evidence_partial=true`) are deliberately
+  exempt from these direction constraints because a returned prefix may omit
+  the chosen evidence. Empty `references` iff `response_bytes=0` is also
+  schema-enforced. Each evidence item couples `primary`/`alias_primary` to
   `status=resolved,rank=0` and forbids `candidate`/`alias_candidate` from that
   pair.
 - **Semantic oracle invariants not expressible in standard JSON Schema**
   (verified by `check_refs_data_semantics` / `check_refs_cumulative_pages` on
   real HTTP payloads plus negative controls):
   `snapshot_id`/`requested_symbol_id`/`exact_path`/`origin`/`limit` request
-  echo; `response_bytes` equals the compact serialized byte length sum of the
+  echo; every exact-branch `row.path == data.exact_path` (literal range
+  isolation for all terminal/partial pages); `len(references) <=` the
+  effective requested limit in both legacy and exact modes;
+  `response_bytes` equals the compact serialized byte length sum of the
   returned `references[]`; `refs1:` cursor hex decodes to a versioned payload
   (`v=1` legacy, `v=2` exact) bound to snapshot/symbol/origin/exact_path and
   the last occurrence `(path,start_byte,end_byte)` with no unknown/missing
@@ -717,10 +731,15 @@ the batch `complete=false`.
   `(origin,relation,rank,target_symbol_id)`; `via_alias` exactly tracks
   `target_symbol_id != raw_target_symbol_id`; evidence relation identity
   matches the requested symbol id (`primary`/`candidate` target equals
-  requested, alias/other target differs); scalar `relation`/`target_rank`/
-  `confidence`/`confidence_scope` and `status` agree with the complete chosen
-  evidence tuples; origins/targeted origins are sorted unique and (when not
-  truncated) equal the union of evidence and untargeted origins.
+  requested, alias/other target differs); complete-row selection is derived
+  independently from evidence rather than trusting row target id
+  (`store.rs` requested/direct evidence wins over a single alias identity;
+  alias is chosen only without direct evidence; `other` only when both are
+  absent; partial rows are not over-inferred from a finite prefix); scalar
+  `relation`/`target_rank`/`confidence`/`confidence_scope` and `status` agree
+  with those complete chosen evidence tuples; origins/targeted origins are
+  sorted unique and (when not truncated) equal the union of evidence and
+  untargeted origins.
 - **Real TCP coverage** (`RefsDataContractHttpSchemaTest` in
   `tools/test_api_v1_schema.py`): temporary public Git repo fixed A/B snapshots
   with two actual SCIP origins (`ctx-a`/`ctx-b`), L1 fallback files, same-name
@@ -750,9 +769,13 @@ the batch `complete=false`.
   truncated-origins/untargeted-truncated controls and context wrapper
   (`refs` nested validation; relationships object-only positive and error
   branch without data). Semantic-helper negative controls tamper response
-  bytes, echoes, cursor payload fields/version, reference order/duplicates,
+  bytes, echoes, exact-path sibling/NFC-NDF row leaks, row counts over the
+  requested limit, cursor payload fields/version, reference order/duplicates,
   raw coordinates, evidence order/via_alias/identity/scalar summaries/
-  origins, and cumulative page chains while remaining schema-valid where
-  applicable. The existing 37+ Python schema suite, request/MCP/transport
+  origins, dropped direct evidence relabelled other, direct+alias selection of
+  alias, and cumulative page chains while remaining schema-valid where
+  applicable; legal controls retain empty/terminal, true other, direct+alias
+  choosing direct, partial limited-prefix, real partial/page-budget and old
+  format-22 responses. The existing 37+ Python schema suite, request/MCP/transport
   semantics and all response shapes remain unchanged; OpenAPI path set moves
   8 -> 9 only for the documented existing GET `/api/v1/refs` route.

@@ -3622,6 +3622,17 @@ def check_refs_data_semantics(
         assert data["terminal"] == data["complete"], data
 
     references = data["references"]
+    if expected_limit is not None:
+        assert len(references) <= expected_limit, (
+            len(references),
+            expected_limit,
+        )
+    if is_exact:
+        for row in references:
+            assert row["path"] == data["exact_path"], (
+                row["path"],
+                data["exact_path"],
+            )
     serialized_sum = sum(
         len(
             json.dumps(
@@ -3728,18 +3739,40 @@ def check_refs_data_semantics(
 
         if not row["evidence_partial"]:
             requested = data["requested_symbol_id"]
-            target_id = row["target_symbol_id"]
-            if row["relation"] == "other":
-                assert target_id is None, row
+            direct_items = [
+                item
+                for item in evidence
+                if item["relation"] in {"primary", "candidate"}
+            ]
+            alias_items = [
+                item
+                for item in evidence
+                if item["relation"] in {"alias_primary", "alias_candidate"}
+            ]
+            alias_ids = {item["target_symbol_id"] for item in alias_items}
+            assert len(alias_ids) <= 1, row
+            # Independently derive store.rs 5433+ selection from evidence:
+            # requested/direct evidence wins over alias evidence; alias is used
+            # only when no direct evidence exists; other only when both are
+            # absent. Never trust row.target_symbol_id to pick the chosen set.
+            if direct_items:
+                chosen = direct_items
+                alias = False
+                expected_target = requested
+            elif alias_items:
+                chosen = alias_items
+                alias = True
+                expected_target = next(iter(alias_ids))
             else:
-                assert target_id is not None, row
-                chosen = [
-                    item
-                    for item in evidence
-                    if item["target_symbol_id"] == target_id
-                ]
-                assert chosen, row
-                alias = target_id != requested
+                chosen = []
+                alias = False
+                expected_target = None
+            if not chosen:
+                expected_relation = "other"
+                expected_rank = None
+                expected_confidence = None
+                expected_scope = None
+            else:
                 primary_name = "alias_primary" if alias else "primary"
                 candidate_name = "alias_candidate" if alias else "candidate"
                 all_primary = all(
@@ -3757,17 +3790,20 @@ def check_refs_data_semantics(
                     if alias
                     else "mixed"
                 )
-                assert row["relation"] == expected_relation, row
                 ranks = {item["rank"] for item in chosen}
                 expected_rank = next(iter(ranks)) if len(ranks) == 1 else None
-                assert row["target_rank"] == expected_rank, row
                 scopes = {item["confidence_scope"] for item in chosen}
                 if len(scopes) == 1:
-                    assert row["confidence"] == "heuristic", row
-                    assert row["confidence_scope"] == next(iter(scopes)), row
+                    expected_confidence = "heuristic"
+                    expected_scope = next(iter(scopes))
                 else:
-                    assert row["confidence"] is None, row
-                    assert row["confidence_scope"] is None, row
+                    expected_confidence = None
+                    expected_scope = None
+            assert row["relation"] == expected_relation, row
+            assert row["target_symbol_id"] == expected_target, row
+            assert row["target_rank"] == expected_rank, row
+            assert row["confidence"] == expected_confidence, row
+            assert row["confidence_scope"] == expected_scope, row
             resolved_primaries = {
                 item["target_symbol_id"]
                 for item in evidence
@@ -7265,6 +7301,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap,
                 symbol_id=self.fallback_b,
                 origin=origin,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="fallback_fn",
@@ -7288,6 +7325,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap,
                 symbol_id=self.fallback_b,
                 origin=origin,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="fallback_fn",
@@ -7300,6 +7338,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 item,
                 direct,
                 origin=origin,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="fallback_fn",
@@ -7317,6 +7356,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap,
                 symbol_id=self.scip_foo_b,
                 origin=origin,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="foo",
@@ -7367,6 +7407,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 item,
                 direct,
                 origin=origin,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="foo",
@@ -7383,6 +7424,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             snapshot=snap,
             symbol_id=self.never_used_b,
             origin=None,
+            limit=10,
             expected_offset=0,
             raw_files=raw,
         )
@@ -7397,6 +7439,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             self.refs_item(self.never_used_b, limit=10),
             empty,
             origin=None,
+            limit=10,
             expected_offset=0,
             raw_files=raw,
         )
@@ -7409,6 +7452,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             snapshot=snap,
             symbol_id=self.legacy_target_b,
             origin=None,
+            limit=2,
             expected_offset=6,
             raw_files=raw,
             expected_raw_token="legacy_target",
@@ -7430,6 +7474,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             snapshot=snap,
             symbol_id=self.legacy_target_b,
             origin=None,
+            limit=2,
             expected_offset=0,
             raw_files=raw,
             expected_raw_token="legacy_target",
@@ -7449,6 +7494,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             self.refs_item(self.legacy_target_b, limit=2),
             page1_payload,
             origin=None,
+            limit=2,
             expected_offset=0,
             raw_files=raw,
             expected_raw_token="legacy_target",
@@ -7464,6 +7510,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             snapshot=snap,
             symbol_id=self.legacy_target_b,
             origin=None,
+            limit=2,
             expected_offset=2,
             raw_files=raw,
             expected_raw_token="legacy_target",
@@ -7487,6 +7534,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap,
                 symbol_id=self.legacy_target_b,
                 origin=None,
+                limit=2,
                 cursor_page=True,
                 raw_files=raw,
                 expected_raw_token="legacy_target",
@@ -7525,6 +7573,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap_value,
                 symbol_id=symbol,
                 origin=None,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw_files,
                 expected_raw_token="same_name",
@@ -7555,6 +7604,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 self.refs_item(symbol, limit=10),
                 same,
                 origin=None,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw_files,
                 expected_raw_token="same_name",
@@ -8098,7 +8148,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                     symbol_id=self.partial_symbol_id,
                     origin="ctx-a",
                     exact_path=exact_path,
-                    limit=10 if exact_path else None,
+                    limit=10,
                     expected_offset=0 if exact_path is None else None,
                     raw_files=raw,
                     expected_raw_token="foo",
@@ -8132,7 +8182,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                     partial,
                     origin="ctx-a",
                     exact_path=exact_path,
-                    limit=10 if exact_path else None,
+                    limit=10,
                     expected_offset=0 if exact_path is None else None,
                     raw_files=raw,
                     expected_raw_token="foo",
@@ -8238,6 +8288,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap_edge,
                 symbol_id=self.l1_foo_b,
                 origin=None,
+                limit=1000,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="foo",
@@ -8258,6 +8309,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 self.refs_item(self.l1_foo_b, limit=1000),
                 legacy_many1,
                 origin=None,
+                limit=1000,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="foo",
@@ -8279,6 +8331,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                     snapshot=snap_edge,
                     symbol_id=self.l1_foo_b,
                     origin=None,
+                    limit=1000,
                     cursor_page=True,
                     raw_files=raw,
                     expected_raw_token="foo",
@@ -8396,6 +8449,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap_old,
                 symbol_id=self.scip_foo_b,
                 origin=None,
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="foo",
@@ -8414,6 +8468,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 snapshot=snap_old,
                 symbol_id=self.scip_foo_b,
                 origin="ctx-a",
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="foo",
@@ -8428,6 +8483,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 ),
                 old_legacy_origin,
                 origin="ctx-a",
+                limit=10,
                 expected_offset=0,
                 raw_files=raw,
                 expected_raw_token="foo",
@@ -8602,6 +8658,30 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             port, snap, self.l1_foo_b, limit=10, exact_path="src/pair.c"
         )
         self.assertEqual(status, 200, exact_pair)
+        status, exact_pair_extra = self.refs_get(
+            port,
+            snap,
+            self.l1_foo_b,
+            limit=10,
+            exact_path="src/pair.c.extra.c",
+        )
+        self.assertEqual(status, 200, exact_pair_extra)
+        status, exact_nfc = self.refs_get(
+            port,
+            snap,
+            self.l1_foo_b,
+            limit=10,
+            exact_path=self.nfc_path,
+        )
+        self.assertEqual(status, 200, exact_nfc)
+        status, exact_nfd = self.refs_get(
+            port,
+            snap,
+            self.l1_foo_b,
+            limit=10,
+            exact_path=self.nfd_path,
+        )
+        self.assertEqual(status, 200, exact_nfd)
         status, exact_cont = self.refs_get(
             port, snap, self.l1_foo_b, limit=1, exact_path="src/pair.c"
         )
@@ -8619,6 +8699,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             expected_snapshot=snap,
             expected_symbol_id=self.fallback_b,
             expected_origin=None,
+            expected_limit=10,
             expected_offset=0,
             raw_files=raw,
             expected_raw_token="fallback_fn",
@@ -8627,6 +8708,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             expected_snapshot=snap,
             expected_symbol_id=self.legacy_target_b,
             expected_origin=None,
+            expected_limit=2,
             expected_offset=0,
             raw_files=raw,
             expected_raw_token="legacy_target",
@@ -8666,11 +8748,26 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             expected_limit=10,
             raw_files=raw,
         )
+        exact_pair_extra_kwargs = {
+            **exact_pair_kwargs,
+            "expected_exact_path": "src/pair.c.extra.c",
+        }
+        exact_nfc_kwargs = {
+            **exact_pair_kwargs,
+            "expected_exact_path": self.nfc_path,
+        }
+        exact_nfd_kwargs = {
+            **exact_pair_kwargs,
+            "expected_exact_path": self.nfd_path,
+        }
         for payload, kwargs, label in (
             (legacy, legacy_kwargs, "legacy complete"),
             (exact, exact_kwargs, "exact multi-evidence"),
             (legacy_cont, legacy_cont_kwargs, "legacy continuation"),
             (exact_pair, exact_pair_kwargs, "exact multi-row"),
+            (exact_pair_extra, exact_pair_extra_kwargs, "exact sibling path"),
+            (exact_nfc, exact_nfc_kwargs, "exact nfc path"),
+            (exact_nfd, exact_nfd_kwargs, "exact nfd path"),
             (exact_cont, exact_cont_kwargs, "exact continuation"),
             (exact_empty, exact_empty_kwargs, "exact empty"),
         ):
@@ -8777,6 +8874,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             ("complete", None),
             ("evidence_budget_reached", 1),
             ("evidence_complete", "false"),
+            ("response_bytes", 0),
             ("response_bytes", -1),
             ("response_bytes", 2097153),
             ("response_bytes", True),
@@ -8846,6 +8944,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             ("complete", "false"),
             ("evidence_budget_reached", 1),
             ("evidence_complete", "true"),
+            ("response_bytes", 0),
             ("response_bytes", -1),
             ("response_bytes", 2097153),
             ("response_bytes", False),
@@ -8875,6 +8974,20 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             bad = copy.deepcopy(exact)
             bad["work"][field] = value
             invalid(bad, f"exact work {field}={value!r}")
+        # Empty references iff response_bytes=0 (schema-expressible).
+        for payload, label in (
+            (legacy_empty, "legacy"),
+            (exact_empty, "exact"),
+        ):
+            bad = copy.deepcopy(payload)
+            bad["response_bytes"] = 1
+            invalid(bad, f"{label} empty references nonzero bytes")
+        bad = copy.deepcopy(legacy)
+        bad["response_bytes"] = 0
+        invalid(bad, "legacy nonempty references zero bytes")
+        bad = copy.deepcopy(exact)
+        bad["response_bytes"] = 0
+        invalid(bad, "exact nonempty references zero bytes")
 
         # Continuation/terminal/variant consistency in both shapes.
         for label, payload in (
@@ -9059,13 +9172,86 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
         row["target_rank"] = None
         row["evidence"] = []
         invalid(with_row(row), "evidence empty non-other complete row")
+        # Complete row retaining direct evidence cannot be relabelled other.
         row = copy.deepcopy(base_row)
         row["relation"] = "other"
         row["target_symbol_id"] = None
         row["target_rank"] = None
         row["confidence"] = None
         row["confidence_scope"] = None
-        accept(with_row(row), "legal schema relation other control")
+        dropped_direct = with_row(row)
+        recompute_response_bytes(dropped_direct)
+        invalid(dropped_direct, "complete row dropped direct evidence to other")
+        with self.assertRaises(AssertionError, msg="helper dropped direct evidence"):
+            check_refs_data_semantics(dropped_direct, **legacy_kwargs)
+        # Genuine other control: requested/alias evidence absent, all evidence
+        # targets some other symbol id; relation/metadata all null.
+        other_row = copy.deepcopy(base_row)
+        other_evidence = copy.deepcopy(other_row["evidence"][0])
+        other_evidence.update(
+            target_symbol_id=self.fallback_b + 1,
+            raw_target_symbol_id=self.fallback_b + 1,
+            relation="other",
+            status="resolved",
+            rank=0,
+        )
+        other_row["evidence"] = [other_evidence]
+        other_row.update(
+            relation="other",
+            target_symbol_id=None,
+            target_rank=None,
+            confidence=None,
+            confidence_scope=None,
+        )
+        other_payload = with_row(other_row)
+        recompute_response_bytes(other_payload)
+        accept(other_payload, "legal true other control")
+        check_refs_data_semantics(other_payload, **legacy_kwargs)
+        # Direct + alias evidence coexist: production must choose direct.
+        combo = copy.deepcopy(legacy)
+        combo_row = combo["references"][0]
+        direct_ev = copy.deepcopy(combo_row["evidence"][0])
+        alias_ev = copy.deepcopy(direct_ev)
+        alias_ev.update(
+            relation="alias_primary",
+            target_symbol_id=self.scip_foo_b,
+            raw_target_symbol_id=self.scip_foo_b,
+            via_alias=False,
+        )
+        combo_row["evidence"] = [alias_ev, direct_ev]
+        combo_row["status"] = "ambiguous"
+        recompute_response_bytes(combo)
+        accept(combo, "legal direct+alias chooses direct control")
+        check_refs_data_semantics(combo, **legacy_kwargs)
+        choose_alias = copy.deepcopy(combo)
+        choose_alias_row = choose_alias["references"][0]
+        choose_alias_row.update(
+            relation="alias_primary",
+            target_symbol_id=self.scip_foo_b,
+            target_rank=0,
+        )
+        recompute_response_bytes(choose_alias)
+        invalid(choose_alias, "direct+alias complete row chooses alias")
+        with self.assertRaises(
+            AssertionError, msg="helper direct+alias chooses alias"
+        ):
+            check_refs_data_semantics(choose_alias, **legacy_kwargs)
+        # Legal partial control: limited prefix has no direct/alias evidence;
+        # complete-row direction constraints must not over-infer partial rows.
+        partial_prefix = copy.deepcopy(legacy)
+        partial_row = partial_prefix["references"][0]
+        partial_row["evidence"] = []
+        partial_row["evidence_partial"] = True
+        partial_row["partial_reason"] = (
+            "occurrence evidence budget reached; status and primary are observed values"
+        )
+        partial_row["primary_is_final"] = False
+        partial_prefix["evidence_complete"] = False
+        partial_prefix["evidence_budget_reached"] = True
+        partial_prefix["partial_reason"] = None
+        recompute_response_bytes(partial_prefix)
+        accept(partial_prefix, "legal partial limited-prefix control")
+        check_refs_data_semantics(partial_prefix, **legacy_kwargs)
         row = copy.deepcopy(base_row)
         row["confidence"] = None
         invalid(with_row(row), "confidence null with scope")
@@ -9184,9 +9370,6 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
         item["status"] = "ambiguous"
         item["rank"] = 1
         accept(with_evidence(item), "legal candidate ambiguous rank1 evidence")
-        item = copy.deepcopy(base_evidence)
-        item["relation"] = "other"
-        accept(with_evidence(item), "legal evidence other relation")
 
         # Semantic oracle negative controls: schema accepts these payloads
         # (they are opaque strings / static coordinate ranges / unordered
@@ -9235,6 +9418,30 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
         bad = copy.deepcopy(legacy)
         bad["response_bytes"] += 1
         expect_helper_reject(bad, "wrong response_bytes", **legacy_kwargs)
+        expect_helper_reject(
+            copy.deepcopy(legacy_cont),
+            "legacy rows exceed request limit",
+            **{**legacy_cont_kwargs, "expected_limit": 1},
+        )
+        bad = copy.deepcopy(exact_pair)
+        bad["limit"] = 1
+        expect_helper_reject(
+            bad,
+            "exact rows exceed request limit",
+            **{**exact_pair_kwargs, "expected_limit": 1},
+        )
+        bad = copy.deepcopy(exact_pair)
+        bad["references"] = copy.deepcopy(exact_pair_extra["references"])
+        recompute_response_bytes(bad)
+        expect_helper_reject(
+            bad, "exact_path sibling row leak", **exact_pair_kwargs
+        )
+        bad = copy.deepcopy(exact_nfc)
+        bad["references"] = copy.deepcopy(exact_nfd["references"])
+        recompute_response_bytes(bad)
+        expect_helper_reject(
+            bad, "exact_path NFD row leaked into NFC", **exact_nfc_kwargs
+        )
 
         for label, field, value in (
             ("legacy cursor snapshot", "snapshot_id", "other"),
@@ -9331,6 +9538,18 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
         bad["references"][0]["evidence"][1]["confidence_scope"] = "import"
         recompute_response_bytes(bad)
         expect_helper_reject(bad, "mixed confidence scope scalar mismatch", **exact_kwargs)
+        bad = copy.deepcopy(legacy)
+        bad["references"][0]["relation"] = "other"
+        bad["references"][0]["target_symbol_id"] = None
+        bad["references"][0]["target_rank"] = None
+        bad["references"][0]["confidence"] = None
+        bad["references"][0]["confidence_scope"] = None
+        recompute_response_bytes(bad)
+        invalid(bad, "schema rejects complete row direct evidence relabelled other")
+        with self.assertRaises(
+            AssertionError, msg="helper rejects relabelled other row"
+        ):
+            check_refs_data_semantics(bad, **legacy_kwargs)
         bad = copy.deepcopy(legacy)
         bad["references"][0]["status"] = "ambiguous"
         recompute_response_bytes(bad)
