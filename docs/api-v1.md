@@ -4507,11 +4507,13 @@ shape**，schema 用闭集 `oneOf` 显式分为两个互不混用分支：
   `is_type_definition`、`is_definition`。`relationship_id`/endpoint symbol id
   必填 i64 全范围（SQLite rowid/外键 symbol id 在 schema 校验中不保证正数，
   不预设 `minimum:1`）；`origin` 与 producer raw `source_symbol`/
-  `target_symbol` 原文必填 string；`source_file_id`（i64 或 null）与
-  `source_file`（string 或 null）各自独立可空（legacy/corrupt provenance，
-  不强制同时 null/非 null），不伪造 target 文件字段；四个 SCIP flags 必填
-  bool。**没有** range/span/location/evidence 数组/坐标字段，不虚构生产未
-  提供的关系种类或位置。
+  `target_symbol` 原文必填 string；`source_file_id` 必填非 null i64
+  （format-22 DDL `INTEGER NOT NULL` 且 `Searcher` load 的
+  `verify_relationship_schema` 拒绝 nullable DDL；full i64 range），
+  `source_file`（string 或 null）在可加载的 dangling `source_file_id` 无法
+  join `files.path` 时为 null（id 仍为整数），不伪造 target 文件字段；四个
+  SCIP flags 必填 bool。**没有** range/span/location/evidence 数组/坐标字段，
+  不虚构生产未提供的关系种类或位置。
 - **schema 可表达不变量**：闭集 required/`additionalProperties:false`、类型、
   direction enum、limit 1..100、edges maxItems 100、`truncated=true` 要求
   edges 非空、空 edges 要求 `truncated=false`。
@@ -4520,7 +4522,11 @@ shape**，schema 用闭集 `oneOf` 显式分为两个互不混用分支：
   （SQL 显式 `ORDER BY r.id`，`id` 为唯一主键）；`truncated=true ⇔ SQL limit+1
   探测发现还有更多行`，此时 `len(edges)==limit`；`truncated=false` 允许
   `len(edges)<=limit`，包括恰好等于 limit 但确无下一行；请求 echo
-  `snapshot_id`/`symbol_id`/`direction`/`origin`/有效 limit；每 edge 的
+  `snapshot_id`/`symbol_id`/`direction`/`origin`/有效 limit；**无条件**校验
+  每 edge 的 selector membership（不依赖是否传入 expected_edges：incoming
+  `edge.target_symbol_id == 请求 symbol_id`、outgoing
+  `edge.source_symbol_id == 请求 symbol_id`、origin 非 null 时
+  `edge.origin == origin`；self-loop 合法）；每 edge 的
   origin/raw source/target/flags 与独立构造的原始 SCIP facts（重复同
   endpoints+flags 折叠为一行且 provenance 取最小 source file id；同
   endpoints 不同 flags 保留为不同边）对拍；endpoint symbol id 与独立
@@ -4541,7 +4547,9 @@ shape**，schema 用闭集 `oneOf` 显式分为两个互不混用分支：
   copied snapshot 缺 origin 复合索引（无 origin GET 仍 200；带 origin GET
   409 `relationship_origin_index_missing` 带索引名/fresh/re-import 指引，
   context 隔离 item error 无 data）、copied snapshot dangling
-  `source_file_id` 产生合法 `source_file=null`、GET/context 全字段对拍、
+  `source_file_id` 产生合法 `source_file=null`、copied nullable
+  `source_file_id` DDL/null 行被真实 CLI load 以 `symbol_relationships.
+  source_file_id must be NOT NULL` 拒绝、GET/context 全字段对拍、
   context sibling 保留、以及该 GET-only route 的 HEAD 行为（同 GET 状态/
   响应头、空 body、不返回显式 405）。缺 `symbol_relationships` 表的空成功
   分支因 `Searcher` 加载前 `verify_relationship_schema` 拒绝而 HTTP 不可达；

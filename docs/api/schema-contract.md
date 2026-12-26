@@ -814,12 +814,14 @@ documents the already-existing GET path in OpenAPI (path set 9 -> 10).
   `is_definition`. `relationship_id`, endpoint ids are required i64 (full Rust
   i64 range; SQLite rowids and FK-referenced symbol ids are not constrained
   positive by `verify_relationship_schema`); `origin` and both raw producer
-  symbol spellings are required strings; `source_file_id` (i64 or null) and
-  `source_file` (string or null) are independently nullable for
-  legacy/corrupt provenance without coupling their nullness; the four stored
-  SCIP flags are required booleans. There are
-  intentionally no range/span/location fields, no evidence array and no
-  fabricated target file fields.
+  symbol spellings are required strings; `source_file_id` is a required
+  non-null i64 (format-22 DDL declares `INTEGER NOT NULL` and `Searcher` load's
+  `verify_relationship_schema` rejects nullable DDL; full Rust i64 range for
+  the rowid alias), while `source_file` (string or null) is nullable when a
+  loadable dangling `source_file_id` cannot be joined to `files.path`; the four
+  stored SCIP flags are required booleans. There are intentionally no
+  range/span/location fields, no evidence array and no fabricated target file
+  fields.
 - **Schema-expressible invariants** (mutation-tested): closed required/
   additionalProperties, types, direction enum, strict limit 1..100, edges max
   100, `truncated=true` requires at least one edge, and empty `edges` requires
@@ -833,15 +835,22 @@ documents the already-existing GET path in OpenAPI (path set 9 -> 10).
   `truncated=true` implies `len(edges) == limit` (and SQL limit+1 lookahead
   proves at least one further row exists), while `truncated=false` permits
   `len(edges) <= limit` including exactly `limit` when no further row exists;
-  each edge's origin/raw source/target/flags match expected deduped raw SCIP
-  facts (duplicate same endpoints+flags collapse to one row using minimum
-  source file id; same endpoints with different flags remain distinct edges);
-  endpoint symbol ids match independent canonical symbol-key lookup (including
+  **unconditionally for every edge** (independent of whether an expected-edges
+  oracle list is supplied): incoming requires `edge.target_symbol_id ==
+  requested symbol_id`, outgoing requires `edge.source_symbol_id == requested
+  symbol_id`, and a non-null request `origin` requires every
+  `edge.origin == origin` (self-loop is legal when its selector endpoint
+  matches; no-origin/empty/truncated controls remain legal); each edge's
+  origin/raw source/target/flags match expected deduped raw SCIP facts
+  (duplicate same endpoints+flags collapse to one row using minimum source file
+  id; same endpoints with different flags remain distinct edges); endpoint
+  symbol ids match independent canonical symbol-key lookup (including
   per-origin local symbols and same-name different-identity L1/SCIP symbols);
-  `source_file_id`/`source_file` match the fixed Git tree path oracle or the
-  copied dangling-provenance null control; external targets with no location
-  remain raw evidence without fabricated ranges; GET and context success data
-  are full-field identical for the same parameters.
+  `source_file_id` is always non-null and `source_file_id`/`source_file` match
+  the fixed Git tree path oracle or the copied dangling-provenance null-path
+  control; external targets with no location remain raw evidence without
+  fabricated ranges; GET and context success data are full-field identical for
+  the same parameters.
 - **Real TCP/Git/SCIP coverage** (`RelationshipsDataContractHttpSchemaTest`
   in `tools/test_api_v1_schema.py`): temporary public Git A/B fixed snapshots
   with two actual SCIP origins, same-name different-identity L1/SCIP/local
@@ -856,11 +865,14 @@ documents the already-existing GET path in OpenAPI (path set 9 -> 10).
   200; origin-filtered GET 409 `relationship_origin_index_missing` with
   index/fresh-index guidance and context isolated item error no data), copied
   snapshot with dangling `source_file_id` yielding legal `source_file=null`,
-  GET/context full-field parity, context siblings, and HEAD behavior of this
-  GET-only registration (axum default HEAD handling: same status/headers as
-  GET with empty body, no explicit 405/Allow: GET). The missing
-  `symbol_relationships` table empty-success branch in `Store` is unreachable
-  through current `Searcher` load because `verify_relationship_schema` rejects
-  format-22 snapshots without that table; the schema still allows legal empty
-  pages with `truncated=false`. The existing 41+ Python schema suite,
-  request/MCP/transport semantics and all response shapes remain unchanged.
+  plus a copied snapshot with a nullable `source_file_id` DDL/null row whose
+  real CLI load is rejected with `symbol_relationships.source_file_id must be
+  NOT NULL; rebuild with xref index`, GET/context full-field parity, context
+  siblings, and HEAD behavior of this GET-only registration (axum default HEAD
+  handling: same status/headers as GET with empty body, no explicit 405/Allow:
+  GET). The missing `symbol_relationships` table empty-success branch in
+  `Store` is unreachable through current `Searcher` load because
+  `verify_relationship_schema` rejects format-22 snapshots without that table;
+  the schema still allows legal empty pages with `truncated=false`. The
+  existing 41+ Python schema suite, request/MCP/transport semantics and all
+  response shapes remain unchanged.

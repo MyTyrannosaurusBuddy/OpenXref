@@ -4027,6 +4027,30 @@ def check_relationships_data_semantics(
     edges = data["edges"]
     assert isinstance(edges, list), data
     assert len(edges) <= limit, (len(edges), limit, data)
+    for edge in edges:
+        if expected_direction == "incoming":
+            assert edge["target_symbol_id"] == expected_symbol_id, (
+                "incoming relationship edge target_symbol_id must equal request symbol_id",
+                edge,
+                expected_symbol_id,
+            )
+        elif expected_direction == "outgoing":
+            assert edge["source_symbol_id"] == expected_symbol_id, (
+                "outgoing relationship edge source_symbol_id must equal request symbol_id",
+                edge,
+                expected_symbol_id,
+            )
+        else:
+            raise AssertionError(f"unsupported expected_direction: {expected_direction!r}")
+        if expected_origin is not None:
+            assert edge["origin"] == expected_origin, (
+                "origin-filtered relationship edge must match request origin",
+                edge,
+                expected_origin,
+            )
+        assert isinstance(edge["source_file_id"], int) and not isinstance(
+            edge["source_file_id"], bool
+        ), ("source_file_id must be a non-null i64", edge)
     ids = [edge["relationship_id"] for edge in edges]
     for previous, current in zip(ids, ids[1:]):
         assert previous < current, (
@@ -10278,6 +10302,54 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
         finally:
             con.close()
 
+        # Negative control: rebuild the same copied format-22 DB with a
+        # nullable source_file_id DDL and a NULL row. The SQLite file is
+        # readable, but the real CLI/Searcher loader must reject it.
+        cls.nullable_ddl_index = root / "index-nullable-ddl"
+        copy_index_tree(cls.index_b, cls.nullable_ddl_index)
+        nullable_ddl_db = cls._db_path(cls.nullable_ddl_index)
+        con = sqlite3.connect(nullable_ddl_db)
+        try:
+            con.execute("PRAGMA foreign_keys=OFF")
+            con.executescript(
+                """
+                BEGIN;
+                ALTER TABLE symbol_relationships RENAME TO symbol_relationships_old;
+                CREATE TABLE symbol_relationships (
+                  id                    INTEGER PRIMARY KEY,
+                  origin                TEXT NOT NULL,
+                  source_symbol_id      INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+                  target_symbol_id      INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+                  source_raw_symbol     TEXT NOT NULL,
+                  target_raw_symbol     TEXT NOT NULL,
+                  source_file_id        INTEGER REFERENCES files(id) ON DELETE CASCADE,
+                  is_reference          INTEGER NOT NULL,
+                  is_implementation     INTEGER NOT NULL,
+                  is_type_definition    INTEGER NOT NULL,
+                  is_definition         INTEGER NOT NULL,
+                  UNIQUE(origin, source_raw_symbol, target_raw_symbol,
+                         is_reference, is_implementation, is_type_definition, is_definition)
+                );
+                INSERT INTO symbol_relationships
+                  SELECT id, origin, source_symbol_id, target_symbol_id,
+                         source_raw_symbol, target_raw_symbol, source_file_id,
+                         is_reference, is_implementation, is_type_definition,
+                         is_definition
+                  FROM symbol_relationships_old;
+                DROP TABLE symbol_relationships_old;
+                CREATE INDEX idx_relationships_origin ON symbol_relationships(origin);
+                CREATE INDEX idx_relationships_source ON symbol_relationships(source_symbol_id);
+                CREATE INDEX idx_relationships_target ON symbol_relationships(target_symbol_id);
+                CREATE INDEX idx_relationships_source_origin ON symbol_relationships(source_symbol_id, origin, id);
+                CREATE INDEX idx_relationships_target_origin ON symbol_relationships(target_symbol_id, origin, id);
+                UPDATE symbol_relationships SET source_file_id=NULL
+                  WHERE id=(SELECT MIN(id) FROM symbol_relationships);
+                COMMIT;
+                """
+            )
+        finally:
+            con.close()
+
         cls.oracle_a = cls._oracle_rows(cls.index_a)
         cls.oracle_b = cls._oracle_rows(cls.index_b)
         assert len(cls.oracle_b) == 10, cls.oracle_b
@@ -11096,6 +11168,32 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             self.assertEqual(null_edges[0]["source_file_id"], 999999)
             self.assertIsNone(null_edges[0]["source_file"])
 
+        # Negative control: a readable copied DB with nullable source_file_id
+        # DDL + NULL row must be rejected by the real CLI/Searcher loader.
+        loader = subprocess.run(
+            [
+                str(BINARY),
+                "serve",
+                "-i",
+                str(self.nullable_ddl_index),
+                "-r",
+                str(self.repo),
+                "-p",
+                str(free_port()),
+                "--bind",
+                "127.0.0.1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        loader_output = (loader.stdout or "") + (loader.stderr or "")
+        self.assertNotEqual(loader.returncode, 0, loader_output)
+        self.assertIn(
+            "symbol_relationships.source_file_id must be NOT NULL",
+            loader_output,
+        )
+
     def test_relationships_schema_mutations_and_semantic_oracle(self) -> None:
         port = self.server_b.port
         snap = self.snapshot_b
@@ -11122,20 +11220,26 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
         validator = VALIDATORS["relationships"]
         for payload in (full, limited, exact_limit, empty):
             validator.validate(payload)
-        # Legal null provenance combinations are independent.
+        # source_file_id is required non-null i64; only source_file may be
+        # null for a loadable dangling id (integer id + null joined path).
         edge_base = copy.deepcopy(full["edges"][0])
-        for source_file_id, source_file in (
-            (None, None),
-            (None, "src/rel.c"),
-            (7, None),
-            (7, "src/rel.c"),
-        ):
+        for source_file in (None, "src/rel.c"):
             legal = copy.deepcopy(empty)
             legal["limit"] = 1
             legal["edges"] = [copy.deepcopy(edge_base)]
-            legal["edges"][0]["source_file_id"] = source_file_id
+            legal["edges"][0]["source_file_id"] = 7
             legal["edges"][0]["source_file"] = source_file
             validator.validate(legal)
+        for source_file in (None, "src/rel.c"):
+            bad = copy.deepcopy(empty)
+            bad["limit"] = 1
+            bad["edges"] = [copy.deepcopy(edge_base)]
+            bad["edges"][0]["source_file_id"] = None
+            bad["edges"][0]["source_file"] = source_file
+            with self.assertRaises(
+                ValidationError, msg=f"null source_file_id with {source_file!r}"
+            ):
+                validator.validate(bad)
         # Truncated=true requires non-empty edges; empty requires false.
         bad = copy.deepcopy(empty)
         bad["truncated"] = True
@@ -11227,6 +11331,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             ("target_symbol_id", None),
             ("target_symbol_id", "1"),
             ("source_file_id", "1"),
+            ("source_file_id", None),
             ("source_file_id", 9223372036854775808),
             ("source_file", 1),
             ("source_file", True),
@@ -11262,6 +11367,129 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
                 expected_edges=expected_edges,
                 expected_truncated=truncated,
             )
+        # Unconditional selector membership checks: basic direction/origin
+        # invariants hold even when expected_edges is not supplied.
+        status, incoming_filtered = self.relationships_get(
+            port,
+            snap,
+            self.target_external_b,
+            "incoming",
+            origin="origin-A",
+            limit=20,
+        )
+        self.assertEqual(status, 200, incoming_filtered)
+        validator.validate(incoming_filtered)
+        self.assertEqual(len(incoming_filtered["edges"]), 2)
+        check_relationships_data_semantics(
+            incoming_filtered,
+            expected_snapshot=snap,
+            expected_symbol_id=self.target_external_b,
+            expected_direction="incoming",
+            expected_origin="origin-A",
+            expected_limit=20,
+            expected_truncated=False,
+        )
+        status, incoming_unfiltered = self.relationships_get(
+            port,
+            snap,
+            self.target_external_b,
+            "incoming",
+            limit=20,
+        )
+        self.assertEqual(status, 200, incoming_unfiltered)
+        validator.validate(incoming_unfiltered)
+        check_relationships_data_semantics(
+            incoming_unfiltered,
+            expected_snapshot=snap,
+            expected_symbol_id=self.target_external_b,
+            expected_direction="incoming",
+            expected_origin=None,
+            expected_limit=20,
+            expected_truncated=False,
+        )
+        check_relationships_data_semantics(
+            empty,
+            expected_snapshot=snap,
+            expected_symbol_id=self.l1_only_b,
+            expected_direction="outgoing",
+            expected_origin=None,
+            expected_limit=20,
+            expected_truncated=False,
+        )
+        check_relationships_data_semantics(
+            limited,
+            expected_snapshot=snap,
+            expected_symbol_id=self.source_b,
+            expected_direction="outgoing",
+            expected_origin="origin-A",
+            expected_limit=2,
+            expected_truncated=True,
+        )
+        # Self-loop remains legal when its selector endpoint matches.
+        self_loop = copy.deepcopy(incoming_filtered)
+        self_loop["edges"] = [copy.deepcopy(incoming_filtered["edges"][0])]
+        self_loop["edges"][0]["source_symbol_id"] = self.target_external_b
+        self_loop["edges"][0]["target_symbol_id"] = self.target_external_b
+        self_loop["limit"] = 20
+        self_loop["truncated"] = False
+        validator.validate(self_loop)
+        check_relationships_data_semantics(
+            self_loop,
+            expected_snapshot=snap,
+            expected_symbol_id=self.target_external_b,
+            expected_direction="incoming",
+            expected_origin="origin-A",
+            expected_limit=20,
+            expected_truncated=False,
+        )
+        for label, payload, exp_symbol, exp_dir, exp_origin in (
+            (
+                "helper incoming edge wrong target",
+                copy.deepcopy(incoming_filtered),
+                self.target_external_b,
+                "incoming",
+                "origin-A",
+            ),
+            (
+                "helper incoming edge wrong origin",
+                copy.deepcopy(incoming_filtered),
+                self.target_external_b,
+                "incoming",
+                "origin-A",
+            ),
+            (
+                "helper outgoing edge wrong source",
+                copy.deepcopy(full),
+                self.source_b,
+                "outgoing",
+                "origin-A",
+            ),
+            (
+                "helper outgoing edge wrong origin",
+                copy.deepcopy(full),
+                self.source_b,
+                "outgoing",
+                "origin-A",
+            ),
+        ):
+            if label.endswith("wrong target"):
+                payload["edges"][0]["target_symbol_id"] = self.source_b
+            elif label.endswith("wrong source"):
+                payload["edges"][0]["source_symbol_id"] = self.unicode_source_b
+            else:
+                payload["edges"][0]["origin"] = "origin-B"
+            validator.validate(payload)
+            with self.subTest(helper_selector_negative=label):
+                with self.assertRaises(AssertionError, msg=label):
+                    check_relationships_data_semantics(
+                        payload,
+                        expected_snapshot=snap,
+                        expected_symbol_id=exp_symbol,
+                        expected_direction=exp_dir,
+                        expected_origin=exp_origin,
+                        expected_limit=20,
+                        expected_truncated=False,
+                    )
         # Semantic helper negative controls: these remain schema-valid where
         # applicable but must be rejected by the independent helper.
         semantic_bad = []
