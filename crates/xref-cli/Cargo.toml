@@ -29,3 +29,5 @@ tempfile.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 # #182 real CLI opt-in h2c prior-knowledge mode/wire tests only.
 h2 = "0.4.21"
+# #184 real cross-process BuildLock contention test (same SQLite lock file).
+rusqlite = { version = "0.43", features = ["bundled"] }

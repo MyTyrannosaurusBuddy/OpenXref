@@ -1551,6 +1551,7 @@ dependencies = [
  "h2",
  "http-body-util",
  "protobuf",
+ "rusqlite",
  "scip",
  "serde",
  "serde_json",

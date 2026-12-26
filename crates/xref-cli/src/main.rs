@@ -132,6 +132,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Atomically activate an existing retained generation with a CURRENT compare-and-swap.
+    /// Requires explicit --apply; does not build, import, delete, or hot-reload running servers.
+    Activate {
+        #[arg(short, long, default_value = ".xref")]
+        index: PathBuf,
+        /// Exact expected current generation id (required; compared byte-exactly inside the builder lock).
+        #[arg(long = "expected-current")]
+        expected_current: String,
+        /// Existing retained generation to activate (required safe single component).
+        #[arg(long)]
+        generation: String,
+        /// Explicitly replace CURRENT with the target generation; without this flag nothing is modified.
+        #[arg(long)]
+        apply: bool,
+        /// Emit machine-readable activation result JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Import a SCIP index into an existing index (M5).
     ImportScip {
         /// SCIP index file produced by an indexer (e.g. scip-java, scip-clang).
@@ -597,6 +615,42 @@ fn main() -> Result<()> {
             }
             println!("note: {}", plan["note"].as_str().unwrap_or(""));
             drop(guard);
+        }
+        Cmd::Activate {
+            index,
+            expected_current,
+            generation,
+            apply,
+            json,
+        } => {
+            let report = xref_index::activate_generation(&xref_index::ActivationOptions {
+                index_dir: index,
+                expected_current,
+                generation,
+                apply,
+            })?;
+            if json {
+                println!("{}", report.to_json());
+            } else {
+                println!("previous_generation: {}", report.previous_generation);
+                println!("new_generation: {}", report.new_generation);
+                println!("noop: {}", report.noop);
+                println!("pointer_updated: {}", report.pointer_updated);
+                println!(
+                    "running_readers_hot_reloaded: {}",
+                    report.running_readers_hot_reloaded
+                );
+                println!(
+                    "newly_started_readers_only: {}",
+                    report.newly_started_readers_only
+                );
+                println!("atomic_visibility_only: {}", report.atomic_visibility_only);
+                println!(
+                    "durable_across_power_loss: {}",
+                    report.durable_across_power_loss
+                );
+                println!("note: {}", report.note);
+            }
         }
         Cmd::ImportScip {
             scip,

@@ -56,6 +56,10 @@ xref index /path/to/source -o /path/to/source/.xref --json
 # workspace-relative mount path, never project name; omit for full workspace)
 xref index /path/to/workspace -o /path/to/index --mount mount-a --mount mount-b
 
+# Controlled retained-generation activation/rollback (atomic CURRENT CAS;
+# requires explicit --apply; does not hot-reload already-running servers)
+xref activate -i .xref --expected-current gen-... --generation gen-... --apply
+
 # Search
 xref search "pthread_mutex" -i /path/to/source/.xref
 xref search "/\bfopen\s*\(/" -i .xref

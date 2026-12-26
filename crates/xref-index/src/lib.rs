@@ -1,5 +1,6 @@
 //! xref-index: indexing pipeline, storage and search over an indexed tree.
 
+pub mod activate;
 pub mod docids;
 pub mod facts;
 pub mod file_literal;
@@ -20,6 +21,7 @@ pub mod symbol_substring_offline_router;
 pub mod symbol_trigram_offline;
 pub mod tree_index;
 
+pub use activate::{activate_generation, ActivationOptions, ActivationReport};
 pub use file_literal::{
     FileLiteralMatch, FileLiteralOutcome, FileLiteralPage, FileLiteralQueryError, FileLiteralWork,
     DEFAULT_FILE_LITERAL_LIMIT, FILE_LITERAL_BINARY_SNIFF_BYTES, MAX_FILE_LITERAL_LIMIT,

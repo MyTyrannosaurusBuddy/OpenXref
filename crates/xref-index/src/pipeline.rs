@@ -2973,12 +2973,12 @@ fn now_ms() -> i64 {
 ///
 /// Backed by an SQLite exclusive transaction on a dedicated lock file, so
 /// the OS releases it when the process dies: no stale lock to clean up.
-struct BuildLock {
+pub(crate) struct BuildLock {
     conn: rusqlite::Connection,
 }
 
 impl BuildLock {
-    fn acquire(index_dir: &Path) -> Result<Self> {
+    pub(crate) fn acquire(index_dir: &Path) -> Result<Self> {
         fs::create_dir_all(index_dir)?;
         let path = index_dir.join(".lock.sqlite");
         let conn = rusqlite::Connection::open(&path)
@@ -2992,7 +2992,7 @@ impl BuildLock {
                     || e.code == rusqlite::ErrorCode::DatabaseLocked =>
             {
                 Err(anyhow::anyhow!(
-                    "another build or import is running on this index ({}); retry when it finishes",
+                    "another build, import, or activation is running on this index ({}); retry when it finishes",
                     index_dir.display()
                 ))
             }
