@@ -7,6 +7,8 @@ a change to any response:
 - `GET /api/v1/search` → `search-response.schema.json`
 - `GET /api/v1/file` → `file-response.schema.json`
 - `GET /api/v1/file/find` → `file-find-response.schema.json` (#156)
+- `GET /api/v1/xref` → `xref-response.schema.json` (#186; also shared
+  verbatim by `POST /api/v1/context` kind=xref success item data)
 - `GET /api/v1/xref/spans` → `spans-response.schema.json`
 - `POST /api/v1/context` → `context-request.schema.json` (closed request) and
   `context-response.schema.json` (closed HTTP 200 envelope/item wrapper) (#183);
@@ -20,11 +22,14 @@ a change to any response:
 - shared typed error envelope → `error.schema.json` (unchanged by #183; it
   still does not include batch item-local codes)
 
-The six pre-existing OpenAPI paths above are unchanged; #183 only adds the
-seventh existing endpoint path `POST /api/v1/context` with the models above.
-No production request execution logic, response shape, MCP local schema,
-default HTTP/1/H2 transport, or public Tomcat proxy behavior (still 405) is
-changed.
+The six pre-existing OpenAPI paths above are unchanged; #183 adds the seventh
+existing endpoint path `POST /api/v1/context` with the models above. #186
+adds only the eighth existing endpoint path `GET /api/v1/xref` (documenting
+the already-implemented route) so its 200 response schema can be shared via
+`$ref` with context xref data; no other previously undeclared route is added.
+The OpenAPI path-set expectation moves 7 -> 8 exactly for this one route. No
+production request execution logic, response shape, MCP local schema, default
+HTTP/1/H2 transport, or public Tomcat proxy behavior (still 405) is changed.
 
 `/api/v1/file/find` (#156) is a thin read-only adapter over #154
 `Searcher::file_literal_find`: strict four-parameter query whitelist
@@ -366,26 +371,26 @@ router/TCP tests in `crates/xref-server/tests/file_history_pages.rs` and
 
 ## Covered and intentionally uncovered
 
-Covered: the seven paths and schemas above (`search`, `file`, `file/find`,
-`xref/spans`, `context`, `file/history/pages`, `directory/history/pages`),
-their request/query constraints and clamp/strict semantics documented in
-OpenAPI and `history-pages-query.schema.json`, the shared typed error envelope,
-snapshot pin semantics, the spans/search completeness flags, the #156 literal
-find three-outcome/typed-error contract (including
-`file_content_unavailable` and fixed 8 MiB `scan_budget_bytes`), the #183
-context batch closed request/HTTP 200 envelope/item wrapper and item-local vs
-request-level error boundary, and the #180 shared closed paged-history
-model/query oneOf/route error contract.
+Covered: the eight paths and schemas above (`search`, `file`, `file/find`,
+`xref`, `xref/spans`, `context`, `file/history/pages`,
+`directory/history/pages`), their request/query constraints and clamp/strict
+semantics documented in OpenAPI and `history-pages-query.schema.json`, the
+shared typed error envelope, snapshot pin semantics, the spans/search
+completeness flags, the #156 literal find three-outcome/typed-error contract
+(including `file_content_unavailable` and fixed 8 MiB `scan_budget_bytes`),
+the #183 context batch closed request/HTTP 200 envelope/item wrapper and
+item-local vs request-level error boundary, the #186 shared file/xref success
+data contracts (context kind=file/xref success data), and the #180 shared
+closed paged-history model/query oneOf/route error contract.
 
-Uncovered in this slice: `/api/v1/xref`, `/refs`, `/symbols`, `/files`,
-`/file/symbols`, `/include`, `/tree`, `/stats`, `/workspace`,
-`/snapshots`, `/capabilities`, `/file/history`, `/directory/history` (one-shot
-routes); response headers other than `Retry-After` documentation; CLI JSON,
-nested per-route `data` shapes inside context success items (file/xref/refs/
-relationships data are constrained only to be JSON objects here; a separate
-follow-up contract will cover those), MCP local token/argument rules and
+Uncovered in this slice: `/refs`, `/symbols`, `/files`, `/file/symbols`,
+`/include`, `/tree`, `/stats`, `/workspace`, `/snapshots`, `/capabilities`,
+`/file/history`, `/directory/history` (one-shot routes); response headers
+other than `Retry-After` documentation; CLI JSON, context kind=refs and
+kind=relationships nested success data (still constrained only to JSON
+objects; separate follow-up contracts), MCP local token/argument rules and
 full-schema generation. No compatible v1 response or handler was changed to
-fit a schema; #180/#183 only add OpenAPI/JSON Schema contract files and
+fit a schema; #180/#183/#186 only add OpenAPI/JSON Schema contract files and
 validation tests, leaving #156/#179 behavior untouched.
 
 ## Context batch request/response contract (#183)
@@ -450,8 +455,12 @@ stricter MCP local tool schema:
   `{index,kind,ok:true,data:<object>}` and error
   `{index,kind,ok:false,error:<context-item-error.schema.json>}` for
   `file/xref/refs/relationships`, with no `data` on error and no `error` on
-  success. `data` is constrained only to a JSON object here; nested per-route
-  data fields are intentionally not claimed by this slice. `work` closes
+  success. `data` is always a JSON object; #186 further requires kind=file
+  success data to match the shared `file-response.schema.json` and kind=xref
+  success data the shared `xref-response.schema.json` (identical GET data on
+  legal inputs; budget exhaustion is an item error, not a partial success
+  shape), while kind=refs and kind=relationships success data remains
+  object-only in this slice. `work` closes
   `items_requested/items_processed/successful_items/failed_items/
   skipped_items/file_items_ok/xref_items_ok/refs_items_ok/
   relationships_items_ok/file_bytes_read/budget`, with fixed constants
@@ -487,4 +496,103 @@ stricter MCP local tool schema:
   `limit.kind=deadline,limit=5000`) is exercised by the existing injected-
   deadline Rust unit tests and schema-level deadline response validation; it
   is not claimed to be a real 5-second TCP sleep. Existing 27 HTTP schema
-  tests, 17 MCP tools, and the six original OpenAPI paths remain intact.
+  tests, 17 MCP tools, the six original OpenAPI paths and the #183 context
+  path remain intact; #186 adds only the eighth existing GET /api/v1/xref path.
+
+## Context file/xref success data contract (#186)
+
+`context-response.schema.json` constrains successful `data` only for
+`kind=file` and `kind=xref` (and only when `ok=true`) by `$ref` to the shared
+GET response schemas; `kind=refs` and `kind=relationships` successful data
+remains object-only (`type: object`, arbitrary fields), item error schema is
+reused unchanged, and all #183 `complete`/`limit_status`/batch accounting
+invariants are unchanged.
+
+- **File data = `file-response.schema.json` (existing schema reused as-is)**:
+  both `GET /api/v1/file` (`file_window_json`) and context
+  (`file_window_json_budgeted`) share the same 8 closed fields
+  `snapshot_id/path/lang/encoding/start_line/end_line/total_lines/lines`;
+  `encoding` is const `utf-8-lossy`; all line numbers are non-negative;
+  `lines` is an array of strings; window limits (default 2000, hard 5000),
+  empty EOF tail (`start_line == total_lines` -> `lines=[]`) and invalid
+  ranges (400 item error in context, never partial success data) are
+  unchanged. `file_window_json_budgeted` has no partial-success return path:
+  work/deadline exhaustion returns `SourceReadError` and context emits an item
+  error while siblings survive.
+- **Xref data = `xref-response.schema.json` (new shared closed schema)**:
+  both `GET /api/v1/xref` (`point_xref_json_budgeted(..., None)`) and context
+  (`Some(&mut budget)`) share the exact same success JSON; budget/deadline
+  checks are `?` early exits into `SourceReadError` -> context item error,
+  with no budget/partial fields in xref data. Top-level 10 closed fields:
+  `snapshot_id`, `status` enum `resolved|ambiguous|unresolved|unsupported`,
+  `primary_symbol_id` (integer >=1 or null), `targets[]`, `refs_for`
+  (same presence/coupling as primary; equality checked by the harness),
+  `refs_endpoint` const `/api/v1/refs`, `via_reference` boolean,
+  `candidate_count`/`candidate_count_raw` (u32 or null, min 0),
+  `candidates_truncated` boolean (true is legal production partial evidence,
+  not a batch error).
+  - Each `targets[]` is a 15-field closed object: `symbol_id` (i64, >=1),
+    `rank` (i32 >=0), `confidence` const `heuristic` and `confidence_scope`
+    enum `current|import` (derived `current_confidence`/`confidence_scope`:
+    import-time `exact` is exposed as heuristic+import), `name`, `kind`,
+    `role` (`definition`/`declaration`/empty when no location), `scheme`,
+    `raw_symbol`, `location` (bare 7-field location or null), `definition`
+    (definition-role evidence location or null), `definitions[]`,
+    `locations[]` (evidence locations max 4096 items), `via` enum
+    `null|l1+scip`, `origins[]` (unique strings).
+  - `location` is the bare 7-field shape (`path`, non-negative u32
+    `start_byte/end_byte/start_line/start_character/end_line/end_character`);
+    `definitions[]`/`locations[]`/`definition` use the 11-field closed
+    evidence shape (those 7 + `role` enum `definition|declaration` for
+    locations, const `definition` for definitions; `origins[]` non-empty
+    unique strings; derived `confidence` heuristic + `confidence_scope`
+    current/import). They are intentionally distinct `$defs`.
+  - Schema-expressible coupling: `status=resolved` iff non-null
+    `primary_symbol_id`/`refs_for` (and non-empty targets); `unresolved` and
+    `unsupported` have empty targets; definitions-path (`via_reference=false`)
+    `resolved` is count 1/targets 1, `ambiguous` is count >=2/targets >=2,
+    `unresolved` has null counts and empty targets, and `unsupported` is
+    impossible; reference-path (`via_reference=true`) has non-null counts
+    (resolved >=1, unresolved/unsupported count 0 and empty targets).
+    `definition` is non-null iff `definitions` has length exactly 1 (if/then
+    in both directions), so real empty-definition (`location=null` external)
+    and multiple-definition (`definitions` length >=2, `definition=null`)
+    outputs remain valid; per-target `location=null` requires `role=""`.
+  - **Cross-field invariants not expressible in standard JSON Schema** are
+    enforced by the real harness and documented here:
+    `refs_for == primary_symbol_id`; `definition == definitions[0]` when
+    non-null; `definitions` is a subset of `locations`; location coordinate
+    ordering (`start_byte <= end_byte`, `start_line <= end_line`, character
+    ordering on same line); for file data
+    `start_line <= end_line <= total_lines` and
+    `len(lines) == end_line - start_line` with raw blob/split oracle;
+    `candidate_count == len(targets)` whenever non-null; raw byte/UTF-16
+    coordinates match independent raw Git blob oracles. Mutation tests assert
+    schema rejection for all expressible required/unknown/type/null/enum/
+    static-bound/coupling rules and semantic-helper rejection for these
+    cross-field invariants.
+- **Real TCP parity / coverage**: `tools/test_api_v1_schema.py`
+  (`ContextBatchHttpSchemaTest`) extends the real public temporary Git
+  A/B/SCIP/dirty fixture (dirty worktree + future untracked content excluded,
+  separate A/B fixed pins, wrong pin 409 for GET/context, same-name different
+  identity across A/B, raw Git blob oracle) with: Unicode/space/literal `%`
+  path + multibyte UTF-8 identifier and content; UTF-16 emoji surrogate shift
+  and byte offsets; CRLF bytes kept in lines and CR-trimmed coordinate lookup;
+  empty file default/empty windows; 5010-line file default 2000 window,
+  hard 5000 clamp, tail/empty EOF window (`lines=[]`); xref definition,
+  reference, declaration+definition multi-location, SCIP definition, multiple
+  definitions for one identity, external target (location null/role empty),
+  C++ overload ambiguous, unresolved zero-candidate ref, no-occurrence
+  unresolved, origin present/absent/unknown l1 fallback, old missing
+  origin-posting index (point xref still 200; refs/relationships origin
+  errors item-local with siblings), plus copied-snapshot real HTTP controls
+  for `candidates_truncated=true` and `unsupported`; GET and context data are
+  compared full-field for every legal input, context item errors leave
+  siblings intact, 16-item mixed batch includes refs/relationships positive
+  object-only data, and bidirectional wrapper/target/evidence mutations
+  validate both schemas and the item error branch. The full existing schema
+  suite (including #183's 34+ tests and #156/#180 tests), 17 MCP tools, and
+  all request/MCP/transport semantics remain untouched; only the three
+  OpenAPI path-set expectations move from 7 to 8 for the one documented GET
+  `/api/v1/xref` route, and the #183 synthetic contract fixture's file success
+  data `{}` is updated to a legal file-shaped object for the new nested rule.

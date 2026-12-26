@@ -77,6 +77,7 @@ SCHEMAS = {
     "search": load_schema("search-response.schema.json"),
     "file": load_schema("file-response.schema.json"),
     "file_find": load_schema("file-find-response.schema.json"),
+    "xref": load_schema("xref-response.schema.json"),
     "spans": load_schema("spans-response.schema.json"),
     "health": load_schema("health-response.schema.json"),
     "context_item_error": load_schema("context-item-error.schema.json"),
@@ -264,6 +265,25 @@ def history_initial_uri(
 
 def history_token_uri(route: str, token: str) -> str:
     return f"/api/v1/{route}/history/pages?page_token={query_encode(token)}"
+
+
+def http_post_json(
+    port: int, target: str, payload: object, timeout: float = 30.0
+) -> tuple[int, bytes, object]:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request(
+            "POST",
+            target,
+            body=raw,
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        body = response.read()
+        return response.status, body, json.loads(body) if body else None
+    finally:
+        connection.close()
 
 
 def http_raw(
@@ -517,6 +537,7 @@ class ApiSchemaTest(unittest.TestCase):
                 "/api/v1/search",
                 "/api/v1/file",
                 "/api/v1/file/find",
+                "/api/v1/xref",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -1783,6 +1804,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/search",
             "/api/v1/file",
             "/api/v1/file/find",
+            "/api/v1/xref",
             "/api/v1/xref/spans",
             "/api/v1/context",
             "/api/v1/file/history/pages",
@@ -3383,6 +3405,163 @@ def build_context_scip(repo: Path, which: str) -> bytes:
     return pb_index(f"file://{repo}", [document])
 
 
+def build_multi_ext_scip(repo: Path) -> bytes:
+    """SCIP origin with two definitions of one symbol and one external ref."""
+    multi_symbol = "cxx . src/multi_def.c/ multi_def#"
+    ext_symbol = "cxx . external/ external_fn#"
+    multi_doc = pb_document(
+        "src/multi_def.c",
+        [
+            pb_occurrence(0, 4, 13, multi_symbol, 1),
+            pb_occurrence(1, 11, 20, multi_symbol, 1),
+        ],
+        [pb_symbol_information(multi_symbol, [])],
+    )
+    ext_doc = pb_document(
+        "src/ext_user.c",
+        [pb_occurrence(0, 28, 39, ext_symbol, 0)],
+        [pb_symbol_information(ext_symbol, [])],
+    )
+    return pb_index(f"file://{repo}", [multi_doc, ext_doc])
+
+
+def git_blob(root: Path, revision: str, path: str) -> bytes:
+    result = subprocess.run(
+        ["git", "show", f"{revision}:{path}"],
+        cwd=root,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"git show {revision}:{path} failed: "
+            f"{result.stderr.decode('utf-8', errors='replace')}"
+        )
+    return result.stdout
+
+
+def check_file_data_semantics(data: dict, raw_bytes: bytes | None = None) -> None:
+    """Cross-field file data invariants not expressible in standard JSON Schema."""
+    assert data["encoding"] == "utf-8-lossy", data
+    assert 0 <= data["start_line"] <= data["end_line"] <= data["total_lines"], data
+    assert len(data["lines"]) == data["end_line"] - data["start_line"], data
+    if raw_bytes is not None:
+        text = raw_bytes.decode("utf-8", errors="replace")
+        all_lines = text.split("\n")
+        assert data["total_lines"] == len(all_lines), (data, len(all_lines))
+        assert data["lines"] == all_lines[data["start_line"]:data["end_line"]], data
+
+
+def check_xref_data_semantics(data: dict) -> None:
+    """Cross-field xref data invariants not expressible in standard JSON Schema."""
+    assert data["refs_endpoint"] == "/api/v1/refs", data
+    assert data["refs_for"] == data["primary_symbol_id"], data
+    if data["status"] == "resolved":
+        assert isinstance(data["primary_symbol_id"], int) and not isinstance(
+            data["primary_symbol_id"], bool
+        ), data
+    else:
+        assert data["primary_symbol_id"] is None, data
+    if data["candidate_count"] is not None:
+        assert data["candidate_count"] == len(data["targets"]), data
+        assert data["candidate_count_raw"] >= 0, data
+    else:
+        assert data["status"] == "unresolved" and not data["via_reference"], data
+    for target in data["targets"]:
+        assert len(target["origins"]) == len(set(target["origins"])), target
+        if target["definition"] is not None:
+            assert len(target["definitions"]) == 1, target
+            assert target["definition"] == target["definitions"][0], target
+        else:
+            assert len(target["definitions"]) != 1, target
+        for definition in target["definitions"]:
+            assert definition in target["locations"], target
+            assert definition["role"] == "definition", target
+        for location in target["locations"]:
+            assert location["role"] in {"definition", "declaration"}, target
+            assert len(location["origins"]) == len(set(location["origins"])), target
+            assert location["origins"], target
+        spans = []
+        if target["location"] is not None:
+            assert target["role"] in {"definition", "declaration"}, target
+            spans.append(target["location"])
+        else:
+            assert target["role"] == "", target
+        spans.extend(target["locations"])
+        for location in spans:
+            assert 0 <= location["start_byte"] <= location["end_byte"], location
+            assert 0 <= location["start_line"] <= location["end_line"], location
+            if location["start_line"] == location["end_line"]:
+                assert location["start_character"] <= location["end_character"], location
+
+
+def raw_token_span(
+    raw: bytes, line_index: int, token: str, *, nth: int = 0
+) -> dict[str, int]:
+    """Independent raw-Git-blob byte/UTF-16 coordinate oracle for one token."""
+    lines = raw.decode("utf-8").split("\n")
+    line = lines[line_index]
+    idx = -1
+    start = 0
+    for _ in range(nth + 1):
+        idx = line.find(token, start)
+        assert idx >= 0, (line, token, nth)
+        start = idx + len(token)
+    prefix = b"\n".join(raw.split(b"\n")[:line_index])
+    if line_index > 0:
+        prefix += b"\n"
+    start_byte = len(prefix) + len(line[:idx].encode("utf-8"))
+    end_byte = start_byte + len(token.encode("utf-8"))
+    start_character = len(line[:idx].encode("utf-16-le")) // 2
+    end_character = len(line[: idx + len(token)].encode("utf-16-le")) // 2
+    return {
+        "start_byte": start_byte,
+        "end_byte": end_byte,
+        "start_line": line_index,
+        "start_character": start_character,
+        "end_line": line_index,
+        "end_character": end_character,
+    }
+
+
+def raw_token_location(
+    raw: bytes,
+    path: str,
+    line_index: int,
+    token: str,
+    role: str,
+    origins: list[str],
+    *,
+    nth: int = 0,
+) -> dict:
+    span = raw_token_span(raw, line_index, token, nth=nth)
+    return {
+        "path": path,
+        "start_byte": span["start_byte"],
+        "end_byte": span["end_byte"],
+        "start_line": span["start_line"],
+        "start_character": span["start_character"],
+        "end_line": span["end_line"],
+        "end_character": span["end_character"],
+        "role": role,
+        "origins": origins,
+        "confidence": "heuristic",
+        "confidence_scope": "current",
+    }
+
+
+def bare_location(location: dict) -> dict:
+    keys = (
+        "path",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character",
+    )
+    return {key: location[key] for key in keys}
+
+
 def import_context_scip(index: Path, scip_path: Path, origin: str) -> None:
     result = subprocess.run(
         [
@@ -3412,7 +3591,7 @@ def copy_index_tree(src: Path, dst: Path) -> None:
 
 @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
 class ContextBatchHttpSchemaTest(unittest.TestCase):
-    """Real TCP/Git A/B/SCIP context contract matrix and caps (#183)."""
+    """Real TCP/Git A/B/SCIP context contract matrix, caps and file/xref data (#183/#186)."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -3452,27 +3631,79 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         write_repo_file(cls.repo, "src/utf16.c", cls.utf16)
         write_repo_file(cls.repo, cls.unicode_path, "int 中文_marker(void) { return 7; }\n")
         write_repo_file(cls.repo, "src/demo.c", cls.demo)
+        # #186 real file/xref data-contract fixture additions.
+        cls.crlf_path = "src/crlf.c"
+        cls.crlf_bytes = (
+            b"int crlf_marker(void) { return 7; }\r\n"
+            b"int crlf_caller(void) { return crlf_marker(); }\r\n"
+        )
+        (cls.repo / cls.crlf_path).write_bytes(cls.crlf_bytes)
+        cls.empty_path = "src/empty.c"
+        (cls.repo / cls.empty_path).write_bytes(b"")
+        cls.long_path = "src/long.txt"
+        cls.long_lines = [f"line {i:04d}" for i in range(5010)]
+        write_repo_file(
+            cls.repo, cls.long_path, "\n".join(cls.long_lines) + "\n"
+        )
+        cls.ambig_path = "src/ambig.cpp"
+        cls.ambig_src = (
+            "class Calc {\n"
+            "public:\n"
+            "  int add(int a) { return a; }\n"
+            "  int add(double b) { return (int)b; }\n"
+            "  int use() { return add(1); }\n"
+            "};\n"
+        )
+        write_repo_file(cls.repo, cls.ambig_path, cls.ambig_src)
+        cls.multi_def_path = "src/multi_def.c"
+        write_repo_file(
+            cls.repo,
+            cls.multi_def_path,
+            "int multi_def(void) {\n    return multi_def();\n}\n",
+        )
+        cls.ext_user_path = "src/ext_user.c"
+        write_repo_file(
+            cls.repo,
+            cls.ext_user_path,
+            "int ext_user(void) { return external_fn(); }\n",
+        )
+        cls.same_path = "src/same.c"
+        cls.same_a = (
+            "int same_name(void) { return 11; }\n"
+            "int same_use(void) { return same_name(); }\n"
+        )
+        cls.same_b = (
+            "/* B marker */\n"
+            "int same_name(void) { return 22; }\n"
+            "int same_use(void) { return same_name(); }\n"
+        )
+        write_repo_file(cls.repo, cls.same_path, cls.same_a)
         git_run(cls.repo, "add", "-A")
         git_run(cls.repo, "commit", "-q", "-m", "context A")
         cls.commit_a = git_run(cls.repo, "rev-parse", "HEAD")
         cls.snapshot_a_raw = build_xref_index(cls.repo, cls.index_a)
         scip_a = cls.scip_dir / "origin-A.scip"
         scip_b = cls.scip_dir / "origin-B.scip"
+        scip_multi = cls.scip_dir / "origin-M.scip"
         scip_a.write_bytes(build_context_scip(cls.repo, "A"))
         scip_b.write_bytes(build_context_scip(cls.repo, "B"))
+        scip_multi.write_bytes(build_multi_ext_scip(cls.repo))
         import_context_scip(cls.index_a, scip_a, "origin-A")
         import_context_scip(cls.index_a, scip_b, "origin-B")
+        import_context_scip(cls.index_a, scip_multi, "origin-M")
         snapshot_a = (cls.index_a / "CURRENT").read_text(encoding="utf-8").strip()
 
         time.sleep(0.02)
         write_repo_file(cls.repo, "src/a.c", cls.a_c_b)
         write_repo_file(cls.repo, cls.unicode_path, cls.unicode_b)
+        write_repo_file(cls.repo, cls.same_path, cls.same_b)
         git_run(cls.repo, "add", "-A")
         git_run(cls.repo, "commit", "-q", "-m", "context B")
         cls.commit_b = git_run(cls.repo, "rev-parse", "HEAD")
         build_xref_index(cls.repo, cls.index_b)
         import_context_scip(cls.index_b, scip_a, "origin-A")
         import_context_scip(cls.index_b, scip_b, "origin-B")
+        import_context_scip(cls.index_b, scip_multi, "origin-M")
         snapshot_b = (cls.index_b / "CURRENT").read_text(encoding="utf-8").strip()
         assert snapshot_a != snapshot_b, (snapshot_a, snapshot_b)
         cls.snapshot_a = snapshot_a
@@ -3500,6 +3731,27 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             con.execute("DROP TABLE ref_origin_occurrence_keys")
             con.execute("DROP INDEX idx_relationships_source_origin")
             con.execute("DROP INDEX idx_relationships_target_origin")
+            con.commit()
+        finally:
+            con.close()
+
+        # #186 real partial/unsupported status fixture: mutate a copied fixed
+        # snapshot DB only to exercise candidates_truncated=true and the
+        # unsupported status through the real HTTP server (not fake JSON).
+        cls.edge_index = root / "index-edge"
+        copy_index_tree(cls.index_b, cls.edge_index)
+        db_edge = cls.edge_index / "generations" / current_b / "index.sqlite"
+        con = sqlite3.connect(db_edge)
+        try:
+            con.execute(
+                "UPDATE refs SET candidates_truncated=1 WHERE name='helper' "
+                "AND file_id=(SELECT id FROM files WHERE path='src/a.c')"
+            )
+            con.execute(
+                "UPDATE refs SET resolution_status='unsupported' "
+                "WHERE name='missing_name' "
+                "AND file_id=(SELECT id FROM files WHERE path='src/a.c')"
+            )
             con.commit()
         finally:
             con.close()
@@ -3640,6 +3892,85 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         validate("error", payload)
         self.assertEqual(payload["code"], code)
         self.assertFalse(payload["retryable"])
+
+    def get_json_on(self, port: int, target: str) -> tuple[int, object]:
+        status, _headers, body = http_raw(port, "GET", target)
+        return status, json.loads(body) if body else None
+
+    def get_file_on(
+        self,
+        port: int,
+        snapshot: str,
+        path: str,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> tuple[int, object]:
+        params: dict[str, object] = {"snapshot_id": snapshot, "path": path}
+        if start_line is not None:
+            params["start_line"] = start_line
+        if end_line is not None:
+            params["end_line"] = end_line
+        return self.get_json_on(port, "/api/v1/file?" + urllib.parse.urlencode(params))
+
+    def get_xref_on(
+        self,
+        port: int,
+        snapshot: str,
+        path: str,
+        line: int,
+        character: int,
+        *,
+        origin: str | None = None,
+    ) -> tuple[int, object]:
+        params: dict[str, object] = {
+            "snapshot_id": snapshot,
+            "path": path,
+            "line": line,
+            "character": character,
+        }
+        if origin is not None:
+            params["origin"] = origin
+        return self.get_json_on(port, "/api/v1/xref?" + urllib.parse.urlencode(params))
+
+    def post_context_on(
+        self, port: int, snapshot: str, items: list[dict]
+    ) -> tuple[int, bytes, object]:
+        return http_post_json(
+            port,
+            "/api/v1/context",
+            {"snapshot_id": snapshot, "items": items},
+        )
+
+    def assert_route_context_parity(
+        self,
+        port: int,
+        snapshot: str,
+        item: dict,
+        route_status: int,
+        route_data: object,
+        *,
+        raw_file_bytes: bytes | None = None,
+        index: int = 0,
+        siblings: list[dict] | None = None,
+    ) -> dict:
+        items = list(siblings or [])
+        items.insert(index, item)
+        status, raw, batch = self.post_context_on(port, snapshot, items)
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_context_response(raw, batch, complete=True)
+        self.assertTrue(batch["items"][index]["ok"], batch["items"][index])
+        self.assertEqual(batch["items"][index]["data"], route_data)
+        self.assertEqual(route_status, 200)
+        if item["kind"] == "file":
+            validate("file", route_data)
+            validate("file", batch["items"][index]["data"])
+            check_file_data_semantics(route_data, raw_file_bytes)
+        else:
+            validate("xref", route_data)
+            validate("xref", batch["items"][index]["data"])
+            check_xref_data_semantics(route_data)
+        return batch
 
     def assert_real_response_mutations(self, real: dict) -> None:
         """Mutate a real HTTP 200 response in both directions (#183)."""
@@ -4342,6 +4673,1352 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             self.assertEqual(batch["work"]["refs_items_ok"], 1)
             self.assertEqual(batch["work"]["relationships_items_ok"], 1)
 
+    def test_context_file_xref_real_tcp_parity_matrix_and_oracles(self) -> None:
+        snap = self.snapshot
+        port = self.port
+        commit = self.commit_b
+
+        def utf16_col(line: str, char_index: int) -> int:
+            return len(line[:char_index].encode("utf-16-le")) // 2
+
+        def xref_case(
+            path: str,
+            line: int,
+            character: int,
+            *,
+            origin: str | None = None,
+        ) -> dict:
+            status, data = self.get_xref_on(
+                port, snap, path, line, character, origin=origin
+            )
+            self.assertEqual(status, 200, (path, line, character, origin, data))
+            validate("xref", data)
+            check_xref_data_semantics(data)
+            item: dict[str, object] = {
+                "kind": "xref",
+                "path": path,
+                "line": line,
+                "character": character,
+            }
+            if origin is not None:
+                item["origin"] = origin
+            self.assert_route_context_parity(port, snap, item, status, data)
+            return data
+
+        file_cases = [
+            (self.unicode_path, None, None),
+            (self.unicode_path, 0, 1),
+            ("src/utf16.c", 0, 2),
+            (self.crlf_path, None, None),
+            (self.empty_path, None, None),
+            (self.empty_path, 0, 0),
+            (self.empty_path, 1, 1),
+            (self.long_path, None, None),
+            (self.long_path, None, 999999),
+            (self.long_path, 4998, 5011),
+            (self.long_path, 5011, 5011),
+        ]
+        for path, start_line, end_line in file_cases:
+            raw = git_blob(self.repo, commit, path)
+            status, data = self.get_file_on(
+                port,
+                snap,
+                path,
+                start_line=start_line,
+                end_line=end_line,
+            )
+            self.assertEqual(
+                status, 200, (path, start_line, end_line, data)
+            )
+            validate("file", data)
+            check_file_data_semantics(data, raw)
+            item: dict[str, object] = {"kind": "file", "path": path}
+            if start_line is not None:
+                item["start_line"] = start_line
+            if end_line is not None:
+                item["end_line"] = end_line
+            self.assert_route_context_parity(
+                port,
+                snap,
+                item,
+                status,
+                data,
+                raw_file_bytes=raw,
+            )
+
+        # Literal Unicode/space/% path xref at a multibyte identifier.
+        raw_unicode = git_blob(self.repo, commit, self.unicode_path)
+        def_unicode = raw_token_location(
+            raw_unicode,
+            self.unicode_path,
+            0,
+            "中文_marker",
+            "definition",
+            ["l1"],
+        )
+        data = xref_case(
+            self.unicode_path, 0, def_unicode["start_character"] + 1
+        )
+        self.assertEqual(data["status"], "resolved")
+        self.assertFalse(data["via_reference"])
+        target = data["targets"][0]
+        self.assertEqual(target["name"], "中文_marker")
+        self.assertEqual(target["definition"], def_unicode)
+        self.assertEqual(target["definitions"], [def_unicode])
+        self.assertEqual(target["locations"], [def_unicode])
+
+        # UTF-16 surrogate pair (emoji) shifts UTF-16 columns, not UTF-8 bytes.
+        raw_utf16 = git_blob(self.repo, commit, "src/utf16.c")
+        def_alpha = raw_token_location(
+            raw_utf16,
+            "src/utf16.c",
+            0,
+            "alpha",
+            "definition",
+            ["l1"],
+        )
+        self.assertEqual(def_alpha["start_character"], 13)
+        self.assertEqual(def_alpha["start_byte"], 15)
+        data = xref_case("src/utf16.c", 0, def_alpha["start_character"])
+        self.assertEqual(data["status"], "resolved")
+        self.assertFalse(data["via_reference"])
+        self.assertEqual(data["targets"][0]["definition"], def_alpha)
+        utf16_line1 = raw_utf16.decode("utf-8").split("\n")[1]
+        ref_char = utf16_col(utf16_line1, utf16_line1.index("alpha")) + 1
+        data = xref_case("src/utf16.c", 1, ref_char)
+        self.assertEqual(data["status"], "resolved")
+        self.assertTrue(data["via_reference"])
+        self.assertEqual(data["targets"][0]["definition"], def_alpha)
+        data = xref_case("src/utf16.c", 0, 0)
+        self.assertEqual(data["status"], "unresolved")
+        self.assertFalse(data["via_reference"])
+        self.assertIsNone(data["candidate_count"])
+        self.assertEqual(data["targets"], [])
+
+        # helper definition/reference + two locations (definition + declaration).
+        raw_a_c = git_blob(self.repo, commit, "src/a.c")
+        raw_a_h = git_blob(self.repo, commit, "src/a.h")
+        def_helper = raw_token_location(
+            raw_a_c, "src/a.c", 1, "helper", "definition", ["l1"]
+        )
+        decl_helper = raw_token_location(
+            raw_a_h, "src/a.h", 0, "helper", "declaration", ["l1"]
+        )
+        data = xref_case(
+            "src/a.c", 1, def_helper["start_character"] + 1
+        )
+        self.assertEqual(data["status"], "resolved")
+        self.assertFalse(data["via_reference"])
+        self.assertEqual(data["primary_symbol_id"], data["refs_for"])
+        target = data["targets"][0]
+        self.assertEqual(target["name"], "helper")
+        self.assertEqual(target["kind"], "function")
+        self.assertEqual(target["role"], "definition")
+        self.assertEqual(target["scheme"], "l1")
+        self.assertEqual(target["definition"], def_helper)
+        self.assertEqual(target["definitions"], [def_helper])
+        self.assertCountEqual(target["locations"], [def_helper, decl_helper])
+        self.assertEqual(target["location"], bare_location(def_helper))
+        self.assertEqual(target["origins"], ["l1"])
+        caller_line = self.a_c_b.split("\n")[2]
+        helper_ref_char = caller_line.index("helper") + 1
+        for origin in (None, "l1", "origin-A", "origin-B", "missing-origin"):
+            data = xref_case(
+                "src/a.c", 2, helper_ref_char, origin=origin
+            )
+            self.assertEqual(data["status"], "resolved", origin)
+            self.assertTrue(data["via_reference"])
+            self.assertEqual(
+                data["primary_symbol_id"], data["refs_for"]
+            )
+            self.assertIsInstance(data["primary_symbol_id"], int)
+            target = data["targets"][0]
+            self.assertEqual(target["name"], "helper")
+            self.assertEqual(target["definition"], def_helper)
+            self.assertCountEqual(
+                target["locations"], [def_helper, decl_helper]
+            )
+            self.assertEqual(target["origins"], ["l1"])
+
+        # CRLF raw bytes are kept in file lines; xref trims CR for UTF-16
+        # coordinate lookup while raw byte ranges remain exact.
+        raw_crlf = git_blob(self.repo, commit, self.crlf_path)
+        self.assertEqual(raw_crlf, self.crlf_bytes)
+        def_crlf = raw_token_location(
+            raw_crlf,
+            self.crlf_path,
+            0,
+            "crlf_marker",
+            "definition",
+            ["l1"],
+        )
+        crlf_line1 = raw_crlf.decode("utf-8").split("\n")[1]
+        crlf_ref_char = utf16_col(
+            crlf_line1, crlf_line1.index("crlf_marker")
+        ) + 1
+        data = xref_case(self.crlf_path, 1, crlf_ref_char)
+        self.assertEqual(data["status"], "resolved")
+        self.assertTrue(data["via_reference"])
+        self.assertEqual(data["targets"][0]["definition"], def_crlf)
+
+        # Empty file xref has no occurrence.
+        data = xref_case(self.empty_path, 0, 0)
+        self.assertEqual(data["status"], "unresolved")
+        self.assertFalse(data["via_reference"])
+        self.assertIsNone(data["candidate_count"])
+        self.assertEqual(data["targets"], [])
+
+        # SCIP demo.c definition + origin present/absent/unknown fallback.
+        raw_demo = git_blob(self.repo, commit, "src/demo.c")
+        for origin, expected_origins in (
+            (None, ["origin-A", "origin-B"]),
+            ("origin-A", ["origin-A"]),
+            ("origin-B", ["origin-B"]),
+        ):
+            data = xref_case("src/demo.c", 0, 5, origin=origin)
+            self.assertEqual(data["status"], "resolved")
+            self.assertFalse(data["via_reference"])
+            target = data["targets"][0]
+            self.assertEqual(target["name"], "cxx . demo/ Source#")
+            self.assertEqual(target["scheme"], "scip")
+            self.assertEqual(target["role"], "definition")
+            self.assertEqual(target["origins"], expected_origins)
+            expected_def = raw_token_location(
+                raw_demo,
+                "src/demo.c",
+                0,
+                "Source",
+                "definition",
+                expected_origins,
+            )
+            self.assertEqual(target["definition"], expected_def)
+            self.assertEqual(target["definitions"], [expected_def])
+            self.assertEqual(target["locations"], [expected_def])
+
+        # Multiple definitions for one identity: definition=null but definitions
+        # and locations have two entries (legal partial-variant control).
+        raw_multi = git_blob(self.repo, commit, self.multi_def_path)
+        multi_defs = [
+            raw_token_location(
+                raw_multi,
+                self.multi_def_path,
+                0,
+                "multi_def",
+                "definition",
+                ["origin-M"],
+            ),
+            raw_token_location(
+                raw_multi,
+                self.multi_def_path,
+                1,
+                "multi_def",
+                "definition",
+                ["origin-M"],
+            ),
+        ]
+        for origin in (None, "origin-M"):
+            data = xref_case(self.multi_def_path, 0, 5, origin=origin)
+            self.assertEqual(data["status"], "resolved")
+            self.assertFalse(data["via_reference"])
+            target = data["targets"][0]
+            self.assertIsNone(target["definition"])
+            self.assertEqual(target["definitions"], multi_defs)
+            self.assertEqual(target["locations"], multi_defs)
+            self.assertEqual(target["location"], bare_location(multi_defs[0]))
+            self.assertEqual(target["origins"], ["origin-M"])
+
+        # External placeholder target: location=null, role="", empty evidence
+        # arrays; still a resolved reference target.
+        raw_ext = git_blob(self.repo, commit, self.ext_user_path)
+        ext_line = raw_ext.decode("utf-8").split("\n")[0]
+        ext_char = utf16_col(ext_line, ext_line.index("external_fn")) + 1
+        for origin in (None, "origin-M"):
+            data = xref_case(self.ext_user_path, 0, ext_char, origin=origin)
+            self.assertEqual(data["status"], "resolved")
+            self.assertTrue(data["via_reference"])
+            target = data["targets"][0]
+            self.assertIsNone(target["location"])
+            self.assertEqual(target["role"], "")
+            self.assertIsNone(target["definition"])
+            self.assertEqual(target["definitions"], [])
+            self.assertEqual(target["locations"], [])
+            self.assertEqual(target["origins"], ["origin-M"])
+            self.assertEqual(target["scheme"], "scip")
+            self.assertEqual(target["name"], "cxx . external/ external_fn#")
+
+        # Real C++ overload ambiguity and unresolved zero-candidate reference.
+        ambig_line = self.ambig_src.split("\n")[4]
+        ambig_char = utf16_col(
+            ambig_line, ambig_line.index("add")
+        ) + 1
+        data = xref_case(self.ambig_path, 4, ambig_char)
+        self.assertEqual(data["status"], "ambiguous")
+        self.assertTrue(data["via_reference"])
+        self.assertIsNone(data["primary_symbol_id"])
+        self.assertIsNone(data["refs_for"])
+        self.assertEqual(data["candidate_count"], 2)
+        self.assertEqual(len(data["targets"]), 2)
+        for target in data["targets"]:
+            self.assertEqual(target["name"], "add")
+            self.assertEqual(len(target["definitions"]), 1)
+            self.assertEqual(target["definition"], target["definitions"][0])
+
+        missing_line = self.a_c_b.split("\n")[2]
+        missing_char = missing_line.index("missing_name") + 1
+        data = xref_case("src/a.c", 2, missing_char)
+        self.assertEqual(data["status"], "unresolved")
+        self.assertTrue(data["via_reference"])
+        self.assertEqual(data["candidate_count"], 0)
+        self.assertEqual(data["candidate_count_raw"], 0)
+        self.assertEqual(data["targets"], [])
+
+    def test_context_file_xref_real_tcp_generations_errors_partial_and_origins(
+        self,
+    ) -> None:
+        snap_b = self.snapshot
+        port_b = self.port
+        with XrefServe(self.index_a, self.repo) as server_a:
+            snap_a = server_a.snapshot_id()
+            self.assertEqual(snap_a, self.snapshot_a)
+            raw_same_a = git_blob(self.repo, self.commit_a, self.same_path)
+            raw_same_b = git_blob(self.repo, self.commit_b, self.same_path)
+            def_same_a = raw_token_location(
+                raw_same_a,
+                self.same_path,
+                0,
+                "same_name",
+                "definition",
+                ["l1"],
+            )
+            def_same_b = raw_token_location(
+                raw_same_b,
+                self.same_path,
+                1,
+                "same_name",
+                "definition",
+                ["l1"],
+            )
+            status_a, data_a = self.get_xref_on(
+                server_a.port,
+                snap_a,
+                self.same_path,
+                0,
+                def_same_a["start_character"] + 1,
+            )
+            status_b, data_b = self.get_xref_on(
+                port_b,
+                snap_b,
+                self.same_path,
+                1,
+                def_same_b["start_character"] + 1,
+            )
+            self.assertEqual(status_a, 200, data_a)
+            self.assertEqual(status_b, 200, data_b)
+            validate("xref", data_a)
+            validate("xref", data_b)
+            check_xref_data_semantics(data_a)
+            check_xref_data_semantics(data_b)
+            self.assertNotEqual(data_a, data_b)
+            self.assertEqual(data_a["snapshot_id"], snap_a)
+            self.assertEqual(data_b["snapshot_id"], snap_b)
+            self.assertEqual(data_a["targets"][0]["name"], "same_name")
+            self.assertEqual(data_b["targets"][0]["name"], "same_name")
+            self.assertEqual(
+                data_a["targets"][0]["definition"], def_same_a
+            )
+            self.assertEqual(
+                data_b["targets"][0]["definition"], def_same_b
+            )
+            self.assertEqual(len(data_a["targets"][0]["definitions"]), 1)
+            for port, snap, item, raw in (
+                (
+                    server_a.port,
+                    snap_a,
+                    {
+                        "kind": "file",
+                        "path": self.same_path,
+                    },
+                    raw_same_a,
+                ),
+                (
+                    port_b,
+                    snap_b,
+                    {
+                        "kind": "file",
+                        "path": self.same_path,
+                    },
+                    raw_same_b,
+                ),
+            ):
+                status, data = self.get_file_on(port, snap, self.same_path)
+                self.assertEqual(status, 200, data)
+                validate("file", data)
+                check_file_data_semantics(data, raw)
+                self.assert_route_context_parity(
+                    port,
+                    snap,
+                    item,
+                    status,
+                    data,
+                    raw_file_bytes=raw,
+                )
+            # Same-name xref items also round-trip through context on each pin.
+            for port, snap, line, expected_def in (
+                (
+                    server_a.port,
+                    snap_a,
+                    0,
+                    def_same_a,
+                ),
+                (
+                    port_b,
+                    snap_b,
+                    1,
+                    def_same_b,
+                ),
+            ):
+                item = {
+                    "kind": "xref",
+                    "path": self.same_path,
+                    "line": line,
+                    "character": expected_def["start_character"] + 1,
+                }
+                status, data = self.get_xref_on(
+                    port,
+                    snap,
+                    self.same_path,
+                    line,
+                    expected_def["start_character"] + 1,
+                )
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data["targets"][0]["definition"], expected_def)
+                self.assert_route_context_parity(
+                    port, snap, item, status, data
+                )
+            # Wrong pin: typed 409 snapshot_mismatch on GET and context.
+            for port, item_snap, wrong_snap in (
+                (port_b, snap_b, snap_a),
+                (server_a.port, snap_a, snap_b),
+            ):
+                status, wrong = self.get_xref_on(
+                    port,
+                    wrong_snap,
+                    self.same_path,
+                    0,
+                    5,
+                )
+                self.assertEqual(status, 409, wrong)
+                validate("error", wrong)
+                self.assertEqual(wrong["code"], "snapshot_mismatch")
+                status, wrong = self.get_file_on(
+                    port, wrong_snap, self.same_path
+                )
+                self.assertEqual(status, 409, wrong)
+                validate("error", wrong)
+                self.assertEqual(wrong["code"], "snapshot_mismatch")
+                status, _raw, batch_err = self.post_context_on(
+                    port,
+                    wrong_snap,
+                    [
+                        {"kind": "file", "path": self.same_path},
+                        {
+                            "kind": "xref",
+                            "path": self.same_path,
+                            "line": 0,
+                            "character": 5,
+                        },
+                    ],
+                )
+                self.assertEqual(status, 409, batch_err)
+                validate("error", batch_err)
+                self.assertEqual(batch_err["code"], "snapshot_mismatch")
+                self.assertFalse(batch_err["retryable"])
+                self.assertEqual(item_snap, self.get_json_on(port, "/api/v1/stats")[1]["snapshot_id"])
+            # Dirty worktree + future untracked content never appears in fixed
+            # A/B snapshots; raw Git blobs remain the oracle.
+            for port, snap, commit in (
+                (server_a.port, snap_a, self.commit_a),
+                (port_b, snap_b, self.commit_b),
+            ):
+                raw = git_blob(self.repo, commit, "src/a.c")
+                status, data = self.get_file_on(port, snap, "src/a.c")
+                self.assertEqual(status, 200, data)
+                check_file_data_semantics(data, raw)
+                joined = "\n".join(data["lines"])
+                self.assertNotIn("dirty_marker", joined)
+                status, missing = self.get_file_on(
+                    port, snap, "src/dirty_only.c"
+                )
+                self.assertEqual(status, 404, missing)
+                validate("error", missing)
+                self.assertEqual(missing["code"], "not_found")
+                status, raw_batch, batch = self.post_context_on(
+                    port,
+                    snap,
+                    [
+                        {"kind": "file", "path": "src/a.c"},
+                        {"kind": "file", "path": "src/dirty_only.c"},
+                    ],
+                )
+                self.assertEqual(status, 200, batch)
+                batch = self.assert_context_response(
+                    raw_batch, batch, complete=True
+                )
+                self.assertTrue(batch["items"][0]["ok"])
+                self.assertFalse(batch["items"][1]["ok"])
+                self.assertEqual(
+                    batch["items"][1]["error"]["code"], "not_found"
+                )
+                self.assertNotIn("data", batch["items"][1])
+
+        # Item-local file/xref errors stay in the item error branch while
+        # valid siblings (including refs/relationships object-only data) remain.
+        items = [
+            {"kind": "file", "path": "src/a.c"},
+            {
+                "kind": "xref",
+                "path": "src/a.c",
+                "line": 2,
+                "character": self.helper_char,
+            },
+            {"kind": "file", "path": "src/a.c", "start_line": 9999},
+            {"kind": "file", "path": "src/a.c", "start_line": 3, "end_line": 1},
+            {"kind": "file", "path": "src/missing.c"},
+            {
+                "kind": "xref",
+                "path": "src/a.c",
+                "line": 9999,
+                "character": 0,
+            },
+            {
+                "kind": "xref",
+                "path": "src/missing.c",
+                "line": 0,
+                "character": 0,
+            },
+            {
+                "kind": "xref",
+                "path": "src/a.c",
+                "line": 2,
+                "character": self.helper_char,
+                "origin": "missing-origin",
+            },
+            {"kind": "refs", "symbol_id": self.helper_symbol, "limit": 1},
+            {
+                "kind": "relationships",
+                "symbol_id": self.relationship_source,
+                "direction": "outgoing",
+                "origin": "origin-A",
+                "limit": 20,
+            },
+            {
+                "kind": "file",
+                "path": self.empty_path,
+                "start_line": 1,
+                "end_line": 1,
+            },
+            {
+                "kind": "xref",
+                "path": self.empty_path,
+                "line": 0,
+                "character": 0,
+            },
+        ]
+        status, raw, batch = self.post_context_on(
+            port_b, snap_b, items
+        )
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_context_response(raw, batch, complete=True)
+        failed_indices = {2, 3, 4, 5, 6}
+        success_indices = set(range(len(items))) - failed_indices
+        self.assertEqual(
+            batch["work"]["successful_items"], len(success_indices)
+        )
+        self.assertEqual(batch["work"]["failed_items"], len(failed_indices))
+        self.assertEqual(batch["work"]["file_items_ok"], 2)
+        self.assertEqual(batch["work"]["xref_items_ok"], 3)
+        self.assertEqual(batch["work"]["refs_items_ok"], 1)
+        self.assertEqual(batch["work"]["relationships_items_ok"], 1)
+        self.assertEqual(batch["response_bytes"], len(raw))
+        for index, item in enumerate(batch["items"]):
+            self.assertEqual(item["index"], index)
+            if index in success_indices:
+                self.assertTrue(item["ok"], item)
+                self.assertIsInstance(item["data"], dict)
+                if item["kind"] == "file":
+                    validate("file", item["data"])
+                elif item["kind"] == "xref":
+                    validate("xref", item["data"])
+                    check_xref_data_semantics(item["data"])
+            else:
+                self.assertFalse(item["ok"], item)
+                self.assertNotIn("data", item)
+                validate("context_item_error", item["error"])
+                self.assertIn(
+                    item["error"]["code"], {"bad_request", "not_found"}
+                )
+                self.assertFalse(item["error"]["retryable"])
+        self.assertEqual(batch["items"][4]["error"]["code"], "not_found")
+        self.assertEqual(batch["items"][6]["error"]["code"], "not_found")
+        for index in (2, 3, 5):
+            self.assertEqual(
+                batch["items"][index]["error"]["code"], "bad_request"
+            )
+
+        # Old index missing origin-posting tables: point xref still succeeds
+        # (it has no dependency on ref_origin_occurrence_keys); refs/relationship
+        # origin errors stay item-local and preserve valid xref/file siblings.
+        with XrefServe(self.old_index, self.repo) as old_server:
+            snap_old = old_server.snapshot_id()
+            self.assertEqual(snap_old, snap_b)
+            status, old_xref = self.get_xref_on(
+                old_server.port,
+                snap_old,
+                "src/a.c",
+                2,
+                self.helper_char,
+                origin="origin-A",
+            )
+            self.assertEqual(status, 200, old_xref)
+            validate("xref", old_xref)
+            check_xref_data_semantics(old_xref)
+            self.assert_route_context_parity(
+                old_server.port,
+                snap_old,
+                {
+                    "kind": "xref",
+                    "path": "src/a.c",
+                    "line": 2,
+                    "character": self.helper_char,
+                    "origin": "origin-A",
+                },
+                status,
+                old_xref,
+            )
+            status, raw_old, old_batch = self.post_context_on(
+                old_server.port,
+                snap_old,
+                [
+                    {
+                        "kind": "xref",
+                        "path": "src/a.c",
+                        "line": 2,
+                        "character": self.helper_char,
+                    },
+                    {
+                        "kind": "refs",
+                        "symbol_id": self.helper_symbol,
+                        "origin": "origin-A",
+                        "exact_path": "src/a.c",
+                    },
+                    {
+                        "kind": "relationships",
+                        "symbol_id": self.relationship_source,
+                        "direction": "outgoing",
+                        "origin": "origin-A",
+                    },
+                    {"kind": "file", "path": "src/utf16.c"},
+                ],
+            )
+            self.assertEqual(status, 200, old_batch)
+            old_batch = self.assert_context_response(
+                raw_old, old_batch, complete=True
+            )
+            self.assertTrue(old_batch["items"][0]["ok"])
+            self.assertTrue(old_batch["items"][3]["ok"])
+            self.assertFalse(old_batch["items"][1]["ok"])
+            self.assertEqual(
+                old_batch["items"][1]["error"]["code"],
+                "refs_exact_path_unavailable",
+            )
+            self.assertFalse(old_batch["items"][2]["ok"])
+            self.assertEqual(
+                old_batch["items"][2]["error"]["code"],
+                "relationship_origin_index_missing",
+            )
+            validate("context_item_error", old_batch["items"][1]["error"])
+            validate("context_item_error", old_batch["items"][2]["error"])
+            validate("xref", old_batch["items"][0]["data"])
+
+        # Real HTTP controls for candidates_truncated=true (legitimate partial
+        # production evidence) and unsupported status via copied snapshot DB.
+        with XrefServe(self.edge_index, self.repo) as edge_server:
+            snap_edge = edge_server.snapshot_id()
+            self.assertEqual(snap_edge, snap_b)
+            status, edge_helper = self.get_xref_on(
+                edge_server.port,
+                snap_edge,
+                "src/a.c",
+                2,
+                self.helper_char,
+            )
+            self.assertEqual(status, 200, edge_helper)
+            validate("xref", edge_helper)
+            check_xref_data_semantics(edge_helper)
+            self.assertEqual(edge_helper["status"], "resolved")
+            self.assertTrue(edge_helper["candidates_truncated"])
+            self.assert_route_context_parity(
+                edge_server.port,
+                snap_edge,
+                {
+                    "kind": "xref",
+                    "path": "src/a.c",
+                    "line": 2,
+                    "character": self.helper_char,
+                },
+                status,
+                edge_helper,
+            )
+            missing_line = self.a_c_b.split("\n")[2]
+            missing_char = missing_line.index("missing_name") + 1
+            status, edge_missing = self.get_xref_on(
+                edge_server.port,
+                snap_edge,
+                "src/a.c",
+                2,
+                missing_char,
+            )
+            self.assertEqual(status, 200, edge_missing)
+            validate("xref", edge_missing)
+            check_xref_data_semantics(edge_missing)
+            self.assertEqual(edge_missing["status"], "unsupported")
+            self.assertTrue(edge_missing["via_reference"])
+            self.assertEqual(edge_missing["candidate_count"], 0)
+            self.assertEqual(edge_missing["targets"], [])
+            self.assertIsNone(edge_missing["primary_symbol_id"])
+            self.assert_route_context_parity(
+                edge_server.port,
+                snap_edge,
+                {
+                    "kind": "xref",
+                    "path": "src/a.c",
+                    "line": 2,
+                    "character": missing_char,
+                },
+                status,
+                edge_missing,
+            )
+
+    def test_context_file_xref_schema_mutations_and_wrapper_invariants(self) -> None:
+        snap = self.snapshot
+        port = self.port
+        raw_long = git_blob(self.repo, self.commit_b, self.long_path)
+        status, file_sample = self.get_file_on(
+            port, snap, self.long_path, start_line=4998, end_line=5011
+        )
+        self.assertEqual(status, 200, file_sample)
+        validate("file", file_sample)
+        check_file_data_semantics(file_sample, raw_long)
+        status, file_empty = self.get_file_on(port, snap, self.empty_path)
+        self.assertEqual(status, 200, file_empty)
+        validate("file", file_empty)
+        check_file_data_semantics(
+            file_empty, git_blob(self.repo, self.commit_b, self.empty_path)
+        )
+        status, file_empty_tail = self.get_file_on(
+            port, snap, self.long_path, start_line=5011, end_line=5011
+        )
+        self.assertEqual(status, 200, file_empty_tail)
+        validate("file", file_empty_tail)
+        check_file_data_semantics(file_empty_tail, raw_long)
+
+        helper_line = self.a_c_b.split("\n")[2]
+        helper_char = helper_line.index("helper") + 1
+        missing_char = helper_line.index("missing_name") + 1
+        ambig_line = self.ambig_src.split("\n")[4]
+        ambig_char = len(
+            ambig_line[: ambig_line.index("add")].encode("utf-16-le")
+        ) // 2 + 1
+        ext_line = "int ext_user(void) { return external_fn(); }"
+        ext_char = ext_line.index("external_fn") + 1
+        _, xref_multi = self.get_xref_on(
+            port, snap, "src/a.c", 2, helper_char
+        )
+        _, xref_ndef = self.get_xref_on(port, snap, self.multi_def_path, 0, 5)
+        _, xref_ext = self.get_xref_on(
+            port, snap, self.ext_user_path, 0, ext_char, origin="origin-M"
+        )
+        _, xref_ambig = self.get_xref_on(port, snap, self.ambig_path, 4, ambig_char)
+        _, xref_unres = self.get_xref_on(port, snap, "src/a.c", 2, missing_char)
+        _, xref_empty = self.get_xref_on(port, snap, "src/utf16.c", 0, 0)
+        for label, data in (
+            ("helper ref", xref_multi),
+            ("multi definition", xref_ndef),
+            ("external", xref_ext),
+            ("ambiguous", xref_ambig),
+            ("unresolved ref", xref_unres),
+            ("no occurrence", xref_empty),
+        ):
+            validate("xref", data)
+            check_xref_data_semantics(data)
+            self.assertTrue(data, label)
+
+        fv = VALIDATORS["file"]
+        xv = VALIDATORS["xref"]
+        cv = VALIDATORS["context_response"]
+
+        def invalid(validator, payload: object, label: str) -> None:
+            with self.assertRaises(ValidationError, msg=label):
+                validator.validate(payload)
+
+        def accept(validator, payload: object, label: str) -> None:
+            try:
+                validator.validate(payload)
+            except ValidationError as error:
+                raise AssertionError(f"{label}: {error}") from error
+
+        # Legal empty/tail file controls remain valid.
+        accept(fv, file_empty, "empty file default window")
+        accept(fv, file_empty_tail, "empty EOF tail window")
+
+        def file_mut(**updates: object) -> dict:
+            payload = copy.deepcopy(file_sample)
+            payload.update(updates)
+            return payload
+
+        for field in list(file_sample):
+            bad = copy.deepcopy(file_sample)
+            bad.pop(field)
+            invalid(fv, bad, f"file missing {field}")
+        for extra in ("extra", "status", "budget", "error", "items"):
+            bad = copy.deepcopy(file_sample)
+            bad[extra] = 1
+            invalid(fv, bad, f"file extra {extra}")
+        for field, value in (
+            ("snapshot_id", ""),
+            ("snapshot_id", 1),
+            ("snapshot_id", None),
+            ("path", 1),
+            ("path", None),
+            ("lang", 1),
+            ("lang", None),
+            ("encoding", "utf-8"),
+            ("encoding", None),
+            ("start_line", -1),
+            ("start_line", 1.5),
+            ("start_line", "0"),
+            ("start_line", True),
+            ("start_line", None),
+            ("end_line", -1),
+            ("end_line", None),
+            ("total_lines", -1),
+            ("total_lines", False),
+            ("total_lines", 1.5),
+            ("lines", "x"),
+            ("lines", {}),
+            ("lines", None),
+            ("lines", [1]),
+            ("lines", [None]),
+        ):
+            invalid(fv, file_mut(**{field: value}), f"file wrong {field}={value!r}")
+
+        # Cross-field file invariants not expressible in JSON Schema.
+        for label, bad in (
+            ("file end < start", file_mut(start_line=5, end_line=4)),
+            ("file end > total", file_mut(end_line=5012)),
+            ("file lines length mismatch", file_mut(lines=file_sample["lines"][:-1])),
+            (
+                "file lines content mismatch",
+                file_mut(lines=["wrong"] + file_sample["lines"][1:]),
+            ),
+            ("file raw blob mismatch", file_mut(total_lines=1)),
+        ):
+            if label == "file raw blob mismatch":
+                with self.assertRaises(AssertionError, msg=label):
+                    check_file_data_semantics(bad, raw_long)
+            else:
+                with self.assertRaises(AssertionError, msg=label):
+                    check_file_data_semantics(
+                        bad,
+                        raw_long if label != "file raw blob mismatch" else b"x\n",
+                    )
+
+        # Xref top-level mutations.
+        for field in list(xref_multi):
+            bad = copy.deepcopy(xref_multi)
+            bad.pop(field)
+            invalid(xv, bad, f"xref missing {field}")
+        for extra in ("extra", "partial", "budget", "snapshot", "items", "error"):
+            bad = copy.deepcopy(xref_multi)
+            bad[extra] = 1
+            invalid(xv, bad, f"xref extra {extra}")
+
+        def xref_mut(base: dict, **updates: object) -> dict:
+            payload = copy.deepcopy(base)
+            payload.update(updates)
+            return payload
+
+        for field, value in (
+            ("snapshot_id", ""),
+            ("snapshot_id", 1),
+            ("snapshot_id", None),
+            ("status", "made_up"),
+            ("status", None),
+            ("status", 1),
+            ("primary_symbol_id", None),
+            ("primary_symbol_id", "1"),
+            ("primary_symbol_id", 0),
+            ("primary_symbol_id", -1),
+            ("primary_symbol_id", 9223372036854775808),
+            ("refs_for", None),
+            ("refs_for", "1"),
+            ("refs_for", -1),
+            ("refs_endpoint", "/api/v1/xrefs"),
+            ("refs_endpoint", None),
+            ("via_reference", "true"),
+            ("via_reference", None),
+            ("candidate_count", -1),
+            ("candidate_count", 1.5),
+            ("candidate_count", "1"),
+            ("candidate_count", None),
+            ("candidate_count", 4294967296),
+            ("candidate_count_raw", -1),
+            ("candidate_count_raw", None),
+            ("candidate_count_raw", True),
+            ("candidate_count_raw", 4294967296),
+            ("candidates_truncated", "false"),
+            ("candidates_truncated", 1),
+            ("candidates_truncated", None),
+        ):
+            invalid(
+                xv,
+                xref_mut(xref_multi, **{field: value}),
+                f"xref wrong {field}={value!r}",
+            )
+        for label, payload in (
+            (
+                "ambiguous with primary",
+                xref_mut(xref_ambig, primary_symbol_id=1),
+            ),
+            ("ambiguous with refs_for", xref_mut(xref_ambig, refs_for=1)),
+            (
+                "unresolved with target",
+                xref_mut(
+                    xref_unres,
+                    targets=[copy.deepcopy(xref_multi["targets"][0])],
+                ),
+            ),
+            (
+                "unresolved ref mode with null count",
+                xref_mut(
+                    xref_unres,
+                    candidate_count=None,
+                    candidate_count_raw=None,
+                ),
+            ),
+            (
+                "via_reference false truncated true",
+                xref_mut(
+                    xref_ndef, candidates_truncated=True
+                ),
+            ),
+            (
+                "via_reference false unsupported",
+                xref_mut(xref_ndef, status="unsupported"),
+            ),
+            (
+                "resolved empty targets",
+                xref_mut(xref_ndef, targets=[]),
+            ),
+            (
+                "resolved ref mode empty targets",
+                xref_mut(xref_multi, targets=[]),
+            ),
+            (
+                "via_reference true null candidate_count",
+                xref_mut(xref_multi, candidate_count=None),
+            ),
+            (
+                "via_reference true null raw count",
+                xref_mut(xref_multi, candidate_count_raw=None),
+            ),
+        ):
+            invalid(xv, payload, label)
+        accept(xv, xref_empty, "legal no-occurrence unresolved")
+        accept(xv, xref_ndef, "legal multi-definition resolved")
+        accept(xv, xref_ambig, "legal ambiguous")
+        accept(xv, xref_ext, "legal external")
+        unsupported_control = copy.deepcopy(xref_unres)
+        unsupported_control["status"] = "unsupported"
+        accept(xv, unsupported_control, "legal unsupported control")
+        invalid(
+            xv,
+            xref_mut(unsupported_control, candidate_count=1),
+            "unsupported nonzero candidate_count",
+        )
+        invalid(
+            xv,
+            xref_mut(
+                unsupported_control,
+                targets=[copy.deepcopy(xref_multi["targets"][0])],
+            ),
+            "unsupported with targets",
+        )
+
+        # Target (15 closed fields) and variant/coupling mutations.
+        base_target = xref_multi["targets"][0]
+
+        def with_target(target: dict, base: dict | None = None) -> dict:
+            payload = copy.deepcopy(base or xref_multi)
+            payload["targets"][0] = target
+            return payload
+
+        target_fields = [
+            "symbol_id",
+            "rank",
+            "confidence",
+            "confidence_scope",
+            "name",
+            "kind",
+            "role",
+            "scheme",
+            "raw_symbol",
+            "location",
+            "definition",
+            "definitions",
+            "locations",
+            "via",
+            "origins",
+        ]
+        for field in target_fields:
+            target = copy.deepcopy(base_target)
+            target.pop(field)
+            invalid(xv, with_target(target), f"target missing {field}")
+        target = copy.deepcopy(base_target)
+        target["extra"] = 1
+        invalid(xv, with_target(target), "target extra field")
+        for field, value in (
+            ("symbol_id", 0),
+            ("symbol_id", -1),
+            ("symbol_id", 1.5),
+            ("symbol_id", "1"),
+            ("symbol_id", None),
+            ("symbol_id", 9223372036854775808),
+            ("rank", -1),
+            ("rank", 1.5),
+            ("rank", "0"),
+            ("rank", None),
+            ("confidence", "exact"),
+            ("confidence", "current"),
+            ("confidence", None),
+            ("confidence_scope", "unknown"),
+            ("confidence_scope", None),
+            ("name", 1),
+            ("name", None),
+            ("kind", 1),
+            ("kind", None),
+            ("scheme", 1),
+            ("scheme", None),
+            ("raw_symbol", 1),
+            ("raw_symbol", None),
+            ("role", "reference"),
+            ("role", 1),
+            ("role", None),
+            ("via", "other"),
+            ("via", 1),
+            ("via", {}),
+            ("origins", "l1"),
+            ("origins", [1]),
+            ("origins", ["l1", "l1"]),
+            ("location", []),
+            ("location", "x"),
+            ("definition", []),
+            ("definition", "x"),
+            ("definitions", {}),
+            ("locations", {}),
+        ):
+            target = copy.deepcopy(base_target)
+            target[field] = value
+            invalid(
+                xv,
+                with_target(target),
+                f"target wrong {field}={value!r}",
+            )
+        # location=null requires role="" and location object requires role in
+        # definition/declaration.
+        target = copy.deepcopy(base_target)
+        target["location"] = None
+        invalid(xv, with_target(target), "location null with nonempty role")
+        target = copy.deepcopy(base_target)
+        target["role"] = ""
+        invalid(xv, with_target(target), "location object with empty role")
+        # location object mutations (7 closed fields).
+        for field in list(base_target["location"]):
+            target = copy.deepcopy(base_target)
+            target["location"].pop(field)
+            invalid(xv, with_target(target), f"location missing {field}")
+        target = copy.deepcopy(base_target)
+        target["location"]["extra"] = 1
+        invalid(xv, with_target(target), "location extra field")
+        for field in list(base_target["location"]):
+            if field == "path":
+                for value in (1, None):
+                    target = copy.deepcopy(base_target)
+                    target["location"][field] = value
+                    invalid(xv, with_target(target), f"location path {value!r}")
+            else:
+                for value in (-1, 1.5, "0", None, 4294967296):
+                    target = copy.deepcopy(base_target)
+                    target["location"][field] = value
+                    invalid(
+                        xv,
+                        with_target(target),
+                        f"location {field}={value!r}",
+                    )
+        # Evidence location (definitions/locations) 11-field mutations.
+        for container in ("definitions", "locations"):
+            for field in list(base_target[container][0]):
+                target = copy.deepcopy(base_target)
+                target[container][0].pop(field)
+                invalid(
+                    xv,
+                    with_target(target),
+                    f"{container} item missing {field}",
+                )
+            target = copy.deepcopy(base_target)
+            target[container][0]["extra"] = 1
+            invalid(
+                xv, with_target(target), f"{container} item extra field"
+            )
+            for field, value in (
+                ("role", "other"),
+                ("origins", []),
+                ("origins", ["l1", "l1"]),
+                ("origins", [1]),
+                ("origins", "l1"),
+                ("confidence", "exact"),
+                ("confidence", None),
+                ("confidence_scope", "other"),
+                ("confidence_scope", None),
+                ("path", None),
+                ("start_byte", -1),
+                ("end_byte", 1.5),
+                ("start_line", "0"),
+                ("start_character", None),
+                ("end_line", 4294967296),
+                ("end_character", -1),
+            ):
+                target = copy.deepcopy(base_target)
+                target[container][0][field] = value
+                invalid(
+                    xv,
+                    with_target(target),
+                    f"{container} item {field}={value!r}",
+                )
+        target = copy.deepcopy(base_target)
+        target["definitions"][0]["role"] = "declaration"
+        invalid(
+            xv, with_target(target), "definition item role declaration"
+        )
+        # definition <-> definitions 1:1 coupling, preserving empty/multi
+        # definitions with definition=null as legal controls.
+        target = copy.deepcopy(base_target)
+        target["definitions"] = []
+        invalid(xv, with_target(target), "definition object with empty definitions")
+        target = copy.deepcopy(base_target)
+        target["definitions"] = [
+            copy.deepcopy(target["definitions"][0]),
+            copy.deepcopy(target["definitions"][0]),
+        ]
+        invalid(
+            xv,
+            with_target(target),
+            "definition object with two definitions",
+        )
+        target = copy.deepcopy(xref_ndef["targets"][0])
+        target["definition"] = copy.deepcopy(target["definitions"][0])
+        invalid(
+            xv,
+            with_target(target, xref_ndef),
+            "two definitions with nonnull definition",
+        )
+        target = copy.deepcopy(xref_ndef["targets"][0])
+        target["definitions"] = [copy.deepcopy(target["definitions"][0])]
+        invalid(
+            xv,
+            with_target(target, xref_ndef),
+            "one definition with null definition",
+        )
+        target = copy.deepcopy(base_target)
+        target["definition"] = None
+        invalid(
+            xv,
+            with_target(target),
+            "one definitions with null definition",
+        )
+        # definitions/locations maxItems 4096 static bound.
+        target = copy.deepcopy(xref_ndef["targets"][0])
+        target["definitions"] = [
+            copy.deepcopy(target["definitions"][0]) for _ in range(4097)
+        ]
+        invalid(
+            xv,
+            with_target(target, xref_ndef),
+            "definitions over 4096 maxItems",
+        )
+        # Legal positive variants: via, scope, declaration evidence role.
+        target = copy.deepcopy(base_target)
+        target["via"] = "l1+scip"
+        accept(xv, with_target(target), "legal via l1+scip")
+        target = copy.deepcopy(base_target)
+        target["confidence_scope"] = "import"
+        accept(xv, with_target(target), "legal confidence_scope import")
+        target = copy.deepcopy(base_target)
+        target["locations"][0]["role"] = "declaration"
+        accept(xv, with_target(target), "legal declaration location role")
+
+        # Cross-field xref invariants not expressible in JSON Schema: equality
+        # refs_for==primary_symbol_id, definition==definitions[0], definitions
+        # subset of locations, coordinate ordering.
+        bad = copy.deepcopy(xref_multi)
+        bad["refs_for"] = bad["primary_symbol_id"] + 1
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_multi)
+        bad["targets"][0]["definition"]["path"] = "src/other.c"
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_multi)
+        extra_definition = copy.deepcopy(
+            bad["targets"][0]["definitions"][0]
+        )
+        extra_definition["path"] = "src/other.c"
+        bad["targets"][0]["definitions"].append(extra_definition)
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+        bad = copy.deepcopy(xref_multi)
+        location = bad["targets"][0]["location"]
+        location["start_byte"] = location["end_byte"] + 1
+        with self.assertRaises(AssertionError):
+            check_xref_data_semantics(bad)
+
+        # Context response wrapper: file/xref nested schema is referenced only
+        # for ok=true; refs/relationships stay object-only; item error stays
+        # unchanged and exclusive.
+        status, raw_file_batch, batch_file = self.post_context_on(
+            port, snap, [{"kind": "file", "path": self.crlf_path}]
+        )
+        self.assertEqual(status, 200, batch_file)
+        validate("context_response", batch_file)
+        validate("file", batch_file["items"][0]["data"])
+        status, raw_xref_batch, batch_xref = self.post_context_on(
+            port,
+            snap,
+            [
+                {
+                    "kind": "xref",
+                    "path": "src/a.c",
+                    "line": 2,
+                    "character": helper_char,
+                }
+            ],
+        )
+        self.assertEqual(status, 200, batch_xref)
+        validate("context_response", batch_xref)
+        validate("xref", batch_xref["items"][0]["data"])
+        for label, mutate_batch in (
+            (
+                "nested file wrong encoding",
+                lambda b: b["items"][0]["data"].update(encoding="utf-8"),
+            ),
+            (
+                "nested file missing lines",
+                lambda b: b["items"][0]["data"].pop("lines"),
+            ),
+            (
+                "nested file extra field",
+                lambda b: b["items"][0]["data"].update(extra=1),
+            ),
+            (
+                "nested file empty object",
+                lambda b: b["items"][0].update(data={}),
+            ),
+            (
+                "nested file negative start",
+                lambda b: b["items"][0]["data"].update(start_line=-1),
+            ),
+        ):
+            bad = copy.deepcopy(batch_file)
+            mutate_batch(bad)
+            invalid(cv, bad, label)
+        for label, mutate_batch in (
+            (
+                "nested xref invalid status",
+                lambda b: b["items"][0]["data"].update(status="made_up"),
+            ),
+            (
+                "nested xref resolved null primary",
+                lambda b: b["items"][0]["data"].update(primary_symbol_id=None),
+            ),
+            (
+                "nested xref target missing name",
+                lambda b: b["items"][0]["data"]["targets"][0].pop("name"),
+            ),
+            (
+                "nested xref target extra field",
+                lambda b: b["items"][0]["data"]["targets"][0].update(extra=1),
+            ),
+            (
+                "nested xref empty object",
+                lambda b: b["items"][0].update(data={}),
+            ),
+            (
+                "nested xref wrong target coordinate",
+                lambda b: b["items"][0]["data"]["targets"][0]["location"].update(
+                    start_line=-1
+                ),
+            ),
+        ):
+            bad = copy.deepcopy(batch_xref)
+            mutate_batch(bad)
+            invalid(cv, bad, label)
+        for kind, data in (
+            ("refs", {}),
+            ("relationships", {"any": {"nested": [1, 2, 3]}}),
+        ):
+            bad = copy.deepcopy(batch_xref)
+            bad["items"][0]["kind"] = kind
+            bad["items"][0]["data"] = data
+            accept(cv, bad, f"{kind} object-only positive")
+            for bad_data in ([], None, "x"):
+                bad = copy.deepcopy(batch_xref)
+                bad["items"][0]["kind"] = kind
+                bad["items"][0]["data"] = bad_data
+                invalid(cv, bad, f"{kind} nonobject {bad_data!r}")
+
+        status, raw_err_batch, batch_err = self.post_context_on(
+            port,
+            snap,
+            [
+                {"kind": "file", "path": "src/a.c"},
+                {"kind": "file", "path": "src/missing.c"},
+                {
+                    "kind": "xref",
+                    "path": "src/a.c",
+                    "line": 9999,
+                    "character": 0,
+                },
+            ],
+        )
+        self.assertEqual(status, 200, batch_err)
+        validate("context_response", batch_err)
+        validate("file", batch_err["items"][0]["data"])
+        for index in (1, 2):
+            self.assertFalse(batch_err["items"][index]["ok"])
+            self.assertNotIn("data", batch_err["items"][index])
+            validate("context_item_error", batch_err["items"][index]["error"])
+        bad = copy.deepcopy(batch_err)
+        bad["items"][1]["data"] = {}
+        invalid(cv, bad, "error item with data")
+        bad = copy.deepcopy(batch_err)
+        bad["items"][2]["ok"] = True
+        invalid(cv, bad, "xitem error ok true")
+        self.assertFalse(SCHEMAS["context_item_error"]["additionalProperties"])
+        self.assertEqual(
+            set(SCHEMAS["context_item_error"]["required"]),
+            {"error", "code", "retryable"},
+        )
+
     @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
     def test_context_real_tcp_work_and_response_caps_distinct_from_router_deadline(
         self,
@@ -4537,8 +6214,18 @@ class ContextBatchContractTest(unittest.TestCase):
             else f"context batch limit reached: {limit_status['kind']} "
             f"(used {limit_status['used']}, limit {limit_status['limit']})"
         )
+        file_data = {
+            "snapshot_id": "gen-contract",
+            "path": "a.c",
+            "lang": "c",
+            "encoding": "utf-8-lossy",
+            "start_line": 0,
+            "end_line": 1,
+            "total_lines": 1,
+            "lines": ["int a(void) { return 1; }"],
+        }
         items = [
-            {"index": 0, "kind": "file", "ok": True, "data": {}},
+            {"index": 0, "kind": "file", "ok": True, "data": file_data},
             {
                 "index": 1,
                 "kind": "refs",
@@ -4879,7 +6566,22 @@ class ContextBatchContractTest(unittest.TestCase):
             expect_invalid(f"wrong {field}={value!r}", mutated(**{field: value}))
         seventeen = copy.deepcopy(legal_payloads[0])
         seventeen["items"] = [
-            {"index": 0, "kind": "file", "ok": True, "data": {}} for _ in range(17)
+            {
+                "index": 0,
+                "kind": "file",
+                "ok": True,
+                "data": {
+                    "snapshot_id": "gen-contract",
+                    "path": "a.c",
+                    "lang": "c",
+                    "encoding": "utf-8-lossy",
+                    "start_line": 0,
+                    "end_line": 1,
+                    "total_lines": 1,
+                    "lines": ["int a(void) { return 1; }"],
+                },
+            }
+            for _ in range(17)
         ]
         expect_invalid("17 items", seventeen)
 
@@ -5043,6 +6745,7 @@ class ContextBatchContractTest(unittest.TestCase):
                 "/api/v1/search",
                 "/api/v1/file",
                 "/api/v1/file/find",
+                "/api/v1/xref",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -5064,12 +6767,13 @@ class ContextBatchContractTest(unittest.TestCase):
             op["responses"]["503"]["headers"]["Retry-After"]["schema"]["type"],
             "string",
         )
-        # Existing six paths remain present unchanged in count; the new
-        # context path is the only added path.
+        # Existing six paths remain present; #186 adds only the already-existing
+        # GET /api/v1/xref route documentation to the #183 path set (7 -> 8).
         for route in (
             "/api/v1/search",
             "/api/v1/file",
             "/api/v1/file/find",
+            "/api/v1/xref",
             "/api/v1/xref/spans",
             "/api/v1/file/history/pages",
             "/api/v1/directory/history/pages",

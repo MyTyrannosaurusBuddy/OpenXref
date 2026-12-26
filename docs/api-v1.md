@@ -2152,6 +2152,16 @@ span/point 统一证据求值与预算语义：
 target 数）、`candidate_count_raw`（截断前原始计数；未记录时回退 observed
 known count，诊断用）、`candidates_truncated`、`via_reference`、`targets[]`。
 
+机器可读契约（#186）：`GET /api/v1/xref` 200 与 `POST /api/v1/context`
+`kind=xref` 成功 item 的 `data` 共用闭集
+`docs/api/schemas/xref-response.schema.json`（OpenAPI 已补声明该既有 GET
+路由；成功 shape 完全一致，context 预算耗尽会转为 item error，不存在另一套
+partial success shape）。顶层 10 字段、target 15 字段、`location`（7 字段）
+与 `definition`/`definitions`/`locations` 的 evidence location（11 字段）
+分别建模；`refs_endpoint` 固定 `/api/v1/refs`；`refs_for == primary_symbol_id`、
+`definition == definitions[0]`（仅当 definitions 恰好 1 项）、definitions 是
+locations 子集、坐标顺序与 raw blob 对拍等跨字段不变量由真实 TCP 测试验证。
+
 **有意的口径变更（相对旧 #14/#49 行为）**：存在 unresolved 引用但 0 候选的
 位置，point 的 `candidate_count`/`candidate_count_raw` 从 `null` 统一为
 `Some(0)`；唯一定义位置仍为 `Some(1)`/`Some(1)`，多候选为规范化唯一
@@ -2226,7 +2236,13 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
 - 每个 item 复用单路由语义：`file` 与 `GET /api/v1/file` 同一窗口/行数上限
   （默认 2000、硬上限 5000、空末页/反向范围语义一致）；`xref` 与
   `GET /api/v1/xref` 共用 `point_xref_json`（0-based UTF-16、origin 过滤、
-  targets/ranges/evidence 一致）；`refs`（#66）仅支持 pinned snapshot 中
+  targets/ranges/evidence 一致）。#186 起 `context-response.schema.json` 在
+  `ok=true` 且 `kind=file` 时以 `$ref` 复用
+  `docs/api/schemas/file-response.schema.json`、`kind=xref` 时以 `$ref` 复用
+  `docs/api/schemas/xref-response.schema.json`（与同 pin 的 GET 响应逐字段
+  一致）；`kind=refs`/`kind=relationships` 成功 `data` 在本票仍只约束为
+  JSON object，error item 仍用未改动的 `context-item-error.schema.json`，
+  `complete`/`limit_status` 及既有 item 错误/分页语义不变。`refs`（#66）仅支持 pinned snapshot 中
   已存在 symbol 的**第一页**，字段为 `symbol_id`（必填）、可选 `limit`、
   可选 `origin`（以及下条 #150 可选字面 `exact_path`），不接受 `cursor`
   （未知字段在请求解析阶段 400，不读取任何 item；无 batch continuation）；

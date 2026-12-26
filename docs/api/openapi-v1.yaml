@@ -1,14 +1,15 @@
 openapi: 3.1.0
 info:
-  title: OpenXref API v1 (search/file/spans/find + paged history slice)
+  title: OpenXref API v1 (search/file/xref/spans/find/context + paged history slice)
   version: 1.0.0
   description: |
     Contract slice for existing read-only HTTP v1 endpoints. It documents the
     current response shapes (0-based UTF-16 positions, 0-based byte offsets)
     and typed error envelope. It does not add endpoints or change compatible
-    v1 responses. Other v1 endpoints (symbols, files, refs, xref, include,
+    v1 responses. Other v1 endpoints (symbols, files, refs, include,
     outline, tree, stats, capabilities, workspace, snapshots, health) are
-    intentionally outside this slice. Request bounds are separated from
+    intentionally outside this slice; #186 documents only the already-existing
+    GET /api/v1/xref route to share its 200 schema with context xref data. Request bounds are separated from
     effective server clamps: search limit and spans cap accept any non-negative
     integer and clamp it; spans byte budgets return 200 with truncated flags
     (no 413 response is emitted by these three paths).
@@ -30,9 +31,11 @@ info:
     request model (HTTP wire-parse boundary, including raw item-local fields)
     and the closed `context-response.schema.json` HTTP 200 envelope/item
     wrapper model; failed item error objects reuse the unchanged
-    `context-item-error.schema.json`. Successful item `data` is constrained
-    only to a JSON object in this slice; nested per-route data models are a
-    separate follow-up contract. Batch cumulative budget/deadline partials and
+    `context-item-error.schema.json`. Successful item `data` is always a JSON
+    object; kind=file/xref data must match the shared closed
+    `file-response.schema.json` / `xref-response.schema.json` schemas (#186),
+    while kind=refs and kind=relationships successful data remains object-only
+    (separate follow-up contracts). Batch cumulative budget/deadline partials and
     item-local validation/detail errors stay HTTP 200 JSON, while request
     framing/snapshot/Content-Type/size/admission failures use the declared
     typed HTTP error statuses.
@@ -272,6 +275,66 @@ paths:
           $ref: "#/components/responses/SnapshotMismatch"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/xref:
+    get:
+      operationId: pointXref
+      summary: Resolve a point to symbol targets and definition/reference evidence
+      description: >-
+        Existing point-xref route (#186 documentation-only addition of this
+        already-implemented path; no new API surface). Coordinates are 0-based
+        line and 0-based UTF-16 character offsets; optional raw snapshot_id pin
+        is compared without trimming and wrong pins are 409 snapshot_mismatch.
+        Successful response shape is shared verbatim with POST /api/v1/context
+        kind=xref success item data via xref-response.schema.json (#186).
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Normalized index-relative literal path.
+        - name: line
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 4294967295
+          description: 0-based line index.
+        - name: character
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 4294967295
+          description: 0-based UTF-16 character offset on that line.
+        - name: origin
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional evidence-origin filter; omitted merges valid origins.
+        - name: snapshot_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Closed point-xref response with targets and evidence.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/xref-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/SnapshotMismatch"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/context:
     post:
       operationId: contextBatch
@@ -293,9 +356,11 @@ paths:
         exact_path/limit/offset values when exact_path is present) and batch
         budget/deadline partials stay HTTP 200 JSON. `complete=false` only
         describes batch cumulative limits, never refs inner page partials or
-        item-local errors. Successful item `data` is only required to be a
-        JSON object in this contract slice (nested per-route data models are
-        not specified here). No batch continuation/offset/cursor, new context
+        item-local errors. Successful item `data` is always a JSON object; for
+        kind=file/xref it must match the shared closed file-response /
+        xref-response schemas (#186), while kind=refs and kind=relationships
+        successful data remains object-only. No batch
+        continuation/offset/cursor, new context
         kind, graph traversal, or public proxy exposure is added; public HTTP1
         proxy still returns 405.
       requestBody:
@@ -312,6 +377,8 @@ paths:
             normal 200 results; cumulative work/response/deadline limits set
             complete=false, non-null partial_reason and limit_status.hit=true
             plus typed batch_limit_exceeded/batch_deadline_exceeded item errors.
+            Successful file/xref item data uses the shared GET file/xref
+            schemas; refs/relationships successful data remains object-only.
           content:
             application/json:
               schema:
