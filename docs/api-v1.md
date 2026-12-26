@@ -4620,9 +4620,14 @@ body），文档如实记录而非 405。
   captured_files、modified/untracked/dirty 样本与计数/trunc 方程、mount 唯一、
   selection selected_mounts 排序唯一且恰等于 repositories mounts 且
   sum(files)==captured_files、minimal/full capture captured_files 与 repo/
-  top-level 实际文件数一致。负控覆盖跨代 identity、同名 mount 互换/替换、
-  clean commit 错误、override 冒充 revision、runtime_build commit 冒充 source、
-  capture count/trunc/head_changed 篡改、selection count/重复 mount 等。
+  top-level 实际文件数一致；worktree_dirty_sample 取 before 前 20 条而 count=
+  max(before,after)，真实 before→after 状态增长可合法产出空/短 sample +
+  count>len + truncated=true（减少控制 sample=count/truncated=false），两者
+  有真实 Git wrapper 捕获期变化控制；commit/observed/head/fingerprint 的
+  terminal-LF 与一致 identity 污染由 helper 长度/字符校验拒绝。负控覆盖跨代
+  identity、同名 mount 互换/替换、clean commit 错误、override 冒充 revision、
+  runtime_build commit 冒充 source、capture count/trunc/head_changed 篡改、
+  selection count/重复 mount 等。
 - **真实 TCP/Git/.repo 测试**（`WorkspaceContractHttpSchemaTest`）：真实临时
   workspace（标准 `.repo/manifest.xml` include stub + manifests/default.xml、
   `shared/project` 同名两 mount 同相对路径不同 raw blob/commit、unique 项目

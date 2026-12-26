@@ -954,7 +954,15 @@ as GET with an empty body.
   clean capture head_before==head_after==commit, matched_head_blobs==
   captured_files, zero modified/untracked/dirty; dirty commit null and stable
   observed head; directory/unknown null triples; capture sample/count/
-  truncation equations; repository mount uniqueness; selection mounts sorted
+  truncation equations (modified/untracked sample is first min(count,50);
+  worktree_dirty_sample is first <=20 of the **before** status while count is
+  max(before.len,after.len), so capture-time growth can legally have
+  truncated=true with an empty/short sample, e.g. before=[] after=[late.c] ->
+  sample=[],count=1,truncated=true; reduction before=[early.c] after=[] ->
+  sample len=1,count=1,truncated=false; both real wrapper fixtures tested);
+  terminal-LF mutations in commit/observed_head/head_before/head_after/
+  source_fingerprint and consistent identity pollution are rejected by helper
+  length/character checks; repository mount uniqueness; selection mounts sorted
   unique and exactly equal repository mounts and sum(files)==captured_files;
   minimal/full capture captured_files agree with repository files/top-level
   captured file count. Deep equality rejects cross-generation identity,
@@ -985,8 +993,12 @@ as GET with an empty body.
   selection -> null, real loadable intermediate top-level captured revision
   (partial 5-field capture + extra forward fields) and header-only repository
   captured revision (missing optional fields -> revision_status clean/revision
-  unknown/observed_head/dirty/reason null), and real CLI serve loader rejection
-  (`format=21` -> incompatible index format 21, expected 22). GET
+  unknown/observed_head/dirty/reason null), real deterministic Git-wrapper
+  capture-time before->after worktree status growth (before=[] after=[late.c]
+  -> sample=[],count=1,truncated=true) and reduction (before=[early.c]
+  after=[] -> sample len=1,count=1,truncated=false) with status unknown/
+  observed head preserved, and real CLI serve loader rejection (`format=21` ->
+  incompatible index format 21, expected 22). GET
   no-pin/correct-pin parity, empty/whitespace/wrong/padded pin typed 409 with
   no path leakage, GET-only HEAD default 200/409 empty-body behavior, and
   schema/helper mutations cover missing/extra/type/null/enum/static bounds
@@ -997,6 +1009,8 @@ as GET with an empty body.
   observed/dirty/reason, clean-dirty-unknown repository coupling) and
   schema-valid oracle negative controls (cross-generation, same-name mount swap,
   counts, wrong clean commit, runtime_build commit as source, capture count/
-  truncation/head flags, selection count, override as revision). The existing
+  truncation/head flags, selection count, override as revision, and terminal-LF
+  pollution of commit/observed_head/head_before/head_after/source_fingerprint
+  including consistently polluted identity equality). The existing
   45+ Python schema suite, request/MCP/transport semantics and all response
   shapes remain unchanged.

@@ -6,6 +6,7 @@ import functools
 import http.client
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -195,12 +196,19 @@ def build_xref_index(corpus: Path, index: Path) -> str:
     return (index / "CURRENT").read_text(encoding="utf-8").strip()
 
 
-def build_xref_index_with_args(corpus: Path, index: Path, args: tuple[str, ...]) -> str:
+def build_xref_index_with_args(
+    corpus: Path,
+    index: Path,
+    args: tuple[str, ...],
+    *,
+    env: dict[str, str] | None = None,
+) -> str:
     result = subprocess.run(
         [str(BINARY), "index", str(corpus), "-o", str(index), *args],
         capture_output=True,
         text=True,
         timeout=60,
+        env=env,
     )
     if result.returncode != 0:
         raise AssertionError(f"xref index failed: {result.stdout}\n{result.stderr}")
@@ -491,7 +499,6 @@ def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
     for sample_field, count_field, trunc_field, limit in (
         ("modified_in_index", "modified_in_index_count", "modified_in_index_truncated", 50),
         ("untracked_in_index", "untracked_in_index_count", "untracked_in_index_truncated", 50),
-        ("worktree_dirty_sample", "worktree_dirty_count", "worktree_dirty_sample_truncated", 20),
     ):
         sample = capture[sample_field]
         count = capture[count_field]
@@ -501,6 +508,21 @@ def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
             assert len(sample) == limit and count > limit, (sample_field, count, len(sample))
         else:
             assert count == len(sample), (sample_field, count, len(sample))
+    # build_source_revision samples the *before* worktree status (first 20)
+    # while count=max(before.len, after.len), so capture-time growth can yield
+    # truncated=true with fewer than 20 sample entries (e.g. before=[],
+    # after=[late.c] => sample=[], count=1, truncated=true).
+    dirty_sample = capture["worktree_dirty_sample"]
+    dirty_count = capture["worktree_dirty_count"]
+    dirty_truncated = capture["worktree_dirty_sample_truncated"]
+    assert len(dirty_sample) <= 20, dirty_sample
+    assert dirty_truncated is (dirty_count > len(dirty_sample)), (
+        dirty_count,
+        len(dirty_sample),
+        dirty_truncated,
+    )
+    if not dirty_truncated:
+        assert dirty_count == len(dirty_sample), (dirty_count, len(dirty_sample))
     assert capture["head_changed_during_capture"] is (
         capture["head_before"] != capture["head_after"]
     ), capture
@@ -12125,6 +12147,73 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         )
 
     @classmethod
+    def _compile_git_wrapper(cls, root: Path) -> Path:
+        wrapper_dir = root / "git-wrapper"
+        wrapper_dir.mkdir()
+        source = root / "git_wrapper.rs"
+        source.write_text(
+            r"""
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process::{exit, Command};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() >= 3 && args[0] == "-C" && args[2] == "status" {
+        let state_file = env::var("OPENXREF_WRAPPER_STATE").expect("state env");
+        let count: u32 = fs::read_to_string(&state_file)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0)
+            + 1;
+        fs::write(&state_file, count.to_string()).expect("write state");
+        if count == 2 {
+            let mode = env::var("OPENXREF_WRAPPER_MODE").expect("mode env");
+            let repo = Path::new(&args[1]);
+            if mode == "grow" {
+                fs::write(repo.join("late.c"), "int late(void) { return 1; }\n")
+                    .expect("write late.c");
+            } else if mode == "reduce" {
+                let _ = fs::remove_file(repo.join("early.c"));
+            }
+        }
+    }
+    let real_git = env::var("OPENXREF_REAL_GIT").expect("real git env");
+    let status = Command::new(real_git).args(&args).status().expect("run git");
+    exit(status.code().unwrap_or(1));
+}
+""",
+            encoding="utf-8",
+        )
+        target = wrapper_dir / ("git.exe" if os.name == "nt" else "git")
+        rustc = shutil.which("rustc")
+        assert rustc, "rustc is required for deterministic capture-time change fixture"
+        result = subprocess.run(
+            [rustc, "--edition=2021", str(source), "-o", str(target)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return wrapper_dir
+
+    @classmethod
+    def _build_with_status_change(
+        cls, wrapper_dir: Path, repo: Path, index: Path, state: Path, mode: str
+    ) -> str:
+        real_git = shutil.which("git")
+        assert real_git, "git must be available"
+        state.write_text("0", encoding="utf-8")
+        env = os.environ.copy()
+        env["PATH"] = str(wrapper_dir) + os.pathsep + env.get("PATH", "")
+        env["OPENXREF_REAL_GIT"] = real_git
+        env["OPENXREF_WRAPPER_STATE"] = str(state)
+        env["OPENXREF_WRAPPER_MODE"] = mode
+        return build_xref_index_with_args(repo, index, (), env=env)
+
+    @classmethod
     def _runtime_build(cls, server: XrefServe) -> dict:
         status, _headers, caps = server.get("/api/v1/capabilities")
         assert status == 200, caps
@@ -12520,6 +12609,61 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         assert cls.manifest_nongit["source_revision"]["kind"] == "directory"
         assert cls.manifest_nongit["source_revision"]["status"] == "unknown"
         assert cls.manifest_nongit["source_revision"]["commit"] is None
+
+        # Real capture-time worktree status growth/reduction (before -> after
+        # observe) using an exact deterministic Git wrapper: growth produces
+        # before=[] after=[late.c] => sample=[], count=1, truncated=true;
+        # reduction produces before=[early.c] after=[] => sample len=1,
+        # count=1, truncated=false.
+        wrapper_dir = cls._compile_git_wrapper(root)
+        cls.capture_grow_repo = root / "capture-grow"
+        cls.capture_grow_index = root / "capture-grow-index"
+        cls.capture_grow_commit = cls._init_mount(
+            cls.capture_grow_repo, "main", "int grow(void) { return 1; }\n"
+        )
+        cls.snap_capture_grow = cls._build_with_status_change(
+            wrapper_dir,
+            cls.capture_grow_repo,
+            cls.capture_grow_index,
+            root / "capture-grow.state",
+            "grow",
+        )
+        grow_source = workspace_manifest(
+            cls.capture_grow_index, cls.snap_capture_grow
+        )["source_revision"]
+        assert grow_source["status"] == "unknown", grow_source
+        assert grow_source["commit"] is None, grow_source
+        assert grow_source["observed_head"] == cls.capture_grow_commit, grow_source
+        assert grow_source["capture"]["worktree_changed_during_capture"] is True
+        assert grow_source["capture"]["worktree_dirty_count"] == 1
+        assert grow_source["capture"]["worktree_dirty_sample"] == []
+        assert grow_source["capture"]["worktree_dirty_sample_truncated"] is True
+
+        cls.capture_reduce_repo = root / "capture-reduce"
+        cls.capture_reduce_index = root / "capture-reduce-index"
+        cls.capture_reduce_commit = cls._init_mount(
+            cls.capture_reduce_repo, "main", "int reduce(void) { return 1; }\n"
+        )
+        write_repo_file(
+            cls.capture_reduce_repo, "early.c", "int early(void) { return 2; }\n"
+        )
+        cls.snap_capture_reduce = cls._build_with_status_change(
+            wrapper_dir,
+            cls.capture_reduce_repo,
+            cls.capture_reduce_index,
+            root / "capture-reduce.state",
+            "reduce",
+        )
+        reduce_source = workspace_manifest(
+            cls.capture_reduce_index, cls.snap_capture_reduce
+        )["source_revision"]
+        assert reduce_source["status"] == "unknown", reduce_source
+        assert reduce_source["commit"] is None, reduce_source
+        assert reduce_source["observed_head"] == cls.capture_reduce_commit, reduce_source
+        assert reduce_source["capture"]["worktree_changed_during_capture"] is True
+        assert reduce_source["capture"]["worktree_dirty_count"] == 1
+        assert len(reduce_source["capture"]["worktree_dirty_sample"]) == 1
+        assert reduce_source["capture"]["worktree_dirty_sample_truncated"] is False
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -12924,6 +13068,50 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         self.assertIsNone(intermediate_repos["mount-one"]["reason"])
         self.assertEqual(
             intermediate_repos["mount-two"]["revision"], self.commit_m2
+        )
+
+        # Real capture-time worktree status growth/reduction (before -> after)
+        # controls: sample comes from before, count=max(before,after), so
+        # growth can produce truncated=true with an empty/short sample.
+        grow_payload = fetch_expected(
+            self.capture_grow_index, self.capture_grow_repo
+        )
+        grow_source = grow_payload["source_revision"]
+        self.assertEqual(grow_source["kind"], "git")
+        self.assertEqual(grow_source["status"], "unknown")
+        self.assertIsNone(grow_source["commit"])
+        self.assertEqual(grow_source["observed_head"], self.capture_grow_commit)
+        self.assertIsNone(grow_source["dirty"])
+        self.assertIs(
+            grow_source["capture"]["worktree_changed_during_capture"], True
+        )
+        self.assertEqual(grow_source["capture"]["worktree_dirty_count"], 1)
+        self.assertEqual(grow_source["capture"]["worktree_dirty_sample"], [])
+        self.assertIs(
+            grow_source["capture"]["worktree_dirty_sample_truncated"], True
+        )
+        reduce_payload = fetch_expected(
+            self.capture_reduce_index, self.capture_reduce_repo
+        )
+        reduce_source = reduce_payload["source_revision"]
+        self.assertEqual(reduce_source["kind"], "git")
+        self.assertEqual(reduce_source["status"], "unknown")
+        self.assertIsNone(reduce_source["commit"])
+        self.assertEqual(reduce_source["observed_head"], self.capture_reduce_commit)
+        self.assertIsNone(reduce_source["dirty"])
+        self.assertIs(
+            reduce_source["capture"]["worktree_changed_during_capture"], True
+        )
+        self.assertEqual(reduce_source["capture"]["worktree_dirty_count"], 1)
+        self.assertEqual(len(reduce_source["capture"]["worktree_dirty_sample"]), 1)
+        self.assertIs(
+            reduce_source["capture"]["worktree_dirty_sample_truncated"], False
+        )
+        self.assertEqual(
+            reduce_source["capture"]["untracked_in_index_count"], 1
+        )
+        self.assertEqual(
+            reduce_source["capture"]["untracked_in_index"], ["early.c"]
         )
 
         # Real CLI loader precondition rejection (incompatible format) is
@@ -13376,6 +13564,31 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
         bad["source_revision"]["capture"]["source_fingerprint"] = "not-blake3"
         validator.validate(bad)
         format_mutations.append(("bad source fingerprint format", bad))
+        # Terminal-LF mutations (Python/schema regex $ pitfalls): schema is
+        # intentionally type-only for pass-through captured strings, while the
+        # helper length/character checks reject LF pollution even when
+        # commit/observed_head/head_before/head_after are consistently altered.
+        bad = copy.deepcopy(clean_base)
+        top_source = bad["source_revision"]
+        top_source["commit"] += "\n"
+        top_source["observed_head"] += "\n"
+        top_source["capture"]["head_before"] += "\n"
+        top_source["capture"]["head_after"] += "\n"
+        validator.validate(bad)
+        format_mutations.append(("LF polluted clean top source", bad))
+        bad = copy.deepcopy(base)
+        repo_clean = bad["repositories"][base_clean_repo_index]
+        repo_source = repo_clean["source_revision"]
+        repo_source["commit"] += "\n"
+        repo_source["observed_head"] += "\n"
+        repo_clean["revision"] += "\n"
+        repo_clean["observed_head"] += "\n"
+        validator.validate(bad)
+        format_mutations.append(("LF polluted clean repository source", bad))
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["source_fingerprint"] += "\n"
+        validator.validate(bad)
+        format_mutations.append(("LF polluted source fingerprint", bad))
         for label, payload in format_mutations:
             with self.subTest(workspace_format_negative=label):
                 with self.assertRaises(AssertionError, msg=label):
