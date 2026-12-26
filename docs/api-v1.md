@@ -237,6 +237,11 @@ provenance**：
 - `runtime_build`：OpenXref 运行 binary 的版本/commit/format，**不是**语料
   revision，也不是索引 builder 身份
 
+成功响应自 #190 起由 `docs/api/schemas/workspace-response.schema.json` 闭集
+描述（`snapshot_id`/`generation`/`repositories[]`/`selection`/
+`source_revision`/`runtime_build`），OpenAPI 只补既有 `GET /api/v1/workspace`
+（path set 10→11，不新增路由/字段）；详细契约与动态 oracle 见 §9.11。
+
 当前 `source_revision` 覆盖普通单仓根目录与非 Git 目录；`repositories[]` 另覆盖
 `.repo` 映射的两个真实本地 Git mount（按 mount 区分同名项目、manifest 有版本
 元数据 `workspace_repositories`、按 mount 固定捕获期 commit），以及 `.repo/
@@ -4558,6 +4563,86 @@ shape**，schema 用闭集 `oneOf` 显式分为两个互不混用分支：
   limit/truncated 关系、行顺序/重复 id、flags/raw/endpoint id、source file
   provenance 等。既有 41+ Python schema suite、请求/MCP/transport 语义与
   所有响应 shape 不变。
+
+## 9.11 `GET /api/v1/workspace` 身份与捕获期 provenance 共享契约（#190）
+
+`docs/api/schemas/workspace-response.schema.json` 为既有 `GET /api/v1/workspace`
+200 响应提供闭集契约；无生产改动、无新字段/路由。OpenAPI 只补该既有 GET-only
+path（path set **10→11**）；与 relationships 同类，该 route 无显式 HEAD 405
+handler，axum 默认对 HEAD 执行同一 GET 语义并去 body（同 status/headers、空
+body），文档如实记录而非 405。
+
+- **请求/错误**：`snapshot_id` 可选；省略读取当前已加载内存快照，出现（含空
+  串/空白）按字节原样比较、不 trim；不匹配返回 typed `409 snapshot_mismatch`，
+  不读磁盘 CURRENT/live Git HEAD/worktree/其它 retained generation；错误正文
+  不泄漏外部路径。
+- **顶层 6 闭集字段**：`snapshot_id`（非空 string）、`generation`（非空
+  string，响应与 snapshot_id 同值）、`repositories[]`、`selection`、
+  `source_revision`、`runtime_build`。`runtime_build` 为运行 binary 的
+  `version/commit/dirty/index_format`（与同进程 `/api/v1/capabilities.build`
+  对拍），明确不是语料 revision，不得冒充 `source_revision`。
+- **`source_revision` 联合**（顶层与每 repository 共用）：
+  - `unknownSourceRevision`（7 字段、无 `capture`）：`schema_version=1`、
+    `kind/status="unknown"`、commit/observed_head/dirty=null、非空 reason；
+    legacy manifest 缺块与 unsupported/missing 块降级到此。
+  - `capturedRevision`（9 字段）：`schema_version=1`、kind
+    `git|directory|unknown`、status `clean|dirty|unknown`、nullable commit/
+    observed_head（仅 full Git id：40 或 64 hex）、nullable dirty、非空 reason、
+    `capture` 为完整 16 字段 `build_source_revision` capture 或 2 字段
+    unverified mount capture。schema 耦合：git clean 必 commit+observed_head+
+    dirty=false+full capture；git dirty 必 commit=null+observed_head+dirty=
+    true+full capture；git unknown 必 commit=null+dirty=null+full capture；
+    directory 必 unknown/commit observed dirty null+full capture；kind unknown
+    必 unknown/commit observed dirty null+minimal capture。full capture 闭集
+    含 sample 上限（50/50/20）、sample/count/truncation 等式、commit 形状的
+    head_before/head_after、64 位 lowercase hex blake3 source_fingerprint。
+- **`repositories[]` 10 闭集字段**：`name` 非空、`mount` 非空 string 或 null
+  （null 仅 legacy fallback）、`files` u64、`revision` full commit id 或
+  `"unknown"`（仅 clean source 暴露实际 commit）、`revision_status=clean|dirty|
+  unknown`、nullable commit-shaped `observed_head`、nullable `dirty`/`reason`、
+  `revision_override` null 或闭集 `{source:"local_manifest", form:
+  "extend_project", declared_revision:非空<=1024码点}`（parser 另限 UTF-8 字节
+  /无控制字符，仅声明元数据绝不成为实际 revision/commit/observed_head）、
+  `source_revision` 联合。schema 耦合 status 与 revision/observed/dirty/
+  source_revision 的 kind/status/commit/dirty。
+- **`selection`**：null 或闭集 5 字段 `schema_version=1`、`kind=
+  "openxref-manifest-mount-subset"`、`mode="explicit_mounts"`、非空 unique
+  `selected_mounts[]` string、u64 `captured_files`；无选区/legacy/畸形或
+  不支持选区为 null。
+- **动态 oracle**（`check_workspace_data_semantics`）：不信任 payload 自报
+  summary；与固定 manifest + SQLite 实际 captured files + raw Git commit/blob
+  + `/api/v1/capabilities.build` 独立构造的完整预期响应逐字段相等；并从
+  `source_revision` 推导 repo scalar（revision/status/observed/dirty/reason）、
+  校验 clean commit==observed_head/head_before/head_after、matched_head_blobs==
+  captured_files、modified/untracked/dirty 样本与计数/trunc 方程、mount 唯一、
+  selection selected_mounts 排序唯一且恰等于 repositories mounts 且
+  sum(files)==captured_files、minimal/full capture captured_files 与 repo/
+  top-level 实际文件数一致。负控覆盖跨代 identity、同名 mount 互换/替换、
+  clean commit 错误、override 冒充 revision、runtime_build commit 冒充 source、
+  capture count/trunc/head_changed 篡改、selection count/重复 mount 等。
+- **真实 TCP/Git/.repo 测试**（`WorkspaceContractHttpSchemaTest`）：真实临时
+  workspace（标准 `.repo/manifest.xml` include stub + manifests/default.xml、
+  `shared/project` 同名两 mount 同相对路径不同 raw blob/commit、unique 项目
+  local_manifest extend_project override、非 Git mount、缺失 mount、根 unowned
+  file）；同一 index 固定 A/B/C（A 全 clean；B mount-one empty-commit 移动 HEAD
+  + mount-two 未提交 dirty + override v2；C mount-two commit clean + override
+  v3），之后 live HEAD 再移至 D 且 dirty worktree；`--snapshot A/B` retained
+  server 与 CURRENT C server 输出不读 live Git/HEAD/dirty，并对拍记录的真实
+  Git commit/raw content/blob；`--mount mount-one/` 规范化子集 selection 仅
+  selected mount、selected_mounts=["mount-one"]、captured_files=1；普通 clean
+  Git root、dirty Git root、非 Git 目录 root；legacy（无 source_revision/
+  workspace_repositories -> repo_counts fallback mount null/unknown/legacy
+  reason）、unsupported source_revision version+malformed capture、unsupported
+  workspace_repositories block、malformed entry、unsupported revision_override、
+  missing per-repo source_revision、bad selection -> null 等真实可加载降级；
+  实际 `format=21` 复制 index 被 CLI serve loader 以 incompatible format 21
+  (expected 22) 拒绝（与可加载降级区分）；无 pin/正确 pin、empty/whitespace/
+  wrong/padded pin typed 409 无路径泄漏、GET-only HEAD 默认 200/409 空 body；
+  schema/helper 双向 mutation 覆盖缺/多字段/type/null/enum/静态范围、capture
+  字段/样本/fingerprint、selection unique/bounds、override/runtime_build、
+  clean-dirty-unknown 耦合及上述动态 oracle 负控。既有 45+ Python schema suite、
+  请求/MCP/transport 与所有响应 shape 不变；继续只做本 endpoint 契约，不宣称
+  capabilities/snapshots/跨项目 federation 或远程 transport。
 
 ## 10. `GET /api/v1/tree`
 

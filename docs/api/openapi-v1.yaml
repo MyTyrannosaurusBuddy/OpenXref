@@ -9,9 +9,11 @@ info:
     v1 responses. Other v1 endpoints (symbols, files, include, outline, tree,
     stats, capabilities, workspace, snapshots, health) are intentionally
     outside this slice; #186 documents only the already-existing GET /api/v1/xref
-    route, #187 documents only the already-existing GET /api/v1/refs route, and
-    #189 documents only the already-existing GET /api/v1/relationships route to
-    share their 200 schemas with context xref/refs/relationships data. Request bounds are separated from
+    route, #187 documents only the already-existing GET /api/v1/refs route,
+    #189 documents only the already-existing GET /api/v1/relationships route,
+    and #190 documents only the already-existing GET /api/v1/workspace route
+    with its shared workspace-response.schema.json identity/provenance
+    contract. Request bounds are separated from
     effective server clamps: search limit and spans cap accept any non-negative
     integer and clamp it; spans byte budgets return 200 with truncated flags
     (no 413 response is emitted by these three paths).
@@ -590,6 +592,88 @@ paths:
                         enum:
                           - snapshot_mismatch
                           - relationship_origin_index_missing
+                      retryable:
+                        const: false
+        "500":
+          description: Sanitized internal error (no SQL/source/local paths).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: internal
+                      retryable:
+                        const: false
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/workspace:
+    get:
+      operationId: getWorkspace
+      summary: Read loaded snapshot workspace identity and capture-time provenance
+      description: >-
+        Existing GET /api/v1/workspace route (#190 documentation-only addition
+        of this already-implemented path; no new API surface). Optional
+        snapshot_id query pins the expected loaded snapshot: omitted means
+        discover the currently loaded in-memory snapshot; a present value
+        (including empty/whitespace) is compared byte-literally without
+        trimming and a mismatch returns typed 409 snapshot_mismatch. It never
+        reads disk CURRENT, live Git HEAD/worktree, another retained
+        generation or a global catalog, and never rewrites the manifest.
+        Successful 200 shape is the closed workspace-response.schema.json:
+        snapshot_id, generation, repositories[], selection, source_revision,
+        and runtime_build. repositories[] carries project name, normalized
+        workspace-relative mount (null only in legacy repo_counts fallback),
+        captured file count, actual revision ("unknown" unless source status
+        is clean), revision_status, observed_head, dirty, reason,
+        revision_override (null or supported local_manifest extend_project
+        declaration metadata only, never actual commit identity) and the
+        repository source_revision block. Legacy manifests without
+        workspace_repositories or with unsupported/malformed blocks fall back
+        to repo_counts() with explicit unknown/legacy reason and
+        source_revision unknown-without-capture; malformed/unsupported
+        selection blocks become null; unsupported/missing top-level
+        source_revision degrades to unknown without reading live Git.
+        runtime_build is the running binary build and is not corpus revision.
+        This path is registered with GET only and has no explicit HEAD 405
+        handler: axum's GET MethodRouter also matches HEAD, runs the same
+        validation/handler and strips the response body (same status and
+        headers with empty body; it does not return 405/Allow: GET).
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Optional expected loaded snapshot pin. Omitted discovers the
+            loaded snapshot. When present, including empty or whitespace-only,
+            it is compared byte-literally (no trim, decode, fallback or
+            re-pin); mismatch returns 409 snapshot_mismatch.
+      responses:
+        "200":
+          description: >-
+            Closed workspace identity and capture-time provenance response
+            modeled by workspace-response.schema.json.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/workspace-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          description: >-
+            Typed 409 snapshot_mismatch (retryable=false): present snapshot_id
+            differs from the loaded snapshot; no live/current fallback.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: snapshot_mismatch
                       retryable:
                         const: false
         "500":

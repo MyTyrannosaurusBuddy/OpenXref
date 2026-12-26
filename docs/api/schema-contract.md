@@ -15,6 +15,9 @@ a change to any response:
 - `GET /api/v1/relationships` → `relationships-response.schema.json` (#189;
   shared closed 7-field page / 12-field edge contract also used by
   `POST /api/v1/context` kind=relationships success item data)
+- `GET /api/v1/workspace` → `workspace-response.schema.json` (#190; closed
+  workspace identity, repositories/selection, captured source revision and
+  runtime_build provenance response)
 - `GET /api/v1/xref/spans` → `spans-response.schema.json`
 - `POST /api/v1/context` → `context-request.schema.json` (closed request) and
   `context-response.schema.json` (closed HTTP 200 envelope/item wrapper) (#183);
@@ -38,8 +41,11 @@ shared via `$ref` with context refs data; #189 adds only the tenth existing
 endpoint path `GET /api/v1/relationships` (also documentation-only, GET-only
 registration with axum's default HEAD handling rather than an explicit HEAD
 405) so its 200 response schema can be shared via `$ref` with context
-relationships data. No other previously undeclared route is added. The OpenAPI
-path-set expectation moves 8 -> 9 for #187 and 9 -> 10 exactly for #189. No
+relationships data; #190 adds only the eleventh existing endpoint path
+`GET /api/v1/workspace` (documentation-only, GET-only registration with the
+same default HEAD handling) for its identity/captured-provenance response. No
+other previously undeclared route is added. The OpenAPI path-set expectation
+moves 8 -> 9 for #187, 9 -> 10 for #189 and 10 -> 11 exactly for #190. No
 production request execution logic, response shape, MCP local schema, default
 HTTP/1/H2 transport, or public Tomcat proxy behavior (still 405) is changed.
 
@@ -387,8 +393,8 @@ router/TCP tests in `crates/xref-server/tests/file_history_pages.rs` and
 
 ## Covered and intentionally uncovered
 
-Covered: the ten paths and schemas above (`search`, `file`, `file/find`,
-`xref`, `refs`, `relationships`, `xref/spans`, `context`,
+Covered: the eleven paths and schemas above (`search`, `file`, `file/find`,
+`xref`, `refs`, `relationships`, `workspace`, `xref/spans`, `context`,
 `file/history/pages`, `directory/history/pages`), their request/query
 constraints and clamp/strict
 semantics documented in OpenAPI and `history-pages-query.schema.json`, the
@@ -400,16 +406,18 @@ item-local vs request-level error boundary, the #186 shared file/xref success
 data contracts (context kind=file/xref success data), the #187 shared refs
 success data contract (GET refs legacy/exact_path and context kind=refs), the
 #189 shared relationships success data contract (GET relationships and context
-kind=relationships), and the #180 shared closed paged-history model/query
-oneOf/route error contract.
+kind=relationships), the #190 workspace identity/captured-provenance contract
+(`GET /api/v1/workspace`), and the #180 shared closed paged-history model/
+query oneOf/route error contract.
 
 Uncovered in this slice: `/symbols`, `/files`, `/file/symbols`, `/include`,
-`/tree`, `/stats`, `/workspace`, `/snapshots`, `/capabilities`,
+`/tree`, `/stats`, `/snapshots`, `/capabilities`,
 `/file/history`, `/directory/history` (one-shot routes); response headers
 other than `Retry-After` documentation; CLI JSON, MCP local token/argument
 rules and full-schema generation. No compatible v1 response or handler was
-changed to fit a schema; #180/#183/#186/#187/#189 only add OpenAPI/JSON Schema
-contract files and validation tests, leaving #156/#179 behavior untouched.
+changed to fit a schema; #180/#183/#186/#187/#189/#190 only add OpenAPI/JSON
+Schema contract files and validation tests, leaving #156/#179 behavior
+untouched.
 
 ## Context batch request/response contract (#183)
 
@@ -876,3 +884,103 @@ documents the already-existing GET path in OpenAPI (path set 9 -> 10).
   the schema still allows legal empty pages with `truncated=false`. The
   existing 41+ Python schema suite, request/MCP/transport semantics and all
   response shapes remain unchanged.
+
+## Workspace identity and capture-time provenance contract (#190)
+
+`workspace-response.schema.json` documents the already-existing `GET
+/api/v1/workspace` 200 response (OpenAPI path set 10 -> 11; no new route,
+handler, field or production behavior). The route is GET-only with no explicit
+HEAD 405 handler: axum's default HEAD handling returns the same status/headers
+as GET with an empty body.
+
+- **Request**: `snapshot_id` is optional; omitted discovers the currently
+  loaded in-memory snapshot; a present value (including empty or whitespace)
+  is compared byte-literally without trimming and a mismatch returns typed 409
+  `snapshot_mismatch`. It never reads disk `CURRENT`, live Git HEAD/worktree,
+  another retained generation or a global catalog.
+- **Closed top-level fields (6)**: `snapshot_id`, `generation`,
+  `repositories`, `selection`, `source_revision`, `runtime_build`. The oracle
+  asserts `snapshot_id == generation` and exact equality with the independent
+  manifest/Git/runtime-build oracle; `runtime_build` (binary version/commit/
+  dirty/index_format) is verified against the same process's
+  `/api/v1/capabilities.build` and is never a corpus revision.
+- **`source_revision` union** (closed object variants; top-level and
+  per-repository):
+  - `unknownSourceRevision` (7 fields, no `capture`): const `schema_version=1`,
+    `kind="unknown"`, `status="unknown"`, null commit/observed_head/dirty and
+    non-empty reason. Used by legacy manifests and unsupported/missing blocks.
+  - `capturedRevision` (9 fields): `schema_version=1`, kind in
+    `git|directory|unknown`, status in `clean|dirty|unknown`, nullable commit/
+    observed_head (full Git object id pattern 40/64 hex only), nullable dirty,
+    non-empty reason and `capture` either full 16-field build_source_revision
+    capture or 2-field unverified mount capture. Schema coupling: git clean
+    requires commit+observed_head+dirty=false+full capture; git dirty requires
+    commit=null+observed_head+dirty=true+full capture; git unknown requires
+    commit=null+dirty=null+full capture; directory requires unknown/commit null/
+    observed/dirty null/full capture; kind unknown requires unknown/commit/
+    observed/dirty null/minimal capture. Full capture closes all 16 fields,
+    sample array bounds (50/50/20), exact sample/count/truncation relations,
+    commit-id-shaped head_before/head_after and 64-lowercase-hex blake3 source
+    fingerprint; minimal capture closes captured_files + source_fingerprint.
+- **`repositories[]`** (closed 10 fields): `name` non-empty, `mount` non-empty
+  string or null (null only legacy fallback), `files` u64, `revision` full
+  commit id or `"unknown"` (only clean source exposes its commit), enum
+  `revision_status=clean|dirty|unknown`, nullable commit-id-shaped
+  `observed_head`, nullable `dirty`/`reason`, `revision_override` null or
+  closed `{source:"local_manifest", form:"extend_project",
+  declared_revision:non-empty <=1024 code points}` (parser enforces UTF-8
+  bytes/no control characters and it never feeds actual revision), and the
+  `source_revision` union. Schema couples clean/dirty/unknown status to
+  revision/observed/dirty/source_revision status/kind/commit/dirty.
+- **`selection`**: null, or closed 5 fields const `schema_version=1`,
+  `kind="openxref-manifest-mount-subset"`, `mode="explicit_mounts"`,
+  non-empty unique `selected_mounts[]` strings and u64 `captured_files`.
+- **Semantic oracle** (`check_workspace_data_semantics` in
+  `tools/test_api_v1_schema.py`) independent of payload self-summary:
+  full-field comparison against expected built from captured manifest + SQLite
+  file counts + raw Git commits/content + `/api/v1/capabilities.build`; every
+  repository scalar (`revision_status`, `revision`, `observed_head`, `dirty`,
+  `reason`) derived from `source_revision`; clean commit==observed_head and
+  clean capture head_before==head_after==commit, matched_head_blobs==
+  captured_files, zero modified/untracked/dirty; dirty commit null and stable
+  observed head; directory/unknown null triples; capture sample/count/
+  truncation equations; repository mount uniqueness; selection mounts sorted
+  unique and exactly equal repository mounts and sum(files)==captured_files;
+  minimal/full capture captured_files agree with repository files/top-level
+  captured file count. Deep equality rejects cross-generation identity,
+  same-name mount substitution, override masquerading as actual revision,
+  runtime_build commit substituted as source commit, wrong clean/dirty commit,
+  count/selection tampering and any expected-vs-actual provenance mismatch.
+- **Real TCP/Git/.repo manifest coverage** (`WorkspaceContractHttpSchemaTest`
+  in `tools/test_api_v1_schema.py`): temporary real Git workspace with
+  standard `.repo/manifest.xml` include stub + `.repo/manifests/default.xml`,
+  two mounts with same project name (`shared/project` at mount-one/mount-two
+  with same relative file path and different commits/raw blobs), unique
+  project with supported `.repo/local_manifests/*.xml` extend_project
+  override, non-Git mount (kind directory/full capture), missing mount
+  (files=0/kind unknown/minimal capture), root unowned file; real fixed A/B/C
+  generations under one index (A all clean, B mount-one empty-commit HEAD move
+  + mount-two dirty uncommitted + override v2, C mount-two committed clean
+  commit + override v3), then live HEAD moved to D and dirty worktree;
+  retained `--snapshot A/B` servers and CURRENT C server prove fixed snapshots
+  never read live Git/HEAD/worktree and raw Git blob/commit oracle matches.
+  Also explicit `--mount mount-one/` normalized subset selection (only selected
+  mount, selected_mounts=["mount-one"], captured_files=1), plain clean Git
+  root, dirty Git root, non-Git directory root, legacy manifest without
+  source_revision/workspace_repositories (repo_counts fallback mount=null/
+  unknown/legacy reason), unsupported source_revision version + malformed
+  capture and unsupported workspace_repositories block degradation, malformed
+  workspace_repositories entry degradation, unsupported revision_override
+  degradation, missing per-repository source_revision degradation, bad
+  selection -> null, and real CLI serve loader rejection (`format=21` ->
+  incompatible index format 21, expected 22). GET no-pin/correct-pin parity,
+  empty/whitespace/wrong/padded pin typed 409 with no path leakage, GET-only
+  HEAD default 200/409 empty-body behavior, and schema/helper mutations cover
+  missing/extra/type/null/enum/static bounds (capture counts/samples/
+  fingerprint, selection uniqueness/bounds, override fields, runtime_build
+  fields, clean/dirty/unknown coupling) plus schema-valid oracle negative
+  controls (cross-generation, same-name mount swap, counts, wrong clean
+  commit, runtime_build commit as source, capture count/truncation/head flags,
+  selection count, override as revision). The existing 45+ Python schema
+  suite, request/MCP/transport semantics and all response shapes remain
+  unchanged.

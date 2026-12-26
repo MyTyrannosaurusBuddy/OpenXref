@@ -80,6 +80,7 @@ SCHEMAS = {
     "xref": load_schema("xref-response.schema.json"),
     "refs": load_schema("refs-response.schema.json"),
     "relationships": load_schema("relationships-response.schema.json"),
+    "workspace": load_schema("workspace-response.schema.json"),
     "spans": load_schema("spans-response.schema.json"),
     "health": load_schema("health-response.schema.json"),
     "context_item_error": load_schema("context-item-error.schema.json"),
@@ -192,6 +193,363 @@ def build_xref_index(corpus: Path, index: Path) -> str:
     if result.returncode != 0:
         raise AssertionError(f"xref index failed: {result.stdout}\n{result.stderr}")
     return (index / "CURRENT").read_text(encoding="utf-8").strip()
+
+
+def build_xref_index_with_args(corpus: Path, index: Path, args: tuple[str, ...]) -> str:
+    result = subprocess.run(
+        [str(BINARY), "index", str(corpus), "-o", str(index), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"xref index failed: {result.stdout}\n{result.stderr}")
+    return (index / "CURRENT").read_text(encoding="utf-8").strip()
+
+
+def workspace_manifest(index: Path, generation: str | None = None) -> dict:
+    if generation is None:
+        generation = (index / "CURRENT").read_text(encoding="utf-8").strip()
+    return json.loads(
+        (index / "generations" / generation / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+
+def workspace_unknown_source_revision(reason: str) -> dict:
+    return {
+        "schema_version": 1,
+        "kind": "unknown",
+        "status": "unknown",
+        "commit": None,
+        "observed_head": None,
+        "dirty": None,
+        "reason": reason,
+    }
+
+
+def workspace_normalized_source_revision(
+    value: object,
+    *,
+    present: bool,
+    unsupported_reason: str,
+    missing_reason: str,
+) -> dict:
+    if not present:
+        return workspace_unknown_source_revision(missing_reason)
+    if (
+        isinstance(value, dict)
+        and isinstance(value.get("schema_version"), int)
+        and not isinstance(value.get("schema_version"), bool)
+        and value.get("schema_version") == 1
+        and isinstance(value.get("kind"), str)
+        and isinstance(value.get("status"), str)
+    ):
+        return copy.deepcopy(value)
+    return workspace_unknown_source_revision(unsupported_reason)
+
+
+def workspace_legacy_repositories(
+    index: Path, generation: str, reason: str
+) -> list[dict]:
+    db_path = index / "generations" / generation / "index.sqlite"
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT repo, COUNT(*) FROM files "
+            "WHERE repo IS NOT NULL AND repo <> '' GROUP BY repo ORDER BY repo"
+        ).fetchall()
+    finally:
+        con.close()
+    return [
+        {
+            "name": name,
+            "mount": None,
+            "files": files,
+            "revision": "unknown",
+            "revision_status": "unknown",
+            "observed_head": None,
+            "dirty": None,
+            "reason": reason,
+            "revision_override": None,
+            "source_revision": workspace_unknown_source_revision(reason),
+        }
+        for name, files in rows
+    ]
+
+
+def expected_workspace_from_manifest(
+    index: Path,
+    snapshot: str,
+    manifest: dict,
+    runtime_build: dict,
+) -> dict:
+    """Independent oracle from the captured immutable manifest + raw file counts."""
+    source = workspace_normalized_source_revision(
+        manifest.get("source_revision"),
+        present="source_revision" in manifest and manifest.get("source_revision") is not None,
+        unsupported_reason="generation manifest has an unsupported source_revision block",
+        missing_reason="legacy generation manifest has no source_revision provenance; rebuild to capture it",
+    )
+    meta = manifest.get("workspace_repositories")
+    if meta is None:
+        repositories = workspace_legacy_repositories(
+            index,
+            snapshot,
+            "legacy generation manifest has no per-repository provenance; rebuild to capture it",
+        )
+    else:
+        valid_header = (
+            isinstance(meta, dict)
+            and isinstance(meta.get("schema_version"), int)
+            and not isinstance(meta.get("schema_version"), bool)
+            and meta.get("schema_version") == 1
+            and meta.get("kind") == "openxref-workspace-repositories"
+            and isinstance(meta.get("repositories"), list)
+        )
+        if not valid_header:
+            repositories = workspace_legacy_repositories(
+                index,
+                snapshot,
+                "generation manifest has an unsupported workspace_repositories block; rebuild to capture it",
+            )
+        else:
+            built: list[dict] = []
+            fallback_reason: str | None = None
+            for entry in meta["repositories"]:
+                if not (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("name"), str)
+                    and isinstance(entry.get("mount"), str)
+                    and isinstance(entry.get("files"), int)
+                    and not isinstance(entry.get("files"), bool)
+                    and entry.get("files") >= 0
+                ):
+                    fallback_reason = (
+                        "generation manifest has a malformed workspace_repositories entry; rebuild to capture it"
+                    )
+                    break
+                repo_source = workspace_normalized_source_revision(
+                    entry.get("source_revision"),
+                    present="source_revision" in entry,
+                    unsupported_reason="repository source_revision block is unsupported",
+                    missing_reason="repository source_revision block is missing",
+                )
+                raw_override = entry.get("revision_override")
+                if raw_override is None:
+                    override = None
+                elif (
+                    isinstance(raw_override, dict)
+                    and len(raw_override) == 3
+                    and raw_override.get("source") == "local_manifest"
+                    and raw_override.get("form") == "extend_project"
+                    and isinstance(raw_override.get("declared_revision"), str)
+                    and raw_override.get("declared_revision") != ""
+                ):
+                    override = copy.deepcopy(raw_override)
+                else:
+                    fallback_reason = "generation manifest has an unsupported workspace_repositories revision_override block; rebuild to capture it"
+                    break
+                status = (
+                    repo_source.get("status")
+                    if isinstance(repo_source.get("status"), str)
+                    else "unknown"
+                )
+                revision = (
+                    repo_source.get("commit")
+                    if status == "clean"
+                    and isinstance(repo_source.get("commit"), str)
+                    else "unknown"
+                )
+                built.append(
+                    {
+                        "name": entry["name"],
+                        "mount": entry["mount"],
+                        "files": entry["files"],
+                        "revision": revision,
+                        "revision_status": status,
+                        "observed_head": copy.deepcopy(repo_source.get("observed_head")),
+                        "dirty": copy.deepcopy(repo_source.get("dirty")),
+                        "reason": copy.deepcopy(repo_source.get("reason")),
+                        "revision_override": override,
+                        "source_revision": repo_source,
+                    }
+                )
+            if fallback_reason is not None:
+                repositories = workspace_legacy_repositories(
+                    index, snapshot, fallback_reason
+                )
+            else:
+                repositories = built
+
+    selection_raw = (
+        meta.get("selection")
+        if isinstance(meta, dict) and meta.get("selection") is not None
+        else None
+    )
+    selection = None
+    if isinstance(selection_raw, dict):
+        mounts = selection_raw.get("selected_mounts")
+        valid_selection = (
+            isinstance(selection_raw.get("schema_version"), int)
+            and not isinstance(selection_raw.get("schema_version"), bool)
+            and selection_raw.get("schema_version") == 1
+            and selection_raw.get("kind") == "openxref-manifest-mount-subset"
+            and selection_raw.get("mode") == "explicit_mounts"
+            and isinstance(mounts, list)
+            and len(mounts) > 0
+            and all(isinstance(mount, str) and mount != "" for mount in mounts)
+            and isinstance(selection_raw.get("captured_files"), int)
+            and not isinstance(selection_raw.get("captured_files"), bool)
+            and selection_raw.get("captured_files") >= 0
+        )
+        if valid_selection:
+            selection = copy.deepcopy(selection_raw)
+    return {
+        "snapshot_id": snapshot,
+        "generation": snapshot,
+        "repositories": repositories,
+        "selection": selection,
+        "source_revision": source,
+        "runtime_build": copy.deepcopy(runtime_build),
+    }
+
+
+def _workspace_check_capture(source: dict, expected_files: int | None) -> None:
+    capture = source["capture"]
+    if "matched_head_blobs" not in capture:
+        # unverified mount: minimal capture
+        assert set(capture) == {"captured_files", "source_fingerprint"}, capture
+        assert source["kind"] == "unknown" and source["status"] == "unknown", source
+        assert source["commit"] is None and source["observed_head"] is None, source
+        assert source["dirty"] is None, source
+        if expected_files is not None:
+            assert capture["captured_files"] == expected_files, capture
+        return
+    assert set(capture) == {
+        "captured_files",
+        "matched_head_blobs",
+        "modified_in_index_count",
+        "modified_in_index",
+        "modified_in_index_truncated",
+        "untracked_in_index_count",
+        "untracked_in_index",
+        "untracked_in_index_truncated",
+        "worktree_dirty_count",
+        "worktree_dirty_sample",
+        "worktree_dirty_sample_truncated",
+        "head_before",
+        "head_after",
+        "head_changed_during_capture",
+        "worktree_changed_during_capture",
+        "source_fingerprint",
+    }, capture
+    if expected_files is not None:
+        assert capture["captured_files"] == expected_files, capture
+    for sample_field, count_field, trunc_field, limit in (
+        ("modified_in_index", "modified_in_index_count", "modified_in_index_truncated", 50),
+        ("untracked_in_index", "untracked_in_index_count", "untracked_in_index_truncated", 50),
+        ("worktree_dirty_sample", "worktree_dirty_count", "worktree_dirty_sample_truncated", 20),
+    ):
+        sample = capture[sample_field]
+        count = capture[count_field]
+        truncated = capture[trunc_field]
+        assert len(sample) <= limit, (sample_field, sample)
+        if truncated:
+            assert len(sample) == limit and count > limit, (sample_field, count, len(sample))
+        else:
+            assert count == len(sample), (sample_field, count, len(sample))
+    assert capture["head_changed_during_capture"] is (
+        capture["head_before"] != capture["head_after"]
+    ), capture
+    kind = source["kind"]
+    status = source["status"]
+    if status == "clean":
+        assert kind == "git", source
+        assert source["commit"] is not None and source["commit"] == source["observed_head"], source
+        assert source["dirty"] is False, source
+        assert capture["head_before"] == capture["head_after"] == source["commit"], capture
+        assert capture["head_changed_during_capture"] is False, capture
+        assert capture["worktree_changed_during_capture"] is False, capture
+        assert capture["matched_head_blobs"] == capture["captured_files"], capture
+        assert capture["modified_in_index_count"] == 0, capture
+        assert capture["untracked_in_index_count"] == 0, capture
+        assert capture["worktree_dirty_count"] == 0, capture
+    elif status == "dirty":
+        assert kind == "git", source
+        assert source["commit"] is None, source
+        assert source["observed_head"] is not None, source
+        assert source["dirty"] is True, source
+        assert capture["head_before"] == capture["head_after"] == source["observed_head"], capture
+        assert capture["head_changed_during_capture"] is False, capture
+        assert capture["worktree_changed_during_capture"] is False, capture
+    elif kind == "directory":
+        assert status == "unknown", source
+        assert source["commit"] is None and source["observed_head"] is None, source
+        assert source["dirty"] is None, source
+        assert capture["head_before"] is None and capture["head_after"] is None, capture
+        assert capture["matched_head_blobs"] == 0, capture
+        assert capture["modified_in_index_count"] == 0, capture
+        assert capture["untracked_in_index_count"] == 0, capture
+        assert capture["worktree_dirty_count"] == 0, capture
+    else:
+        assert status == "unknown", source
+        assert source["commit"] is None and source["dirty"] is None, source
+
+
+def check_workspace_data_semantics(
+    data: dict,
+    *,
+    expected: dict | None = None,
+    expected_captured_files: int | None = None,
+) -> None:
+    validate("workspace", data)
+    assert data["snapshot_id"] == data["generation"], data
+    if expected is not None:
+        assert data == expected, (data, expected)
+    repositories = data["repositories"]
+    mounts: list[str] = []
+    for repo in repositories:
+        source = repo["source_revision"]
+        assert repo["revision_status"] == source["status"], repo
+        expected_revision = source["commit"] if source["status"] == "clean" else "unknown"
+        assert repo["revision"] == expected_revision, repo
+        assert repo["observed_head"] == source.get("observed_head"), repo
+        assert repo["dirty"] == source.get("dirty"), repo
+        assert repo["reason"] == source.get("reason"), repo
+        if source["status"] == "clean":
+            assert source["kind"] == "git", source
+            assert source["commit"] is not None and source["commit"] == source["observed_head"], source
+            assert source["dirty"] is False, source
+            assert repo["revision"] == source["commit"], repo
+            assert repo["observed_head"] == source["commit"], repo
+            assert repo["dirty"] is False, repo
+        elif source["status"] == "dirty":
+            assert source["kind"] == "git", source
+            assert source["commit"] is None, source
+            assert source["observed_head"] is not None, source
+            assert source["dirty"] is True, source
+        else:
+            assert source["commit"] is None and source["dirty"] is None, source
+        if "capture" in source:
+            _workspace_check_capture(source, repo["files"])
+        if repo["mount"] is not None:
+            mounts.append(repo["mount"])
+    assert len(mounts) == len(set(mounts)), mounts
+    top_source = data["source_revision"]
+    if "capture" in top_source:
+        _workspace_check_capture(top_source, expected_captured_files)
+    selection = data["selection"]
+    if selection is not None:
+        selected = selection["selected_mounts"]
+        assert selected == sorted(set(selected)), selected
+        repo_mounts = [repo["mount"] for repo in repositories]
+        assert all(isinstance(mount, str) for mount in repo_mounts), repo_mounts
+        assert repo_mounts == selected, (repo_mounts, selected)
+        assert selection["captured_files"] == sum(
+            repo["files"] for repo in repositories
+        ), selection
 
 
 def fast_import_commits(
@@ -542,6 +900,7 @@ class ApiSchemaTest(unittest.TestCase):
                 "/api/v1/xref",
                 "/api/v1/refs",
                 "/api/v1/relationships",
+                "/api/v1/workspace",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -1817,6 +2176,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/xref",
             "/api/v1/refs",
             "/api/v1/relationships",
+            "/api/v1/workspace",
             "/api/v1/xref/spans",
             "/api/v1/context",
             "/api/v1/file/history/pages",
@@ -11623,6 +11983,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
                 "/api/v1/xref",
                 "/api/v1/refs",
                 "/api/v1/relationships",
+                "/api/v1/workspace",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -11691,6 +12052,1174 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             "object-only",
             (SCHEMA_DIR / "context-response.schema.json").read_text(encoding="utf-8"),
         )
+
+
+@unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+class WorkspaceContractHttpSchemaTest(unittest.TestCase):
+    """Real TCP/Git/.repo manifest workspace identity/provenance contract (#190)."""
+
+    @staticmethod
+    def _init_mount(root: Path, branch: str, content: str) -> str:
+        init_git_repo(root)
+        git_run(root, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        write_repo_file(root, "src/same.c", content)
+        git_run(root, "add", "-A")
+        git_run(root, "commit", "-q", "-m", f"initial {branch}")
+        return git_run(root, "rev-parse", "HEAD")
+
+    @staticmethod
+    def _edit_manifest(index: Path, generation: str, mutate) -> None:
+        path = index / "generations" / generation / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        mutate(manifest)
+        path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    @classmethod
+    def _runtime_build(cls, server: XrefServe) -> dict:
+        status, _headers, caps = server.get("/api/v1/capabilities")
+        assert status == 200, caps
+        return {
+            "version": caps["build"]["version"],
+            "commit": caps["build"]["commit"],
+            "dirty": caps["build"]["dirty"],
+            "index_format": caps["index_format"],
+        }
+
+    @classmethod
+    def _captured_files(cls, index: Path, generation: str) -> int:
+        db = index / "generations" / generation / "index.sqlite"
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            return con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        finally:
+            con.close()
+
+    @classmethod
+    def _expected(
+        cls, server: XrefServe, index: Path, snapshot: str | None = None
+    ) -> tuple[dict, str, int]:
+        generation = snapshot or (
+            index / "CURRENT"
+        ).read_text(encoding="utf-8").strip()
+        manifest = workspace_manifest(index, generation)
+        runtime_build = cls._runtime_build(server)
+        expected = expected_workspace_from_manifest(
+            index, generation, manifest, runtime_build
+        )
+        captured = cls._captured_files(index, generation)
+        return expected, generation, captured
+
+    def workspace_get(
+        self,
+        port: int,
+        snapshot: str | None = None,
+        *,
+        include_snapshot: bool = False,
+    ) -> tuple[int, dict[str, str], bytes, object]:
+        target = "/api/v1/workspace"
+        if include_snapshot:
+            target += "?snapshot_id=" + query_encode(snapshot or "")
+        status, headers, body = http_raw(port, "GET", target)
+        return status, headers, body, json.loads(body) if body else None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.root = root
+        cls.ws_repo = root / "workspace"
+        cls.ws_index = root / "workspace-index"
+        cls.ws_subset_index = root / "workspace-subset-index"
+        cls.plain_repo = root / "plain-git"
+        cls.plain_clean_index = root / "plain-clean-index"
+        cls.plain_dirty_index = root / "plain-dirty-index"
+        cls.plain_dir = root / "plain-dir"
+        cls.non_git_index = root / "non-git-index"
+
+        write_repo_file(
+            cls.ws_repo,
+            ".repo/manifest.xml",
+            '<manifest><include name="default.xml"/></manifest>',
+        )
+        write_repo_file(
+            cls.ws_repo,
+            ".repo/manifests/default.xml",
+            """<manifest>
+  <project name="shared/project" path="mount-one" revision="declared/one"/>
+  <project name="shared/project" path="mount-two" revision="declared/two"/>
+  <project name="unique/project" path="mount-three" revision="declared/three"/>
+  <project name="vendor/project" path="vendor/non-git" revision="declared/vendor"/>
+  <project name="missing/project" path="missing-mount" revision="declared/missing"/>
+</manifest>
+""",
+        )
+        write_repo_file(
+            cls.ws_repo,
+            ".repo/local_manifests/local.xml",
+            '<manifest><extend-project name="unique/project" revision="local/override-one"/></manifest>',
+        )
+        cls.mount_one_src = "int same(void) { return 1; }\n"
+        cls.mount_two_src = "int same(void) { return 2; }\n"
+        cls.mount_two_b_src = "int same(void) { return 22; }\n"
+        cls.mount_three_src = "int three(void) { return 3; }\n"
+        cls.commit_m1 = cls._init_mount(
+            cls.ws_repo / "mount-one", "actual-one", cls.mount_one_src
+        )
+        cls.commit_m2 = cls._init_mount(
+            cls.ws_repo / "mount-two", "actual-two", cls.mount_two_src
+        )
+        cls.commit_m3 = cls._init_mount(
+            cls.ws_repo / "mount-three", "actual-three", cls.mount_three_src
+        )
+        write_repo_file(
+            cls.ws_repo, "vendor/non-git/src/same.c", "int vendor(void) { return 5; }\n"
+        )
+        write_repo_file(cls.ws_repo, "loose.c", "int loose(void) { return 6; }\n")
+
+        cls.snap_a = build_xref_index(cls.ws_repo, cls.ws_index)
+        cls.manifest_a = workspace_manifest(cls.ws_index, cls.snap_a)
+        cls.snap_subset = build_xref_index_with_args(
+            cls.ws_repo,
+            cls.ws_subset_index,
+            ("--mount", "mount-one/"),
+        )
+        cls.manifest_subset = workspace_manifest(cls.ws_subset_index, cls.snap_subset)
+        assert cls.manifest_subset["workspace_repositories"]["selection"] == {
+            "schema_version": 1,
+            "kind": "openxref-manifest-mount-subset",
+            "mode": "explicit_mounts",
+            "selected_mounts": ["mount-one"],
+            "captured_files": 1,
+        }, cls.manifest_subset["workspace_repositories"]
+
+        # Validate independent raw Git/captured-file/manifest oracle for A.
+        repos_a = {
+            repo["mount"]: repo
+            for repo in cls.manifest_a["workspace_repositories"]["repositories"]
+        }
+        assert set(repos_a) == {
+            "mount-one",
+            "mount-two",
+            "mount-three",
+            "vendor/non-git",
+            "missing-mount",
+        }
+        assert repos_a["mount-one"]["name"] == "shared/project"
+        assert repos_a["mount-two"]["name"] == "shared/project"
+        assert repos_a["mount-one"]["source_revision"]["commit"] == cls.commit_m1
+        assert repos_a["mount-two"]["source_revision"]["commit"] == cls.commit_m2
+        assert repos_a["mount-three"]["source_revision"]["commit"] == cls.commit_m3
+        assert repos_a["mount-three"]["revision_override"] == {
+            "source": "local_manifest",
+            "form": "extend_project",
+            "declared_revision": "local/override-one",
+        }
+        assert repos_a["vendor/non-git"]["source_revision"]["kind"] == "directory"
+        assert repos_a["missing-mount"]["files"] == 0
+        assert repos_a["missing-mount"]["source_revision"]["kind"] == "unknown"
+        assert set(repos_a["missing-mount"]["source_revision"]["capture"]) == {
+            "captured_files",
+            "source_fingerprint",
+        }
+        assert cls.manifest_a["source_revision"]["kind"] == "directory"
+        assert cls.manifest_a["source_revision"]["status"] == "unknown"
+        assert (
+            cls.manifest_a["source_revision"]["capture"]["captured_files"]
+            == cls._captured_files(cls.ws_index, cls.snap_a)
+        )
+        assert b"return 1" in git_blob(cls.ws_repo / "mount-one", cls.commit_m1, "src/same.c")
+        assert b"return 2" in git_blob(cls.ws_repo / "mount-two", cls.commit_m2, "src/same.c")
+        assert b"return 3" in git_blob(cls.ws_repo / "mount-three", cls.commit_m3, "src/same.c")
+
+        cls.ws_a_copy = root / "ws-a-copy"
+        copy_index_tree(cls.ws_index, cls.ws_a_copy)
+
+        # Generation B: mount-one HEAD moves (empty commit), mount-two becomes
+        # dirty without committing, local override changes.
+        git_run(cls.ws_repo / "mount-one", "commit", "-q", "--allow-empty", "-m", "B")
+        cls.commit_m1_b = git_run(cls.ws_repo / "mount-one", "rev-parse", "HEAD")
+        assert cls.commit_m1_b != cls.commit_m1
+        write_repo_file(cls.ws_repo / "mount-two", "src/same.c", cls.mount_two_b_src)
+        write_repo_file(
+            cls.ws_repo,
+            ".repo/local_manifests/local.xml",
+            '<manifest><extend-project name="unique/project" revision="local/override-two"/></manifest>',
+        )
+        time.sleep(0.02)
+        cls.snap_b = build_xref_index(cls.ws_repo, cls.ws_index)
+        assert cls.snap_b != cls.snap_a
+        cls.manifest_b = workspace_manifest(cls.ws_index, cls.snap_b)
+        repos_b = {
+            repo["mount"]: repo
+            for repo in cls.manifest_b["workspace_repositories"]["repositories"]
+        }
+        assert repos_b["mount-one"]["source_revision"]["commit"] == cls.commit_m1_b
+        assert repos_b["mount-two"]["source_revision"]["status"] == "dirty"
+        assert repos_b["mount-two"]["source_revision"]["commit"] is None
+        assert repos_b["mount-two"]["source_revision"]["observed_head"] == cls.commit_m2
+        assert repos_b["mount-two"]["source_revision"]["dirty"] is True
+        assert repos_b["mount-three"]["revision_override"]["declared_revision"] == "local/override-two"
+        assert repos_b["mount-three"]["source_revision"]["commit"] == cls.commit_m3
+
+        # Generation C: commit mount-two dirty content, change override again.
+        git_run(cls.ws_repo / "mount-two", "add", "-A")
+        git_run(cls.ws_repo / "mount-two", "commit", "-q", "-m", "C")
+        cls.commit_m2_b = git_run(cls.ws_repo / "mount-two", "rev-parse", "HEAD")
+        assert cls.commit_m2_b != cls.commit_m2
+        assert b"return 22" in git_blob(cls.ws_repo / "mount-two", cls.commit_m2_b, "src/same.c")
+        write_repo_file(
+            cls.ws_repo,
+            ".repo/local_manifests/local.xml",
+            '<manifest><extend-project name="unique/project" revision="local/override-three"/></manifest>',
+        )
+        time.sleep(0.02)
+        cls.snap_c = build_xref_index(cls.ws_repo, cls.ws_index)
+        assert cls.snap_c not in (cls.snap_a, cls.snap_b)
+        cls.manifest_c = workspace_manifest(cls.ws_index, cls.snap_c)
+        assert (cls.ws_index / "CURRENT").read_text(encoding="utf-8").strip() == cls.snap_c
+        repos_c = {
+            repo["mount"]: repo
+            for repo in cls.manifest_c["workspace_repositories"]["repositories"]
+        }
+        assert repos_c["mount-one"]["source_revision"]["commit"] == cls.commit_m1_b
+        assert repos_c["mount-two"]["source_revision"]["status"] == "clean"
+        assert repos_c["mount-two"]["source_revision"]["commit"] == cls.commit_m2_b
+        assert repos_c["mount-three"]["revision_override"]["declared_revision"] == "local/override-three"
+
+        # Move live HEAD/dirty worktree further after fixed C; A/B/C must stay
+        # immutable and never read live Git.
+        git_run(cls.ws_repo / "mount-one", "commit", "-q", "--allow-empty", "-m", "D live")
+        cls.live_d = git_run(cls.ws_repo / "mount-one", "rev-parse", "HEAD")
+        assert cls.live_d != cls.commit_m1_b
+        write_repo_file(
+            cls.ws_repo / "mount-two", "src/dirty_live.c", "int dirty_live(void) { return 99; }\n"
+        )
+        assert git_run(cls.ws_repo / "mount-two", "status", "--porcelain") != ""
+
+        # Independent legacy/unsupported/malformed/loader-reject variants,
+        # copied from the fixed A snapshot.
+        cls.legacy_index = root / "ws-legacy"
+        copy_index_tree(cls.ws_a_copy, cls.legacy_index)
+        cls._edit_manifest(
+            cls.legacy_index,
+            cls.snap_a,
+            lambda m: (
+                m.pop("source_revision", None),
+                m.pop("workspace_repositories", None),
+            ),
+        )
+        cls.unsupported_index = root / "ws-unsupported"
+        copy_index_tree(cls.ws_a_copy, cls.unsupported_index)
+        cls._edit_manifest(
+            cls.unsupported_index,
+            cls.snap_a,
+            lambda m: (
+                m.__setitem__(
+                    "source_revision",
+                    {
+                        "schema_version": 2,
+                        "kind": "git",
+                        "status": "clean",
+                        "capture": {"malformed": True},
+                    },
+                ),
+                m.__setitem__(
+                    "workspace_repositories",
+                    {
+                        "schema_version": 2,
+                        "kind": "openxref-workspace-repositories",
+                        "repositories": [],
+                    },
+                ),
+            ),
+        )
+        cls.malformed_entry_index = root / "ws-malformed-entry"
+        copy_index_tree(cls.ws_a_copy, cls.malformed_entry_index)
+        cls._edit_manifest(
+            cls.malformed_entry_index,
+            cls.snap_a,
+            lambda m: m["workspace_repositories"]["repositories"][0].pop("mount", None),
+        )
+        cls.bad_override_index = root / "ws-bad-override"
+        copy_index_tree(cls.ws_a_copy, cls.bad_override_index)
+        cls._edit_manifest(
+            cls.bad_override_index,
+            cls.snap_a,
+            lambda m: m["workspace_repositories"]["repositories"][0].__setitem__(
+                "revision_override",
+                {
+                    "source": "local_manifest",
+                    "form": "extend_project",
+                    "declared_revision": "",
+                },
+            ),
+        )
+        cls.missing_repo_source_index = root / "ws-missing-repo-source"
+        copy_index_tree(cls.ws_a_copy, cls.missing_repo_source_index)
+        def _drop_mount_one_source(m: dict) -> None:
+            for entry in m["workspace_repositories"]["repositories"]:
+                if entry.get("mount") == "mount-one":
+                    entry.pop("source_revision", None)
+                    return
+            raise AssertionError("mount-one missing")
+
+        cls._edit_manifest(
+            cls.missing_repo_source_index,
+            cls.snap_a,
+            _drop_mount_one_source,
+        )
+        cls.bad_selection_index = root / "ws-bad-selection"
+        copy_index_tree(cls.ws_a_copy, cls.bad_selection_index)
+        cls._edit_manifest(
+            cls.bad_selection_index,
+            cls.snap_a,
+            lambda m: m["workspace_repositories"].__setitem__(
+                "selection",
+                {
+                    "schema_version": 1,
+                    "kind": "wrong-kind",
+                    "mode": "explicit_mounts",
+                    "selected_mounts": ["mount-one"],
+                    "captured_files": 1,
+                },
+            ),
+        )
+        cls.loader_reject_index = root / "ws-loader-reject"
+        copy_index_tree(cls.ws_a_copy, cls.loader_reject_index)
+        cls._edit_manifest(
+            cls.loader_reject_index,
+            cls.snap_a,
+            lambda m: m.__setitem__("format", 21),
+        )
+
+        # Plain clean Git root and dirty Git root.
+        init_git_repo(cls.plain_repo)
+        cls.plain_commit = cls._init_mount(
+            cls.plain_repo, "main", "int plain(void) { return 1; }\n"
+        )
+        cls.snap_clean = build_xref_index(cls.plain_repo, cls.plain_clean_index)
+        cls.manifest_clean = workspace_manifest(cls.plain_clean_index, cls.snap_clean)
+        assert cls.manifest_clean["source_revision"]["status"] == "clean"
+        assert cls.manifest_clean["source_revision"]["commit"] == cls.plain_commit
+        assert cls.manifest_clean["source_revision"]["observed_head"] == cls.plain_commit
+        assert cls.manifest_clean["source_revision"]["dirty"] is False
+        write_repo_file(
+            cls.plain_repo, "src/same.c", "int plain(void) { return 99; }\n"
+        )
+        time.sleep(0.02)
+        cls.snap_dirty = build_xref_index(cls.plain_repo, cls.plain_dirty_index)
+        cls.manifest_dirty = workspace_manifest(cls.plain_dirty_index, cls.snap_dirty)
+        assert cls.manifest_dirty["source_revision"]["status"] == "dirty"
+        assert cls.manifest_dirty["source_revision"]["commit"] is None
+        assert cls.manifest_dirty["source_revision"]["observed_head"] == cls.plain_commit
+        assert cls.manifest_dirty["source_revision"]["dirty"] is True
+
+        # Non-Git directory root.
+        write_repo_file(cls.plain_dir, "readme.txt", "plain directory file\n")
+        cls.snap_nongit = build_xref_index(cls.plain_dir, cls.non_git_index)
+        cls.manifest_nongit = workspace_manifest(cls.non_git_index, cls.snap_nongit)
+        assert cls.manifest_nongit["source_revision"]["kind"] == "directory"
+        assert cls.manifest_nongit["source_revision"]["status"] == "unknown"
+        assert cls.manifest_nongit["source_revision"]["commit"] is None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "tmp"):
+            cls.tmp.cleanup()
+
+    def assert_workspace_response(
+        self,
+        data: object,
+        *,
+        expected: dict,
+        expected_captured_files: int,
+    ) -> dict:
+        self.assertIsInstance(data, dict)
+        validate("workspace", data)
+        check_workspace_data_semantics(
+            data,
+            expected=expected,
+            expected_captured_files=expected_captured_files,
+        )
+        return data
+
+    def test_workspace_real_tcp_git_manifests_pins_head_and_provenance_oracle(
+        self,
+    ) -> None:
+        with XrefServe(
+            self.ws_index, self.ws_repo, ("--snapshot", self.snap_a)
+        ) as server_a:
+            expected_a, gen_a, captured_a = self._expected(
+                server_a, self.ws_index, self.snap_a
+            )
+            self.assertEqual(gen_a, self.snap_a)
+            status, _headers, _body, no_pin = self.workspace_get(server_a.port)
+            self.assertEqual(status, 200, no_pin)
+            payload_a = self.assert_workspace_response(
+                no_pin, expected=expected_a, expected_captured_files=captured_a
+            )
+            status, _headers, _body, pinned = self.workspace_get(
+                server_a.port, self.snap_a, include_snapshot=True
+            )
+            self.assertEqual(status, 200, pinned)
+            self.assertEqual(pinned, payload_a)
+            # Repositories oracle: same project name at two distinct mounts,
+            # actual commits from raw Git, override declaration separate,
+            # non-Git/full-capture and missing/minimal-capture legal shapes.
+            repos = {repo["mount"]: repo for repo in payload_a["repositories"]}
+            self.assertEqual(repos["mount-one"]["name"], "shared/project")
+            self.assertEqual(repos["mount-two"]["name"], "shared/project")
+            self.assertNotEqual(
+                repos["mount-one"]["revision"], repos["mount-two"]["revision"]
+            )
+            self.assertEqual(repos["mount-one"]["revision"], self.commit_m1)
+            self.assertEqual(repos["mount-two"]["revision"], self.commit_m2)
+            self.assertEqual(repos["mount-three"]["revision"], self.commit_m3)
+            self.assertEqual(
+                repos["mount-three"]["revision_override"]["declared_revision"],
+                "local/override-one",
+            )
+            self.assertNotEqual(
+                repos["mount-three"]["revision"],
+                repos["mount-three"]["revision_override"]["declared_revision"],
+            )
+            self.assertEqual(
+                repos["vendor/non-git"]["source_revision"]["kind"], "directory"
+            )
+            self.assertEqual(repos["missing-mount"]["files"], 0)
+            self.assertEqual(
+                set(repos["missing-mount"]["source_revision"]["capture"]),
+                {"captured_files", "source_fingerprint"},
+            )
+            self.assertEqual(payload_a["source_revision"]["kind"], "directory")
+            self.assertEqual(payload_a["source_revision"]["status"], "unknown")
+            self.assertEqual(payload_a["selection"], None)
+            payload_text = json.dumps(payload_a, ensure_ascii=False)
+            for forbidden in (
+                "declared/one",
+                "declared/two",
+                "declared/three",
+                str(self.root),
+            ):
+                self.assertNotIn(forbidden, payload_text)
+            # File counts agree with independent SQLite file counts per mount.
+            for mount, repo in repos.items():
+                if mount == "missing-mount":
+                    continue
+                con = sqlite3.connect(
+                    f"file:{self.ws_index / 'generations' / self.snap_a / 'index.sqlite'}?mode=ro",
+                    uri=True,
+                )
+                try:
+                    count = con.execute(
+                        "SELECT COUNT(*) FROM files WHERE path LIKE ?",
+                        (mount + "/%",),
+                    ).fetchone()[0]
+                finally:
+                    con.close()
+                self.assertEqual(repo["files"], count, mount)
+            # Pin handling is byte-literal and errors stay typed/no paths.
+            for raw_pin in ("", "   ", self.snap_c, " " + self.snap_a + " "):
+                status, _headers, _body, err = self.workspace_get(
+                    server_a.port, raw_pin, include_snapshot=True
+                )
+                self.assertEqual(status, 409, (raw_pin, err))
+                validate("error", err)
+                self.assertEqual(err["code"], "snapshot_mismatch")
+                self.assertFalse(err["retryable"])
+                self.assertNotIn("data", err)
+                self.assertNotIn(str(self.root), json.dumps(err, ensure_ascii=False))
+            # GET-only route default HEAD: GET status/headers with empty body.
+            status, get_headers, get_body, _ = self.workspace_get(server_a.port)
+            self.assertEqual(status, 200)
+            head_status, head_headers, head_body = http_raw(
+                server_a.port, "HEAD", "/api/v1/workspace"
+            )
+            self.assertEqual(head_status, 200, head_headers)
+            self.assertEqual(head_body, b"")
+            self.assertEqual(
+                head_headers.get("content-type"), get_headers.get("content-type")
+            )
+            self.assertEqual(head_headers.get("content-length"), str(len(get_body)))
+            head_status, head_headers, head_body = http_raw(
+                server_a.port,
+                "HEAD",
+                "/api/v1/workspace?snapshot_id=" + query_encode(self.snap_c),
+            )
+            self.assertEqual(head_status, 409, head_headers)
+            self.assertEqual(head_body, b"")
+
+        with XrefServe(
+            self.ws_index, self.ws_repo, ("--snapshot", self.snap_b)
+        ) as server_b:
+            expected_b, _gen_b, captured_b = self._expected(
+                server_b, self.ws_index, self.snap_b
+            )
+            status, _headers, _body, payload_b_raw = self.workspace_get(server_b.port)
+            self.assertEqual(status, 200, payload_b_raw)
+            payload_b = self.assert_workspace_response(
+                payload_b_raw, expected=expected_b, expected_captured_files=captured_b
+            )
+            repos_b = {repo["mount"]: repo for repo in payload_b["repositories"]}
+            self.assertEqual(
+                repos_b["mount-one"]["revision_status"], "clean"
+            )
+            self.assertEqual(
+                repos_b["mount-one"]["revision"], self.commit_m1_b
+            )
+            self.assertEqual(
+                repos_b["mount-two"]["revision_status"], "dirty"
+            )
+            self.assertEqual(repos_b["mount-two"]["revision"], "unknown")
+            self.assertIsNone(repos_b["mount-two"]["source_revision"]["commit"])
+            self.assertEqual(
+                repos_b["mount-two"]["observed_head"], self.commit_m2
+            )
+            self.assertEqual(
+                repos_b["mount-three"]["revision_override"]["declared_revision"],
+                "local/override-two",
+            )
+
+        with XrefServe(self.ws_index, self.ws_repo) as server_c:
+            expected_c, gen_c, captured_c = self._expected(
+                server_c, self.ws_index
+            )
+            self.assertEqual(gen_c, self.snap_c)
+            status, _headers, _body, payload_c_raw = self.workspace_get(server_c.port)
+            self.assertEqual(status, 200, payload_c_raw)
+            payload_c = self.assert_workspace_response(
+                payload_c_raw, expected=expected_c, expected_captured_files=captured_c
+            )
+            repos_c = {repo["mount"]: repo for repo in payload_c["repositories"]}
+            self.assertEqual(repos_c["mount-two"]["revision"], self.commit_m2_b)
+            self.assertEqual(
+                repos_c["mount-three"]["revision_override"]["declared_revision"],
+                "local/override-three",
+            )
+            # Live HEAD moved to D and mount-two worktree is dirty after C;
+            # fixed C still reports captured C HEAD/clean state.
+            self.assertEqual(
+                repos_c["mount-one"]["revision"], self.commit_m1_b
+            )
+            self.assertNotEqual(repos_c["mount-one"]["revision"], self.live_d)
+            self.assertEqual(repos_c["mount-two"]["revision_status"], "clean")
+
+        with XrefServe(self.ws_subset_index, self.ws_repo) as server_subset:
+            expected_subset, gen_subset, captured_subset = self._expected(
+                server_subset, self.ws_subset_index
+            )
+            self.assertEqual(gen_subset, self.snap_subset)
+            status, _headers, _body, payload_subset_raw = self.workspace_get(
+                server_subset.port
+            )
+            self.assertEqual(status, 200, payload_subset_raw)
+            payload_subset = self.assert_workspace_response(
+                payload_subset_raw,
+                expected=expected_subset,
+                expected_captured_files=captured_subset,
+            )
+            self.assertEqual(
+                payload_subset["selection"],
+                {
+                    "schema_version": 1,
+                    "kind": "openxref-manifest-mount-subset",
+                    "mode": "explicit_mounts",
+                    "selected_mounts": ["mount-one"],
+                    "captured_files": 1,
+                },
+            )
+            self.assertEqual(
+                [repo["mount"] for repo in payload_subset["repositories"]],
+                ["mount-one"],
+            )
+
+        with XrefServe(self.plain_clean_index, self.plain_repo) as server_clean:
+            expected_clean, _, captured_clean = self._expected(
+                server_clean, self.plain_clean_index
+            )
+            status, _headers, _body, clean_raw = self.workspace_get(
+                server_clean.port
+            )
+            self.assertEqual(status, 200, clean_raw)
+            clean_payload = self.assert_workspace_response(
+                clean_raw,
+                expected=expected_clean,
+                expected_captured_files=captured_clean,
+            )
+            top = clean_payload["source_revision"]
+            self.assertEqual(top["kind"], "git")
+            self.assertEqual(top["status"], "clean")
+            self.assertEqual(top["commit"], self.plain_commit)
+            self.assertEqual(top["observed_head"], self.plain_commit)
+            self.assertIs(top["dirty"], False)
+
+        with XrefServe(self.plain_dirty_index, self.plain_repo) as server_dirty:
+            expected_dirty, _, captured_dirty = self._expected(
+                server_dirty, self.plain_dirty_index
+            )
+            status, _headers, _body, dirty_raw = self.workspace_get(
+                server_dirty.port
+            )
+            self.assertEqual(status, 200, dirty_raw)
+            dirty_payload = self.assert_workspace_response(
+                dirty_raw,
+                expected=expected_dirty,
+                expected_captured_files=captured_dirty,
+            )
+            top = dirty_payload["source_revision"]
+            self.assertEqual(top["kind"], "git")
+            self.assertEqual(top["status"], "dirty")
+            self.assertIsNone(top["commit"])
+            self.assertEqual(top["observed_head"], self.plain_commit)
+            self.assertIs(top["dirty"], True)
+
+        with XrefServe(self.non_git_index, self.plain_dir) as server_nongit:
+            expected_nongit, _, captured_nongit = self._expected(
+                server_nongit, self.non_git_index
+            )
+            status, _headers, _body, nongit_raw = self.workspace_get(
+                server_nongit.port
+            )
+            self.assertEqual(status, 200, nongit_raw)
+            nongit_payload = self.assert_workspace_response(
+                nongit_raw,
+                expected=expected_nongit,
+                expected_captured_files=captured_nongit,
+            )
+            self.assertEqual(
+                nongit_payload["source_revision"]["kind"], "directory"
+            )
+            self.assertEqual(
+                nongit_payload["source_revision"]["status"], "unknown"
+            )
+
+    def test_workspace_legacy_unsupported_malformed_and_loader_rejection(
+        self,
+    ) -> None:
+        def fetch_expected(index: Path, repo: Path):
+            with XrefServe(index, repo) as server:
+                expected, _generation, captured = self._expected(server, index)
+                status, _headers, _body, payload = self.workspace_get(server.port)
+                self.assertEqual(status, 200, payload)
+                payload = self.assert_workspace_response(
+                    payload, expected=expected, expected_captured_files=captured
+                )
+                return payload
+
+        legacy = fetch_expected(self.legacy_index, self.ws_repo)
+        self.assertEqual(legacy["selection"], None)
+        self.assertEqual(legacy["source_revision"]["kind"], "unknown")
+        self.assertEqual(legacy["source_revision"]["status"], "unknown")
+        self.assertIn("legacy generation manifest", legacy["source_revision"]["reason"])
+        self.assertEqual(
+            [repo["name"] for repo in legacy["repositories"]],
+            ["shared/project", "unique/project", "vendor/project"],
+        )
+        for repo in legacy["repositories"]:
+            self.assertIsNone(repo["mount"])
+            self.assertEqual(repo["revision"], "unknown")
+            self.assertEqual(repo["revision_status"], "unknown")
+            self.assertIsNone(repo["observed_head"])
+            self.assertIsNone(repo["dirty"])
+            self.assertIsNone(repo["revision_override"])
+            self.assertEqual(repo["source_revision"]["kind"], "unknown")
+            self.assertNotIn("capture", repo["source_revision"])
+
+        unsupported = fetch_expected(self.unsupported_index, self.ws_repo)
+        self.assertEqual(unsupported["selection"], None)
+        self.assertEqual(unsupported["source_revision"]["kind"], "unknown")
+        self.assertIn(
+            "unsupported source_revision block", unsupported["source_revision"]["reason"]
+        )
+        self.assertNotIn("capture", unsupported["source_revision"])
+        self.assertIn(
+            "unsupported workspace_repositories block",
+            unsupported["repositories"][0]["reason"],
+        )
+        self.assertNotIn("malformed", json.dumps(unsupported))
+
+        malformed_entry = fetch_expected(self.malformed_entry_index, self.ws_repo)
+        self.assertEqual(malformed_entry["selection"], None)
+        self.assertEqual(
+            malformed_entry["source_revision"]["kind"], "directory"
+        )
+        self.assertIn(
+            "malformed workspace_repositories entry",
+            malformed_entry["repositories"][0]["reason"],
+        )
+        self.assertTrue(all(repo["mount"] is None for repo in malformed_entry["repositories"]))
+
+        bad_override = fetch_expected(self.bad_override_index, self.ws_repo)
+        self.assertIn(
+            "unsupported workspace_repositories revision_override block",
+            bad_override["repositories"][0]["reason"],
+        )
+        self.assertTrue(all(repo["mount"] is None for repo in bad_override["repositories"]))
+
+        missing_repo_source = fetch_expected(
+            self.missing_repo_source_index, self.ws_repo
+        )
+        repos_by_mount = {
+            repo["mount"]: repo for repo in missing_repo_source["repositories"]
+        }
+        self.assertEqual(repos_by_mount["missing-mount"]["revision_status"], "unknown")
+        self.assertEqual(repos_by_mount["mount-one"]["revision_status"], "unknown")
+        self.assertEqual(
+            repos_by_mount["mount-one"]["reason"],
+            "repository source_revision block is missing",
+        )
+        self.assertEqual(
+            repos_by_mount["mount-one"]["source_revision"]["kind"], "unknown"
+        )
+        self.assertNotIn("capture", repos_by_mount["mount-one"]["source_revision"])
+        self.assertEqual(
+            repos_by_mount["mount-two"]["source_revision"]["commit"], self.commit_m2
+        )
+        self.assertEqual(
+            repos_by_mount["mount-three"]["revision_override"]["declared_revision"],
+            "local/override-one",
+        )
+
+        bad_selection = fetch_expected(self.bad_selection_index, self.ws_repo)
+        self.assertIsNone(bad_selection["selection"])
+        self.assertEqual(
+            {repo["mount"] for repo in bad_selection["repositories"]},
+            {"mount-one", "mount-two", "mount-three", "vendor/non-git", "missing-mount"},
+        )
+        self.assertEqual(bad_selection["source_revision"]["kind"], "directory")
+
+        # Real CLI loader precondition rejection (incompatible format) is
+        # distinct from loadable metadata degradation above.
+        loader = subprocess.run(
+            [
+                str(BINARY),
+                "serve",
+                "-i",
+                str(self.loader_reject_index),
+                "-r",
+                str(self.ws_repo),
+                "-p",
+                str(free_port()),
+                "--bind",
+                "127.0.0.1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        loader_output = (loader.stdout or "") + (loader.stderr or "")
+        self.assertNotEqual(loader.returncode, 0, loader_output)
+        self.assertIn("incompatible index format 21 (expected 22)", loader_output)
+
+    def test_workspace_schema_mutations_semantic_oracle_and_openapi(self) -> None:
+        validator = VALIDATORS["workspace"]
+        with XrefServe(self.ws_index, self.ws_repo) as server_c:
+            expected_base, _, captured_base = self._expected(server_c, self.ws_index)
+            status, _headers, _body, base_raw = self.workspace_get(server_c.port)
+            self.assertEqual(status, 200, base_raw)
+            base = self.assert_workspace_response(
+                base_raw, expected=expected_base, expected_captured_files=captured_base
+            )
+        with XrefServe(self.legacy_index, self.ws_repo) as server_legacy:
+            _e, _, _c = self._expected(server_legacy, self.legacy_index)
+            status, _headers, _body, legacy_raw = self.workspace_get(
+                server_legacy.port
+            )
+            self.assertEqual(status, 200, legacy_raw)
+            validator.validate(legacy_raw)
+        with XrefServe(self.plain_clean_index, self.plain_repo) as server_clean:
+            expected_clean, _, captured_clean = self._expected(
+                server_clean, self.plain_clean_index
+            )
+            status, _headers, _body, clean_raw = self.workspace_get(server_clean.port)
+            self.assertEqual(status, 200, clean_raw)
+            clean_base = self.assert_workspace_response(
+                clean_raw,
+                expected=expected_clean,
+                expected_captured_files=captured_clean,
+            )
+        with XrefServe(self.ws_subset_index, self.ws_repo) as server_subset:
+            expected_subset, _, captured_subset = self._expected(
+                server_subset, self.ws_subset_index
+            )
+            status, _headers, _body, subset_raw = self.workspace_get(
+                server_subset.port
+            )
+            self.assertEqual(status, 200, subset_raw)
+            subset_base = self.assert_workspace_response(
+                subset_raw,
+                expected=expected_subset,
+                expected_captured_files=captured_subset,
+            )
+
+        def expect_invalid(label: str, payload: object) -> None:
+            with self.assertRaises(ValidationError, msg=label):
+                validator.validate(payload)
+
+        # Top-level closed required/type/extra mutations.
+        for field in list(base):
+            bad = copy.deepcopy(base)
+            bad.pop(field)
+            expect_invalid(f"workspace missing {field}", bad)
+        for extra in ("extra", "error", "data"):
+            bad = copy.deepcopy(base)
+            bad[extra] = None
+            expect_invalid(f"workspace extra {extra}", bad)
+        for field, value in (
+            ("snapshot_id", ""),
+            ("snapshot_id", 1),
+            ("generation", ""),
+            ("generation", 1),
+            ("repositories", {}),
+            ("selection", []),
+            ("source_revision", []),
+            ("runtime_build", []),
+        ):
+            bad = copy.deepcopy(base)
+            bad[field] = value
+            expect_invalid(f"workspace {field}={value!r}", bad)
+
+        # Source revision variants and static coupling.
+        clean_top = clean_base["source_revision"]
+        for label, mutate in (
+            ("clean missing commit", lambda s: s.pop("commit")),
+            ("clean missing capture", lambda s: s.pop("capture")),
+            ("clean minimal capture", lambda s: s.__setitem__("capture", {"captured_files": 1, "source_fingerprint": "0" * 64})),
+            ("clean commit null", lambda s: s.__setitem__("commit", None)),
+            ("clean observed null", lambda s: s.__setitem__("observed_head", None)),
+            ("clean dirty true", lambda s: s.__setitem__("dirty", True)),
+            ("clean short commit", lambda s: s.__setitem__("commit", "deadbeef")),
+            ("clean nonhex commit", lambda s: s.__setitem__("commit", "z" * 40)),
+            ("clean status dirty", lambda s: s.__setitem__("status", "dirty")),
+            ("clean extra field", lambda s: s.__setitem__("extra", 1)),
+            ("clean kind directory", lambda s: s.__setitem__("kind", "directory")),
+            ("clean reason empty", lambda s: s.__setitem__("reason", "")),
+        ):
+            bad = copy.deepcopy(clean_base)
+            mutate(bad["source_revision"])
+            expect_invalid(f"source {label}", bad)
+        for label, mutate in (
+            ("capture missing field", lambda c: c.pop("matched_head_blobs")),
+            ("capture extra field", lambda c: c.__setitem__("extra", 1)),
+            ("capture sample too long", lambda c: c.__setitem__("modified_in_index", [f"p{i}" for i in range(51)])),
+            ("capture fingerprint bad", lambda c: c.__setitem__("source_fingerprint", "xyz")),
+            ("capture negative count", lambda c: c.__setitem__("captured_files", -1)),
+            ("capture head short", lambda c: c.__setitem__("head_before", "deadbeef")),
+            ("capture bool count", lambda c: c.__setitem__("matched_head_blobs", True)),
+        ):
+            bad = copy.deepcopy(clean_base)
+            mutate(bad["source_revision"]["capture"])
+            expect_invalid(f"capture {label}", bad)
+        minimal_repo_index = next(
+            i
+            for i, repo in enumerate(base["repositories"])
+            if repo["mount"] == "missing-mount"
+        )
+        for label, mutate in (
+            ("minimal missing captured_files", lambda c: c.pop("captured_files")),
+            ("minimal extra field", lambda c: c.__setitem__("extra", 1)),
+            ("minimal fingerprint bad", lambda c: c.__setitem__("source_fingerprint", "abc")),
+            ("minimal status clean", lambda s: (s.__setitem__("status", "clean"), s["capture"].__setitem__("extra", 1))),
+        ):
+            bad = copy.deepcopy(base)
+            if label == "minimal status clean":
+                mutate(bad["repositories"][minimal_repo_index]["source_revision"])
+            else:
+                mutate(bad["repositories"][minimal_repo_index]["source_revision"]["capture"])
+            expect_invalid(f"source {label}", bad)
+        unknown_source = legacy_raw["source_revision"]
+        self.assertNotIn("capture", unknown_source)
+        for label, mutate in (
+            ("unknown extra capture", lambda s: s.__setitem__("capture", {"captured_files": 0})),
+            ("unknown subject kind git", lambda s: s.__setitem__("kind", "git")),
+            ("unknown dirty false", lambda s: s.__setitem__("dirty", False)),
+            ("unknown observed head", lambda s: s.__setitem__("observed_head", "0" * 40)),
+            ("unknown reason empty", lambda s: s.__setitem__("reason", "")),
+        ):
+            bad = copy.deepcopy(legacy_raw)
+            mutate(bad["source_revision"])
+            expect_invalid(f"source {label}", bad)
+
+        # Repository fields and clean/dirty/unknown coupling.
+        base_clean_repo_index = next(
+            i
+            for i, repo in enumerate(base["repositories"])
+            if repo["mount"] == "mount-one"
+        )
+        repo_base = copy.deepcopy(base["repositories"][base_clean_repo_index])
+        for field in list(repo_base):
+            bad = copy.deepcopy(base)
+            bad["repositories"][base_clean_repo_index].pop(field)
+            expect_invalid(f"repo missing {field}", bad)
+        bad = copy.deepcopy(base)
+        bad["repositories"][base_clean_repo_index]["extra"] = 1
+        expect_invalid("repo extra", bad)
+        for field, value in (
+            ("name", ""),
+            ("name", 1),
+            ("mount", ""),
+            ("mount", 1),
+            ("files", -1),
+            ("files", 1.5),
+            ("files", "1"),
+            ("files", True),
+        ):
+            bad = copy.deepcopy(base)
+            bad["repositories"][base_clean_repo_index][field] = value
+            expect_invalid(f"repo {field}={value!r}", bad)
+        for label, mutate in (
+            ("clean repo revision unknown", lambda r: r.__setitem__("revision", "unknown")),
+            ("clean repo revision short", lambda r: r.__setitem__("revision", "deadbeef")),
+            ("clean repo observed null", lambda r: r.__setitem__("observed_head", None)),
+            ("clean repo dirty true", lambda r: r.__setitem__("dirty", True)),
+            ("clean repo status dirty", lambda r: r.__setitem__("revision_status", "dirty")),
+            ("clean repo source dirty", lambda r: r["source_revision"].__setitem__("status", "dirty")),
+            ("clean repo source commit null", lambda r: r["source_revision"].__setitem__("commit", None)),
+            ("clean repo source kind directory", lambda r: r["source_revision"].__setitem__("kind", "directory")),
+            ("dirty repo revision commit", lambda r: (r.__setitem__("revision_status", "dirty"), r.__setitem__("revision", "0" * 40))),
+            ("dirty repo observed null", lambda r: (r.__setitem__("revision_status", "dirty"), r.__setitem__("observed_head", None))),
+            ("dirty repo dirty false", lambda r: (r.__setitem__("revision_status", "dirty"), r.__setitem__("dirty", False))),
+            ("dirty repo source commit nonnull", lambda r: (r.__setitem__("revision_status", "dirty"), r["source_revision"].__setitem__("status", "dirty"), r["source_revision"].__setitem__("commit", "0" * 40))),
+            ("unknown repo revision commit", lambda r: (r.__setitem__("revision_status", "unknown"), r.__setitem__("revision", "0" * 40))),
+            ("unknown repo dirty false", lambda r: (r.__setitem__("revision_status", "unknown"), r.__setitem__("dirty", False))),
+            ("unknown repo status clean", lambda r: r.__setitem__("revision_status", "unknown")),
+        ):
+            bad = copy.deepcopy(base)
+            mutate(bad["repositories"][base_clean_repo_index])
+            expect_invalid(f"repo {label}", bad)
+        for label, override in (
+            ("override empty declared", {"source": "local_manifest", "form": "extend_project", "declared_revision": ""}),
+            ("override wrong source", {"source": "main_manifest", "form": "extend_project", "declared_revision": "x"}),
+            ("override wrong form", {"source": "local_manifest", "form": "remove_project", "declared_revision": "x"}),
+            ("override extra field", {"source": "local_manifest", "form": "extend_project", "declared_revision": "x", "extra": 1}),
+            ("override declared nonstring", {"source": "local_manifest", "form": "extend_project", "declared_revision": 1}),
+            ("override declared too long", {"source": "local_manifest", "form": "extend_project", "declared_revision": "x" * 1025}),
+        ):
+            bad = copy.deepcopy(base)
+            bad["repositories"][base_clean_repo_index]["revision_override"] = override
+            expect_invalid(f"repo {label}", bad)
+        # Legacy repository mount=null / unknown source remains legal.
+        bad = copy.deepcopy(base)
+        bad["repositories"][base_clean_repo_index]["mount"] = None
+        validator.validate(bad)
+        bad = copy.deepcopy(legacy_raw)
+        validator.validate(bad)
+
+        # Selection strict structure and uniqueness.
+        for field in list(subset_base["selection"]):
+            bad = copy.deepcopy(subset_base)
+            bad["selection"].pop(field)
+            expect_invalid(f"selection missing {field}", bad)
+        bad = copy.deepcopy(subset_base)
+        bad["selection"]["extra"] = 1
+        expect_invalid("selection extra", bad)
+        for label, mutate in (
+            ("selection version", lambda s: s.__setitem__("schema_version", 2)),
+            ("selection kind", lambda s: s.__setitem__("kind", "wrong")),
+            ("selection mode", lambda s: s.__setitem__("mode", "all")),
+            ("selection empty mounts", lambda s: s.__setitem__("selected_mounts", [])),
+            ("selection empty mount string", lambda s: s.__setitem__("selected_mounts", [""])),
+            ("selection nonstring mount", lambda s: s.__setitem__("selected_mounts", [1])),
+            ("selection duplicate mount", lambda s: s.__setitem__("selected_mounts", ["mount-one", "mount-one"])),
+            ("selection captured negative", lambda s: s.__setitem__("captured_files", -1)),
+            ("selection captured string", lambda s: s.__setitem__("captured_files", "1")),
+            ("selection captured bool", lambda s: s.__setitem__("captured_files", True)),
+        ):
+            bad = copy.deepcopy(subset_base)
+            mutate(bad["selection"])
+            expect_invalid(f"selection {label}", bad)
+        bad = copy.deepcopy(subset_base)
+        bad["selection"] = None
+        validator.validate(bad)
+
+        # runtime_build closed fields/types/bounds.
+        for field in list(base["runtime_build"]):
+            bad = copy.deepcopy(base)
+            bad["runtime_build"].pop(field)
+            expect_invalid(f"runtime missing {field}", bad)
+        bad = copy.deepcopy(base)
+        bad["runtime_build"]["extra"] = 1
+        expect_invalid("runtime extra", bad)
+        for field, value in (
+            ("version", 1),
+            ("commit", None),
+            ("dirty", True),
+            ("index_format", -1),
+            ("index_format", 1.5),
+            ("index_format", 4294967296),
+        ):
+            bad = copy.deepcopy(base)
+            bad["runtime_build"][field] = value
+            expect_invalid(f"runtime {field}={value!r}", bad)
+
+        # Semantic helper positive controls (with and without full expected).
+        self.assert_workspace_response(
+            base, expected=base, expected_captured_files=captured_base
+        )
+        for legal_payload in (base, legacy_raw, clean_base, subset_base):
+            validate("workspace", legal_payload)
+            check_workspace_data_semantics(legal_payload)
+        check_workspace_data_semantics(
+            base, expected=expected_base, expected_captured_files=captured_base
+        )
+
+        # Schema-valid semantic negative controls.
+        semantic_mutations: list[tuple[str, dict, dict, int]] = []
+
+        bad = copy.deepcopy(base)
+        bad["snapshot_id"] = "wrong-generation"
+        bad["generation"] = "wrong-generation"
+        validator.validate(bad)
+        semantic_mutations.append(("cross-generation identity", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(base)
+        bad["repositories"][0]["name"] = "tampered/project"
+        validator.validate(bad)
+        semantic_mutations.append(("tampered repo name", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(base)
+        mount_one_index = next(
+            i for i, repo in enumerate(bad["repositories"]) if repo["mount"] == "mount-one"
+        )
+        mount_two_index = next(
+            i for i, repo in enumerate(bad["repositories"]) if repo["mount"] == "mount-two"
+        )
+        bad["repositories"][mount_one_index], bad["repositories"][mount_two_index] = (
+            bad["repositories"][mount_two_index],
+            bad["repositories"][mount_one_index],
+        )
+        validator.validate(bad)
+        semantic_mutations.append(("swapped same-name mounts", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(base)
+        bad["repositories"][0]["files"] += 1
+        validator.validate(bad)
+        semantic_mutations.append(("repo file count", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(clean_base)
+        bad["source_revision"]["commit"] = "0" * 40
+        bad["source_revision"]["observed_head"] = "0" * 40
+        bad["source_revision"]["capture"]["head_before"] = "0" * 40
+        bad["source_revision"]["capture"]["head_after"] = "0" * 40
+        validator.validate(bad)
+        semantic_mutations.append(("wrong clean commit", bad, expected_clean, captured_clean))
+
+        bad = copy.deepcopy(clean_base)
+        runtime_commit = bad["runtime_build"]["commit"]
+        bad["source_revision"]["commit"] = runtime_commit
+        bad["source_revision"]["observed_head"] = runtime_commit
+        bad["source_revision"]["capture"]["head_before"] = runtime_commit
+        bad["source_revision"]["capture"]["head_after"] = runtime_commit
+        validator.validate(bad)
+        semantic_mutations.append(("runtime_build commit as source", bad, expected_clean, captured_clean))
+
+        bad = copy.deepcopy(clean_base)
+        bad["runtime_build"]["commit"] = "1" * 40
+        validator.validate(bad)
+        semantic_mutations.append(("tampered runtime build", bad, expected_clean, captured_clean))
+
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["captured_files"] += 1
+        validator.validate(bad)
+        semantic_mutations.append(("top capture count mismatch", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["modified_in_index_truncated"] = True
+        validator.validate(bad)
+        semantic_mutations.append(("capture truncation flag mismatch", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["head_changed_during_capture"] = True
+        validator.validate(bad)
+        semantic_mutations.append(("capture head-change flag mismatch", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(base)
+        clean_repo_index = next(
+            i
+            for i, repo in enumerate(bad["repositories"])
+            if repo["revision_status"] == "clean"
+        )
+        bad["repositories"][clean_repo_index]["revision"] = "0" * 40
+        validator.validate(bad)
+        semantic_mutations.append(("repo revision scalar mismatch", bad, expected_base, captured_base))
+
+        bad = copy.deepcopy(subset_base)
+        bad["selection"]["captured_files"] += 1
+        validator.validate(bad)
+        semantic_mutations.append(("selection count mismatch", bad, expected_subset, captured_subset))
+
+        bad = copy.deepcopy(subset_base)
+        bad["selection"]["selected_mounts"] = ["mount-one"]
+        bad["repositories"][0]["files"] += 1
+        validator.validate(bad)
+        semantic_mutations.append(("selection repo count mismatch", bad, expected_subset, captured_subset))
+
+        for label, payload, expected, captured in semantic_mutations:
+            with self.subTest(workspace_semantic_negative=label):
+                with self.assertRaises(AssertionError, msg=label):
+                    check_workspace_data_semantics(
+                        payload,
+                        expected=expected,
+                        expected_captured_files=captured,
+                    )
+
+        # Override declaration masquerading as actual revision cannot pass
+        # schema commit pattern and/or expected oracle.
+        bad = copy.deepcopy(base)
+        override_index = next(
+            i
+            for i, repo in enumerate(bad["repositories"])
+            if repo["revision_override"] is not None
+        )
+        declared = bad["repositories"][override_index]["revision_override"][
+            "declared_revision"
+        ]
+        bad["repositories"][override_index]["revision"] = declared
+        with self.assertRaises(ValidationError, msg="override as revision schema"):
+            validator.validate(bad)
+
+        # OpenAPI/schema contract assertions (path set 10 -> 11 for #190).
+        spec = openapi_spec()
+        self.assertEqual(
+            set(spec["paths"]),
+            {
+                "/api/v1/search",
+                "/api/v1/file",
+                "/api/v1/file/find",
+                "/api/v1/xref",
+                "/api/v1/refs",
+                "/api/v1/relationships",
+                "/api/v1/workspace",
+                "/api/v1/xref/spans",
+                "/api/v1/context",
+                "/api/v1/file/history/pages",
+                "/api/v1/directory/history/pages",
+            },
+        )
+        op = spec["paths"]["/api/v1/workspace"]["get"]
+        self.assertEqual(op["operationId"], "getWorkspace")
+        self.assertEqual(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/workspace-response.schema.json",
+        )
+        self.assertEqual(
+            set(op["responses"]), {"200", "400", "409", "500", "503"}
+        )
+        self.assertNotIn("405", op["responses"])
+        self.assertNotIn("404", op["responses"])
+        self.assertIn("GET only", op["description"])
+        self.assertIn("no explicit HEAD 405 handler", op["description"])
+        params = {param["name"]: param for param in op["parameters"]}
+        self.assertEqual(set(params), {"snapshot_id"})
+        self.assertFalse(params["snapshot_id"].get("required", False))
+        self.assertEqual(
+            op["responses"]["409"]["content"]["application/json"]["schema"]["allOf"][1]
+            ["properties"]["code"]["const"],
+            "snapshot_mismatch",
+        )
+        self.assertIn("#190", spec["info"]["description"])
 
 
 class ContextBatchContractTest(unittest.TestCase):
@@ -12293,6 +13822,7 @@ class ContextBatchContractTest(unittest.TestCase):
                 "/api/v1/xref",
                 "/api/v1/refs",
                 "/api/v1/relationships",
+                "/api/v1/workspace",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -12326,6 +13856,7 @@ class ContextBatchContractTest(unittest.TestCase):
             "/api/v1/xref",
             "/api/v1/refs",
             "/api/v1/relationships",
+            "/api/v1/workspace",
             "/api/v1/xref/spans",
             "/api/v1/file/history/pages",
             "/api/v1/directory/history/pages",
