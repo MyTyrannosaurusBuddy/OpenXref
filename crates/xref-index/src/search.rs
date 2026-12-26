@@ -191,6 +191,55 @@ pub struct SnapshotData {
     source_revision: Option<serde_json::Value>,
     /// Immutable per-mount repository provenance from `.repo` mappings.
     workspace_repositories: Option<serde_json::Value>,
+    /// Precomputed fixed-snapshot file counts owned by each manifest mount
+    /// (longest normalized mount prefix wins, matching capture ownership).
+    /// Built once at load from immutable file metadata; never a per-request
+    /// scan of the tree.
+    workspace_mount_file_counts: HashMap<String, u64>,
+}
+
+fn workspace_mount_file_counts_from_manifest(
+    manifest: &serde_json::Value,
+    files: &HashMap<i64, FileMeta>,
+) -> HashMap<String, u64> {
+    let mounts: HashSet<&str> = manifest
+        .get("workspace_repositories")
+        .and_then(|meta| meta.get("repositories"))
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("mount").and_then(serde_json::Value::as_str))
+                .filter(|mount| !mount.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    if mounts.is_empty() {
+        return counts;
+    }
+    for meta in files.values() {
+        let path = meta.path.as_str();
+        if path.is_empty() {
+            continue;
+        }
+        let mut end = path.len();
+        loop {
+            let candidate = &path[..end];
+            if mounts.contains(candidate) {
+                *counts.entry(candidate.to_string()).or_default() += 1;
+                break;
+            }
+            let Some(slash) = candidate.rfind('/') else {
+                break;
+            };
+            if slash == 0 {
+                break;
+            }
+            end = slash;
+        }
+    }
+    counts
 }
 
 /// Precompute diagnostics for the fixed-snapshot candidate order reuse (#168).
@@ -978,6 +1027,7 @@ fn load_generation_with_store(
         .map(|meta| meta.doc_id)
         .collect();
     non_ascii_doc_ids.sort_unstable();
+    let workspace_mount_file_counts = workspace_mount_file_counts_from_manifest(&manifest, &files);
     Ok(Arc::new(SnapshotData {
         segments,
         doc_states,
@@ -1009,6 +1059,7 @@ fn load_generation_with_store(
             .get("workspace_repositories")
             .cloned()
             .filter(|v| !v.is_null()),
+        workspace_mount_file_counts,
     }))
 }
 
@@ -1130,6 +1181,13 @@ impl Searcher {
     /// generation's immutable manifest. Legacy manifests return `None`.
     pub fn workspace_repositories_metadata(&self) -> Option<&serde_json::Value> {
         self.snapshot.workspace_repositories.as_ref()
+    }
+
+    /// Fixed-snapshot file counts owned by each manifest mount, precomputed
+    /// once at snapshot load from immutable file metadata and the manifest
+    /// mount map (longest mount prefix ownership). No per-request tree scan.
+    pub fn workspace_mount_file_counts(&self) -> &HashMap<String, u64> {
+        &self.snapshot.workspace_mount_file_counts
     }
 
     pub fn file_count(&self) -> usize {

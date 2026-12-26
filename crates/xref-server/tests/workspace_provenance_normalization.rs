@@ -268,7 +268,7 @@ fn workspace_fixture() -> WorkspaceFixture {
 
     let subset_index = tempfile::tempdir().unwrap();
     let mut subset_opts = IndexOptions::new(&workspace, subset_index.path());
-    subset_opts.selected_mounts = Some(vec!["mount-one".to_string(), "mount-three".to_string()]);
+    subset_opts.selected_mounts = Some(vec!["mount-one".to_string(), "mount-two".to_string()]);
     build_index(&subset_opts).unwrap();
     let snap_subset = current_generation(subset_index.path());
 
@@ -365,6 +365,16 @@ async fn workspace_preserves_real_generation_contract_over_tcp() {
     assert_eq!(repos.len(), 5);
     assert_eq!(repos["mount-one"]["name"], "shared/project");
     assert_eq!(repos["mount-two"]["name"], "shared/project");
+    assert_eq!(repos["mount-one"]["files"], 1);
+    assert_eq!(repos["mount-two"]["files"], 1);
+    // Legal non-selection workspace may have an unowned root file: fixed
+    // mount counts sum to 4 while the top-level captured count is 5 (loose.c).
+    let repo_files_sum: u64 = repos
+        .values()
+        .map(|repo| repo["files"].as_u64().unwrap())
+        .sum();
+    assert_eq!(repo_files_sum, 4);
+    assert_eq!(top["capture"]["captured_files"], 5);
     assert_eq!(repos["mount-one"]["revision"], fx.commit_one.as_str());
     assert_eq!(repos["mount-two"]["revision"], fx.commit_two.as_str());
     assert_eq!(repos["mount-three"]["revision"], fx.commit_three.as_str());
@@ -449,16 +459,22 @@ async fn workspace_preserves_real_generation_contract_over_tcp() {
             "schema_version": 1,
             "kind": "openxref-manifest-mount-subset",
             "mode": "explicit_mounts",
-            "selected_mounts": ["mount-one", "mount-three"],
+            "selected_mounts": ["mount-one", "mount-two"],
             "captured_files": 2
         })
     );
     let subset_repos = subset["repositories"].as_array().unwrap();
     assert_eq!(subset_repos.len(), 2);
     assert_eq!(subset_repos[0]["mount"], "mount-one");
-    assert_eq!(subset_repos[1]["mount"], "mount-three");
+    assert_eq!(subset_repos[1]["mount"], "mount-two");
+    // Same project name at two distinct mounts keeps independent per-mount
+    // fixed-snapshot file ownership counts of 1 each.
+    assert_eq!(subset_repos[0]["name"], "shared/project");
+    assert_eq!(subset_repos[1]["name"], "shared/project");
+    assert_eq!(subset_repos[0]["files"], 1);
+    assert_eq!(subset_repos[1]["files"], 1);
     assert_eq!(subset_repos[0]["revision"], fx.commit_one.as_str());
-    assert_eq!(subset_repos[1]["revision"], fx.commit_three.as_str());
+    assert_eq!(subset_repos[1]["revision"], fx.commit_two.as_str());
     subset_server.abort();
 }
 
@@ -783,6 +799,30 @@ async fn workspace_normalizes_malformed_source_revision_per_entry_and_falls_back
     // positive baseline above.
     let entry_cases: Vec<RepoMutation> = vec![
         (
+            "block bogus mode",
+            "unsupported workspace_repositories block",
+            Box::new(|m| {
+                m["workspace_repositories"]["mode"] = json!("bogus");
+            }),
+        ),
+        (
+            "block missing mode",
+            "unsupported workspace_repositories block",
+            Box::new(|m| {
+                m["workspace_repositories"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("mode");
+            }),
+        ),
+        (
+            "files count mismatch vs fixed snapshot",
+            "malformed workspace_repositories entry",
+            Box::new(|m| {
+                find_repo_mut(m, "mount-one")["files"] = json!(2);
+            }),
+        ),
+        (
             "empty name",
             "malformed workspace_repositories entry",
             Box::new(|m| {
@@ -1035,17 +1075,75 @@ async fn workspace_normalizes_malformed_source_revision_per_entry_and_falls_back
                 "{label}"
             );
             assert_eq!(
-                repos["mount-three"]["revision"],
-                fx.commit_three.as_str(),
+                repos["mount-two"]["revision"],
+                fx.commit_two.as_str(),
                 "{label}"
             );
-            assert_eq!(
-                repos["mount-three"]["revision_override"]["declared_revision"],
-                "local/override-one",
-                "{label}"
-            );
+            assert_eq!(repos["mount-one"]["name"], "shared/project", "{label}");
+            assert_eq!(repos["mount-two"]["name"], "shared/project", "{label}");
+            assert!(repos["mount-one"]["revision_override"].is_null(), "{label}");
+            assert!(repos["mount-two"]["revision_override"].is_null(), "{label}");
         }
     }
+
+    // P1 coordinated count tampering: changing the per-repo files, its
+    // source capture counts and selection.captured_files together still
+    // contradicts the fixed snapshot's actual mount file counts/global count.
+    // Whole-block legacy fallback + null selection; no fake clean/3-count.
+    let (payload, _) = fetch_case(
+        cases_root.path(),
+        fx.subset_index.path(),
+        &fx.snap_subset,
+        &mut case_no,
+        |m| {
+            let one = find_repo_mut(m, "mount-one");
+            one["files"] = json!(2);
+            one["source_revision"]["capture"]["captured_files"] = json!(2);
+            one["source_revision"]["capture"]["matched_head_blobs"] = json!(2);
+            m["workspace_repositories"]["selection"]["captured_files"] = json!(3);
+        },
+    )
+    .await;
+    assert_eq!(payload["selection"], Value::Null);
+    assert_eq!(payload["source_revision"]["capture"]["captured_files"], 2);
+    for repo in payload["repositories"].as_array().unwrap() {
+        assert!(repo["mount"].is_null(), "coordinated tamper: {repo}");
+        assert_eq!(repo["revision"], "unknown", "coordinated tamper: {repo}");
+        assert_eq!(
+            repo["revision_status"], "unknown",
+            "coordinated tamper: {repo}"
+        );
+        assert!(repo["source_revision"]["commit"].is_null(), "{repo}");
+    }
+    let body = payload.to_string();
+    assert!(!body.contains("\"revision_status\":\"clean\""), "{body}");
+
+    // Non-selection full workspace count tampering similarly falls back; the
+    // legal unowned root file positive above is not rejected.
+    let (payload, _) = fetch_case(
+        cases_root.path(),
+        fx.base_index.path(),
+        &fx.snap_a,
+        &mut case_no,
+        |m| {
+            let one = find_repo_mut(m, "mount-one");
+            one["files"] = json!(2);
+            one["source_revision"]["capture"]["captured_files"] = json!(2);
+            one["source_revision"]["capture"]["matched_head_blobs"] = json!(2);
+        },
+    )
+    .await;
+    assert_eq!(payload["selection"], Value::Null);
+    for repo in payload["repositories"].as_array().unwrap() {
+        assert!(repo["mount"].is_null(), "full count tamper: {repo}");
+        assert_eq!(
+            repo["revision_status"], "unknown",
+            "full count tamper: {repo}"
+        );
+    }
+    assert!(!payload
+        .to_string()
+        .contains("\"revision_status\":\"clean\""));
 
     // Selection explicitly null remains a normal no-selection shape.
     let (payload, _) = fetch_case(

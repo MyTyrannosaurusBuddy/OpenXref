@@ -961,9 +961,15 @@ as GET with an empty body.
   terminal-LF mutations in commit/observed_head/head_before/head_after/
   source_fingerprint and consistent identity pollution are rejected by helper
   length/character checks; repository mount uniqueness; selection mounts sorted
-  unique and exactly equal repository mounts and sum(files)==captured_files;
-  minimal/full capture captured_files agree with repository files/top-level
-  captured file count. Deep equality rejects cross-generation identity,
+  unique and exactly equal repository mounts, sum(files)==captured_files and
+  captured_files==fixed snapshot total file_count; minimal/full capture
+  captured_files agree with fixed-snapshot per-mount ownership counts
+  (precomputed once at snapshot load from immutable file metadata + manifest
+  mount prefixes; no per-request tree scan) and top-level captured file count;
+  workspace_repositories block requires mode=repo_manifest_mounts
+  (unknown/missing mode falls back to legacy); non-selection workspace may
+  legally have unowned root files (sum(repo.files) < total). Deep equality
+  rejects cross-generation identity,
   same-name mount substitution, override masquerading as actual revision,
   runtime_build commit substituted as source commit, wrong clean/dirty commit,
   count/selection tampering and any expected-vs-actual provenance mismatch.

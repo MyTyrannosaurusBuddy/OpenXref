@@ -8993,7 +8993,8 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
         );
     };
     let valid_header = meta.get("schema_version").and_then(Value::as_u64) == Some(1)
-        && meta.get("kind").and_then(Value::as_str) == Some("openxref-workspace-repositories");
+        && meta.get("kind").and_then(Value::as_str) == Some("openxref-workspace-repositories")
+        && meta.get("mode").and_then(Value::as_str) == Some("repo_manifest_mounts");
     let entries = valid_header
         .then(|| meta.get("repositories").and_then(Value::as_array))
         .flatten();
@@ -9011,6 +9012,7 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
     }
     let mut repositories = Vec::with_capacity(entries.len());
     let mut seen_mounts = HashSet::with_capacity(entries.len());
+    let actual_mount_file_counts = searcher.workspace_mount_file_counts();
     for entry in entries {
         let (Some(name), Some(mount), Some(files)) = (
             entry.get("name").and_then(Value::as_str),
@@ -9022,9 +9024,11 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
                 "generation manifest has a malformed workspace_repositories entry; rebuild to capture it",
             );
         };
+        let actual_files = actual_mount_file_counts.get(mount).copied().unwrap_or(0);
         if !valid_workspace_repository_name(name)
             || !valid_workspace_mount(mount)
             || !seen_mounts.insert(mount.to_string())
+            || files != actual_files
         {
             return legacy_workspace_repositories(
                 searcher,
@@ -9033,7 +9037,7 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
         }
         let source = normalized_source_revision(
             entry.get("source_revision"),
-            Some(files),
+            Some(actual_files),
             "repository source_revision block is unsupported",
             "repository source_revision block is missing",
         );
@@ -9136,7 +9140,10 @@ fn workspace_selection_in(searcher: &Searcher, repositories: &[Value]) -> Value 
         };
         summed_files = next;
     }
-    if repo_mounts != selected_mounts || captured_files != summed_files {
+    if repo_mounts != selected_mounts
+        || captured_files != summed_files
+        || captured_files != searcher.file_count() as u64
+    {
         return Value::Null;
     }
     json!({

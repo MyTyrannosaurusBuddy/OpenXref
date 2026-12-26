@@ -238,8 +238,13 @@ xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
     fingerprint、clean commit==observed_head/head_before/head_after 且
     dirty=false、dirty commit=null/observed_head 稳定/dirty=true、unknown
     commit/dirty=null 且 observed_head 与 head_before 基本一致、directory 全
-    null；capture 的 captured_files 必须等于该仓库 `files`（顶层等于实际索引
-    文件数），modified/untracked sample 为 `min(count,50)` 且
+    null；capture 的 captured_files 必须等于该仓库的**固定快照实际 mount 文件
+    数**（顶层等于实际索引文件数 `Searcher::file_count()`）。实际 mount 数在
+    snapshot 加载时由不可变文件 metadata + manifest mount 映射按最长规范化
+    mount 前缀一次性预计算（`SnapshotData.workspace_mount_file_counts` /
+    `Searcher::workspace_mount_file_counts()`），不在每个 GET 扫描大树，也不
+    信任复制 manifest 自报的 `files`/`captured_files` summary；
+    modified/untracked sample 为 `min(count,50)` 且
     `truncated == count > 50`，worktree_dirty_sample 取 before 前 20 条而
     `count=max(before.len, after.len)`，因此允许捕获期增长产生空/短 sample +
     `truncated=true`（校验 `len<=20 && count>=len && truncated==(count>len)`；
@@ -253,19 +258,28 @@ xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
     name/mount/files/revision_override，并同步派生 `revision="unknown"`、
     `revision_status="unknown"`、observed_head/dirty=null、reason 与
     source_revision 一致；其它正常 repository 不受影响。
-- **workspace_repositories entries**：entry 缺字段/空或含控制字符的 name、
-  非规范化/非法 mount、重复 mount、`files` 非 u64、空 repositories 列表，
-  以及不合法 `revision_override`（非闭集 3 字段、非 local_manifest/
-  extend_project、声明为空/空白、UTF-8 字节超过 1024 或含控制字符）仍使用既有
-  整块 `legacy_workspace_repositories` fallback（mount=null、repo_counts 计数、
-  unknown/安全 reason）。同名异 mount 与合法 override 保持不变；override 只作
-  声明元数据，绝不成为实际 revision。
+- **workspace_repositories block / entries**：block header 需同时满足
+  `schema_version=1`、`kind="openxref-workspace-repositories"`、
+  `mode="repo_manifest_mounts"` 且 `repositories` 为数组；显式未知/错误
+  mode 或缺失 mode 作为不支持的 block fail-closed 到整块 legacy fallback
+  （builder 自 #33 起均写该 mode，无合法缺字段旧形态）。entry 缺字段/空或含
+  控制字符的 name、非规范化/非法 mount、重复 mount、`files` 非 u64、空
+  repositories 列表、**entry.files 与固定快照实际按 mount 归属文件数不一致**
+  （含 per-repo `files`、capture `captured_files`/`matched_head_blobs` 与
+  selection 计数协同篡改），以及不合法 `revision_override`（非闭集 3 字段、
+  非 local_manifest/extend_project、声明为空/空白、UTF-8 字节超过 1024 或含
+  控制字符）均使用既有整块 `legacy_workspace_repositories` fallback
+  （mount=null、repo_counts 计数、unknown/安全 reason）。同名异 mount 与合法
+  override 保持不变（同名异 mount 按各自实际 mount 路径计数不互相混淆）；
+  override 只作声明元数据，绝不成为实际 revision。非选区全量 workspace 允许
+  存在 unowned 根文件，不要求 `sum(repo.files)==全局文件数`。
 - **`selection`**：必须是 exact 5 字段、version=1、kind
   `openxref-manifest-mount-subset`、mode `explicit_mounts`、非空且严格升序
   （去重、排序）的规范化 mount 列表，且与已归一化 repositories 的 mount 顺序
-  完全一致、`captured_files` 等于 repositories `files` 之和；否则返回 `null`。
-  无 selection / legacy / repositories 整块 fallback 时均为 `null`（正常无
-  选择器路径）。不因复制 manifest 自报 summary 而相信其身份。
+  完全一致、`captured_files` 同时等于 repositories `files` 之和与固定快照
+  实际总文件数 `Searcher::file_count()`；否则返回 `null`。无 selection /
+  legacy / repositories 整块 fallback 时均为 `null`（正常无选择器路径）。
+  不因复制 manifest 自报 summary 而相信其身份。
 - **范围/兼容**：不改 loader 原生兼容性判断（不兼容 index format 仍拒绝
   加载，不因 metadata 容错而放宽）；不新增 route/MCP/Web/index format 字段；
   正常 builder clean/dirty/unknown/full/non-Git/minimal、A/B 固定代与 pin/
@@ -274,9 +288,10 @@ xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
 
 测试：`crates/xref-server/tests/workspace_provenance_normalization.rs`（真实
 Git/.repo/SQLite index copy + manifest-only 变异 + 真实 TCP GET/HEAD、pin/
-rollback typed 409）；`tools/test_api_v1_schema.py` `WorkspaceContractHttpSchemaTest`
-新增 #192 真实 HTTP 反例与 oracle 同步（旧 intermediate fixture 改为断言
-fail-closed 降级）。
+rollback typed 409；含同名异 mount 独立计数、合法 unowned root file 正控、
+协同 count 篡改、mode bogus/missing、override/selection/partial/extra 反例）；
+`tools/test_api_v1_schema.py` `WorkspaceContractHttpSchemaTest` 新增 #192 真实
+HTTP 反例与 oracle 同步（旧 intermediate fixture 改为断言 fail-closed 降级）。
 
 ## 捕获与 no-op 判定
 

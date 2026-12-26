@@ -262,7 +262,42 @@ def workspace_file_count(index: Path, generation: str) -> int:
         con.close()
 
 
-def workspace_selection_from_meta(meta: object, repositories: list[dict]) -> dict | None:
+def workspace_mount_file_counts(
+    index: Path, generation: str, mounts: list[str]
+) -> dict[str, int]:
+    """Fixed-snapshot mount ownership counts from SQLite file paths only.
+
+    Independent of manifest per-repository `files` summaries: longest
+    normalized mount prefix wins (workspace-relative, segment boundary).
+    """
+    mount_set = {mount for mount in mounts if mount}
+    counts = {mount: 0 for mount in mount_set}
+    if not mount_set:
+        return counts
+    db_path = index / "generations" / generation / "index.sqlite"
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        paths = [row[0] for row in con.execute("SELECT path FROM files")]
+    finally:
+        con.close()
+    for path in paths:
+        if not path:
+            continue
+        candidate = path
+        while candidate:
+            if candidate in mount_set:
+                counts[candidate] += 1
+                break
+            slash = candidate.rfind("/")
+            if slash <= 0:
+                break
+            candidate = candidate[:slash]
+    return counts
+
+
+def workspace_selection_from_meta(
+    meta: object, repositories: list[dict], total_files: int
+) -> dict | None:
     if not isinstance(meta, dict):
         return None
     selection_raw = meta.get("selection")
@@ -296,7 +331,11 @@ def workspace_selection_from_meta(meta: object, repositories: list[dict]) -> dic
             return None
         repo_mounts.append(mount)
         summed_files += files
-    if repo_mounts != mounts or captured_files != summed_files:
+    if (
+        repo_mounts != mounts
+        or captured_files != summed_files
+        or captured_files != total_files
+    ):
         return None
     return {
         "schema_version": 1,
@@ -346,7 +385,8 @@ def expected_workspace_from_manifest(
     total_files = workspace_file_count(index, snapshot)
     source = workspace_normalized_source_revision(
         manifest.get("source_revision"),
-        present="source_revision" in manifest,
+        present="source_revision" in manifest
+        and manifest.get("source_revision") is not None,
         expected_files=total_files,
         unsupported_reason="generation manifest has an unsupported source_revision block",
         missing_reason="legacy generation manifest has no source_revision provenance; rebuild to capture it",
@@ -364,6 +404,7 @@ def expected_workspace_from_manifest(
             and _workspace_u64(meta.get("schema_version"))
             and meta.get("schema_version") == 1
             and meta.get("kind") == "openxref-workspace-repositories"
+            and meta.get("mode") == "repo_manifest_mounts"
             and isinstance(meta.get("repositories"), list)
         )
         if not valid_header:
@@ -376,6 +417,16 @@ def expected_workspace_from_manifest(
             built: list[dict] = []
             fallback_reason: str | None = None
             seen_mounts: set[str] = set()
+            actual_mount_counts = workspace_mount_file_counts(
+                index,
+                snapshot,
+                [
+                    entry.get("mount")
+                    for entry in meta["repositories"]
+                    if isinstance(entry, dict)
+                    and isinstance(entry.get("mount"), str)
+                ],
+            )
             if not meta["repositories"]:
                 fallback_reason = (
                     "generation manifest has a malformed workspace_repositories entry; rebuild to capture it"
@@ -393,10 +444,16 @@ def expected_workspace_from_manifest(
                     )
                     break
                 seen_mounts.add(entry["mount"])
+                actual_files = actual_mount_counts.get(entry["mount"], 0)
+                if entry["files"] != actual_files:
+                    fallback_reason = (
+                        "generation manifest has a malformed workspace_repositories entry; rebuild to capture it"
+                    )
+                    break
                 repo_source = workspace_normalized_source_revision(
                     entry.get("source_revision"),
                     present="source_revision" in entry,
-                    expected_files=entry["files"],
+                    expected_files=actual_files,
                     unsupported_reason="repository source_revision block is unsupported",
                     missing_reason="repository source_revision block is missing",
                 )
@@ -441,7 +498,7 @@ def expected_workspace_from_manifest(
                 repositories = built
 
     selection = workspace_selection_from_meta(
-        meta if isinstance(meta, dict) else None, repositories
+        meta if isinstance(meta, dict) else None, repositories, total_files
     )
     return {
         "snapshot_id": snapshot,
@@ -13859,6 +13916,27 @@ fn main() {
         # positive baseline above.
         entry_cases = [
             (
+                "block-bogus-mode",
+                "unsupported workspace_repositories block",
+                lambda m: m["workspace_repositories"].__setitem__(
+                    "mode", "bogus"
+                ),
+            ),
+            (
+                "block-missing-mode",
+                "unsupported workspace_repositories block",
+                lambda m: m["workspace_repositories"].pop("mode"),
+            ),
+            (
+                "entry-files-count-mismatch",
+                "malformed workspace_repositories entry",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-one",
+                    lambda e: e.__setitem__("files", 2),
+                ),
+            ),
+            (
                 "entry-empty-name",
                 "malformed workspace_repositories entry",
                 lambda m: _workspace_edit_repo(
@@ -14002,6 +14080,72 @@ fn main() {
         self.assertIsNone(payload["selection"])
         self.assertEqual(
             [repo["mount"] for repo in payload["repositories"]], ["mount-one"]
+        )
+
+        # P1 coordinated count tampering (per-repo files + its source capture
+        # counts + selection.captured_files) still contradicts fixed snapshot
+        # actual mount/total file counts and fails closed to legacy + null,
+        # never reporting inflated files/clean/selection counts.
+        payload = fetch_case(
+            "coordinated-count-tamper",
+            self.ws_subset_index,
+            self.ws_repo,
+            self.snap_subset,
+            lambda m: (
+                _workspace_edit_repo(
+                    m,
+                    "mount-one",
+                    lambda e: (
+                        e.__setitem__("files", 2),
+                        e["source_revision"]["capture"].__setitem__(
+                            "captured_files", 2
+                        ),
+                        e["source_revision"]["capture"].__setitem__(
+                            "matched_head_blobs", 2
+                        ),
+                    ),
+                ),
+                m["workspace_repositories"]["selection"].__setitem__(
+                    "captured_files", 3
+                ),
+            ),
+        )
+        self.assertIsNone(payload["selection"])
+        self.assertEqual(
+            payload["source_revision"]["capture"]["captured_files"], 1
+        )
+        for repo in payload["repositories"]:
+            self.assertIsNone(repo["mount"])
+            self.assertEqual(repo["revision"], "unknown")
+            self.assertEqual(repo["revision_status"], "unknown")
+        self.assertNotIn('"revision_status": "clean"', json.dumps(payload))
+
+        # Legal non-selection workspace with an unowned root file (loose.c)
+        # remains valid: mount file counts sum below top-level captured count.
+        baseline = fetch_case(
+            "baseline-unowned-root-file",
+            self.ws_a_copy,
+            self.ws_repo,
+            self.snap_a,
+            lambda _m: None,
+        )
+        self.assertIsNone(baseline["selection"])
+        self.assertEqual(
+            sum(repo["files"] for repo in baseline["repositories"]), 4
+        )
+        self.assertEqual(
+            baseline["source_revision"]["capture"]["captured_files"], 5
+        )
+        baseline_repos = {
+            repo["mount"]: repo for repo in baseline["repositories"]
+        }
+        self.assertEqual(baseline_repos["mount-one"]["name"], "shared/project")
+        self.assertEqual(baseline_repos["mount-two"]["name"], "shared/project")
+        self.assertEqual(baseline_repos["mount-one"]["files"], 1)
+        self.assertEqual(baseline_repos["mount-two"]["files"], 1)
+        self.assertNotEqual(
+            baseline_repos["mount-one"]["revision"],
+            baseline_repos["mount-two"]["revision"],
         )
 
     def test_workspace_schema_mutations_semantic_oracle_and_openapi(self) -> None:

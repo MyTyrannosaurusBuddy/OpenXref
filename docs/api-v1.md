@@ -4593,7 +4593,8 @@ body），文档如实记录而非 405。
     unknown 旧形态原样保留。version1 partial/extra/坏 OID/fingerprint/count/
     coupling/不支持 kind/status/version 一律替换为构造的 7 字段 unknown，不再
     原样 clone 或保留 extra。full/minimal 的 `captured_files` 必须等于该仓库
-    `files`（顶层等于实际索引文件数）；clean/dirty/unknown 的 null/identity/
+    固定快照实际 mount 文件数（snapshot 加载时预计算，不在 GET 扫描；顶层
+    等于实际索引文件数 `file_count`）；clean/dirty/unknown 的 null/identity/
     observed-head、capture sample/count/trunc/head 等式及 40/64-hex commit 与
     64-lowercase blake3 fingerprint 由生产严格校验；semantic helper/独立
     manifest/Git oracle 另做格式与预期响应逐字段对拍。注：
@@ -4611,8 +4612,12 @@ body），文档如实记录而非 405。
   oracle 拒绝错误 clean/dirty commit、override 冒充实际身份、同名 mount 篡改。
 - **`selection`**：null 或闭集 5 字段 `schema_version=1`、`kind=
   "openxref-manifest-mount-subset"`、`mode="explicit_mounts"`、非空 unique
-  `selected_mounts[]` string、u64 `captured_files`；无选区/legacy/畸形或
-  不支持选区为 null。
+  `selected_mounts[]` string、u64 `captured_files`；合法选区还要求 mount 严格
+  升序且等于归一化 repositories mount 顺序、`captured_files` 同时等于
+  repositories `files` 之和与固定快照实际 `file_count`；无选区/legacy/畸形、
+  计数不一致或不支持选区为 null。非选区全量允许 unowned 根文件存在，不强制
+  sum(repo.files)==全局计数。workspace_repositories block 显式要求
+  `mode="repo_manifest_mounts"`，未知/缺失 mode fail-closed 到 legacy fallback。
 - **动态 oracle**（`check_workspace_data_semantics`）：不信任 payload 自报
   summary；与固定 manifest + SQLite 实际 captured files + raw Git commit/blob
   + `/api/v1/capabilities.build` 独立构造的完整预期响应逐字段相等；并从
