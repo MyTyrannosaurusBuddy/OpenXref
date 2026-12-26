@@ -4585,19 +4585,20 @@ body），文档如实记录而非 405。
   - `unknownSourceRevision`（7 闭集字段、无 `capture`）：描述
     `unknown_source_revision` 构造结果：`schema_version=1`、
     `kind/status="unknown"`、commit/observed_head/dirty=null、非空 reason；
-    legacy manifest 缺块与 unsupported/missing 块降级到此。
-  - `capturedRevision` 有意宽松：生产 `normalized_source_revision` 只校验
-    `schema_version == 1` 且 kind/status 为 string，随后原样 `v.clone()`
-    透传，不补全/裁剪/校验其余字段。因此 schema 仅要求这三个 header 字段，并
-    对可选已知字段做类型约束（commit/observed_head string|null、dirty
-    bool|null、reason string|null、capture 为 object 且已知 capture 字段可选
-    类型约束）；revision/capture 层 `additionalProperties:true` 以保留可加载
-    的 forward 字段与 partial/intermediate capture；根联合用 `anyOf`（header
-    合法的 unknown 形状也可被透传分支接受）。清洁/脏提交
-    commit==observed_head、full 16/minimal 2 capture 形状、sample 上限/等式、
-    commit 格式与 blake3 fingerprint 由 semantic helper/独立 manifest/Git
-    oracle 对受支持 builder 形状强制（真实可加载 intermediate 5 字段
-    capture+extra 字段及 header-only repository source 控制证明不误拒）。
+    legacy manifest 缺块与 unsupported/missing/malformed 块降级到此。
+  - `capturedRevision`（#192 生产归一化）：生产 `normalized_source_revision`
+    只接受严格支持的形态——exact 8 字段 + full 16 字段 capture（`git`
+    clean/dirty/unknown 或 `directory` unknown）或 exact 8 字段 + minimal
+    2 字段 capture（`kind/status="unknown"` 的未验证 mount）；exact 7 字段
+    unknown 旧形态原样保留。version1 partial/extra/坏 OID/fingerprint/count/
+    coupling/不支持 kind/status/version 一律替换为构造的 7 字段 unknown，不再
+    原样 clone 或保留 extra。full/minimal 的 `captured_files` 必须等于该仓库
+    `files`（顶层等于实际索引文件数）；clean/dirty/unknown 的 null/identity/
+    observed-head、capture sample/count/trunc/head 等式及 40/64-hex commit 与
+    64-lowercase blake3 fingerprint 由生产严格校验；semantic helper/独立
+    manifest/Git oracle 另做格式与预期响应逐字段对拍。注：
+    `workspace-response.schema.json` 的宽松 `capturedRevision` 定义是 #190
+    过渡 schema，待 #190 验收收紧；生产 200 已不再透传伪 clean/partial。
 - **`repositories[]` 10 闭集字段**：`name` 非空、`mount` 非空 string 或 null
   （null 仅 legacy fallback）、`files` u64、`revision` string（`"unknown"` 或
   实际捕获 commit，严格 Git 身份由 raw Git oracle 校验）、
@@ -4622,8 +4623,9 @@ body），文档如实记录而非 405。
   sum(files)==captured_files、minimal/full capture captured_files 与 repo/
   top-level 实际文件数一致；worktree_dirty_sample 取 before 前 20 条而 count=
   max(before,after)，真实 before→after 状态增长可合法产出空/短 sample +
-  count>len + truncated=true（减少控制 sample=count/truncated=false），两者
-  有真实 Git wrapper 捕获期变化控制；commit/observed/head/fingerprint 的
+  count>len + truncated=true（减少控制 sample=count/truncated=false；稳定
+  changed=false 时要求 len==min(count,20)，稳定 dirty 短 sample 变异由 helper
+  拒绝），两者有真实 Git wrapper 捕获期变化控制；commit/observed/head/fingerprint 的
   terminal-LF 与一致 identity 污染由 helper 长度/字符校验拒绝。负控覆盖跨代
   identity、同名 mount 互换/替换、clean commit 错误、override 冒充 revision、
   runtime_build commit 冒充 source、capture count/trunc/head_changed 篡改、
@@ -4642,15 +4644,17 @@ body），文档如实记录而非 405。
   workspace_repositories -> repo_counts fallback mount null/unknown/legacy
   reason）、unsupported source_revision version+malformed capture、unsupported
   workspace_repositories block、malformed entry、unsupported revision_override、
-  missing per-repo source_revision、bad selection -> null，以及真实可加载的
-  intermediate top-level captured revision（partial 5 字段 capture+forward extra
-  字段）与 header-only repository captured revision（缺可选字段 -> status clean/
-  revision unknown/observed_head dirty reason null）等真实可加载降级；
-  实际 `format=21` 复制 index 被 CLI serve loader 以 incompatible format 21
-  (expected 22) 拒绝（与可加载降级区分）；无 pin/正确 pin、empty/whitespace/
-  wrong/padded pin typed 409 无路径泄漏、GET-only HEAD 默认 200/409 空 body；
-  schema/helper 双向 mutation 覆盖缺/多字段/type/null/enum/静态范围（selection
-  unique/bounds、override/runtime_build、repository 闭集字段/enum）、透传
+  missing per-repo source_revision、bad selection -> null；#192 新增真实
+  loadable partial/extra source_revision（top-level partial 5 字段 capture+
+  forward extra、header-only repository clean）归一化为 7 字段 unknown、坏
+  OID/fingerprint/count、空/控制 name、重复/非法 mount、非法 override
+  （控制字符/UTF-8>1024 字节/空白）、selection extra/duplicate/unsorted/未知
+  mount/count 不一致 -> legacy fallback 或 null，同时正常同名异 mount、override、
+  subset 保留；实际 `format=21` 复制 index 被 CLI serve loader 以 incompatible
+  format 21 (expected 22) 拒绝（与可加载降级区分）；无 pin/正确 pin、empty/
+  whitespace/wrong/padded pin typed 409 无路径泄漏、GET-only HEAD 默认 200/409
+  空 body；schema/helper 双向 mutation 覆盖缺/多字段/type/null/enum/静态范围
+  （selection unique/bounds、override/runtime_build、repository 闭集字段/enum）、
   captured 字段/commit/capture 形状的 schema-or-helper 拒绝、capture 字段/
   样本/fingerprint/head 标记、clean-dirty-unknown 派生关系及上述动态 oracle
   负控。既有 45+ Python schema suite、

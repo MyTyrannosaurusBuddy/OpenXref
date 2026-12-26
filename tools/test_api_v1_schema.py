@@ -241,21 +241,70 @@ def workspace_normalized_source_revision(
     value: object,
     *,
     present: bool,
+    expected_files: int,
     unsupported_reason: str,
     missing_reason: str,
 ) -> dict:
+    """Mirror #192 production fail-closed workspace source_revision shape."""
     if not present:
         return workspace_unknown_source_revision(missing_reason)
-    if (
-        isinstance(value, dict)
-        and isinstance(value.get("schema_version"), int)
-        and not isinstance(value.get("schema_version"), bool)
-        and value.get("schema_version") == 1
-        and isinstance(value.get("kind"), str)
-        and isinstance(value.get("status"), str)
-    ):
+    if _workspace_valid_source_revision(value, expected_files):
         return copy.deepcopy(value)
     return workspace_unknown_source_revision(unsupported_reason)
+
+
+def workspace_file_count(index: Path, generation: str) -> int:
+    db_path = index / "generations" / generation / "index.sqlite"
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    finally:
+        con.close()
+
+
+def workspace_selection_from_meta(meta: object, repositories: list[dict]) -> dict | None:
+    if not isinstance(meta, dict):
+        return None
+    selection_raw = meta.get("selection")
+    if selection_raw is None:
+        return None
+    if not _workspace_has_exact_keys(selection_raw, WORKSPACE_SELECTION_KEYS):
+        return None
+    if (
+        not _workspace_u64(selection_raw.get("schema_version"))
+        or selection_raw.get("schema_version") != 1
+        or selection_raw.get("kind") != "openxref-manifest-mount-subset"
+        or selection_raw.get("mode") != "explicit_mounts"
+    ):
+        return None
+    mounts = selection_raw.get("selected_mounts")
+    if not isinstance(mounts, list) or not mounts:
+        return None
+    if not all(_workspace_valid_mount(mount) for mount in mounts):
+        return None
+    if not all(mounts[i] < mounts[i + 1] for i in range(len(mounts) - 1)):
+        return None
+    captured_files = selection_raw.get("captured_files")
+    if not _workspace_u64(captured_files):
+        return None
+    repo_mounts: list[str] = []
+    summed_files = 0
+    for repo in repositories:
+        mount = repo.get("mount")
+        files = repo.get("files")
+        if not isinstance(mount, str) or not _workspace_u64(files):
+            return None
+        repo_mounts.append(mount)
+        summed_files += files
+    if repo_mounts != mounts or captured_files != summed_files:
+        return None
+    return {
+        "schema_version": 1,
+        "kind": "openxref-manifest-mount-subset",
+        "mode": "explicit_mounts",
+        "selected_mounts": copy.deepcopy(mounts),
+        "captured_files": captured_files,
+    }
 
 
 def workspace_legacy_repositories(
@@ -294,9 +343,11 @@ def expected_workspace_from_manifest(
     runtime_build: dict,
 ) -> dict:
     """Independent oracle from the captured immutable manifest + raw file counts."""
+    total_files = workspace_file_count(index, snapshot)
     source = workspace_normalized_source_revision(
         manifest.get("source_revision"),
-        present="source_revision" in manifest and manifest.get("source_revision") is not None,
+        present="source_revision" in manifest,
+        expected_files=total_files,
         unsupported_reason="generation manifest has an unsupported source_revision block",
         missing_reason="legacy generation manifest has no source_revision provenance; rebuild to capture it",
     )
@@ -310,8 +361,7 @@ def expected_workspace_from_manifest(
     else:
         valid_header = (
             isinstance(meta, dict)
-            and isinstance(meta.get("schema_version"), int)
-            and not isinstance(meta.get("schema_version"), bool)
+            and _workspace_u64(meta.get("schema_version"))
             and meta.get("schema_version") == 1
             and meta.get("kind") == "openxref-workspace-repositories"
             and isinstance(meta.get("repositories"), list)
@@ -325,36 +375,35 @@ def expected_workspace_from_manifest(
         else:
             built: list[dict] = []
             fallback_reason: str | None = None
+            seen_mounts: set[str] = set()
+            if not meta["repositories"]:
+                fallback_reason = (
+                    "generation manifest has a malformed workspace_repositories entry; rebuild to capture it"
+                )
             for entry in meta["repositories"]:
                 if not (
                     isinstance(entry, dict)
-                    and isinstance(entry.get("name"), str)
-                    and isinstance(entry.get("mount"), str)
-                    and isinstance(entry.get("files"), int)
-                    and not isinstance(entry.get("files"), bool)
-                    and entry.get("files") >= 0
+                    and _workspace_valid_repository_name(entry.get("name"))
+                    and _workspace_valid_mount(entry.get("mount"))
+                    and _workspace_u64(entry.get("files"))
+                    and entry["mount"] not in seen_mounts
                 ):
                     fallback_reason = (
                         "generation manifest has a malformed workspace_repositories entry; rebuild to capture it"
                     )
                     break
+                seen_mounts.add(entry["mount"])
                 repo_source = workspace_normalized_source_revision(
                     entry.get("source_revision"),
                     present="source_revision" in entry,
+                    expected_files=entry["files"],
                     unsupported_reason="repository source_revision block is unsupported",
                     missing_reason="repository source_revision block is missing",
                 )
                 raw_override = entry.get("revision_override")
                 if raw_override is None:
                     override = None
-                elif (
-                    isinstance(raw_override, dict)
-                    and len(raw_override) == 3
-                    and raw_override.get("source") == "local_manifest"
-                    and raw_override.get("form") == "extend_project"
-                    and isinstance(raw_override.get("declared_revision"), str)
-                    and raw_override.get("declared_revision") != ""
-                ):
+                elif _workspace_valid_revision_override(raw_override):
                     override = copy.deepcopy(raw_override)
                 else:
                     fallback_reason = "generation manifest has an unsupported workspace_repositories revision_override block; rebuild to capture it"
@@ -391,29 +440,9 @@ def expected_workspace_from_manifest(
             else:
                 repositories = built
 
-    selection_raw = (
-        meta.get("selection")
-        if isinstance(meta, dict) and meta.get("selection") is not None
-        else None
+    selection = workspace_selection_from_meta(
+        meta if isinstance(meta, dict) else None, repositories
     )
-    selection = None
-    if isinstance(selection_raw, dict):
-        mounts = selection_raw.get("selected_mounts")
-        valid_selection = (
-            isinstance(selection_raw.get("schema_version"), int)
-            and not isinstance(selection_raw.get("schema_version"), bool)
-            and selection_raw.get("schema_version") == 1
-            and selection_raw.get("kind") == "openxref-manifest-mount-subset"
-            and selection_raw.get("mode") == "explicit_mounts"
-            and isinstance(mounts, list)
-            and len(mounts) > 0
-            and all(isinstance(mount, str) and mount != "" for mount in mounts)
-            and isinstance(selection_raw.get("captured_files"), int)
-            and not isinstance(selection_raw.get("captured_files"), bool)
-            and selection_raw.get("captured_files") >= 0
-        )
-        if valid_selection:
-            selection = copy.deepcopy(selection_raw)
     return {
         "snapshot_id": snapshot,
         "generation": snapshot,
@@ -434,6 +463,389 @@ def _is_blake3_source_fingerprint(value: str) -> bool:
     return len(value) == 64 and all(
         char in "0123456789abcdef" for char in value
     )
+
+
+WORKSPACE_UNKNOWN_SOURCE_KEYS = frozenset(
+    {
+        "schema_version",
+        "kind",
+        "status",
+        "commit",
+        "observed_head",
+        "dirty",
+        "reason",
+    }
+)
+WORKSPACE_CAPTURED_SOURCE_KEYS = WORKSPACE_UNKNOWN_SOURCE_KEYS | {"capture"}
+WORKSPACE_FULL_CAPTURE_KEYS = frozenset(
+    {
+        "captured_files",
+        "matched_head_blobs",
+        "modified_in_index_count",
+        "modified_in_index",
+        "modified_in_index_truncated",
+        "untracked_in_index_count",
+        "untracked_in_index",
+        "untracked_in_index_truncated",
+        "worktree_dirty_count",
+        "worktree_dirty_sample",
+        "worktree_dirty_sample_truncated",
+        "head_before",
+        "head_after",
+        "head_changed_during_capture",
+        "worktree_changed_during_capture",
+        "source_fingerprint",
+    }
+)
+WORKSPACE_MINIMAL_CAPTURE_KEYS = frozenset(
+    {"captured_files", "source_fingerprint"}
+)
+WORKSPACE_REVISION_OVERRIDE_KEYS = frozenset(
+    {"source", "form", "declared_revision"}
+)
+WORKSPACE_SELECTION_KEYS = frozenset(
+    {
+        "schema_version",
+        "kind",
+        "mode",
+        "selected_mounts",
+        "captured_files",
+    }
+)
+
+
+def _workspace_u64(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= 18446744073709551615
+    )
+
+
+def _workspace_has_exact_keys(value: object, keys: frozenset[str]) -> bool:
+    return isinstance(value, dict) and set(value.keys()) == keys
+
+
+def _workspace_has_control(value: str) -> bool:
+    # Rust char::is_control is Unicode General Category Cc.
+    return any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in value)
+
+
+def _workspace_valid_repository_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value != ""
+        and not _workspace_has_control(value)
+    )
+
+
+def _workspace_valid_mount(value: object) -> bool:
+    if (
+        not isinstance(value, str)
+        or value == ""
+        or _workspace_has_control(value)
+        or value.startswith("/")
+        or "\\" in value
+        or ":" in value
+    ):
+        return False
+    return all(part not in ("", ".", "..") for part in value.split("/"))
+
+
+def _workspace_valid_revision_override(value: object) -> bool:
+    if not _workspace_has_exact_keys(value, WORKSPACE_REVISION_OVERRIDE_KEYS):
+        return False
+    if (
+        value.get("source") != "local_manifest"
+        or value.get("form") != "extend_project"
+    ):
+        return False
+    declared = value.get("declared_revision")
+    if not isinstance(declared, str):
+        return False
+    return (
+        declared.strip() != ""
+        and len(declared.encode("utf-8")) <= 1024
+        and not _workspace_has_control(declared)
+    )
+
+
+def _workspace_optional_commit(value: object) -> tuple[bool, str | None]:
+    if value is None:
+        return True, None
+    if isinstance(value, str) and _is_full_git_commit_id(value):
+        return True, value
+    return False, None
+
+
+def _workspace_optional_bool(value: object) -> tuple[bool, bool | None]:
+    if value is None:
+        return True, None
+    if isinstance(value, bool):
+        return True, value
+    return False, None
+
+
+def _workspace_capture_sample_tuple(
+    capture: dict, sample_key: str, count_key: str, trunc_key: str
+) -> tuple[int, int, bool] | None:
+    sample = capture.get(sample_key)
+    count = capture.get(count_key)
+    truncated = capture.get(trunc_key)
+    if (
+        not isinstance(sample, list)
+        or not all(isinstance(entry, str) for entry in sample)
+        or not _workspace_u64(count)
+        or not isinstance(truncated, bool)
+    ):
+        return None
+    return len(sample), count, truncated
+
+
+def _workspace_index_capture_sample(
+    capture: dict,
+    sample_key: str,
+    count_key: str,
+    trunc_key: str,
+    captured_files: int,
+) -> int | None:
+    parsed = _workspace_capture_sample_tuple(capture, sample_key, count_key, trunc_key)
+    if parsed is None:
+        return None
+    sample_len, count, truncated = parsed
+    if sample_len > 50 or count > captured_files:
+        return None
+    if truncated:
+        if sample_len != 50 or count <= 50:
+            return None
+    elif count != sample_len:
+        return None
+    return count
+
+
+def _workspace_worktree_capture_sample(
+    capture: dict,
+) -> tuple[int, int] | None:
+    parsed = _workspace_capture_sample_tuple(
+        capture,
+        "worktree_dirty_sample",
+        "worktree_dirty_count",
+        "worktree_dirty_sample_truncated",
+    )
+    if parsed is None:
+        return None
+    sample_len, count, truncated = parsed
+    if (
+        sample_len > 20
+        or count < sample_len
+        or truncated != (count > sample_len)
+    ):
+        return None
+    return sample_len, count
+
+
+def _workspace_valid_full_capture(
+    capture: object,
+    expected_files: int | None,
+    kind: str,
+    status: str,
+    commit: str | None,
+    observed_head: str | None,
+    dirty: bool | None,
+) -> bool:
+    if not _workspace_has_exact_keys(capture, WORKSPACE_FULL_CAPTURE_KEYS):
+        return False
+    captured_files = capture.get("captured_files")
+    if not _workspace_u64(captured_files):
+        return False
+    if captured_files == 0 or (
+        expected_files is not None and expected_files != captured_files
+    ):
+        return False
+    matched = capture.get("matched_head_blobs")
+    if not _workspace_u64(matched) or matched > captured_files:
+        return False
+    modified_count = _workspace_index_capture_sample(
+        capture,
+        "modified_in_index",
+        "modified_in_index_count",
+        "modified_in_index_truncated",
+        captured_files,
+    )
+    if modified_count is None:
+        return False
+    untracked_count = _workspace_index_capture_sample(
+        capture,
+        "untracked_in_index",
+        "untracked_in_index_count",
+        "untracked_in_index_truncated",
+        captured_files,
+    )
+    if untracked_count is None:
+        return False
+    worktree_sample = _workspace_worktree_capture_sample(capture)
+    if worktree_sample is None:
+        return False
+    worktree_sample_len, worktree_count = worktree_sample
+    before_ok, head_before = _workspace_optional_commit(capture.get("head_before"))
+    after_ok, head_after = _workspace_optional_commit(capture.get("head_after"))
+    if not before_ok or not after_ok:
+        return False
+    head_changed = capture.get("head_changed_during_capture")
+    if not isinstance(head_changed, bool) or head_changed != (
+        head_before != head_after
+    ):
+        return False
+    worktree_changed = capture.get("worktree_changed_during_capture")
+    if not isinstance(worktree_changed, bool):
+        return False
+    if not worktree_changed and worktree_sample_len != min(worktree_count, 20):
+        return False
+    fingerprint = capture.get("source_fingerprint")
+    if not isinstance(fingerprint, str) or not _is_blake3_source_fingerprint(
+        fingerprint
+    ):
+        return False
+    counts_match = (
+        matched + modified_count + untracked_count == captured_files
+    )
+    if (kind, status) == ("git", "clean"):
+        return (
+            commit is not None
+            and observed_head == commit
+            and dirty is False
+            and head_before == commit
+            and head_after == commit
+            and not head_changed
+            and not worktree_changed
+            and matched == captured_files
+            and modified_count == 0
+            and untracked_count == 0
+            and worktree_count == 0
+        )
+    if (kind, status) == ("git", "dirty"):
+        return (
+            commit is None
+            and observed_head is not None
+            and head_before == observed_head
+            and head_after == observed_head
+            and dirty is True
+            and not head_changed
+            and not worktree_changed
+            and counts_match
+            and (
+                worktree_count > 0
+                or modified_count > 0
+                or untracked_count > 0
+                or matched != captured_files
+            )
+        )
+    if (kind, status) == ("git", "unknown"):
+        return (
+            commit is None
+            and dirty is None
+            and (observed_head is None or head_before == observed_head)
+            and (not worktree_changed or worktree_count >= 1)
+            and (
+                counts_match
+                or (
+                    matched == 0
+                    and modified_count == 0
+                    and untracked_count == 0
+                )
+            )
+        )
+    if (kind, status) == ("directory", "unknown"):
+        return (
+            commit is None
+            and observed_head is None
+            and dirty is None
+            and head_before is None
+            and head_after is None
+            and not head_changed
+            and not worktree_changed
+            and matched == 0
+            and modified_count == 0
+            and untracked_count == 0
+            and worktree_count == 0
+        )
+    return False
+
+
+def _workspace_valid_source_revision(
+    value: object, expected_files: int | None
+) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if (
+        not _workspace_u64(value.get("schema_version"))
+        or value.get("schema_version") != 1
+    ):
+        return False
+    kind = value.get("kind")
+    status = value.get("status")
+    if not isinstance(kind, str) or not isinstance(status, str):
+        return False
+    if _workspace_has_exact_keys(value, WORKSPACE_UNKNOWN_SOURCE_KEYS):
+        return (
+            kind == "unknown"
+            and status == "unknown"
+            and value.get("commit") is None
+            and value.get("observed_head") is None
+            and value.get("dirty") is None
+            and isinstance(value.get("reason"), str)
+            and value.get("reason") != ""
+        )
+    if not _workspace_has_exact_keys(value, WORKSPACE_CAPTURED_SOURCE_KEYS):
+        return False
+    reason = value.get("reason")
+    if not isinstance(reason, str) or reason == "":
+        return False
+    commit_ok, commit = _workspace_optional_commit(value.get("commit"))
+    observed_ok, observed_head = _workspace_optional_commit(
+        value.get("observed_head")
+    )
+    dirty_ok, dirty = _workspace_optional_bool(value.get("dirty"))
+    if not commit_ok or not observed_ok or not dirty_ok:
+        return False
+    capture = value.get("capture")
+    if not isinstance(capture, dict):
+        return False
+    captured_files = capture.get("captured_files")
+    if not _workspace_u64(captured_files):
+        return False
+    if expected_files is not None and expected_files != captured_files:
+        return False
+    fingerprint = capture.get("source_fingerprint")
+    if not isinstance(fingerprint, str) or not _is_blake3_source_fingerprint(
+        fingerprint
+    ):
+        return False
+    if _workspace_has_exact_keys(capture, WORKSPACE_MINIMAL_CAPTURE_KEYS):
+        return (
+            kind == "unknown"
+            and status == "unknown"
+            and commit is None
+            and observed_head is None
+            and dirty is None
+        )
+    return _workspace_valid_full_capture(
+        capture,
+        expected_files,
+        kind,
+        status,
+        commit,
+        observed_head,
+        dirty,
+    )
+
+
+def _workspace_edit_repo(manifest: dict, mount: str, edit) -> None:
+    for entry in manifest["workspace_repositories"]["repositories"]:
+        if entry.get("mount") == mount:
+            edit(entry)
+            return
+    raise AssertionError(f"missing repository mount {mount!r}")
 
 
 def _workspace_check_revision_formats(source: dict) -> None:
@@ -13031,43 +13443,63 @@ fn main() {
         )
         self.assertEqual(bad_selection["source_revision"]["kind"], "directory")
 
-        # Real loadable intermediate capture/header-only shapes are cloned
-        # verbatim and accepted by the permissive captured schema/oracle.
+        # #192: loadable partial/header-only/extra source_revision metadata is
+        # fail-closed normalized: top-level and that repository become the
+        # exact 7-field unknown fallback, extra/future fields are dropped, and
+        # unrelated repositories stay intact. The partial clean declaration
+        # never appears as trusted clean/commit.
         intermediate = fetch_expected(
             self.intermediate_capture_index, self.ws_repo
         )
+        self.assertNotIn("future_revision_field", json.dumps(intermediate))
+        self.assertNotIn("future_capture_field", json.dumps(intermediate))
         self.assertEqual(
-            intermediate["source_revision"]["future_revision_field"],
-            {"kept": True},
+            set(intermediate["source_revision"]),
+            WORKSPACE_UNKNOWN_SOURCE_KEYS,
         )
-        self.assertEqual(
-            intermediate["source_revision"]["capture"]["future_capture_field"],
-            {"kept": True},
-        )
-        self.assertEqual(
-            set(intermediate["source_revision"]["capture"])
-            & {
-                "modified_in_index",
-                "untracked_in_index",
-                "worktree_dirty_sample",
-                "source_fingerprint",
-            },
-            set(),
+        self.assertEqual(intermediate["source_revision"]["kind"], "unknown")
+        self.assertEqual(intermediate["source_revision"]["status"], "unknown")
+        self.assertIn(
+            "unsupported source_revision block",
+            intermediate["source_revision"]["reason"],
         )
         intermediate_repos = {
             repo["mount"]: repo for repo in intermediate["repositories"]
         }
+        mount_one_source = intermediate_repos["mount-one"]["source_revision"]
+        self.assertEqual(set(mount_one_source), WORKSPACE_UNKNOWN_SOURCE_KEYS)
+        self.assertEqual(mount_one_source["kind"], "unknown")
+        self.assertEqual(mount_one_source["status"], "unknown")
         self.assertEqual(
-            intermediate_repos["mount-one"]["source_revision"],
-            {"schema_version": 1, "kind": "git", "status": "clean"},
+            mount_one_source["reason"],
+            "repository source_revision block is unsupported",
         )
-        self.assertEqual(intermediate_repos["mount-one"]["revision_status"], "clean")
+        self.assertEqual(
+            intermediate_repos["mount-one"]["reason"],
+            "repository source_revision block is unsupported",
+        )
+        self.assertEqual(
+            intermediate_repos["mount-one"]["revision_status"], "unknown"
+        )
         self.assertEqual(intermediate_repos["mount-one"]["revision"], "unknown")
         self.assertIsNone(intermediate_repos["mount-one"]["observed_head"])
         self.assertIsNone(intermediate_repos["mount-one"]["dirty"])
-        self.assertIsNone(intermediate_repos["mount-one"]["reason"])
+        self.assertEqual(
+            intermediate_repos["mount-one"]["name"], "shared/project"
+        )
+        self.assertEqual(intermediate_repos["mount-one"]["mount"], "mount-one")
+        self.assertEqual(intermediate_repos["mount-one"]["files"], 1)
         self.assertEqual(
             intermediate_repos["mount-two"]["revision"], self.commit_m2
+        )
+        self.assertEqual(
+            intermediate_repos["mount-three"]["revision"], self.commit_m3
+        )
+        self.assertEqual(
+            intermediate_repos["mount-three"]["revision_override"][
+                "declared_revision"
+            ],
+            "local/override-one",
         )
 
         # Real capture-time worktree status growth/reduction (before -> after)
@@ -13136,6 +13568,441 @@ fn main() {
         loader_output = (loader.stdout or "") + (loader.stderr or "")
         self.assertNotEqual(loader.returncode, 0, loader_output)
         self.assertIn("incompatible index format 21 (expected 22)", loader_output)
+
+    def test_workspace_192_malformed_metadata_fails_closed_over_real_http(
+        self,
+    ) -> None:
+        case_count = 0
+
+        def fetch_case(
+            label: str,
+            source_index: Path,
+            repo: Path,
+            generation: str,
+            mutate,
+        ) -> dict:
+            nonlocal case_count
+            case_count += 1
+            index = self.root / f"ws192-{case_count:02d}-{label.replace(' ', '-')}"
+            copy_index_tree(source_index, index)
+            self._edit_manifest(index, generation, mutate)
+            with XrefServe(index, repo, ("--snapshot", generation)) as server:
+                expected, gen, captured = self._expected(server, index, generation)
+                self.assertEqual(gen, generation)
+                status, headers, _body, payload = self.workspace_get(
+                    server.port, generation, include_snapshot=True
+                )
+                self.assertEqual(status, 200, payload)
+                payload = self.assert_workspace_response(
+                    payload, expected=expected, expected_captured_files=captured
+                )
+                head_status, head_headers, head_body = server.raw(
+                    "HEAD",
+                    "/api/v1/workspace?snapshot_id=" + query_encode(generation),
+                )
+                self.assertEqual(head_status, 200, head_headers)
+                self.assertEqual(head_body, b"")
+                self.assertEqual(
+                    head_headers.get("content-type"), headers.get("content-type")
+                )
+                return payload
+
+        # Top-level clean captured fixtures: bad OID/fingerprint/count/extra
+        # never remain a trusted clean commit; every case becomes the exact
+        # 7-field unknown fallback while profiles/repositories stay intact.
+        top_clean_cases = [
+            (
+                "top-clean-bad-oid",
+                lambda m: (
+                    m["source_revision"].__setitem__("commit", "deadbeef"),
+                    m["source_revision"].__setitem__("observed_head", "deadbeef"),
+                    m["source_revision"]["capture"].__setitem__(
+                        "head_before", "deadbeef"
+                    ),
+                    m["source_revision"]["capture"].__setitem__(
+                        "head_after", "deadbeef"
+                    ),
+                ),
+            ),
+            (
+                "top-clean-bad-fingerprint",
+                lambda m: m["source_revision"]["capture"].__setitem__(
+                    "source_fingerprint", "not-blake3"
+                ),
+            ),
+            (
+                "top-clean-bad-count",
+                lambda m: m["source_revision"]["capture"].__setitem__(
+                    "captured_files", 2
+                ),
+            ),
+            (
+                "top-clean-extra-field",
+                lambda m: m["source_revision"].__setitem__(
+                    "future_revision_field", {"kept": True}
+                ),
+            ),
+        ]
+        for label, mutate in top_clean_cases:
+            payload = fetch_case(
+                label,
+                self.plain_clean_index,
+                self.plain_repo,
+                self.snap_clean,
+                mutate,
+            )
+            self.assertEqual(
+                set(payload["source_revision"]), WORKSPACE_UNKNOWN_SOURCE_KEYS
+            )
+            self.assertEqual(payload["source_revision"]["kind"], "unknown")
+            self.assertEqual(payload["source_revision"]["status"], "unknown")
+            self.assertIn(
+                "unsupported source_revision block",
+                payload["source_revision"]["reason"],
+            )
+            self.assertNotIn("future_revision_field", json.dumps(payload))
+            self.assertNotIn("deadbeef", json.dumps(payload))
+            self.assertNotIn("not-blake3", json.dumps(payload))
+
+        # Stable dirty payload (before==after worktree status) cannot have a
+        # shorter worktree sample with truncated=true; production must reject
+        # the inconsistent shape instead of emitting it as trusted dirty.
+        dirty_stable = fetch_case(
+            "top-dirty-stable-short-sample",
+            self.plain_dirty_index,
+            self.plain_repo,
+            self.snap_dirty,
+            lambda m: (
+                m["source_revision"]["capture"].__setitem__(
+                    "worktree_dirty_sample", []
+                ),
+                m["source_revision"]["capture"].__setitem__(
+                    "worktree_dirty_sample_truncated", True
+                ),
+            ),
+        )
+        self.assertEqual(
+            set(dirty_stable["source_revision"]),
+            WORKSPACE_UNKNOWN_SOURCE_KEYS,
+        )
+        self.assertEqual(dirty_stable["source_revision"]["kind"], "unknown")
+        self.assertEqual(dirty_stable["source_revision"]["status"], "unknown")
+        self.assertIn(
+            "unsupported source_revision block",
+            dirty_stable["source_revision"]["reason"],
+        )
+
+        # Top-level invalid kind/status/version on the workspace fixture.
+        for label, mutate, reason in (
+            (
+                "top-invalid-kind",
+                lambda m: m["source_revision"].__setitem__(
+                    "kind", "mercurial"
+                ),
+                "unsupported source_revision block",
+            ),
+            (
+                "top-invalid-status",
+                lambda m: m["source_revision"].__setitem__(
+                    "status", "ready"
+                ),
+                "unsupported source_revision block",
+            ),
+            (
+                "top-version-2",
+                lambda m: m.__setitem__(
+                    "source_revision",
+                    {"schema_version": 2, "kind": "git", "status": "clean"},
+                ),
+                "unsupported source_revision block",
+            ),
+        ):
+            payload = fetch_case(
+                label, self.ws_a_copy, self.ws_repo, self.snap_a, mutate
+            )
+            self.assertEqual(
+                set(payload["source_revision"]), WORKSPACE_UNKNOWN_SOURCE_KEYS
+            )
+            self.assertIn(reason, payload["source_revision"]["reason"])
+            repos = {
+                repo["mount"]: repo for repo in payload["repositories"]
+            }
+            self.assertEqual(repos["mount-one"]["revision"], self.commit_m1)
+            self.assertEqual(repos["mount-two"]["revision"], self.commit_m2)
+            self.assertEqual(
+                repos["mount-three"]["revision_override"]["declared_revision"],
+                "local/override-one",
+            )
+
+        # Per-repository malformed source_revision is independently degraded:
+        # the entry, mount, files, override and unrelated repos are preserved.
+        repo_cases = [
+            (
+                "mount-two-bad-oid",
+                "mount-two",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-two",
+                    lambda e: (
+                        e["source_revision"].__setitem__("commit", "deadbeef"),
+                        e["source_revision"].__setitem__(
+                            "observed_head", "deadbeef"
+                        ),
+                        e["source_revision"]["capture"].__setitem__(
+                            "head_before", "deadbeef"
+                        ),
+                        e["source_revision"]["capture"].__setitem__(
+                            "head_after", "deadbeef"
+                        ),
+                    ),
+                ),
+            ),
+            (
+                "mount-two-bad-fingerprint",
+                "mount-two",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-two",
+                    lambda e: e["source_revision"]["capture"].__setitem__(
+                        "source_fingerprint", "Z" * 64
+                    ),
+                ),
+            ),
+            (
+                "mount-two-bad-count",
+                "mount-two",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-two",
+                    lambda e: e["source_revision"]["capture"].__setitem__(
+                        "captured_files", 2
+                    ),
+                ),
+            ),
+            (
+                "mount-two-extra-capture",
+                "mount-two",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-two",
+                    lambda e: e["source_revision"]["capture"].__setitem__(
+                        "future_capture_field", 1
+                    ),
+                ),
+            ),
+            (
+                "mount-three-extra-source",
+                "mount-three",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-three",
+                    lambda e: e["source_revision"].__setitem__(
+                        "future_revision_field", {"kept": True}
+                    ),
+                ),
+            ),
+            (
+                "mount-one-partial-clean",
+                "mount-one",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-one",
+                    lambda e: e.__setitem__(
+                        "source_revision",
+                        {"schema_version": 1, "kind": "git", "status": "clean"},
+                    ),
+                ),
+            ),
+        ]
+        for label, mount, mutate in repo_cases:
+            payload = fetch_case(
+                label, self.ws_a_copy, self.ws_repo, self.snap_a, mutate
+            )
+            repos = {repo["mount"]: repo for repo in payload["repositories"]}
+            bad = repos[mount]
+            self.assertEqual(
+                set(bad["source_revision"]), WORKSPACE_UNKNOWN_SOURCE_KEYS
+            )
+            self.assertEqual(
+                bad["source_revision"]["reason"],
+                "repository source_revision block is unsupported",
+            )
+            self.assertEqual(bad["revision"], "unknown")
+            self.assertEqual(bad["revision_status"], "unknown")
+            self.assertIsNone(bad["observed_head"])
+            self.assertIsNone(bad["dirty"])
+            self.assertEqual(bad["reason"], bad["source_revision"]["reason"])
+            self.assertEqual(bad["files"], 1)
+            if mount == "mount-three":
+                self.assertEqual(
+                    bad["revision_override"]["declared_revision"],
+                    "local/override-one",
+                )
+            for other, commit in (
+                ("mount-one", self.commit_m1),
+                ("mount-two", self.commit_m2),
+                ("mount-three", self.commit_m3),
+            ):
+                if other != mount:
+                    self.assertEqual(repos[other]["revision"], commit)
+            self.assertEqual(
+                repos["missing-mount"]["source_revision"]["kind"], "unknown"
+            )
+            self.assertEqual(
+                set(repos["missing-mount"]["source_revision"]["capture"]),
+                WORKSPACE_MINIMAL_CAPTURE_KEYS,
+            )
+            self.assertNotIn("future_", json.dumps(payload))
+
+        # Entry/override malformed metadata uses the existing whole-block
+        # legacy fallback; valid same-name mounts and override stay in the
+        # positive baseline above.
+        entry_cases = [
+            (
+                "entry-empty-name",
+                "malformed workspace_repositories entry",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-one",
+                    lambda e: e.__setitem__("name", ""),
+                ),
+            ),
+            (
+                "entry-control-name",
+                "malformed workspace_repositories entry",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-one",
+                    lambda e: e.__setitem__("name", "bad\u0007name"),
+                ),
+            ),
+            (
+                "entry-duplicate-mount",
+                "malformed workspace_repositories entry",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-two",
+                    lambda e: e.__setitem__("mount", "mount-one"),
+                ),
+            ),
+            (
+                "entry-bad-override-control",
+                "unsupported workspace_repositories revision_override block",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-three",
+                    lambda e: e["revision_override"].__setitem__(
+                        "declared_revision", "local/\u0007override"
+                    ),
+                ),
+            ),
+            (
+                "entry-bad-override-utf8-bytes",
+                "unsupported workspace_repositories revision_override block",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-three",
+                    lambda e: e["revision_override"].__setitem__(
+                        "declared_revision", "é" * 513
+                    ),
+                ),
+            ),
+            (
+                "entry-bad-override-blank",
+                "unsupported workspace_repositories revision_override block",
+                lambda m: _workspace_edit_repo(
+                    m,
+                    "mount-three",
+                    lambda e: e["revision_override"].__setitem__(
+                        "declared_revision", "   "
+                    ),
+                ),
+            ),
+        ]
+        for label, reason, mutate in entry_cases:
+            payload = fetch_case(
+                label, self.ws_a_copy, self.ws_repo, self.snap_a, mutate
+            )
+            self.assertIsNone(payload["selection"])
+            self.assertFalse(payload["repositories"] == [])
+            for repo in payload["repositories"]:
+                self.assertIsNone(repo["mount"])
+                self.assertEqual(repo["revision"], "unknown")
+                self.assertEqual(repo["revision_status"], "unknown")
+                self.assertIsNone(repo["observed_head"])
+                self.assertIsNone(repo["dirty"])
+                self.assertIsNone(repo["revision_override"])
+                self.assertIn(reason, repo["reason"])
+                self.assertEqual(
+                    set(repo["source_revision"]), WORKSPACE_UNKNOWN_SOURCE_KEYS
+                )
+                self.assertIn(reason, repo["source_revision"]["reason"])
+            self.assertEqual(payload["source_revision"]["kind"], "directory")
+
+        # Selection malformed/inconsistent metadata becomes null while the
+        # normalized repositories remain authoritative; null is also the
+        # normal no-selection shape.
+        selection_cases = [
+            (
+                "selection-extra",
+                lambda m: m["workspace_repositories"]["selection"].__setitem__(
+                    "extra", 1
+                ),
+            ),
+            (
+                "selection-duplicate",
+                lambda m: m["workspace_repositories"]["selection"].__setitem__(
+                    "selected_mounts", ["mount-one", "mount-one"]
+                ),
+            ),
+            (
+                "selection-unknown-mount",
+                lambda m: m["workspace_repositories"]["selection"].__setitem__(
+                    "selected_mounts", ["mount-one", "mount-nine"]
+                ),
+            ),
+            (
+                "selection-count-mismatch",
+                lambda m: m["workspace_repositories"]["selection"].__setitem__(
+                    "captured_files", 2
+                ),
+            ),
+            (
+                "selection-missing-field",
+                lambda m: m["workspace_repositories"]["selection"].pop(
+                    "captured_files"
+                ),
+            ),
+            (
+                "selection-wrong-kind",
+                lambda m: m["workspace_repositories"]["selection"].__setitem__(
+                    "kind", "wrong"
+                ),
+            ),
+        ]
+        for label, mutate in selection_cases:
+            payload = fetch_case(
+                label,
+                self.ws_subset_index,
+                self.ws_repo,
+                self.snap_subset,
+                mutate,
+            )
+            self.assertIsNone(payload["selection"])
+            repos = {repo["mount"]: repo for repo in payload["repositories"]}
+            self.assertEqual(set(repos), {"mount-one"})
+            self.assertEqual(repos["mount-one"]["revision"], self.commit_m1)
+        payload = fetch_case(
+            "selection-null-normal",
+            self.ws_subset_index,
+            self.ws_repo,
+            self.snap_subset,
+            lambda m: m["workspace_repositories"].__setitem__("selection", None),
+        )
+        self.assertIsNone(payload["selection"])
+        self.assertEqual(
+            [repo["mount"] for repo in payload["repositories"]], ["mount-one"]
+        )
 
     def test_workspace_schema_mutations_semantic_oracle_and_openapi(self) -> None:
         validator = VALIDATORS["workspace"]

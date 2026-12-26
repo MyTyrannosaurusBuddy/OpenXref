@@ -29,7 +29,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 use tower::ServiceBuilder;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -8548,22 +8548,415 @@ fn unknown_source_revision(reason: &str) -> Value {
     })
 }
 
+const UNKNOWN_SOURCE_REVISION_KEYS: [&str; 7] = [
+    "schema_version",
+    "kind",
+    "status",
+    "commit",
+    "observed_head",
+    "dirty",
+    "reason",
+];
+const CAPTURED_SOURCE_REVISION_KEYS: [&str; 8] = [
+    "schema_version",
+    "kind",
+    "status",
+    "commit",
+    "observed_head",
+    "dirty",
+    "reason",
+    "capture",
+];
+const FULL_CAPTURE_KEYS: [&str; 16] = [
+    "captured_files",
+    "matched_head_blobs",
+    "modified_in_index_count",
+    "modified_in_index",
+    "modified_in_index_truncated",
+    "untracked_in_index_count",
+    "untracked_in_index",
+    "untracked_in_index_truncated",
+    "worktree_dirty_count",
+    "worktree_dirty_sample",
+    "worktree_dirty_sample_truncated",
+    "head_before",
+    "head_after",
+    "head_changed_during_capture",
+    "worktree_changed_during_capture",
+    "source_fingerprint",
+];
+const MINIMAL_CAPTURE_KEYS: [&str; 2] = ["captured_files", "source_fingerprint"];
+const REVISION_OVERRIDE_KEYS: [&str; 3] = ["source", "form", "declared_revision"];
+const SELECTION_KEYS: [&str; 5] = [
+    "schema_version",
+    "kind",
+    "mode",
+    "selected_mounts",
+    "captured_files",
+];
+
+fn value_has_exact_keys(value: &Value, keys: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+    })
+}
+
+fn valid_git_commit_id(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_source_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn optional_commit_field(value: Option<&Value>) -> Option<Option<&str>> {
+    match value {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) if valid_git_commit_id(text) => Some(Some(text.as_str())),
+        _ => None,
+    }
+}
+
+fn optional_bool_field(value: Option<&Value>) -> Option<Option<bool>> {
+    match value {
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(flag)) => Some(Some(*flag)),
+        _ => None,
+    }
+}
+
+fn capture_sample_tuple(
+    capture: &Map<String, Value>,
+    sample_key: &str,
+    count_key: &str,
+    trunc_key: &str,
+) -> Option<(usize, u64, bool)> {
+    let sample = capture.get(sample_key)?.as_array()?;
+    if !sample.iter().all(Value::is_string) {
+        return None;
+    }
+    let count = capture.get(count_key)?.as_u64()?;
+    let truncated = capture.get(trunc_key)?.as_bool()?;
+    Some((sample.len(), count, truncated))
+}
+
+/// Production's build_source_revision sorts paths and takes min(count, 50)
+/// with truncated = count > 50; samples cannot exceed the captured file count.
+fn valid_index_capture_sample(
+    capture: &Map<String, Value>,
+    sample_key: &str,
+    count_key: &str,
+    trunc_key: &str,
+    captured_files: u64,
+) -> Option<u64> {
+    let (sample_len, count, truncated) =
+        capture_sample_tuple(capture, sample_key, count_key, trunc_key)?;
+    if sample_len > 50 || count > captured_files {
+        return None;
+    }
+    if truncated {
+        if sample_len != 50 || count <= 50 {
+            return None;
+        }
+    } else if count != sample_len as u64 {
+        return None;
+    }
+    Some(count)
+}
+
+/// build_source_revision samples the *before* worktree status (first 20)
+/// while count=max(before.len, after.len). Capture-time growth can therefore
+/// legally produce a short/empty sample with truncated=true, but count is
+/// never below the sampled length and truncated is exactly count > len.
+fn valid_worktree_capture_sample(capture: &Map<String, Value>) -> Option<(usize, u64)> {
+    let (sample_len, count, truncated) = capture_sample_tuple(
+        capture,
+        "worktree_dirty_sample",
+        "worktree_dirty_count",
+        "worktree_dirty_sample_truncated",
+    )?;
+    if sample_len > 20 || count < sample_len as u64 || truncated != (count > sample_len as u64) {
+        return None;
+    }
+    Some((sample_len, count))
+}
+
+fn valid_full_capture(
+    capture: &Value,
+    expected_files: Option<u64>,
+    kind: &str,
+    status: &str,
+    commit: Option<&str>,
+    observed_head: Option<&str>,
+    dirty: Option<bool>,
+) -> bool {
+    if !value_has_exact_keys(capture, &FULL_CAPTURE_KEYS) {
+        return false;
+    }
+    let Some(capture) = capture.as_object() else {
+        return false;
+    };
+    let Some(captured_files) = capture.get("captured_files").and_then(Value::as_u64) else {
+        return false;
+    };
+    // Full build_source_revision captures are only produced for non-empty
+    // captured file sets (empty mounts use unverified minimal provenance).
+    if captured_files == 0 || expected_files.is_some_and(|expected| expected != captured_files) {
+        return false;
+    }
+    let Some(matched) = capture.get("matched_head_blobs").and_then(Value::as_u64) else {
+        return false;
+    };
+    if matched > captured_files {
+        return false;
+    }
+    let Some(modified_count) = valid_index_capture_sample(
+        capture,
+        "modified_in_index",
+        "modified_in_index_count",
+        "modified_in_index_truncated",
+        captured_files,
+    ) else {
+        return false;
+    };
+    let Some(untracked_count) = valid_index_capture_sample(
+        capture,
+        "untracked_in_index",
+        "untracked_in_index_count",
+        "untracked_in_index_truncated",
+        captured_files,
+    ) else {
+        return false;
+    };
+    let Some((worktree_sample_len, worktree_count)) = valid_worktree_capture_sample(capture) else {
+        return false;
+    };
+    let Some(head_before) = optional_commit_field(capture.get("head_before")) else {
+        return false;
+    };
+    let Some(head_after) = optional_commit_field(capture.get("head_after")) else {
+        return false;
+    };
+    let Some(head_changed) = capture
+        .get("head_changed_during_capture")
+        .and_then(Value::as_bool)
+    else {
+        return false;
+    };
+    if head_changed != (head_before != head_after) {
+        return false;
+    }
+    let Some(worktree_changed) = capture
+        .get("worktree_changed_during_capture")
+        .and_then(Value::as_bool)
+    else {
+        return false;
+    };
+    // Stable before==after status gives count=len and sample=min(count,20);
+    // only capture-time change can legitimately produce a shorter sample.
+    if !worktree_changed && worktree_sample_len as u64 != worktree_count.min(20) {
+        return false;
+    }
+    let Some(fingerprint) = capture.get("source_fingerprint").and_then(Value::as_str) else {
+        return false;
+    };
+    if !valid_source_fingerprint(fingerprint) {
+        return false;
+    }
+    let counts_match = matched
+        .checked_add(modified_count)
+        .and_then(|sum| sum.checked_add(untracked_count))
+        == Some(captured_files);
+    match (kind, status) {
+        ("git", "clean") => {
+            let Some(commit_id) = commit else {
+                return false;
+            };
+            observed_head == Some(commit_id)
+                && dirty == Some(false)
+                && head_before == Some(commit_id)
+                && head_after == Some(commit_id)
+                && !head_changed
+                && !worktree_changed
+                && matched == captured_files
+                && modified_count == 0
+                && untracked_count == 0
+                && worktree_count == 0
+        }
+        ("git", "dirty") => {
+            commit.is_none()
+                && observed_head.is_some_and(|observed| {
+                    head_before == Some(observed) && head_after == Some(observed)
+                })
+                && dirty == Some(true)
+                && !head_changed
+                && !worktree_changed
+                && counts_match
+                && (worktree_count > 0
+                    || modified_count > 0
+                    || untracked_count > 0
+                    || matched != captured_files)
+        }
+        ("git", "unknown") => {
+            commit.is_none()
+                && dirty.is_none()
+                && observed_head.is_none_or(|observed| head_before == Some(observed))
+                && (!worktree_changed || worktree_count >= 1)
+                && (counts_match || (matched == 0 && modified_count == 0 && untracked_count == 0))
+        }
+        ("directory", "unknown") => {
+            commit.is_none()
+                && observed_head.is_none()
+                && dirty.is_none()
+                && head_before.is_none()
+                && head_after.is_none()
+                && !head_changed
+                && !worktree_changed
+                && matched == 0
+                && modified_count == 0
+                && untracked_count == 0
+                && worktree_count == 0
+        }
+        _ => false,
+    }
+}
+
+fn valid_source_revision(value: &Value, expected_files: Option<u64>) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return false;
+    }
+    let Some(kind) = object.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(status) = object.get("status").and_then(Value::as_str) else {
+        return false;
+    };
+    // Existing constructed legacy/unsupported fallback shape (7 fields, no
+    // capture). This is not a verbatim malformed pass-through.
+    if value_has_exact_keys(value, &UNKNOWN_SOURCE_REVISION_KEYS) {
+        return kind == "unknown"
+            && status == "unknown"
+            && object.get("commit").is_some_and(Value::is_null)
+            && object.get("observed_head").is_some_and(Value::is_null)
+            && object.get("dirty").is_some_and(Value::is_null)
+            && object
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.is_empty());
+    }
+    if !value_has_exact_keys(value, &CAPTURED_SOURCE_REVISION_KEYS) {
+        return false;
+    }
+    let Some(reason) = object.get("reason").and_then(Value::as_str) else {
+        return false;
+    };
+    if reason.is_empty() {
+        return false;
+    }
+    let Some(commit) = optional_commit_field(object.get("commit")) else {
+        return false;
+    };
+    let Some(observed_head) = optional_commit_field(object.get("observed_head")) else {
+        return false;
+    };
+    let Some(dirty) = optional_bool_field(object.get("dirty")) else {
+        return false;
+    };
+    let Some(capture_value) = object.get("capture") else {
+        return false;
+    };
+    let Some(capture) = capture_value.as_object() else {
+        return false;
+    };
+    let Some(captured_files) = capture.get("captured_files").and_then(Value::as_u64) else {
+        return false;
+    };
+    if expected_files.is_some_and(|expected| expected != captured_files) {
+        return false;
+    }
+    let Some(fingerprint) = capture.get("source_fingerprint").and_then(Value::as_str) else {
+        return false;
+    };
+    if !valid_source_fingerprint(fingerprint) {
+        return false;
+    }
+    if value_has_exact_keys(capture_value, &MINIMAL_CAPTURE_KEYS) {
+        return kind == "unknown"
+            && status == "unknown"
+            && commit.is_none()
+            && observed_head.is_none()
+            && dirty.is_none();
+    }
+    valid_full_capture(
+        capture_value,
+        expected_files,
+        kind,
+        status,
+        commit,
+        observed_head,
+        dirty,
+    )
+}
+
 fn normalized_source_revision(
     value: Option<&Value>,
+    expected_files: Option<u64>,
     unsupported_reason: &str,
     missing_reason: &str,
 ) -> Value {
     match value {
-        Some(v)
-            if v.get("schema_version").and_then(Value::as_u64) == Some(1)
-                && v.get("kind").and_then(Value::as_str).is_some()
-                && v.get("status").and_then(Value::as_str).is_some() =>
-        {
-            v.clone()
-        }
+        Some(value) if valid_source_revision(value, expected_files) => value.clone(),
         Some(_) => unknown_source_revision(unsupported_reason),
         None => unknown_source_revision(missing_reason),
     }
+}
+
+fn valid_workspace_repository_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_control)
+}
+
+/// Builder mount paths are normalized workspace-relative paths produced by
+/// clean_project_path (no absolute/colon/backslash/`.`/`..`/empty segments).
+fn valid_workspace_mount(mount: &str) -> bool {
+    if mount.is_empty()
+        || mount.chars().any(char::is_control)
+        || mount.starts_with('/')
+        || mount.contains('\\')
+        || mount.contains(':')
+    {
+        return false;
+    }
+    mount
+        .split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn valid_revision_override(value: &Value) -> bool {
+    if !value_has_exact_keys(value, &REVISION_OVERRIDE_KEYS) {
+        return false;
+    }
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.get("source").and_then(Value::as_str) != Some("local_manifest")
+        || object.get("form").and_then(Value::as_str) != Some("extend_project")
+    {
+        return false;
+    }
+    let Some(declared_revision) = object.get("declared_revision").and_then(Value::as_str) else {
+        return false;
+    };
+    // Matches parse_extend_project: trimmed non-empty, <=1024 UTF-8 bytes
+    // and no control characters.
+    !declared_revision.trim().is_empty()
+        && declared_revision.len() <= 1024
+        && !declared_revision.chars().any(char::is_control)
 }
 
 fn legacy_workspace_repositories(
@@ -8610,7 +9003,14 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
             "generation manifest has an unsupported workspace_repositories block; rebuild to capture it",
         );
     };
+    if entries.is_empty() {
+        return legacy_workspace_repositories(
+            searcher,
+            "generation manifest has a malformed workspace_repositories entry; rebuild to capture it",
+        );
+    }
     let mut repositories = Vec::with_capacity(entries.len());
+    let mut seen_mounts = HashSet::with_capacity(entries.len());
     for entry in entries {
         let (Some(name), Some(mount), Some(files)) = (
             entry.get("name").and_then(Value::as_str),
@@ -8622,24 +9022,24 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
                 "generation manifest has a malformed workspace_repositories entry; rebuild to capture it",
             );
         };
+        if !valid_workspace_repository_name(name)
+            || !valid_workspace_mount(mount)
+            || !seen_mounts.insert(mount.to_string())
+        {
+            return legacy_workspace_repositories(
+                searcher,
+                "generation manifest has a malformed workspace_repositories entry; rebuild to capture it",
+            );
+        }
         let source = normalized_source_revision(
             entry.get("source_revision"),
+            Some(files),
             "repository source_revision block is unsupported",
             "repository source_revision block is missing",
         );
         let revision_override = match entry.get("revision_override") {
             None | Some(Value::Null) => Value::Null,
-            Some(value)
-                if value.as_object().is_some_and(|object| object.len() == 3)
-                    && value.get("source").and_then(Value::as_str) == Some("local_manifest")
-                    && value.get("form").and_then(Value::as_str) == Some("extend_project")
-                    && value
-                        .get("declared_revision")
-                        .and_then(Value::as_str)
-                        .is_some_and(|revision| !revision.is_empty()) =>
-            {
-                value.clone()
-            }
+            Some(value) if valid_revision_override(value) => value.clone(),
             Some(_) => {
                 return legacy_workspace_repositories(
                     searcher,
@@ -8677,9 +9077,9 @@ fn workspace_repositories_in(searcher: &Searcher) -> Result<Vec<Value>, ApiError
 
 /// Optional explicit manifest mount-subset metadata (#127). Legacy/no-selector
 /// manifests have no selection block and expose `null`; malformed/unsupported
-/// selection blocks are not treated as a selection (repositories handling above
-/// stays authoritative).
-fn workspace_selection_in(searcher: &Searcher) -> Value {
+/// selection blocks, or selectors inconsistent with the normalized
+/// repositories and file counts, are not treated as a selection.
+fn workspace_selection_in(searcher: &Searcher, repositories: &[Value]) -> Value {
     let Some(selection) = searcher
         .workspace_repositories_metadata()
         .and_then(|meta| meta.get("selection"))
@@ -8687,28 +9087,65 @@ fn workspace_selection_in(searcher: &Searcher) -> Value {
     else {
         return Value::Null;
     };
-    let valid_mounts = selection
-        .get("selected_mounts")
-        .and_then(Value::as_array)
-        .is_some_and(|mounts| {
-            !mounts.is_empty()
-                && mounts
-                    .iter()
-                    .all(|mount| mount.as_str().is_some_and(|value| !value.is_empty()))
-        });
-    let valid = selection.get("schema_version").and_then(Value::as_u64) == Some(1)
-        && selection.get("kind").and_then(Value::as_str) == Some("openxref-manifest-mount-subset")
-        && selection.get("mode").and_then(Value::as_str) == Some("explicit_mounts")
-        && valid_mounts
-        && selection
-            .get("captured_files")
-            .and_then(Value::as_u64)
-            .is_some();
-    if valid {
-        selection.clone()
-    } else {
-        Value::Null
+    if !value_has_exact_keys(selection, &SELECTION_KEYS) {
+        return Value::Null;
     }
+    let Some(object) = selection.as_object() else {
+        return Value::Null;
+    };
+    if object.get("schema_version").and_then(Value::as_u64) != Some(1)
+        || object.get("kind").and_then(Value::as_str) != Some("openxref-manifest-mount-subset")
+        || object.get("mode").and_then(Value::as_str) != Some("explicit_mounts")
+    {
+        return Value::Null;
+    }
+    let Some(raw_mounts) = object.get("selected_mounts").and_then(Value::as_array) else {
+        return Value::Null;
+    };
+    if raw_mounts.is_empty() {
+        return Value::Null;
+    }
+    let mut selected_mounts = Vec::with_capacity(raw_mounts.len());
+    for raw_mount in raw_mounts {
+        let Some(mount) = raw_mount.as_str() else {
+            return Value::Null;
+        };
+        if !valid_workspace_mount(mount) {
+            return Value::Null;
+        }
+        selected_mounts.push(mount);
+    }
+    if !selected_mounts.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Value::Null;
+    }
+    let Some(captured_files) = object.get("captured_files").and_then(Value::as_u64) else {
+        return Value::Null;
+    };
+    let mut repo_mounts = Vec::with_capacity(repositories.len());
+    let mut summed_files: u64 = 0;
+    for repository in repositories {
+        let Some(mount) = repository.get("mount").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let Some(files) = repository.get("files").and_then(Value::as_u64) else {
+            return Value::Null;
+        };
+        repo_mounts.push(mount);
+        let Some(next) = summed_files.checked_add(files) else {
+            return Value::Null;
+        };
+        summed_files = next;
+    }
+    if repo_mounts != selected_mounts || captured_files != summed_files {
+        return Value::Null;
+    }
+    json!({
+        "schema_version": 1,
+        "kind": "openxref-manifest-mount-subset",
+        "mode": "explicit_mounts",
+        "selected_mounts": selected_mounts,
+        "captured_files": captured_files,
+    })
 }
 
 fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, ApiError> {
@@ -8716,15 +9153,17 @@ fn v1_workspace_in(searcher: &Searcher, p: V1Workspace) -> Result<Json<Value>, A
     let repositories = workspace_repositories_in(searcher)?;
     let source_revision = normalized_source_revision(
         searcher.source_revision_metadata(),
+        Some(searcher.file_count() as u64),
         "generation manifest has an unsupported source_revision block",
         "legacy generation manifest has no source_revision provenance; rebuild to capture it",
     );
+    let selection = workspace_selection_in(searcher, &repositories);
     let build = xref_index::build_info();
     Ok(Json(json!({
         "snapshot_id": searcher.snapshot_id(),
         "generation": searcher.generation(),
         "repositories": repositories,
-        "selection": workspace_selection_in(searcher),
+        "selection": selection,
         // These are different identities: the builder commit is the tool, not
         // the corpus revision.
         "source_revision": source_revision,

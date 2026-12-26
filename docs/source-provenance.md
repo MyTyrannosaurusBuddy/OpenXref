@@ -221,6 +221,63 @@ xref index <WORKSPACE> -o <INDEX> --mount a --mount a/tools --json
   - 复现：`cargo test -p xref-index --test workspace_mount_subset`、
     `cargo test -p xref-cli --test manifest_subset`。
 
+## 已加载 workspace provenance 元数据的 fail-closed 归一化（#192）
+
+`GET /api/v1/workspace` 仍只读取已加载的 immutable generation manifest，不
+查询 live Git、不修改旧 manifest；但不再把任意 version1 header 原样透传为
+可信身份：
+
+- **`source_revision`**（顶层与每 repository 共用；生产构造结果为 7 字段
+  `unknown`、完整 16 字段 capture 或未验证 mount 的 minimal 2 字段 capture）：
+  - 原样接受 exact 7 字段 constructed unknown（无 capture，kind/status unknown，
+    commit/observed_head/dirty=null，非空 reason）、exact 8 字段 + full 16
+    字段 capture（`git` clean/dirty/unknown 或 `directory` unknown）及 exact
+    8 字段 + minimal 2 字段 capture（`kind/status=unknown`）。
+  - 完整校验：schema_version=1、字段精确集合（不保留 extra/forward 字段）、
+    kind/status 组合、40/64 位 hex Git object id、64 位小写 hex Blake3
+    fingerprint、clean commit==observed_head/head_before/head_after 且
+    dirty=false、dirty commit=null/observed_head 稳定/dirty=true、unknown
+    commit/dirty=null 且 observed_head 与 head_before 基本一致、directory 全
+    null；capture 的 captured_files 必须等于该仓库 `files`（顶层等于实际索引
+    文件数），modified/untracked sample 为 `min(count,50)` 且
+    `truncated == count > 50`，worktree_dirty_sample 取 before 前 20 条而
+    `count=max(before.len, after.len)`，因此允许捕获期增长产生空/短 sample +
+    `truncated=true`（校验 `len<=20 && count>=len && truncated==(count>len)`；
+    `worktree_changed_during_capture=false` 时 before==after，要求
+    `len==min(count,20)` 的精确长度），head_changed 与 head_before/head_after
+    一致。clean/dirty 的 matched+modified+untracked 计数和 captured_files 对拍；
+    git/dirty 必须确有 dirty/内容差异。
+  - 任何 version1 partial、extra 字段、坏 OID/fingerprint/count、不一致
+    coupling、不支持 kind/status/version 一律按既有 `unknown_source_revision`
+    契约降级为 exact 7 字段 unknown；按 repository 独立降级，保留该 entry 的
+    name/mount/files/revision_override，并同步派生 `revision="unknown"`、
+    `revision_status="unknown"`、observed_head/dirty=null、reason 与
+    source_revision 一致；其它正常 repository 不受影响。
+- **workspace_repositories entries**：entry 缺字段/空或含控制字符的 name、
+  非规范化/非法 mount、重复 mount、`files` 非 u64、空 repositories 列表，
+  以及不合法 `revision_override`（非闭集 3 字段、非 local_manifest/
+  extend_project、声明为空/空白、UTF-8 字节超过 1024 或含控制字符）仍使用既有
+  整块 `legacy_workspace_repositories` fallback（mount=null、repo_counts 计数、
+  unknown/安全 reason）。同名异 mount 与合法 override 保持不变；override 只作
+  声明元数据，绝不成为实际 revision。
+- **`selection`**：必须是 exact 5 字段、version=1、kind
+  `openxref-manifest-mount-subset`、mode `explicit_mounts`、非空且严格升序
+  （去重、排序）的规范化 mount 列表，且与已归一化 repositories 的 mount 顺序
+  完全一致、`captured_files` 等于 repositories `files` 之和；否则返回 `null`。
+  无 selection / legacy / repositories 整块 fallback 时均为 `null`（正常无
+  选择器路径）。不因复制 manifest 自报 summary 而相信其身份。
+- **范围/兼容**：不改 loader 原生兼容性判断（不兼容 index format 仍拒绝
+  加载，不因 metadata 容错而放宽）；不新增 route/MCP/Web/index format 字段；
+  正常 builder clean/dirty/unknown/full/non-Git/minimal、A/B 固定代与 pin/
+  rollback、同名异 mount、override、subset selection、捕获期 worktree 状态
+  变化保持原值和真实 Git 身份。
+
+测试：`crates/xref-server/tests/workspace_provenance_normalization.rs`（真实
+Git/.repo/SQLite index copy + manifest-only 变异 + 真实 TCP GET/HEAD、pin/
+rollback typed 409）；`tools/test_api_v1_schema.py` `WorkspaceContractHttpSchemaTest`
+新增 #192 真实 HTTP 反例与 oracle 同步（旧 intermediate fixture 改为断言
+fail-closed 降级）。
+
 ## 捕获与 no-op 判定
 
 捕获流程在读取/哈希文件前后各观测一次 Git 状态（`GIT_OPTIONAL_LOCKS=0`）：

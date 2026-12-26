@@ -630,11 +630,13 @@ paths:
         revision_override (null or supported local_manifest extend_project
         declaration metadata only, never actual commit identity) and the
         repository source_revision block. Legacy manifests without
-        workspace_repositories or with unsupported/malformed blocks fall back
-        to repo_counts() with explicit unknown/legacy reason and
-        source_revision unknown-without-capture; malformed/unsupported
-        selection blocks become null; unsupported/missing top-level
-        source_revision degrades to unknown without reading live Git.
+        workspace_repositories or with unsupported/malformed blocks/entries or
+        invalid revision_override fall back to repo_counts() with explicit
+        unknown/legacy reason and source_revision unknown-without-capture;
+        malformed/unsupported/inconsistent selection blocks become null;
+        unsupported/missing/malformed top-level or per-repository
+        source_revision degrades to the exact 7-field unknown without reading
+        live Git (#192).
         runtime_build is the running binary build and is not corpus revision.
         This path is registered with GET only and has no explicit HEAD 405
         handler: axum's GET MethodRouter also matches HEAD, runs the same

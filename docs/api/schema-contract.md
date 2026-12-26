@@ -909,27 +909,23 @@ as GET with an empty body.
     shape constructed by `unknown_source_revision`: const `schema_version=1`,
     `kind="unknown"`, `status="unknown"`, null commit/observed_head/dirty and
     non-empty reason. Used by legacy manifests and unsupported/missing blocks.
-  - `capturedRevision` is intentionally permissive because production
-    `normalized_source_revision` validates only `schema_version == 1` plus
-    string `kind`/`status`, then returns the manifest object verbatim (`v.clone`)
-    without normalizing, filling or stripping anything. Schema requires those
-    three header fields and type-constrains known optional fields (`commit`/
-    `observed_head` string|null, `dirty` bool|null, `reason` string|null,
-    `capture` object with optional typed known fields); `additionalProperties:
-    true` at revision/capture level preserves loadable forward-compatible fields
-    and partial/intermediate capture shapes. The root union is `anyOf` because
-    a header-valid unknown-shaped object is also a valid pass-through. Strict
-    clean/dirty/commit==observed_head, full 16-field/minimal 2-field capture
-    shape, sample bounds/equations, full 40/64-hex Git commit-id format
-    (commit/observed_head/head_before/head_after and non-unknown repository
-    revision/observed_head) and 64-lowercase-hex blake3 fingerprint checks are
-    enforced unconditionally by the semantic helper (format checks do not
-    require an expected payload) and by exact manifest/raw-Git oracle
-    comparison on supported production builder shapes, not by rejecting
-    loadable pass-through fields statically; real intermediate 5-field capture
-    + extra field and header-only repository source fixtures prove acceptance,
-    while schema-valid short/nonhex commit or fingerprint mutations are rejected
-    by the helper.
+  - `capturedRevision` (#192 production normalization): production
+    `normalized_source_revision` accepts only exact 8-field + full 16-field
+    capture (git clean/dirty/unknown or directory unknown) or exact 8-field +
+    minimal 2-field capture (kind/status unknown unverified mount); the exact
+    7-field unknown legacy shape is retained. Version-1 partial/extra, bad
+    OID/fingerprint/count/coupling or unsupported kind/status/version is
+    replaced by the constructed 7-field unknown instead of being cloned
+    verbatim or preserving extra fields. Full/minimal `captured_files` must
+    match repository `files` (or top-level actual file count), and clean/dirty/
+    unknown null/identity/observed-head and capture sample/count/trunc/head
+    equations plus 40/64-hex commit ids and 64-lowercase-hex blake3
+    fingerprint are enforced by production. The semantic helper and exact
+    manifest/raw-Git oracle additionally enforce formats and full expected
+    payload equality. Note: the permissive `capturedRevision` definition in
+    `workspace-response.schema.json` is the #190 transitional schema, to be
+    tightened by #190 acceptance; real 200 responses no longer pass through
+    pseudo-clean/partial shapes.
 - **`repositories[]`** (closed 10 fields): `name` non-empty, `mount` non-empty
   string or null (null only legacy fallback), `files` u64, `revision` string
   (`"unknown"` or actual captured commit; strict Git identity checked against
@@ -959,7 +955,9 @@ as GET with an empty body.
   max(before.len,after.len), so capture-time growth can legally have
   truncated=true with an empty/short sample, e.g. before=[] after=[late.c] ->
   sample=[],count=1,truncated=true; reduction before=[early.c] after=[] ->
-  sample len=1,count=1,truncated=false; both real wrapper fixtures tested);
+  sample len=1,count=1,truncated=false; both real wrapper fixtures tested;
+  worktree_changed=false requires exact len==min(count,20), with stable dirty
+  short-sample mutations rejected);
   terminal-LF mutations in commit/observed_head/head_before/head_after/
   source_fingerprint and consistent identity pollution are rejected by helper
   length/character checks; repository mount uniqueness; selection mounts sorted
@@ -990,10 +988,13 @@ as GET with an empty body.
   capture and unsupported workspace_repositories block degradation, malformed
   workspace_repositories entry degradation, unsupported revision_override
   degradation, missing per-repository source_revision degradation, bad
-  selection -> null, real loadable intermediate top-level captured revision
-  (partial 5-field capture + extra forward fields) and header-only repository
-  captured revision (missing optional fields -> revision_status clean/revision
-  unknown/observed_head/dirty/reason null), real deterministic Git-wrapper
+  selection -> null; #192 real loadable partial/extra top-level capture and
+  header-only repository clean normalize to exact 7-field unknown (dropping
+  forward fields), bad OID/fingerprint/count and empty/control name,
+  duplicate/invalid mount, invalid override (control / UTF-8 >1024 bytes /
+  blank), and selection extra/duplicate/unsorted/unknown/count mismatch become
+  legacy fallback or null while normal same-name mounts/override/subset stay,
+  real deterministic Git-wrapper
   capture-time before->after worktree status growth (before=[] after=[late.c]
   -> sample=[],count=1,truncated=true) and reduction (before=[early.c]
   after=[] -> sample len=1,count=1,truncated=false) with status unknown/
