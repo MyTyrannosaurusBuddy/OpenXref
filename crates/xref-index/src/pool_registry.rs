@@ -178,6 +178,35 @@ pub struct RetainedPoolRegistry {
     state: Mutex<RegistryState>,
 }
 
+/// Drop guard for one in-flight cold-load slot. Normal completion removes the
+/// slot explicitly before publishing state; this guard only matters on panic
+/// unwinding, where it clears the in-flight reservation so a panicking loader
+/// cannot permanently leak capacity. It never touches the default pointer,
+/// resident pools, or any external reader lease.
+struct LoadingSlot<'a> {
+    registry: &'a RetainedPoolRegistry,
+    generation: String,
+}
+
+impl<'a> LoadingSlot<'a> {
+    fn new(registry: &'a RetainedPoolRegistry, generation: &str) -> Self {
+        Self {
+            registry,
+            generation: generation.to_string(),
+        }
+    }
+}
+
+impl Drop for LoadingSlot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.registry.lock_state();
+        let was_loading = state.loading.remove(&self.generation);
+        if was_loading && std::thread::panicking() {
+            state.metrics.load_failures_total += 1;
+        }
+    }
+}
+
 fn validate_generation_pin(generation: &str) -> Result<(), PoolRegistryError> {
     let invalid = |reason: &str| PoolRegistryError::InvalidGeneration {
         generation: generation.to_string(),
@@ -313,6 +342,7 @@ impl RetainedPoolRegistry {
             }
             self.reserve_load_slot_locked(&mut state, generation)?;
         }
+        let _loading_slot = LoadingSlot::new(self, generation);
         let (pool, duration_micros) = self.load_pool(generation);
         let mut state = self.lock_state();
         state.loading.remove(generation);
@@ -377,6 +407,7 @@ impl RetainedPoolRegistry {
             }
             self.reserve_load_slot_locked(&mut state, generation)?;
         }
+        let _loading_slot = LoadingSlot::new(self, generation);
         let (pool, duration_micros) = self.load_pool(generation);
         let mut state = self.lock_state();
         state.loading.remove(generation);
@@ -518,6 +549,7 @@ impl RetainedPoolRegistry {
             true
         };
         debug_assert!(needs_load);
+        let _loading_slot = LoadingSlot::new(self, target);
         let (pool, duration_micros) = self.load_pool(target);
         let mut state = self.lock_state();
         state.loading.remove(target);
@@ -714,7 +746,10 @@ impl RetainedPoolRegistry {
 
     fn load_pool(&self, generation: &str) -> (anyhow::Result<Arc<SearcherPool>>, u64) {
         #[cfg(test)]
-        test_hooks::maybe_pause_load(&self.index_dir, generation);
+        {
+            test_hooks::maybe_pause_load(&self.index_dir, generation);
+            test_hooks::maybe_panic_load(&self.index_dir, generation);
+        }
         let started = Instant::now();
         let result = SearcherPool::open_generation_with_required_lease(
             &self.index_dir,
@@ -782,6 +817,40 @@ mod test_hooks {
             let _ = pause.entered_tx.send(());
             let receiver = pause.release_rx.lock().unwrap();
             let _ = receiver.recv();
+        }
+    }
+
+    fn panic_slot() -> &'static Mutex<Option<(PathBuf, String)>> {
+        static PANIC: OnceLock<Mutex<Option<(PathBuf, String)>>> = OnceLock::new();
+        PANIC.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Arm a one-shot panic inside the real load path for one index root and
+    /// generation. Used only to verify the LoadingSlot drop guard on unwind.
+    pub(crate) fn arm_load_panic(index_dir: &Path, generation: &str) {
+        *panic_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((index_dir.to_path_buf(), generation.to_string()));
+    }
+
+    pub(crate) fn maybe_panic_load(index_dir: &Path, generation: &str) {
+        let armed = {
+            let mut guard = panic_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|(dir, gen)| dir == index_dir && gen == generation)
+            {
+                guard.take();
+                true
+            } else {
+                false
+            }
+        };
+        if armed {
+            panic!("injected test-only panic during load of generation '{generation}'");
         }
     }
 }
@@ -1189,6 +1258,85 @@ mod tests {
         assert_eq!(status.load_attempts_total, 1);
         assert_eq!(status.load_successes_total, 1);
         assert_eq!(lease_files(index.path(), &gen_a).len(), 1);
+    }
+
+    #[test]
+    fn load_panic_clears_loading_slot_and_does_not_leak_capacity() {
+        let _serial = pause_test_serial();
+        let (_root, index, gen_a, gen_b, _gen_c) = build_fixture();
+        let registry = Arc::new(RetainedPoolRegistry::with_default_options(index.path()).unwrap());
+        let pool_a = registry.initialize_default(&gen_a).unwrap();
+        assert_eq!(lease_files(index.path(), &gen_a).len(), 1);
+
+        test_hooks::arm_load_panic(index.path(), &gen_b);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            registry.switch_default(&gen_a, &gen_b)
+        }));
+        assert!(panicked.is_err(), "armed load panic must unwind");
+        let status = registry.status();
+        assert_status_gauges(&status, Some(&gen_a), &[gen_a.as_str()], &[], 1);
+        assert_eq!(status.load_attempts_total, 2);
+        assert_eq!(status.load_successes_total, 1);
+        assert_eq!(status.load_failures_total, 1);
+        assert_eq!(status.load_discarded_total, 0);
+        assert_eq!(status.switch_committed_total, 0);
+        assert_eq!(status.expected_mismatch_rejections_total, 0);
+        assert_eq!(status.capacity_rejections_total, 0);
+        assert!(registry.get_resident(&gen_b).unwrap().is_none());
+        assert!(lease_files(index.path(), &gen_b).is_empty());
+        assert!(Arc::ptr_eq(&registry.default_pool().unwrap(), &pool_a));
+
+        // Capacity was not consumed by the unwound in-flight load: B can now
+        // load and A->B can commit normally, still within the default 2 slots.
+        let pool_b = registry.pin_generation(&gen_b).unwrap();
+        assert_eq!(pool_b.snapshot_id(), gen_b);
+        assert_eq!(lease_files(index.path(), &gen_b).len(), 1);
+        let report = registry.switch_default(&gen_a, &gen_b).unwrap();
+        assert_eq!(report.new_generation, gen_b);
+        assert!(report.target_reused_resident);
+        assert!(Arc::ptr_eq(&report.pool, &pool_b));
+        let status = registry.status();
+        assert_status_gauges(
+            &status,
+            Some(&gen_b),
+            &[gen_a.as_str(), gen_b.as_str()],
+            &[],
+            1,
+        );
+        assert_eq!(status.load_attempts_total, 3);
+        assert_eq!(status.load_successes_total, 2);
+        assert_eq!(status.load_failures_total, 1);
+        assert_eq!(status.switch_committed_total, 1);
+        assert_eq!(status.reserved_sqlite_connections, 2);
+
+        // The same guard also protects initialize_default on an empty
+        // registry: panic clears loading and leaves the default uninitialized.
+        let registry = Arc::new(RetainedPoolRegistry::with_default_options(index.path()).unwrap());
+        test_hooks::arm_load_panic(index.path(), &gen_a);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            registry.initialize_default(&gen_a)
+        }));
+        assert!(panicked.is_err(), "armed initialize panic must unwind");
+        let status = registry.status();
+        assert_status_gauges(&status, None, &[], &[], 1);
+        assert_eq!(status.load_attempts_total, 1);
+        assert_eq!(status.load_successes_total, 0);
+        assert_eq!(status.load_failures_total, 1);
+        assert_eq!(status.reserved_sqlite_connections, 0);
+        assert!(registry.default_generation().is_none());
+        assert!(registry.get_resident(&gen_a).unwrap().is_none());
+
+        // Fresh registry now initializes A cleanly (a separate lease on A is
+        // valid alongside the first registry's A lease in this process).
+        let initialized = registry.initialize_default(&gen_a).unwrap();
+        assert_eq!(initialized.snapshot_id(), gen_a);
+        assert!(initialized.has_reader_lease());
+        let status = registry.status();
+        assert_status_gauges(&status, Some(&gen_a), &[gen_a.as_str()], &[], 1);
+        assert_eq!(status.load_attempts_total, 2);
+        assert_eq!(status.load_successes_total, 1);
+        assert_eq!(status.load_failures_total, 1);
+        assert_eq!(status.load_discarded_total, 0);
     }
 
     #[test]

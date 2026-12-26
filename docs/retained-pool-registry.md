@@ -110,7 +110,12 @@ let status = registry.status();
 
 - registry mutex 只保护内存状态转换（默认指针、resident map、loading 集合、
   审计计数）；所有 `SearcherPool` 加载、lease 获取和 drop 都在锁外，`status()`
-  的 pool 内采样也在释放 registry 锁之后进行。
+  的 pool 内采样也在释放 registry 锁之后进行。每个在途冷加载由 RAII
+  `LoadingSlot` guard 持有到状态转换完成之后：正常/`Err` 路径仍显式清理
+  loading；若加载路径发生 panic unwind，guard 会取得 registry 锁移除该
+  loading 槽位（不持锁调用 Drop，poison-tolerant），保留默认/resident/
+  lease，只将 `load_failures_total` 加一并让 `reserved_sqlite_connections`
+  回落，不会永久泄漏容量。
 - 同一 generation 并发加载：已有在途加载时返回 typed
   `LoadInProgress`（`loading_generations` 可见；带 busy 计数）；不阻塞等待、
   不重复加载。并发加载不同 generation 各自占用一个预留容量槽位，受总上限约束。
@@ -197,14 +202,17 @@ let status = registry.status();
 
 ## 验证覆盖
 
-- `crates/xref-index/src/pool_registry.rs` 单元测试（7 项）覆盖：options 默认/
+- `crates/xref-index/src/pool_registry.rs` 单元测试（8 项）覆盖：options 默认/
   硬上限/非法值与缺失 root 不创建目录；真实 `SearcherPool` 加载的同代并发
   typed busy 与加载预留容量；失败初始化/非法 pin 保持空 registry 与审计计数；
   初始化竞态丢弃失败方 pool 与其 lease；冷切换第二次 expected 校验失败丢弃
   未发布目标而保留新默认；`initialize_default` 接管既有显式 pin 不重载；
   resident 复用、非默认释放、外部 `Arc` 保持 lease、status strong reference
-  精确计数与最后释放后 lease 清理。并发测试的加载暂停钩子仅 `#[cfg(test)]`
-  用于暂停真实 `SearcherPool` 加载（不是 mock pool）。
+  精确计数与最后释放后 lease 清理；真实加载路径 panic unwind 时 RAII
+  `LoadingSlot` 清除 loading 槽位（default/resident 不变、attempts 已计、
+  success 未计、failure 计数与 reserved 回落、容量不永久泄漏、同代重试成功）。
+  并发测试的加载暂停/加载 panic 钩子仅 `#[cfg(test)]` 用于驱动真实
+  `SearcherPool` 加载路径（不是 mock pool），按 index root+generation 匹配。
 - `crates/xref-cli/tests/pool_registry_cli.rs` 真实公开临时 Git A/B/C 测试
   （3 项）覆盖：
   - B 的 manifest 引用 A 的 content pack、C 引用 B pack；dirty worktree 与未来
@@ -228,7 +236,7 @@ let status = registry.status();
     字节不变。
 - 本地 Windows 实跑命令与结果：
   - `cargo test -p xref-index --lib pool_registry::tests:: -- --test-threads=1`
-    → **7 passed**；
+    → **8 passed**；
   - `cargo test -p xref-cli --test pool_registry_cli -- --test-threads=1`
     → **3 passed**；
   - `cargo clippy --locked --workspace --all-targets -- -D warnings` → 通过。
