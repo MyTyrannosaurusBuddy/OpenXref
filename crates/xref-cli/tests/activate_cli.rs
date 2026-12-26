@@ -140,7 +140,22 @@ fn tree_snapshot_excluding(root: &Path, exclude: &[&str]) -> BTreeMap<String, Ve
             } else if file_type.is_dir() {
                 walk(root, &rel_path, exclude, out);
             } else {
-                out.insert(normalized, fs::read(entry.path()).unwrap());
+                match fs::read(entry.path()) {
+                    Ok(bytes) => {
+                        out.insert(normalized, bytes);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        // Permission-negative fixtures deliberately make an
+                        // existing sidecar unreadable; record its metadata
+                        // without hiding any readable bytes or file length.
+                        let meta = entry.metadata().unwrap();
+                        out.insert(
+                            normalized,
+                            format!("unreadable:len={}", meta.len()).into_bytes(),
+                        );
+                    }
+                    Err(error) => panic!("read {}: {error}", entry.path().display()),
+                }
             }
         }
     }
@@ -1590,6 +1605,7 @@ fn activate_cli_unix_sidecar_permissions_and_missing_sidecar_dir_checks() {
         .join(&gen_a)
         .join("index.sqlite-wal");
     let wal1_original = fs::metadata(&wal1).unwrap().permissions();
+    let tree_before_case1 = tree_snapshot_excluding(case1.path(), &[".lock.sqlite"]);
     fs::set_permissions(&wal1, fs::Permissions::from_mode(0o000)).unwrap();
     assert_failed_activation_leaves_index(
         case1.path(),
@@ -1598,6 +1614,11 @@ fn activate_cli_unix_sidecar_permissions_and_missing_sidecar_dir_checks() {
     );
     assert_eq!(fs::metadata(&wal1).unwrap().permissions().mode() & 0o777, 0);
     fs::set_permissions(&wal1, wal1_original).unwrap();
+    assert_eq!(
+        tree_snapshot_excluding(case1.path(), &[".lock.sqlite"]),
+        tree_before_case1,
+        "restored Case 1 tree bytes must match pre-chmod bytes"
+    );
     recover_and_activate(case1.path());
 
     // Case 2: zero-length/readable SHM semantics: SHM chmod 000 fails closed;
@@ -1609,6 +1630,7 @@ fn activate_cli_unix_sidecar_permissions_and_missing_sidecar_dir_checks() {
         .join(&gen_a)
         .join("index.sqlite-shm");
     let shm2_original = fs::metadata(&shm2).unwrap().permissions();
+    let tree_before_case2 = tree_snapshot_excluding(case2.path(), &[".lock.sqlite"]);
     fs::set_permissions(&shm2, fs::Permissions::from_mode(0o000)).unwrap();
     assert_failed_activation_leaves_index(
         case2.path(),
@@ -1617,6 +1639,11 @@ fn activate_cli_unix_sidecar_permissions_and_missing_sidecar_dir_checks() {
     );
     assert_eq!(fs::metadata(&shm2).unwrap().permissions().mode() & 0o777, 0);
     fs::set_permissions(&shm2, shm2_original).unwrap();
+    assert_eq!(
+        tree_snapshot_excluding(case2.path(), &[".lock.sqlite"]),
+        tree_before_case2,
+        "restored Case 2 tree bytes must match pre-chmod bytes"
+    );
     recover_and_activate(case2.path());
 
     // Case 3: WAL/SHM absent and generation directory chmod 0555 (normal
@@ -1631,6 +1658,7 @@ fn activate_cli_unix_sidecar_permissions_and_missing_sidecar_dir_checks() {
             fs::remove_file(&sidecar).unwrap();
         }
     }
+    let tree_before_case3 = tree_snapshot_excluding(case3.path(), &[".lock.sqlite"]);
     fs::set_permissions(&dir3, fs::Permissions::from_mode(0o555)).unwrap();
     assert_failed_activation_leaves_index(
         case3.path(),
@@ -1642,6 +1670,11 @@ fn activate_cli_unix_sidecar_permissions_and_missing_sidecar_dir_checks() {
         0o555
     );
     fs::set_permissions(&dir3, dir3_original).unwrap();
+    assert_eq!(
+        tree_snapshot_excluding(case3.path(), &[".lock.sqlite"]),
+        tree_before_case3,
+        "restored Case 3 tree bytes must match pre-chmod bytes"
+    );
     recover_and_activate(case3.path());
 
     // Case 4 positive control: readable zero-length WAL chmod 0444 succeeds.
