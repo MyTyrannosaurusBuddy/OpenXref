@@ -110,35 +110,74 @@ async fn handle_connection(
 
     let mut stream_tasks = JoinSet::new();
     let connection_result = loop {
-        match connection.accept().await {
-            Some(Ok((request, mut respond))) => {
-                let stream_id = respond.stream_id().as_u32();
-                let Ok(stream_permit) = streams.clone().try_acquire_owned() else {
-                    record_stream_event(stream_id, "stream_rejected_limit", None);
-                    respond.send_reset(Reason::REFUSED_STREAM);
-                    continue;
-                };
-                record_stream_event(stream_id, "stream_slot_acquired", None);
-                let app = app.clone();
-                stream_tasks.spawn(async move {
-                    let result = handle_stream(app, request, respond, stream_id).await;
-                    // Keep the global transport slot until handler/response
-                    // cleanup completes (including non-CANCEL/connection-error
-                    // branches that let the handler finish naturally).
-                    drop(stream_permit);
-                    record_stream_event(stream_id, "stream_slot_released", None);
-                    result
-                });
+        // Reap completed stream tasks promptly so a long-lived connection's
+        // JoinSet cannot retain one completed handle/result per historical
+        // request and bypass the active transport bound.
+        reap_completed_stream_tasks(&mut stream_tasks);
+        observe_stream_task_set_len(stream_tasks.len());
+        tokio::select! {
+            accepted = connection.accept() => {
+                match accepted {
+                    Some(Ok((request, mut respond))) => {
+                        let stream_id = respond.stream_id().as_u32();
+                        let Ok(stream_permit) = streams.clone().try_acquire_owned() else {
+                            record_stream_event(stream_id, "stream_rejected_limit", None);
+                            respond.send_reset(Reason::REFUSED_STREAM);
+                            continue;
+                        };
+                        record_stream_event(stream_id, "stream_slot_acquired", None);
+                        let app = app.clone();
+                        stream_tasks.spawn(async move {
+                            let result = handle_stream(app, request, respond, stream_id).await;
+                            // Keep the global transport slot until handler/response
+                            // cleanup completes (including non-CANCEL/connection-error
+                            // branches that let the handler finish naturally).
+                            drop(stream_permit);
+                            record_stream_event(stream_id, "stream_slot_released", None);
+                            (stream_id, result)
+                        });
+                        observe_stream_task_set_len(stream_tasks.len());
+                    }
+                    Some(Err(error)) => break Err(error),
+                    None => break Ok(()),
+                }
             }
-            Some(Err(error)) => break Err(error),
-            None => break Ok(()),
+            joined = stream_tasks.join_next(), if !stream_tasks.is_empty() => {
+                if let Some(Ok((stream_id, _))) = joined {
+                    record_stream_event(stream_id, "stream_task_reaped", None);
+                }
+                reap_completed_stream_tasks(&mut stream_tasks);
+                observe_stream_task_set_len(stream_tasks.len());
+            }
         }
     };
-    // The connection slot is also held until every detached stream task has
-    // completed its handler/response cleanup.
-    while stream_tasks.join_next().await.is_some() {}
+    // The connection slot is also held until every live stream task has
+    // completed its handler/response cleanup and has been reaped.
+    while let Some(joined) = stream_tasks.join_next().await {
+        if let Ok((stream_id, _)) = joined {
+            record_stream_event(stream_id, "stream_task_reaped", None);
+        }
+    }
+    observe_stream_task_set_len(0);
     connection_result
 }
+
+fn reap_completed_stream_tasks(stream_tasks: &mut JoinSet<(u32, Result<(), String>)>) {
+    while let Some(joined) = stream_tasks.try_join_next() {
+        if let Ok((stream_id, _)) = joined {
+            record_stream_event(stream_id, "stream_task_reaped", None);
+        }
+    }
+}
+
+#[cfg(test)]
+fn observe_stream_task_set_len(len: usize) {
+    test_observation::observe_stream_task_set_len(len);
+}
+
+#[cfg(not(test))]
+#[inline]
+fn observe_stream_task_set_len(_len: usize) {}
 
 enum HandlerPoll {
     Complete(Result<Response<Body>, std::convert::Infallible>),
@@ -372,6 +411,8 @@ pub(crate) mod test_observation {
     static CONNECTION_REJECTIONS: AtomicUsize = AtomicUsize::new(0);
     static STREAM_REJECTIONS: AtomicUsize = AtomicUsize::new(0);
     static WRITE_IDLE_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+    static RETAINED_STREAM_TASKS: AtomicUsize = AtomicUsize::new(0);
+    static RETAINED_STREAM_TASKS_PEAK: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) fn clear() {
         events_slot().lock().unwrap().clear();
@@ -438,5 +479,23 @@ pub(crate) mod test_observation {
 
     pub(crate) fn write_idle_timeouts() -> usize {
         WRITE_IDLE_TIMEOUTS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn observe_stream_task_set_len(len: usize) {
+        RETAINED_STREAM_TASKS.store(len, Ordering::SeqCst);
+        RETAINED_STREAM_TASKS_PEAK.fetch_max(len, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stream_task_set_len() -> usize {
+        RETAINED_STREAM_TASKS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn stream_task_set_peak() -> usize {
+        RETAINED_STREAM_TASKS_PEAK.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reset_stream_task_set_metrics() {
+        RETAINED_STREAM_TASKS.store(0, Ordering::SeqCst);
+        RETAINED_STREAM_TASKS_PEAK.store(0, Ordering::SeqCst);
     }
 }

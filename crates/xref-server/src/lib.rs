@@ -16061,5 +16061,104 @@ mod tests {
                 && h2c_search_cancel::test_observation::active_stream_slots() == 0
         })
         .await;
+
+        // Phase 8: one live h2c connection issuing 160 sequential real
+        // requests. Completed stream tasks must be reaped while the connection
+        // stays healthy/idle; retained JoinSet handles must not grow with
+        // request history, and a later real search on the same connection works.
+        h2c_search_cancel::clear_events();
+        h2_wait_slots("pre-phase-8 h2c cleanup", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+        })
+        .await;
+        h2c_search_cancel::test_observation::reset_stream_task_set_metrics();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client = H2TestClient::connect(server.addr).await;
+        let expected_file_lines = json!(raw_blob_lines(&fx.blobs_b, "src/000_a.c"));
+        for request_index in 0..160u32 {
+            let (status, file) = h2_get_json(
+                &mut client,
+                server.addr,
+                &format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, 200, "sequential request {request_index}: {file}");
+            assert_eq!(
+                file["lines"], expected_file_lines,
+                "sequential request {request_index} oracle mismatch"
+            );
+            let retained = h2c_search_cancel::test_observation::stream_task_set_len();
+            assert!(
+                retained <= 4,
+                "retained stream task handles grew to {retained} after request {request_index}"
+            );
+        }
+        let retained_peak = h2c_search_cancel::test_observation::stream_task_set_peak();
+        assert!(
+            retained_peak > 0 && retained_peak <= 4,
+            "retained stream task peak {retained_peak} must stay bounded by prompt reaping"
+        );
+        let reaped_before_search = h2c_search_cancel::events_snapshot()
+            .iter()
+            .filter(|event| event.kind == "stream_task_reaped")
+            .count();
+        assert!(
+            reaped_before_search >= 160,
+            "expected at least 160 reaped stream tasks, got {reaped_before_search}"
+        );
+        h2_wait_slots("live connection idle reap", || {
+            h2c_search_cancel::test_observation::stream_task_set_len() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+                && h2c_search_cancel::test_observation::active_connection_slots() == 1
+        })
+        .await;
+        // Same still-live connection: real search still succeeds and metrics
+        // remain conservation-clean (160 file handlers + 1 search).
+        let (status, search) = h2_get_json(
+            &mut client,
+            server.addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{search}");
+        assert!(diag_search_response_matches_oracle(
+            &search, &fx.gen_b, &oracle_b, 100
+        ));
+        let health = h2_wait_health(&app, |health| {
+            h2_gauges_clean(health, 1) && health["admission"]["executions_finished_total"] == 161
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_started_total"], 161);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 161);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(health["admission"]["queue_cancelled_total"], 0);
+        assert_eq!(health["active_jobs"], 0);
+        assert_eq!(pool.available_connections(), 1);
+        client.close().await;
+        drop(server);
+        h2_wait_slots("post-phase-8 h2c cleanup", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+                && h2c_search_cancel::test_observation::stream_task_set_len() == 0
+        })
+        .await;
     }
 }

@@ -414,9 +414,9 @@ HTTP/2 prior-knowledge (h2c) 监听，只有该模式下的 `GET /api/v1/search`
 `queue_cancelled_total`、#173 lease 顺序与 #56 503/504 规则）；FIN/SHUT_WR/EOF/
 GOAWAY、其他 stream reset 与非 CANCEL reset 不会取消。非 loopback 启动被拒绝；
 其他 route 无取消。该模式另带固定保守传输资源上界（32 活跃连接、每连接
-`MAX_CONCURRENT_STREAMS=16`、全局 32 stream 响应 slot、2s handshake 上限、
-2s 写侧 idle deadline；超限在进入 handler 前拒绝，idle timeout 以
-`INTERNAL_ERROR` reset 释放 slot 而非 CANCEL）。详见
+`MAX_CONCURRENT_STREAMS=16`、全局 32 stream 响应 slot、2s 未完成 preface
+握手超时、2s 流控容量等待无进展 idle 上限；超限在进入 handler 前拒绝，
+idle timeout 以 `INTERNAL_ERROR` reset 释放 slot 而非 CANCEL）。详见
 `docs/h2c-search-stream-cancel.md`。
 
 **执行期限（#56）**：该全文搜索路径从 worker 实际开始执行起有固定

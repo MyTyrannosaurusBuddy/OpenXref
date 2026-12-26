@@ -60,24 +60,34 @@ xref serve -i .xref -r <repo> --h2c-search-cancel --bind 127.0.0.1 --port 7890
 `h2c_search_cancel.rs` 使用固定保守常量（仅作用于新 opt-in loopback h2c，
 默认 HTTP/1 不受影响）：
 
-- **连接/握手**：最多 `32` 个活跃连接（含 handshake 中的任务，`Semaphore`
-  准入）；每个连接 handshake 有 `2s` 上限；超过连接上限的新 accepted TCP
-  在 handshake/进入 app 之前直接关闭，不占用 worker router；listener 临时
-  `accept` 错误以 `10ms..500ms` 有界 backoff 重试，不会无故终止 serve。
-- **每连接 SETTINGS**：`MAX_CONCURRENT_STREAMS = 16`，每流 `max_send_buffer_size
-  = 64 KiB`，均在初始 HTTP/2 SETTINGS 中显式发出（不再是无上限默认值）。
-- **每流/全局任务 admission**：全局 `32` 个 stream 任务/响应 slot；在
+- **连接/握手**：最多 `32` 个活跃连接（含未完成 handshake 的任务，
+  `Semaphore` 准入）；每个连接未完成 HTTP/2 preface handshake 有 `2s` 超时
+  （**仅指握手完成，不是通用 idle connection timeout**，已建立连接的 idle 不
+  受该 2s 限制）；超过连接上限的新 accepted TCP 在 handshake/进入 app 之前直接
+  关闭，不占用 worker router；listener 临时 `accept` 错误以
+  `10ms..500ms` 有界 backoff 重试，不会无故终止 serve。
+- **每连接 SETTINGS 与本地缓冲**：初始 HTTP/2 SETTINGS 中显式发出
+  `SETTINGS_MAX_CONCURRENT_STREAMS = 16`（wire 设置，不再是无上限默认值）；
+  每流 `max_send_buffer_size = 64 KiB` 是 `h2::server::Builder` 的**本地
+  send buffer 配置，不是 HTTP/2 SETTINGS 字段**。
+- **每流/全局任务 admission 与回收**：全局 `32` 个 stream 任务/响应 slot；在
   `connection.accept()` 返回后、spawn handler 之前以 `try_acquire` 获取，超限
   立即 `RST_STREAM(REFUSED_STREAM)`，不进入 axum router、不启动 handler。slot
   直到 handler 完成且 response body 发送/关闭 cleanup 结束才释放；非 CANCEL
   reset / connection error 分支中 `handler.await` 自然完成的 work 也继续占用
-  slot，不能提前释放；连接 slot 同时保持到该连接所有 stream task 退出。
+  slot，不能提前释放；连接 slot 同时保持到该连接所有 live stream task 完成。
+  accept loop 在连接仍活跃时持续 `try_join_next` 并在 `select!` 中等待
+  `join_next`，及时回收已完成 task handle/result（空闲活跃连接也会 reap）；
+  连接结束后仍 drain 全部 live task，不 abort blocking worker。因此长期连接
+  的 JoinSet retained len 峰值由当前活跃任务/及时回收决定，不随历史请求数增长，
+  idle 后回到 0。
 - **写侧 idle deadline**：response body 等待 flow-control capacity 时每次等待
-  最多 `2s` 无进展；超时发送 `RST_STREAM(INTERNAL_ERROR)`（不是 `CANCEL`）、
-  丢弃待发送响应并释放 stream slot。search 的 `SearchCancelFlag` 不因此置位
-  （`search_cancelled_*` / `queue_cancelled_total` 不变，不误归因），不 abort
-  已运行的 blocking worker（#173 lease/store/permit 仍由既有 recovery 路径
-  结算）。
+  最多 `2s` 无进展；`2s` 是**流控窗口等待的无进展 idle 上限，不是绝对送达
+  时限或 TCP flush 保证**。超时发送 `RST_STREAM(INTERNAL_ERROR)`（不是
+  `CANCEL`）、丢弃待发送响应并释放 stream slot。search 的 `SearchCancelFlag`
+  不因此置位（`search_cancelled_*` / `queue_cancelled_total` 不变，不误归因），
+  不 abort 已运行的 blocking worker（#173 lease/store/permit 仍由既有 recovery
+  路径结算）。
 - 所有计时/槽位观察仅通过 `#[cfg(test)]` test observation 暴露，无生产 debug
   endpoint；上述常量是固定保守值，文档化为本 opt-in 模式的边界。
 
@@ -99,6 +109,13 @@ xref serve -i .xref -r <repo> --h2c-search-cancel --bind 127.0.0.1 --port 7890
 - 同一连接选择性 reset 及两个真实连接相同 numeric stream id（均为 1）的
   正常/reset 回归保留：仅一条连接被 CANCEL 的 search 取消，另一条同 id
   search 完整返回 200 raw oracle。
+- **长期活跃连接 task 回收回归**：同一 live h2 连接连续发 160 个真实顺序
+  `GET /api/v1/file`（全部 200 + raw lines oracle），test-only 观测 retained
+  join handle len 峰值保持有界（`<= 4`；逐请求 len 不随历史增长）、
+  `stream_task_reaped` 事件 >=160；连接保持打开并 idle 时 retained len 回到
+  0、active stream slots=0、active connection slots=1；随后同一连接真实
+  `/api/v1/search` 仍返回 200 raw oracle，worker 总计 161/161 成功、取消计数
+  全 0、`active_jobs=0`。
 
 ## 依赖与 release 变化
 
