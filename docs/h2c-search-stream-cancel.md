@@ -54,6 +54,52 @@ xref serve -i .xref -r <repo> --h2c-search-cancel --bind 127.0.0.1 --port 7890
   extension 只在观察到真实 `RST_STREAM(CANCEL)` 后 arm。test-only 观察 hook 仅
   `#[cfg(test)]`；没有生产 debug endpoint。
 
+## 传输资源边界（#182 P1 窄修）
+
+为避免新 opt-in H2 transport 成为绕过 #36 worker admission 的无界响应/任务池，
+`h2c_search_cancel.rs` 使用固定保守常量（仅作用于新 opt-in loopback h2c，
+默认 HTTP/1 不受影响）：
+
+- **连接/握手**：最多 `32` 个活跃连接（含 handshake 中的任务，`Semaphore`
+  准入）；每个连接 handshake 有 `2s` 上限；超过连接上限的新 accepted TCP
+  在 handshake/进入 app 之前直接关闭，不占用 worker router；listener 临时
+  `accept` 错误以 `10ms..500ms` 有界 backoff 重试，不会无故终止 serve。
+- **每连接 SETTINGS**：`MAX_CONCURRENT_STREAMS = 16`，每流 `max_send_buffer_size
+  = 64 KiB`，均在初始 HTTP/2 SETTINGS 中显式发出（不再是无上限默认值）。
+- **每流/全局任务 admission**：全局 `32` 个 stream 任务/响应 slot；在
+  `connection.accept()` 返回后、spawn handler 之前以 `try_acquire` 获取，超限
+  立即 `RST_STREAM(REFUSED_STREAM)`，不进入 axum router、不启动 handler。slot
+  直到 handler 完成且 response body 发送/关闭 cleanup 结束才释放；非 CANCEL
+  reset / connection error 分支中 `handler.await` 自然完成的 work 也继续占用
+  slot，不能提前释放；连接 slot 同时保持到该连接所有 stream task 退出。
+- **写侧 idle deadline**：response body 等待 flow-control capacity 时每次等待
+  最多 `2s` 无进展；超时发送 `RST_STREAM(INTERNAL_ERROR)`（不是 `CANCEL`）、
+  丢弃待发送响应并释放 stream slot。search 的 `SearchCancelFlag` 不因此置位
+  （`search_cancelled_*` / `queue_cancelled_total` 不变，不误归因），不 abort
+  已运行的 blocking worker（#173 lease/store/permit 仍由既有 recovery 路径
+  结算）。
+- 所有计时/槽位观察仅通过 `#[cfg(test)]` test observation 暴露，无生产 debug
+  endpoint；上述常量是固定保守值，文档化为本 opt-in 模式的边界。
+
+实测（同进程真实 TCP h2/loopback，Windows-x86_64）：
+
+- raw client 读取服务器初始 SETTINGS，验证显式 `MAX_CONCURRENT_STREAMS=16`。
+- 真实未完成 handshake（只发送部分 preface）在 `2s` 上限后被关闭并释放连接
+  slot；第 33 个真实 TCP 连接在 handshake 前被拒绝/关闭，32 个连接 slot
+  全部回收。
+- 两个真实 `SETTINGS_INITIAL_WINDOW_SIZE=0` 客户端各发 16 个真实
+  `GET /api/v1/file`（共 32 个 200 HEADERS，响应 body 留在发送层），全局
+  stream slot 达 32；第三个连接发真实请求被 `REFUSED_STREAM` 拒绝、未进入
+  handler（`stream_slot_acquired` 仍为 32）；在 `2s` idle deadline 内 32 个
+  响应全部 `response_write_idle_timeout` 并发送 `INTERNAL_ERROR` reset、slot
+  归零；worker 已完成 32 个 file 请求（`executions_finished_total=32`、
+  `search_cancelled_executions_total=0`、`search_cancelled_before_start_total=0`、
+  `queue_cancelled_total=0`、`active_jobs=0`，无 worker abort）。随后真实
+  file/search 请求恢复并匹配 raw blob oracle，无错误取消计数。
+- 同一连接选择性 reset 及两个真实连接相同 numeric stream id（均为 1）的
+  正常/reset 回归保留：仅一条连接被 CANCEL 的 search 取消，另一条同 id
+  search 完整返回 200 raw oracle。
+
 ## 依赖与 release 变化
 
 - **新增 production dependency**：`h2 = "0.4.21"`（及其 `fnv 1.0.7`，均来自

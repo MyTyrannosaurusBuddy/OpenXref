@@ -14519,11 +14519,22 @@ mod tests {
 
     impl H2TestClient {
         async fn connect(addr: SocketAddr) -> Self {
+            Self::connect_with_initial_window(addr, None).await
+        }
+
+        async fn connect_with_initial_window(
+            addr: SocketAddr,
+            initial_window_size: Option<u32>,
+        ) -> Self {
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             let std_tcp = tcp.into_std().unwrap();
             let control = std_tcp.try_clone().unwrap();
             let tcp = tokio::net::TcpStream::from_std(std_tcp).unwrap();
-            let (send, connection) = h2::client::handshake(tcp).await.unwrap();
+            let mut builder = h2::client::Builder::new();
+            if let Some(window) = initial_window_size {
+                builder.initial_window_size(window);
+            }
+            let (send, connection) = builder.handshake::<_, H2Bytes>(tcp).await.unwrap();
             let conn_task = Some(tokio::spawn(connection));
             Self {
                 send,
@@ -14537,6 +14548,9 @@ mod tests {
             addr: SocketAddr,
             path_query: &str,
         ) -> (h2::client::ResponseFuture, h2::SendStream<H2Bytes>) {
+            std::future::poll_fn(|cx| self.send.poll_ready(cx))
+                .await
+                .unwrap();
             let request = HttpRequest::builder()
                 .method("GET")
                 .uri(format!("http://{addr}{path_query}"))
@@ -14599,7 +14613,9 @@ mod tests {
             };
             let (mut client_read, mut client_write) = tokio::io::split(client);
             let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream_stream);
-            let client_to_server = tokio::spawn(async move {
+            // Join the directional futures directly (not detached child tasks)
+            // so aborting/dropping this proxy handle closes both sockets.
+            let client_to_server = async move {
                 let mut buffer = [0u8; 8192];
                 let mut inject_open = true;
                 loop {
@@ -14629,8 +14645,8 @@ mod tests {
                         }
                     }
                 }
-            });
-            let server_to_client = tokio::spawn(async move {
+            };
+            let server_to_client = async move {
                 let mut buffer = [0u8; 8192];
                 loop {
                     match upstream_read.read(&mut buffer).await {
@@ -14642,8 +14658,8 @@ mod tests {
                         }
                     }
                 }
-            });
-            let _ = tokio::join!(client_to_server, server_to_client);
+            };
+            tokio::join!(client_to_server, server_to_client);
         });
         H2RawInjectProxy {
             addr,
@@ -14730,10 +14746,71 @@ mod tests {
         );
     }
 
+    async fn h2_wait_slots<F: Fn() -> bool>(label: &str, predicate: F) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if predicate() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "{label} timed out; active connections={} active streams={} conn_rejections={} stream_rejections={} write_timeouts={}",
+                    h2c_search_cancel::test_observation::active_connection_slots(),
+                    h2c_search_cancel::test_observation::active_stream_slots(),
+                    h2c_search_cancel::test_observation::connection_rejections(),
+                    h2c_search_cancel::test_observation::stream_rejections(),
+                    h2c_search_cancel::test_observation::write_idle_timeouts(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn h2_read_initial_settings(addr: SocketAddr) -> Vec<(u16, u32)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        // Empty HTTP/2 client SETTINGS frame (length 0, type 4, flags 0).
+        tcp.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        loop {
+            let mut header = [0u8; 9];
+            tokio::time::timeout(Duration::from_secs(3), tcp.read_exact(&mut header))
+                .await
+                .expect("server initial SETTINGS header timeout")
+                .unwrap();
+            let len =
+                ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+            let frame_type = header[3];
+            let flags = header[4];
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                tokio::time::timeout(Duration::from_secs(3), tcp.read_exact(&mut payload))
+                    .await
+                    .expect("server initial SETTINGS payload timeout")
+                    .unwrap();
+            }
+            if frame_type == 4 && flags & 0x1 == 0 {
+                return payload
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .map(|chunk| {
+                        (
+                            u16::from_be_bytes([chunk[0], chunk[1]]),
+                            u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    }
+
     async fn h2_wait_event<F: Fn(&h2c_search_cancel::test_observation::StreamEvent) -> bool>(
         predicate: F,
     ) -> Option<h2c_search_cancel::test_observation::StreamEvent> {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(event) = h2c_search_cancel::events_snapshot()
                 .into_iter()
@@ -14979,7 +15056,7 @@ mod tests {
             0
         );
         assert_eq!(pool.available_connections(), 2);
-        drop(client);
+        client.close().await;
         drop(server);
 
         // Phase 2: real queued cancellation (1 worker blocked at checkpoint #4).
@@ -15073,7 +15150,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, 200, "{recovery_file}");
-        drop(client);
+        client.close().await;
         drop(server);
 
         // Phase 3: admitted (permit+lease acquired) but execution not started;
@@ -15156,7 +15233,7 @@ mod tests {
             &oracle_b,
             100
         ));
-        drop(client);
+        client.close().await;
         drop(server);
 
         // Phase 4: wrong pin / invalid query / deadline rules remain over
@@ -15229,7 +15306,7 @@ mod tests {
             health["admission"]["search_cancelled_before_start_total"],
             0
         );
-        drop(client);
+        client.close().await;
         drop(server);
 
         // Expired deadline: normal h2c 504; reset-at-prestart still returns
@@ -15577,5 +15654,412 @@ mod tests {
         ));
         recovery_client.close().await;
         drop(server);
+
+        // Phase 6: #182 opt-in h2c transport resource bounds (P1 narrow fix).
+        // Finite SETTINGS, bounded unfinished handshake, finite active
+        // connection/stream tasks, zero-window response idle timeout releasing
+        // slots without CANCEL or worker abort, plus normal file/search recovery.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        h2_wait_slots("pre-phase-6 h2c cleanup", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+        })
+        .await;
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 1).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            1,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+
+        // 6a: explicit finite server SETTINGS MAX_CONCURRENT_STREAMS.
+        let settings = h2_read_initial_settings(server.addr).await;
+        let advertised_max_streams = settings
+            .iter()
+            .find(|(identifier, _)| *identifier == 3)
+            .map(|(_, value)| *value);
+        assert_eq!(
+            advertised_max_streams,
+            Some(h2c_search_cancel::MAX_STREAMS_PER_CONNECTION),
+            "server initial SETTINGS must advertise finite MAX_CONCURRENT_STREAMS"
+        );
+        h2_wait_slots("raw settings connection cleanup", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+        })
+        .await;
+
+        // 6b: real unfinished h2c handshake is bounded and releases its slot.
+        let mut partial = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        partial.write_all(b"PRI * HTTP/2.0\r\n\r\n").await.unwrap();
+        let handshake_timeout_event =
+            h2_wait_event(|event| event.kind == "connection_handshake_timeout")
+                .await
+                .expect("unfinished handshake must hit bounded timeout");
+        assert_eq!(handshake_timeout_event.stream_id, 0);
+        h2_wait_slots("unfinished handshake slot release", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+        })
+        .await;
+        let mut one_byte = [0u8; 1];
+        let partial_close_deadline = Instant::now() + Duration::from_secs(2);
+        let mut partial_closed = false;
+        loop {
+            let remaining = partial_close_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, partial.read(&mut one_byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    partial_closed = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            partial_closed,
+            "timed-out handshake socket should be closed promptly"
+        );
+
+        // 6c: active connection cap rejects excess connection before handshake.
+        let mut raw_connections = Vec::new();
+        for _ in 0..h2c_search_cancel::MAX_ACTIVE_CONNECTIONS {
+            raw_connections.push(tokio::net::TcpStream::connect(server.addr).await.unwrap());
+        }
+        h2_wait_slots("connection cap reached", || {
+            h2c_search_cancel::test_observation::active_connection_slots()
+                == h2c_search_cancel::MAX_ACTIVE_CONNECTIONS
+        })
+        .await;
+        let rejections_before = h2c_search_cancel::test_observation::connection_rejections();
+        let mut over_limit = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        h2_wait_slots("over-limit connection rejected", || {
+            h2c_search_cancel::test_observation::connection_rejections() == rejections_before + 1
+        })
+        .await;
+        assert!(h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "connection_rejected_limit"));
+        let over_read =
+            tokio::time::timeout(Duration::from_secs(2), over_limit.read(&mut one_byte))
+                .await
+                .expect("over-limit connection must be dropped promptly");
+        assert!(
+            matches!(over_read, Ok(0) | Err(_)),
+            "over-limit connection must be closed before handshake, got {over_read:?}"
+        );
+        assert_eq!(
+            h2c_search_cancel::test_observation::active_connection_slots(),
+            h2c_search_cancel::MAX_ACTIVE_CONNECTIONS
+        );
+        drop(raw_connections);
+        h2_wait_slots("connection slots fully released", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+        })
+        .await;
+
+        // 6d: real zero-window clients retain 16 response bodies each (the
+        // advertised per-connection stream cap); two connections fill the
+        // global 32 stream-task slots. A third connection's request must be
+        // rejected before any app handler starts.
+        let file_path = format!("/api/v1/file?path=src/000_a.c&snapshot_id={}", fx.gen_b);
+        let mut zero_clients = Vec::new();
+        let mut retained_responses = Vec::new();
+        let mut zero_sends = Vec::new();
+        for _ in 0..2 {
+            let mut client = H2TestClient::connect_with_initial_window(server.addr, Some(0)).await;
+            let mut futures = Vec::new();
+            for _ in 0..h2c_search_cancel::MAX_STREAMS_PER_CONNECTION {
+                let (future, send) = client.get(server.addr, &file_path).await;
+                futures.push(future);
+                zero_sends.push(send);
+            }
+            for future in futures {
+                let response = tokio::time::timeout(Duration::from_secs(5), future)
+                    .await
+                    .expect("zero-window response headers timeout")
+                    .expect("zero-window response headers");
+                assert_eq!(response.status(), 200);
+                retained_responses.push(response);
+            }
+            zero_clients.push(client);
+        }
+        h2_wait_slots("global stream cap reached", || {
+            h2c_search_cancel::test_observation::active_stream_slots()
+                == h2c_search_cancel::MAX_ACTIVE_STREAM_TASKS
+        })
+        .await;
+        assert_eq!(
+            h2c_search_cancel::events_snapshot()
+                .iter()
+                .filter(|event| event.kind == "stream_slot_acquired")
+                .count(),
+            32
+        );
+        assert_eq!(
+            h2c_search_cancel::events_snapshot()
+                .iter()
+                .filter(|event| event.kind == "stream_slot_released")
+                .count(),
+            0
+        );
+
+        let stream_rejections_before = h2c_search_cancel::test_observation::stream_rejections();
+        let mut over_stream_client =
+            H2TestClient::connect_with_initial_window(server.addr, Some(0)).await;
+        let (over_stream_future, _over_stream_send) =
+            over_stream_client.get(server.addr, &file_path).await;
+        let over_stream_response = tokio::time::timeout(Duration::from_secs(5), over_stream_future)
+            .await
+            .expect("over-limit stream response timeout");
+        assert!(
+            over_stream_response.is_err(),
+            "global stream cap must reject excess stream with REFUSED_STREAM before handler"
+        );
+        h2_wait_slots("over-limit stream rejected", || {
+            h2c_search_cancel::test_observation::stream_rejections() == stream_rejections_before + 1
+        })
+        .await;
+        assert!(h2c_search_cancel::events_snapshot()
+            .iter()
+            .any(|event| event.kind == "stream_rejected_limit"));
+        assert_eq!(
+            h2c_search_cancel::test_observation::active_stream_slots(),
+            h2c_search_cancel::MAX_ACTIVE_STREAM_TASKS
+        );
+        assert_eq!(
+            h2c_search_cancel::events_snapshot()
+                .iter()
+                .filter(|event| event.kind == "stream_slot_acquired")
+                .count(),
+            32,
+            "rejected over-limit stream must not be admitted to app handler"
+        );
+
+        // 6e: with client window still 0, all retained responses must be closed
+        // by the bounded response-write idle deadline and release their slots;
+        // this is not a search CANCEL and does not abort running workers.
+        let timeouts_before = h2c_search_cancel::test_observation::write_idle_timeouts();
+        h2_wait_slots("zero-window response idle timeout release", || {
+            h2c_search_cancel::test_observation::active_stream_slots() == 0
+                && h2c_search_cancel::test_observation::write_idle_timeouts()
+                    >= timeouts_before + 32
+        })
+        .await;
+        assert_eq!(
+            h2c_search_cancel::events_snapshot()
+                .iter()
+                .filter(|event| event.kind == "stream_slot_released")
+                .count(),
+            32
+        );
+        let timeout_event = h2c_search_cancel::events_snapshot()
+            .into_iter()
+            .find(|event| event.kind == "response_write_idle_timeout")
+            .expect("write idle timeout observation");
+        let expected_timeout_detail = format!(
+            "idle_ms={}",
+            h2c_search_cancel::RESPONSE_WRITE_IDLE_TIMEOUT.as_millis()
+        );
+        assert_eq!(
+            timeout_event.detail.as_deref(),
+            Some(expected_timeout_detail.as_str())
+        );
+        let health = h2_wait_health(&app, |health| {
+            h2_gauges_clean(health, 1) && health["admission"]["executions_finished_total"] == 32
+        })
+        .await;
+        // Worker admission handlers finished (lease released); only the new
+        // transport stream slots were retained by zero-window responses.
+        assert_eq!(health["admission"]["executions_started_total"], 32);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 32);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(health["admission"]["queue_cancelled_total"], 0);
+        assert_eq!(health["active_jobs"], 0);
+        let recovery_baseline_finished = health["admission"]["executions_finished_total"]
+            .as_u64()
+            .unwrap();
+        let mut stuck_body = retained_responses.remove(0).into_body();
+        let body_after_timeout = tokio::time::timeout(Duration::from_secs(3), stuck_body.data())
+            .await
+            .expect("stuck response reset observation timeout");
+        assert!(
+            !matches!(body_after_timeout, Some(Ok(_))),
+            "timed-out zero-window response must not deliver body data"
+        );
+
+        for client in zero_clients {
+            client.close().await;
+        }
+        over_stream_client.close().await;
+        drop(retained_responses);
+        drop(zero_sends);
+        h2_wait_slots("zero-window connections released", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+        })
+        .await;
+
+        // 6f: real file/search recovery after timeout, no false cancellation.
+        let mut recovery_client = H2TestClient::connect(server.addr).await;
+        let (status, recovery_file) = h2_get_json(&mut recovery_client, server.addr, &file_path)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{recovery_file}");
+        let (status, recovery_search) = h2_get_json(
+            &mut recovery_client,
+            server.addr,
+            &format!("/api/v1/search?q=order_needle&snapshot_id={}", fx.gen_b),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "{recovery_search}");
+        assert!(diag_search_response_matches_oracle(
+            &recovery_search,
+            &fx.gen_b,
+            &oracle_b,
+            100
+        ));
+        let health = h2_wait_health(&app, |health| {
+            h2_gauges_clean(health, 1)
+                && health["admission"]["executions_finished_total"].as_u64()
+                    == Some(recovery_baseline_finished + 2)
+        })
+        .await;
+        assert_eq!(
+            health["admission"]["executions_succeeded_total"].as_u64(),
+            Some(recovery_baseline_finished + 2)
+        );
+        assert_eq!(health["admission"]["search_cancelled_executions_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(health["admission"]["queue_cancelled_total"], 0);
+        assert_eq!(pool.available_connections(), 1);
+        recovery_client.close().await;
+        drop(server);
+        h2_wait_slots("post-phase-6 h2c cleanup", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+        })
+        .await;
+
+        // Phase 7: two real connections with the same numeric stream id (1).
+        // Resetting one connection's search must not cancel the other; per-
+        // stream flags are per request, never keyed globally by stream id.
+        h2c_search_cancel::clear_events();
+        let pool =
+            xref_index::search::SearcherPool::open_generation(fx.idx.path(), &fx.gen_b, 2).unwrap();
+        let app = router_with_workers_and_limits(
+            Arc::clone(&pool),
+            None,
+            2,
+            Vec::new(),
+            None,
+            Some(Duration::from_secs(30)),
+        );
+        let server = h2_start_test_server(app.clone()).await;
+        let mut client_a = H2TestClient::connect(server.addr).await;
+        let mut client_b = H2TestClient::connect(server.addr).await;
+        let q_a = h2_next_query(&mut seq);
+        let q_b = h2_next_query(&mut seq);
+        let (gate_a_rx, gate_a_release) = search_disconnect_test_hook::install_after(&q_a, 3);
+        let (gate_b_rx, gate_b_release) = search_disconnect_test_hook::install_after(&q_b, 3);
+        let (fut_a, mut send_a) = client_a
+            .get(server.addr, &h2_search_path(&q_a, &fx.gen_b))
+            .await;
+        let (fut_b, _send_b) = client_b
+            .get(server.addr, &h2_search_path(&q_b, &fx.gen_b))
+            .await;
+        let id_a = fut_a.stream_id().as_u32();
+        let id_b = fut_b.stream_id().as_u32();
+        assert_eq!(id_a, 1);
+        assert_eq!(id_b, 1, "both real connections use stream id 1");
+        let gate_a = tokio::spawn(async move { diag_await_gate(gate_a_rx).await });
+        let gate_b = tokio::spawn(async move { diag_await_gate(gate_b_rx).await });
+        let (cp_a, flag_a) = gate_a.await.unwrap();
+        let (cp_b, flag_b) = gate_b.await.unwrap();
+        assert_eq!(cp_a, 4);
+        assert_eq!(cp_b, 4);
+        assert!(!flag_a.is_cancelled());
+        assert!(!flag_b.is_cancelled());
+        let health = h2_wait_health(&app, |health| {
+            health["admission"]["executing_now"] == 2
+                && health["admission"]["available_permits"] == 0
+        })
+        .await;
+        assert_eq!(health["admission"]["in_flight_now"], 2);
+        send_a.send_reset(h2::Reason::CANCEL);
+        assert!(h2_wait_event(|event| {
+            event.kind == "stream_reset_cancel" && event.stream_id == id_a
+        })
+        .await
+        .is_some());
+        assert_eq!(
+            h2c_search_cancel::events_snapshot()
+                .iter()
+                .filter(|event| event.kind == "stream_reset_cancel")
+                .count(),
+            1
+        );
+        assert!(!flag_b.is_cancelled());
+        gate_a_release.send(()).unwrap();
+        gate_b_release.send(()).unwrap();
+        let response_a = tokio::time::timeout(Duration::from_secs(5), fut_a)
+            .await
+            .expect("connection A reset response timeout")
+            .expect_err("reset connection A search must not deliver 200");
+        assert!(
+            response_a.reason().is_some() || response_a.is_reset() || response_a.is_io(),
+            "unexpected connection A client error: {response_a:?}"
+        );
+        let response_b = tokio::time::timeout(Duration::from_secs(5), fut_b)
+            .await
+            .expect("connection B response timeout")
+            .expect("connection B search must succeed despite same numeric stream id");
+        let (status_b, body_b) = h2_read_response(response_b).await.unwrap();
+        assert_eq!(status_b, 200);
+        let json_b: Value = serde_json::from_slice(&body_b).unwrap();
+        assert!(diag_search_response_matches_oracle(
+            &json_b, &fx.gen_b, &oracle_b, 100
+        ));
+        let health = h2_wait_health(&app, |health| {
+            health["admission"]["search_cancelled_executions_total"] == 1
+                && health["admission"]["executions_finished_total"] == 1
+                && h2_gauges_clean(health, 2)
+        })
+        .await;
+        assert_eq!(health["admission"]["executions_started_total"], 2);
+        assert_eq!(health["admission"]["executions_succeeded_total"], 1);
+        assert_eq!(health["admission"]["executions_errored_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            0
+        );
+        assert_eq!(health["admission"]["queue_cancelled_total"], 0);
+        assert_eq!(pool.available_connections(), 2);
+        client_a.close().await;
+        client_b.close().await;
+        drop(server);
+        h2_wait_slots("post-phase-7 h2c cleanup", || {
+            h2c_search_cancel::test_observation::active_connection_slots() == 0
+                && h2c_search_cancel::test_observation::active_stream_slots() == 0
+        })
+        .await;
     }
 }

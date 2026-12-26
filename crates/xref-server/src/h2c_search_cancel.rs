@@ -13,14 +13,27 @@ use axum::body::{Body, Bytes};
 use axum::http::{Method, Request, Response};
 use axum::Router;
 use futures_util::StreamExt;
-use h2::server::{handshake, SendResponse};
+use h2::server::SendResponse;
 use h2::{Reason, RecvStream};
 use std::future::Future;
+use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tower::ServiceExt;
 
 use crate::SearchCancelFlag;
+
+// Conservative fixed transport bounds for the explicit opt-in loopback h2c
+// mode only (#182). The default HTTP/1 `axum::serve` path is unaffected.
+pub(crate) const MAX_ACTIVE_CONNECTIONS: usize = 32;
+pub(crate) const MAX_STREAMS_PER_CONNECTION: u32 = 16;
+pub(crate) const MAX_ACTIVE_STREAM_TASKS: usize = 32;
+pub(crate) const MAX_SEND_BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const RESPONSE_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Request extension inserted only by the h2c search route handler so the
 /// existing `/api/v1/search` handler can arm one explicit per-stream flag
@@ -34,29 +47,97 @@ pub(crate) struct H2SearchCancelContext {
 /// listener. Callers must validate loopback binding and explicit opt-in before
 /// calling this function; `serve()` does so for `--h2c-search-cancel`.
 pub(crate) async fn serve_h2c(listener: TcpListener, app: Router) -> Result<(), std::io::Error> {
+    let connections = Arc::new(Semaphore::new(MAX_ACTIVE_CONNECTIONS));
+    let streams = Arc::new(Semaphore::new(MAX_ACTIVE_STREAM_TASKS));
+    let mut accept_backoff = Duration::from_millis(10);
     loop {
-        let (socket, _peer) = listener.accept().await?;
+        let (socket, _peer) = match listener.accept().await {
+            Ok(accepted) => {
+                accept_backoff = Duration::from_millis(10);
+                accepted
+            }
+            Err(error) => {
+                // A transient listener error must not terminate the new opt-in
+                // h2c server; bounded retry/backoff is local to this listener.
+                record_stream_event(
+                    0,
+                    "listener_accept_error",
+                    Some(format!("{:?}", error.kind())),
+                );
+                tokio::time::sleep(accept_backoff).await;
+                accept_backoff = (accept_backoff * 2).min(Duration::from_millis(500));
+                continue;
+            }
+        };
+        let Ok(connection_permit) = connections.clone().try_acquire_owned() else {
+            record_stream_event(0, "connection_rejected_limit", None);
+            // Explicit rejection before handshake or any app handler work.
+            drop(socket);
+            continue;
+        };
+        record_stream_event(0, "connection_slot_acquired", None);
         let app = app.clone();
+        let streams = streams.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(socket, app).await;
+            let result = handle_connection(socket, app, streams).await;
+            drop(connection_permit);
+            record_stream_event(0, "connection_slot_released", None);
+            if let Err(error) = result {
+                record_stream_event(0, "connection_finished_with_error", Some(error.to_string()));
+            }
         });
     }
 }
 
-async fn handle_connection(socket: TcpStream, app: Router) -> Result<(), h2::Error> {
-    let mut connection = handshake(socket).await?;
-    while let Some(accepted) = connection.accept().await {
-        match accepted {
-            Ok((request, respond)) => {
+async fn handle_connection(
+    socket: TcpStream,
+    app: Router,
+    streams: Arc<Semaphore>,
+) -> Result<(), h2::Error> {
+    let mut builder = h2::server::Builder::new();
+    builder
+        .max_concurrent_streams(MAX_STREAMS_PER_CONNECTION)
+        .max_send_buffer_size(MAX_SEND_BUFFER_BYTES);
+    let handshake = builder.handshake::<_, Bytes>(socket);
+    let mut connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            record_stream_event(0, "connection_handshake_timeout", None);
+            return Ok(());
+        }
+    };
+
+    let mut stream_tasks = JoinSet::new();
+    let connection_result = loop {
+        match connection.accept().await {
+            Some(Ok((request, mut respond))) => {
+                let stream_id = respond.stream_id().as_u32();
+                let Ok(stream_permit) = streams.clone().try_acquire_owned() else {
+                    record_stream_event(stream_id, "stream_rejected_limit", None);
+                    respond.send_reset(Reason::REFUSED_STREAM);
+                    continue;
+                };
+                record_stream_event(stream_id, "stream_slot_acquired", None);
                 let app = app.clone();
-                tokio::spawn(async move {
-                    let _ = handle_stream(app, request, respond).await;
+                stream_tasks.spawn(async move {
+                    let result = handle_stream(app, request, respond, stream_id).await;
+                    // Keep the global transport slot until handler/response
+                    // cleanup completes (including non-CANCEL/connection-error
+                    // branches that let the handler finish naturally).
+                    drop(stream_permit);
+                    record_stream_event(stream_id, "stream_slot_released", None);
+                    result
                 });
             }
-            Err(error) => return Err(error),
+            Some(Err(error)) => break Err(error),
+            None => break Ok(()),
         }
-    }
-    Ok(())
+    };
+    // The connection slot is also held until every detached stream task has
+    // completed its handler/response cleanup.
+    while stream_tasks.join_next().await.is_some() {}
+    connection_result
 }
 
 enum HandlerPoll {
@@ -68,10 +149,10 @@ async fn handle_stream(
     app: Router,
     request: Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
+    stream_id: u32,
 ) -> Result<(), String> {
     let is_search_get = request.method() == Method::GET && request.uri().path() == "/api/v1/search";
     let cancel_flag = is_search_get.then(SearchCancelFlag::new);
-    let stream_id = respond.stream_id().as_u32();
     if is_search_get {
         record_stream_event(stream_id, "search_accepted", None);
     }
@@ -191,10 +272,27 @@ async fn send_data_with_capacity(
         let capacity = send.capacity();
         if capacity == 0 {
             send.reserve_capacity(data.len());
-            match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => return Err(error.to_string()),
-                None => return Err("HTTP/2 send stream closed".to_string()),
+            let wait_for_capacity = std::future::poll_fn(|cx| send.poll_capacity(cx));
+            match tokio::time::timeout(RESPONSE_WRITE_IDLE_TIMEOUT, wait_for_capacity).await {
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(error))) => return Err(error.to_string()),
+                Ok(None) => return Err("HTTP/2 send stream closed".to_string()),
+                Err(_) => {
+                    let stream_id = send.stream_id().as_u32();
+                    record_stream_event(
+                        stream_id,
+                        "response_write_idle_timeout",
+                        Some(format!(
+                            "idle_ms={}",
+                            RESPONSE_WRITE_IDLE_TIMEOUT.as_millis()
+                        )),
+                    );
+                    // Close/drop the stuck response stream; NOT CANCEL and not
+                    // a search cancellation. The stream task then releases its
+                    // transport slot without aborting any blocking worker.
+                    send.send_reset(Reason::INTERNAL_ERROR);
+                    return Err("HTTP/2 response write idle timeout".to_string());
+                }
             }
         }
         let chunk_len = capacity.min(data.len());
@@ -254,6 +352,7 @@ fn record_stream_event(_stream_id: u32, _kind: &'static str, _detail: Option<Str
 
 #[cfg(test)]
 pub(crate) mod test_observation {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,11 +367,48 @@ pub(crate) mod test_observation {
         EVENTS.get_or_init(|| Mutex::new(Vec::new()))
     }
 
+    static ACTIVE_CONNECTION_SLOTS: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE_STREAM_SLOTS: AtomicUsize = AtomicUsize::new(0);
+    static CONNECTION_REJECTIONS: AtomicUsize = AtomicUsize::new(0);
+    static STREAM_REJECTIONS: AtomicUsize = AtomicUsize::new(0);
+    static WRITE_IDLE_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+
     pub(crate) fn clear() {
         events_slot().lock().unwrap().clear();
     }
 
     pub(crate) fn record(stream_id: u32, kind: &'static str, detail: Option<String>) {
+        match kind {
+            "connection_slot_acquired" => {
+                ACTIVE_CONNECTION_SLOTS.fetch_add(1, Ordering::SeqCst);
+            }
+            "connection_slot_released" => {
+                let _ = ACTIVE_CONNECTION_SLOTS.try_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |value| Some(value.saturating_sub(1)),
+                );
+            }
+            "stream_slot_acquired" => {
+                ACTIVE_STREAM_SLOTS.fetch_add(1, Ordering::SeqCst);
+            }
+            "stream_slot_released" => {
+                let _ =
+                    ACTIVE_STREAM_SLOTS.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                        Some(value.saturating_sub(1))
+                    });
+            }
+            "connection_rejected_limit" => {
+                CONNECTION_REJECTIONS.fetch_add(1, Ordering::SeqCst);
+            }
+            "stream_rejected_limit" => {
+                STREAM_REJECTIONS.fetch_add(1, Ordering::SeqCst);
+            }
+            "response_write_idle_timeout" => {
+                WRITE_IDLE_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
         events_slot().lock().unwrap().push(StreamEvent {
             stream_id,
             kind,
@@ -282,5 +418,25 @@ pub(crate) mod test_observation {
 
     pub(crate) fn snapshot() -> Vec<StreamEvent> {
         events_slot().lock().unwrap().clone()
+    }
+
+    pub(crate) fn active_connection_slots() -> usize {
+        ACTIVE_CONNECTION_SLOTS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn active_stream_slots() -> usize {
+        ACTIVE_STREAM_SLOTS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn connection_rejections() -> usize {
+        CONNECTION_REJECTIONS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn stream_rejections() -> usize {
+        STREAM_REJECTIONS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn write_idle_timeouts() -> usize {
+        WRITE_IDLE_TIMEOUTS.load(Ordering::SeqCst)
     }
 }
