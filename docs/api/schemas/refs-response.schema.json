@@ -1,0 +1,700 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/refs-response.schema.json",
+  "title": "OpenXref API v1 refs response and context refs item data",
+  "description": "Closed shared contract for GET /api/v1/refs 200 responses and successful POST /api/v1/context kind=refs item data (#187). Both handlers share the same low-level response builders: build_refs_page_json for the legacy no-path mode (next_offset/work.ref_rows...) and build_refs_exact_path_page_json plus refs_exact_path_page_in for the explicit literal exact_path mode (exact_path/origin/limit/terminal/work.posting_rows...). The two modes have genuinely different top-level shapes, so this schema is a closed oneOf of legacyResponse and exactPathResponse with a shared closed reference occurrence schema; it never allows mixing fields from the two modes. Context budget/deadline/source-read exhaustion is an item error, not a partial refs success shape; inner page partial flags are legal success data and do not make the context batch complete=false. Schema-expressible invariants cover complete/next_cursor/next_offset/terminal continuation coupling, evidence_budget_reached/partial_reason/evidence_complete coupling, per-row evidence_partial/partial_reason/primary_is_final flag coupling, relation/target/confidence scalar presence, evidence status/relation/rank coupling, and closed field sets. Cross-field invariants not expressible in standard JSON Schema (response_bytes serialized sum, cursor payload binding and cumulative page uniqueness/order, raw Git byte/UTF-16 coordinates, evidence tuple identity/order/completeness and target scalar summaries) are documented in docs/api/schema-contract.md and enforced by the real HTTP semantic oracle in tools/test_api_v1_schema.py.",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/legacyResponse" },
+    { "$ref": "#/$defs/exactPathResponse" }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": { "next_cursor": { "type": "null" } }
+      },
+      "else": {
+        "properties": {
+          "next_cursor": { "type": "string", "minLength": 1 },
+          "references": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "evidence_budget_reached": { "const": false } },
+        "required": ["evidence_budget_reached"]
+      },
+      "then": {
+        "properties": {
+          "partial_reason": { "type": "null" },
+          "evidence_complete": { "const": true }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "evidence_budget_reached": { "const": true } },
+        "required": ["evidence_budget_reached"]
+      },
+      "then": {
+        "anyOf": [
+          {
+            "properties": {
+              "partial_reason": { "type": "string", "minLength": 1 }
+            },
+            "required": ["partial_reason"]
+          },
+          {
+            "properties": { "evidence_complete": { "const": false } },
+            "required": ["evidence_complete"]
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": { "partial_reason": { "type": "string" } },
+        "required": ["partial_reason"]
+      },
+      "then": {
+        "properties": { "evidence_budget_reached": { "const": true } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "evidence_complete": { "const": false } },
+        "required": ["evidence_complete"]
+      },
+      "then": {
+        "properties": { "evidence_budget_reached": { "const": true } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "evidence_complete": { "const": true } },
+        "required": ["evidence_complete"]
+      },
+      "then": {
+        "properties": {
+          "references": {
+            "items": {
+              "properties": { "evidence_partial": { "const": false } },
+              "required": ["evidence_partial"],
+              "not": {
+                "anyOf": [
+                  { "required": ["origins_truncated"] },
+                  { "required": ["untargeted_origins_truncated"] }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "evidence_complete": { "const": false } },
+        "required": ["evidence_complete"]
+      },
+      "then": {
+        "properties": {
+          "references": {
+            "contains": {
+              "anyOf": [
+                {
+                  "properties": { "evidence_partial": { "const": true } },
+                  "required": ["evidence_partial"]
+                },
+                { "required": ["origins_truncated"] },
+                { "required": ["untargeted_origins_truncated"] }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "partialReason": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "minLength": 1 }
+      ]
+    },
+    "legacyResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "requested_symbol_id",
+        "references",
+        "next_cursor",
+        "next_offset",
+        "complete",
+        "evidence_budget_reached",
+        "evidence_complete",
+        "response_bytes",
+        "partial_reason",
+        "work"
+      ],
+      "properties": {
+        "snapshot_id": { "type": "string", "minLength": 1 },
+        "requested_symbol_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "references": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/reference" }
+        },
+        "next_cursor": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1 }
+          ]
+        },
+        "next_offset": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 1, "maximum": 10000 }
+          ]
+        },
+        "complete": { "type": "boolean" },
+        "evidence_budget_reached": { "type": "boolean" },
+        "evidence_complete": { "type": "boolean" },
+        "response_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2097152
+        },
+        "partial_reason": { "$ref": "#/$defs/partialReason" },
+        "work": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ref_rows", "target_rows", "evidence_rows"],
+          "properties": {
+            "ref_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "target_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "evidence_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "complete": { "const": true } },
+            "required": ["complete"]
+          },
+          "then": {
+            "properties": { "next_offset": { "type": "null" } }
+          }
+        }
+      ]
+    },
+    "exactPathResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "requested_symbol_id",
+        "exact_path",
+        "origin",
+        "limit",
+        "references",
+        "next_cursor",
+        "terminal",
+        "complete",
+        "evidence_budget_reached",
+        "evidence_complete",
+        "response_bytes",
+        "partial_reason",
+        "work"
+      ],
+      "properties": {
+        "snapshot_id": { "type": "string", "minLength": 1 },
+        "requested_symbol_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "exact_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Literal index-relative path echo; maxLength is a code-point bound only, while the HTTP handler enforces the exact 4096 UTF-8 byte cap and path normalization rules."
+        },
+        "origin": { "type": ["string", "null"] },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "references": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": { "$ref": "#/$defs/reference" }
+        },
+        "next_cursor": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1 }
+          ]
+        },
+        "terminal": { "type": "boolean" },
+        "complete": { "type": "boolean" },
+        "evidence_budget_reached": { "type": "boolean" },
+        "evidence_complete": { "type": "boolean" },
+        "response_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2097152
+        },
+        "partial_reason": { "$ref": "#/$defs/partialReason" },
+        "work": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "posting_rows",
+            "ref_rows",
+            "target_rows",
+            "evidence_rows",
+            "sqlite_vm_steps"
+          ],
+          "properties": {
+            "posting_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "ref_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "target_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "evidence_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "sqlite_vm_steps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "terminal": { "const": true } },
+            "required": ["terminal"]
+          },
+          "then": {
+            "properties": { "complete": { "const": true } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "terminal": { "const": false } },
+            "required": ["terminal"]
+          },
+          "then": {
+            "properties": { "complete": { "const": false } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "complete": { "const": true } },
+            "required": ["complete"]
+          },
+          "then": {
+            "properties": { "terminal": { "const": true } }
+          }
+        }
+      ]
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "status",
+        "relation",
+        "target_symbol_id",
+        "target_rank",
+        "origins",
+        "primary_conflict",
+        "primary_is_final",
+        "evidence",
+        "evidence_partial",
+        "partial_reason",
+        "untargeted_origins",
+        "candidates_truncated",
+        "confidence",
+        "confidence_scope",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character"
+      ],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["resolved", "ambiguous", "unresolved", "unsupported"]
+        },
+        "relation": {
+          "type": "string",
+          "enum": [
+            "primary",
+            "candidate",
+            "mixed",
+            "alias_primary",
+            "alias_candidate",
+            "alias_mixed",
+            "other"
+          ]
+        },
+        "target_symbol_id": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "target_rank": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "origins": {
+          "type": "array",
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": { "type": "string" }
+        },
+        "primary_conflict": { "type": "boolean" },
+        "primary_is_final": { "type": "boolean" },
+        "evidence": {
+          "type": "array",
+          "maxItems": 512,
+          "items": { "$ref": "#/$defs/evidence" }
+        },
+        "evidence_partial": { "type": "boolean" },
+        "partial_reason": { "$ref": "#/$defs/partialReason" },
+        "untargeted_origins": {
+          "type": "array",
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": { "type": "string" }
+        },
+        "candidates_truncated": { "type": "boolean" },
+        "confidence": {
+          "type": ["string", "null"],
+          "enum": ["heuristic", null]
+        },
+        "confidence_scope": {
+          "type": ["string", "null"],
+          "enum": ["current", "import", null]
+        },
+        "origins_truncated": { "const": true },
+        "untargeted_origins_truncated": { "const": true },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "start_character": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "end_character": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "evidence_partial": { "const": true } },
+            "required": ["evidence_partial"]
+          },
+          "then": {
+            "properties": {
+              "partial_reason": { "type": "string", "minLength": 1 }
+            }
+          },
+          "else": {
+            "properties": { "partial_reason": { "type": "null" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "partial_reason": { "type": "string" } },
+            "required": ["partial_reason"]
+          },
+          "then": {
+            "properties": { "evidence_partial": { "const": true } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "primary_is_final": { "const": true } },
+            "required": ["primary_is_final"]
+          },
+          "then": {
+            "properties": {
+              "evidence_partial": { "const": false },
+              "partial_reason": { "type": "null" }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["origins_truncated"] },
+                { "required": ["untargeted_origins_truncated"] }
+              ]
+            }
+          },
+          "else": {
+            "anyOf": [
+              {
+                "properties": { "evidence_partial": { "const": true } },
+                "required": ["evidence_partial"]
+              },
+              {
+                "properties": {
+                  "partial_reason": { "type": "string", "minLength": 1 }
+                },
+                "required": ["partial_reason"]
+              },
+              { "required": ["origins_truncated"] },
+              { "required": ["untargeted_origins_truncated"] }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": { "relation": { "const": "other" } },
+            "required": ["relation"]
+          },
+          "then": {
+            "properties": {
+              "target_symbol_id": { "type": "null" },
+              "target_rank": { "type": "null" },
+              "confidence": { "type": "null" },
+              "confidence_scope": { "type": "null" }
+            }
+          },
+          "else": {
+            "properties": { "target_symbol_id": { "type": "integer" } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "relation": { "enum": ["primary", "alias_primary"] }
+            },
+            "required": ["relation"]
+          },
+          "then": {
+            "properties": { "target_rank": { "const": 0 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "confidence": { "type": "null" } },
+            "required": ["confidence"]
+          },
+          "then": {
+            "properties": { "confidence_scope": { "type": "null" } }
+          },
+          "else": {
+            "properties": {
+              "confidence_scope": {
+                "type": "string",
+                "enum": ["current", "import"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "confidence_scope": { "type": "null" } },
+            "required": ["confidence_scope"]
+          },
+          "then": {
+            "properties": { "confidence": { "type": "null" } }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "origins_truncated": { "const": true }
+            },
+            "required": ["origins_truncated"]
+          },
+          "else": {
+            "properties": { "origins": { "minItems": 1 } }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": {
+                  "relation": {
+                    "enum": [
+                      "primary",
+                      "candidate",
+                      "mixed",
+                      "alias_primary",
+                      "alias_candidate",
+                      "alias_mixed"
+                    ]
+                  }
+                },
+                "required": ["relation"]
+              },
+              {
+                "properties": { "evidence_partial": { "const": false } },
+                "required": ["evidence_partial"]
+              }
+            ]
+          },
+          "then": {
+            "properties": { "evidence": { "minItems": 1 } }
+          }
+        }
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "target_symbol_id",
+        "raw_target_symbol_id",
+        "rank",
+        "confidence",
+        "confidence_scope",
+        "status",
+        "relation",
+        "via_alias"
+      ],
+      "properties": {
+        "origin": { "type": "string" },
+        "target_symbol_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "raw_target_symbol_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "confidence": { "const": "heuristic" },
+        "confidence_scope": {
+          "type": "string",
+          "enum": ["current", "import"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["resolved", "ambiguous", "unresolved", "unsupported"]
+        },
+        "relation": {
+          "type": "string",
+          "enum": [
+            "primary",
+            "candidate",
+            "alias_primary",
+            "alias_candidate",
+            "other"
+          ]
+        },
+        "via_alias": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "relation": { "enum": ["primary", "alias_primary"] }
+            },
+            "required": ["relation"]
+          },
+          "then": {
+            "properties": {
+              "status": { "const": "resolved" },
+              "rank": { "const": 0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "relation": { "enum": ["candidate", "alias_candidate"] }
+            },
+            "required": ["relation"]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "status": { "const": "resolved" },
+                "rank": { "const": 0 }
+              },
+              "required": ["status", "rank"]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

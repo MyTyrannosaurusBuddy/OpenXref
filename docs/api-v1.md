@@ -2236,13 +2236,17 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
 - 每个 item 复用单路由语义：`file` 与 `GET /api/v1/file` 同一窗口/行数上限
   （默认 2000、硬上限 5000、空末页/反向范围语义一致）；`xref` 与
   `GET /api/v1/xref` 共用 `point_xref_json`（0-based UTF-16、origin 过滤、
-  targets/ranges/evidence 一致）。#186 起 `context-response.schema.json` 在
-  `ok=true` 且 `kind=file` 时以 `$ref` 复用
-  `docs/api/schemas/file-response.schema.json`、`kind=xref` 时以 `$ref` 复用
-  `docs/api/schemas/xref-response.schema.json`（与同 pin 的 GET 响应逐字段
-  一致）；`kind=refs`/`kind=relationships` 成功 `data` 在本票仍只约束为
-  JSON object，error item 仍用未改动的 `context-item-error.schema.json`，
-  `complete`/`limit_status` 及既有 item 错误/分页语义不变。`refs`（#66）仅支持 pinned snapshot 中
+  targets/ranges/evidence 一致）；`refs` 与 `GET /api/v1/refs` 共用
+  `build_refs_page_json`（legacy 无路径模式）/`refs_exact_path_page_in` +
+  `build_refs_exact_path_page_json`（`exact_path` 模式）。#186 起
+  `context-response.schema.json` 在 `ok=true` 且 `kind=file` 时以 `$ref` 复用
+  `docs/api/schemas/file-response.schema.json`、`kind=xref` 时复用
+  `xref-response.schema.json`；#187 起 `kind=refs` 以 `$ref` 复用
+  `docs/api/schemas/refs-response.schema.json`（与同 pin 的 GET 响应逐字段
+  一致，legacy 与 exact_path 是闭集 `oneOf` 的两个分支）；只有
+  `kind=relationships` 成功 `data` 仍为 object-only，error item 仍用未改动的
+  `context-item-error.schema.json`，`complete`/`limit_status` 及既有 item
+  错误/分页语义不变。`refs`（#66）仅支持 pinned snapshot 中
   已存在 symbol 的**第一页**，字段为 `symbol_id`（必填）、可选 `limit`、
   可选 `origin`（以及下条 #150 可选字面 `exact_path`），不接受 `cursor`
   （未知字段在请求解析阶段 400，不读取任何 item；无 batch continuation）；
@@ -2424,8 +2428,11 @@ pinned refs 第一页与固定快照单跳 relationships 第一页）。
   3.1（第 7 条 path；原 6 条 path 未改），请求/HTTP 200 envelope/item wrapper
   分别见 `docs/api/schemas/context-request.schema.json`、
   `context-response.schema.json`；失败 item 继续原样复用未改动的
-  `context-item-error.schema.json`。成功 item `data` 只约束为 JSON object，
-  嵌套 file/xref/refs/relationships 单路由 data 模型留待后续票；跨字段算式
+  `context-item-error.schema.json`。#183 初始 slice 只约束成功 item `data`
+  为 JSON object；后续 #186 已让 `kind=file/xref` 复用共享
+  `file-response.schema.json`/`xref-response.schema.json`，#187 已让
+  `kind=refs` 复用共享 `refs-response.schema.json`；仅
+  `kind=relationships` 单路由 data 模型留待后续票；跨字段算式
   （`items_requested`/partition、`items_processed`、`response_bytes` 实际字节、
   `index` 顺序、`used` 语义）、JSON wire 浮点整数词法、64-bit usize 范围、
   UTF-8 字节边界与 200 typed partial/detail 不转 HTTP 错误/不伪造 408/405
@@ -4390,6 +4397,79 @@ confidence 筛选、跨项目或语义推断。原默认合并视图、初始请
     target_rows:0, evidence_rows:0, sqlite_vm_steps:13`；显式 origin 首页
     `1485`。HTTP `work` 与 #141 库层同页实测逐字段相等，无新增未过滤
     scan。
+
+## 9.9 `GET /api/v1/refs` 与 context refs 成功响应共享契约（#187）
+
+`docs/api/schemas/refs-response.schema.json` 收敛现有 `GET /api/v1/refs`
+200 与 `POST /api/v1/context` `kind=refs` 且 `ok=true` 时的成功 `data`；
+不改变生产响应、查询/排序/分页/预算、MCP、transport 或 Web。两者确实共享
+同一对构造器，但 **legacy 无路径模式与显式 `exact_path` 模式不是同一顶层
+shape**，schema 用闭集 `oneOf` 显式分为两个互不混用分支：
+
+- **legacy 分支**（11 字段）：`snapshot_id`、`requested_symbol_id`、
+  `references[]`、`next_cursor`（非空字符串或 null）、`next_offset`（1..10000
+  或 null，仅 offset/首屏请求可非 null）、`complete`、
+  `evidence_budget_reached`、`evidence_complete`、`response_bytes`
+  （0..2097152）、`partial_reason`（非空字符串或 null）、3 字段 `work`
+  （`ref_rows/target_rows/evidence_rows`）；不允许 `exact_path/origin/limit/
+  terminal`。
+- **exact_path 分支**（14 字段）：共享字段之外含 `exact_path`（1..4096 码点，
+  HTTP 仍按 4096 UTF-8 字节校验）、nullable `origin`、严格 1..1000 `limit`、
+  `terminal` 布尔值和 5 字段 `work`（`posting_rows/ref_rows/target_rows/
+  evidence_rows/sqlite_vm_steps`）；不允许 `next_offset`。
+- **共享 reference 行**（22 个必填字段，闭集）：`path/kind`、
+  `status=resolved|ambiguous|unresolved|unsupported`、
+  `relation=primary|candidate|mixed|alias_primary|alias_candidate|alias_mixed|
+  other`、nullable `target_symbol_id/target_rank`、unique `origins[]`、
+  `primary_conflict/primary_is_final/evidence_partial/candidates_truncated`、
+  nullable `partial_reason`、unique `untargeted_origins[]`、nullable
+  `confidence=heuristic|null` 与 `confidence_scope=current|import|null`、六个
+  非负 u32 byte/line/UTF-16 坐标、可选 `origins_truncated`/
+  `untargeted_origins_truncated`（仅 const `true`）、`evidence[]`（最多 512
+  项，9 字段闭集：`origin`、`target_symbol_id/raw_target_symbol_id/rank`、
+  `confidence=heuristic`、`confidence_scope`、`status`、evidence `relation`、
+  `via_alias`）。
+- **schema 可表达不变量**：`complete=true ⇔ next_cursor=null`（exact 还
+  `terminal==complete`）；`complete=false` 要求非空 cursor 与非空 references；
+  legacy `complete=true` 要求 `next_offset=null`。
+  `evidence_budget_reached=false` 要求 `partial_reason=null` 且
+  `evidence_complete=true`；非空 `partial_reason` 或
+  `evidence_complete=false` 要求 `evidence_budget_reached=true`；后者为 true
+  时至少满足其一。`evidence_complete` 与所有行截断旗标的 `contains` 双向耦合。
+  行级 `evidence_partial ⇔ partial_reason 非空`；
+  `primary_is_final=true` 要求无任何 partial/truncation 指示，false 要求至少
+  一个指示；`relation=other` 耦合 target/rank/confidence/scope 全 null，非
+  other 要求整数 target id，`primary/alias_primary` 要求 `target_rank=0`；
+  confidence 与其 scope 成对出现；`origins` 仅在 `origins_truncated=true` 时
+  可为空；非 other 完整行要求非空 evidence；evidence
+  `primary/alias_primary ⇔ status=resolved,rank=0`（candidate 类相反）。
+- **标准 JSON Schema 无法表达的跨字段不变量**由独立语义 oracle
+  （`tools/test_api_v1_schema.py` 的 `check_refs_data_semantics` /
+  `check_refs_cumulative_pages`）及负控验证：请求 echo
+  （snapshot/symbol/exact_path/origin/limit）；`response_bytes` 等于
+  references 紧凑序列化字节数之和；`refs1:` cursor 解码后的 v1/v2 版本、
+  snapshot/symbol/origin/exact_path 与最后 occurrence 坐标绑定；occurrence
+  按 `(path,start_byte,end_byte)` 全局严格有序且跨页无重复/无遗漏、末页
+  `complete=true`；raw Git blob 的 byte/line/UTF-16 坐标 oracle；evidence
+  排序、`via_alias` 与 raw/target id 关系、evidence 相对请求 symbol 的身份、
+  scalar relation/rank/confidence/scope/status 与所选 evidence 汇总一致、
+  origins/untargeted_origins 排序唯一且未截断时等于 evidence 与
+  untargeted 来源并集。
+- **真实 TCP 测试与合法控制**：`tools/test_api_v1_schema.py` 新增
+  `RefsDataContractHttpSchemaTest`（真实 Git A/B 固定 snapshot、两个实际
+  SCIP origin、L1 fallback、同名异 symbol/跨 pin、dirty/未来 C 排除、
+  CJK/空格/`+`/`%`/NFC/NFD 字面路径、UTF-8/UTF-16 emoji 坐标、
+  default/explicit/l1/未知 origin、legacy offset/v1 cursor 与 exact v2
+  cursor 续页、complete/empty/no-hit/terminal、真实单 occurrence 600→512
+  evidence partial 与聚合 page budget partial 原因、旧 format-22 缺
+  origin posting 的 legacy fallback/exact default 及 typed
+  `refs_exact_path_unavailable` sibling 隔离、cursor 模式/跨 pin 隔离）。
+  mutation 双向覆盖缺字段/额外字段/类型/null/enum/静态范围/分支混用/续页与
+  partial 耦合；语义 oracle 负控篡改 response_bytes、echo、cursor payload、
+  行顺序/坐标、evidence 顺序身份 scalar、跨页重复/缺失/乱序等；保留真实
+  零结果、终页、历史 format22 兼容、evidence 部分降级合法控制。OpenAPI 只补
+  既有 `GET /api/v1/refs` 一条 path（path set 8→9，不新增 API）；
+  `relationships` 成功 data 仍 object-only，错误分支无 data。
 
 ## 10. `GET /api/v1/tree`
 

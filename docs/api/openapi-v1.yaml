@@ -6,10 +6,11 @@ info:
     Contract slice for existing read-only HTTP v1 endpoints. It documents the
     current response shapes (0-based UTF-16 positions, 0-based byte offsets)
     and typed error envelope. It does not add endpoints or change compatible
-    v1 responses. Other v1 endpoints (symbols, files, refs, include,
-    outline, tree, stats, capabilities, workspace, snapshots, health) are
-    intentionally outside this slice; #186 documents only the already-existing
-    GET /api/v1/xref route to share its 200 schema with context xref data. Request bounds are separated from
+    v1 responses. Other v1 endpoints (symbols, files, include, outline, tree,
+    stats, capabilities, workspace, snapshots, health) are intentionally
+    outside this slice; #186 documents only the already-existing GET /api/v1/xref
+    route and #187 documents only the already-existing GET /api/v1/refs route
+    to share their 200 schemas with context xref/refs data. Request bounds are separated from
     effective server clamps: search limit and spans cap accept any non-negative
     integer and clamp it; spans byte budgets return 200 with truncated flags
     (no 413 response is emitted by these three paths).
@@ -32,10 +33,10 @@ info:
     and the closed `context-response.schema.json` HTTP 200 envelope/item
     wrapper model; failed item error objects reuse the unchanged
     `context-item-error.schema.json`. Successful item `data` is always a JSON
-    object; kind=file/xref data must match the shared closed
-    `file-response.schema.json` / `xref-response.schema.json` schemas (#186),
-    while kind=refs and kind=relationships successful data remains object-only
-    (separate follow-up contracts). Batch cumulative budget/deadline partials and
+    object; kind=file/xref/refs data must match the shared closed
+    `file-response.schema.json` / `xref-response.schema.json` /
+    `refs-response.schema.json` schemas (#186/#187), while kind=relationships
+    successful data remains object-only (separate follow-up contract). Batch cumulative budget/deadline partials and
     item-local validation/detail errors stay HTTP 200 JSON, while request
     framing/snapshot/Content-Type/size/admission failures use the declared
     typed HTTP error statuses.
@@ -335,6 +336,132 @@ paths:
           $ref: "#/components/responses/SnapshotMismatch"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/refs:
+    get:
+      operationId: listRefs
+      summary: List bounded reference occurrences for a symbol
+      description: >-
+        Existing refs route (#187 documentation-only addition of this
+        already-implemented path; no new API surface). Legacy mode (exact_path
+        omitted) returns the 11-field legacyResponse shape with next_offset
+        and 3-field work; explicit literal exact_path enters the 14-field
+        exactPathResponse shape with exact_path/origin/limit/terminal and
+        5-field work, strict limit 1..1000 without clamp, no offset, and v2
+        cursor binding. Both shapes share the closed reference occurrence and
+        evidence schemas and are modeled by refs-response.schema.json;
+        context kind=refs success data references the same closed schema.
+        Literal path/cursor validation, wrong snapshot and missing symbol
+        errors are typed; old format-22 snapshots lacking explicit-origin
+        occurrence postings still serve legacy fallback and exact default,
+        while exact explicit origin returns 409 refs_exact_path_unavailable.
+        Inner page evidence/byte budget flags and partial_reason are legal 200
+        success data, not an item error or a partial success shape.
+      parameters:
+        - name: symbol_id
+          in: query
+          required: true
+          schema:
+            type: integer
+          description: Explicit primary symbol identity (i64).
+        - name: snapshot_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Optional pin in legacy mode; required and non-empty for exact_path
+            and compared byte-literally without trimming.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: >-
+            Legacy mode default 100 and clamps to 1..1000; exact_path mode
+            requires strict 1..1000 and never clamps.
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+          description: >-
+            Legacy mode offset pagination (mutually exclusive with cursor);
+            rejected as 400 in exact_path mode where only the v2 cursor is
+            accepted.
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Opaque refs1 cursor; v1 legacy and v2 exact_path cursors are
+            mutually isolated and bound to snapshot/symbol/origin/path and the
+            last returned occurrence.
+        - name: origin
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Optional evidence-origin filter; omitted merges valid origins;
+            exact_path echoes nullable origin.
+        - name: exact_path
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Optional literal index-relative path switch (<=4096 UTF-8 bytes).
+            Field presence switches to exact_path response/cursor shape; no
+            glob/prefix/case/NFC/NFD/percent normalization is applied.
+      responses:
+        "200":
+          description: >-
+            Closed refs response: closed legacyResponse or exactPathResponse
+            branch of refs-response.schema.json.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/refs-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: >-
+            Typed 409 conflict (retryable=false): snapshot_mismatch for wrong
+            pin, or refs_exact_path_unavailable when exact_path postings are
+            missing on an old format-22 snapshot; no implicit rebuild, write
+            or fallback scan occurs.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum: [snapshot_mismatch, refs_exact_path_unavailable]
+                      retryable:
+                        const: false
+        "413":
+          description: >-
+            Sanitized response_too_large when one occurrence cannot fit the
+            per-item 256 KiB or page 2 MiB byte budget.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/error.schema.json"
+        "500":
+          description: Sanitized internal error (no SQL/source/local paths).
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/error.schema.json"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/context:
     post:
       operationId: contextBatch
@@ -358,7 +485,7 @@ paths:
         describes batch cumulative limits, never refs inner page partials or
         item-local errors. Successful item `data` is always a JSON object; for
         kind=file/xref it must match the shared closed file-response /
-        xref-response schemas (#186), while kind=refs and kind=relationships
+        xref-response/refs-response schemas (#186/#187), while kind=relationships
         successful data remains object-only. No batch
         continuation/offset/cursor, new context
         kind, graph traversal, or public proxy exposure is added; public HTTP1
@@ -377,8 +504,9 @@ paths:
             normal 200 results; cumulative work/response/deadline limits set
             complete=false, non-null partial_reason and limit_status.hit=true
             plus typed batch_limit_exceeded/batch_deadline_exceeded item errors.
-            Successful file/xref item data uses the shared GET file/xref
-            schemas; refs/relationships successful data remains object-only.
+            Successful file/xref/refs item data uses the shared GET
+            file/xref/refs schemas; relationships successful data remains
+            object-only.
           content:
             application/json:
               schema:

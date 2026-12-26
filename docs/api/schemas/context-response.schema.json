@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://openxref.local/api/v1/context-response.schema.json",
   "title": "OpenXref API v1 POST /api/v1/context HTTP 200 response envelope",
-  "description": "Closed HTTP 200 envelope for the existing bounded POST /api/v1/context batch (#42/#66/#128/#150/#183/#186): schema_version=1, snapshot_id, ordered item success/error wrappers (existing context-item-error.schema.json reused unchanged), complete/partial_reason, limit_status, response_bytes and work/budget totals. Successful item data is always a JSON object; kind=file data uses the shared file-response.schema.json and kind=xref data uses the shared xref-response.schema.json (#186, same shapes as GET /api/v1/file and GET /api/v1/xref on success; budget exhaustion is an item error, never a partial data shape). kind=refs and kind=relationships successful data remains object-only here (their nested data contracts are separate tickets). Cross-field numeric equations (items_requested=len(items)=sum of partitions, items_processed=successful+failed, response_bytes=serialized byte length of this response, index 0..n-1, used/limit semantics, per-kind counts) and batch-vs refs-inner-partial distinctions are documented in docs/api/schema-contract.md and verified by the real HTTP harness.",
+  "description": "Closed HTTP 200 envelope for the existing bounded POST /api/v1/context batch (#42/#66/#128/#150/#183/#186/#187): schema_version=1, snapshot_id, ordered item success/error wrappers (existing context-item-error.schema.json reused unchanged), complete/partial_reason, limit_status, response_bytes and work/budget totals. Successful item data is always a JSON object; kind=file data uses the shared file-response.schema.json, kind=xref data uses the shared xref-response.schema.json (#186, same shapes as GET /api/v1/file and GET /api/v1/xref on success; budget exhaustion is an item error, never a partial data shape), and kind=refs data uses the shared refs-response.schema.json (#187, the same closed legacy/exact_path shapes as GET /api/v1/refs on success; budget/deadline exhaustion is an item error, while inner refs page partial flags remain legal data). kind=relationships successful data remains object-only here (its nested data contract is a separate ticket). Cross-field numeric equations (items_requested=len(items)=sum of partitions, items_processed=successful+failed, response_bytes=serialized byte length of this response, index 0..n-1, used/limit semantics, per-kind counts) and batch-vs refs-inner-partial distinctions are documented in docs/api/schema-contract.md and verified by the real HTTP harness.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -97,7 +97,7 @@
         "ok": { "const": true },
         "data": {
           "type": "object",
-          "description": "Successful item's route-shaped data object. For kind=file data must match the closed shared file-response.schema.json; for kind=xref data must match the closed shared xref-response.schema.json. For kind=refs and kind=relationships only object-ness is asserted by this contract slice; their nested data models are separate tickets."
+          "description": "Successful item's route-shaped data object. For kind=file data must match the closed shared file-response.schema.json; for kind=xref data must match the closed shared xref-response.schema.json; for kind=refs data must match the closed shared refs-response.schema.json. For kind=relationships only object-ness is asserted by this contract slice; its nested data model is a separate ticket."
         }
       },
       "allOf": [
@@ -120,6 +120,17 @@
           "then": {
             "properties": {
               "data": { "$ref": "./xref-response.schema.json" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "refs" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "data": { "$ref": "./refs-response.schema.json" }
             }
           }
         }

@@ -78,6 +78,7 @@ SCHEMAS = {
     "file": load_schema("file-response.schema.json"),
     "file_find": load_schema("file-find-response.schema.json"),
     "xref": load_schema("xref-response.schema.json"),
+    "refs": load_schema("refs-response.schema.json"),
     "spans": load_schema("spans-response.schema.json"),
     "health": load_schema("health-response.schema.json"),
     "context_item_error": load_schema("context-item-error.schema.json"),
@@ -538,11 +539,18 @@ class ApiSchemaTest(unittest.TestCase):
                 "/api/v1/file",
                 "/api/v1/file/find",
                 "/api/v1/xref",
+                "/api/v1/refs",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
                 "/api/v1/directory/history/pages",
             },
+        )
+        refs_op = spec["paths"]["/api/v1/refs"]["get"]
+        self.assertEqual(refs_op["operationId"], "listRefs")
+        self.assertEqual(
+            refs_op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/refs-response.schema.json",
         )
         context_op = spec["paths"]["/api/v1/context"]["post"]
         self.assertEqual(context_op["operationId"], "contextBatch")
@@ -1805,6 +1813,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/xref",
+            "/api/v1/refs",
             "/api/v1/xref/spans",
             "/api/v1/context",
             "/api/v1/file/history/pages",
@@ -3405,6 +3414,61 @@ def build_context_scip(repo: Path, which: str) -> bytes:
     return pb_index(f"file://{repo}", [document])
 
 
+def build_refs_contract_scip(repo: Path, which: str) -> bytes:
+    """Real SCIP data for #187: ctx-a covers a.c + partial.c; ctx-b a.c one call."""
+    symbol = "cxx . src/a.c/ foo#"
+    partial_symbol = "cxx . src/partial.c/ partial_target#"
+    a_c = (
+        '#include "../include/foo.h"\n'
+        "int a_one(void) { return foo(); }\n"
+        "int a_two(void) { return foo(); }\n"
+    )
+    partial_c = (
+        "int foo(void) { return 0; }\n"
+        "int p(void) { return foo(); }\n"
+    )
+    a_lines = a_c.split("\n")
+    partial_lines = partial_c.split("\n")
+    a_occ = [
+        pb_occurrence(
+            1,
+            a_lines[1].index("foo"),
+            a_lines[1].index("foo") + 3,
+            symbol,
+            1,
+        ),
+        pb_occurrence(
+            2,
+            a_lines[2].index("foo"),
+            a_lines[2].index("foo") + 3,
+            symbol,
+            0,
+        ),
+    ]
+    # Keep partial_target reference-only so it has no symbol location
+    # overlapping the L1 foo definition in partial.c (alias would leak legacy
+    # queries into unrelated foo occurrences).
+    partial_occ = [
+        pb_occurrence(
+            1,
+            partial_lines[1].index("foo"),
+            partial_lines[1].index("foo") + 3,
+            partial_symbol,
+            0,
+        ),
+    ]
+    symbol_info = [pb_symbol_information(symbol, [])]
+    partial_symbol_info = [pb_symbol_information(partial_symbol, [])]
+    if which == "ctx-a":
+        documents = [
+            pb_document("src/a.c", a_occ, symbol_info),
+            pb_document("src/partial.c", partial_occ, partial_symbol_info),
+        ]
+    else:
+        documents = [pb_document("src/a.c", [a_occ[1]], symbol_info)]
+    return pb_index(f"file://{repo}", documents)
+
+
 def build_multi_ext_scip(repo: Path) -> bytes:
     """SCIP origin with two definitions of one symbol and one external ref."""
     multi_symbol = "cxx . src/multi_def.c/ multi_def#"
@@ -3499,6 +3563,339 @@ def check_xref_data_semantics(data: dict) -> None:
             assert 0 <= location["start_line"] <= location["end_line"], location
             if location["start_line"] == location["end_line"]:
                 assert location["start_character"] <= location["end_character"], location
+
+
+_UNSET = object()
+
+
+def decode_refs_cursor(raw: str) -> dict:
+    """Decode the opaque refs1 cursor payload for independent binding checks."""
+    assert isinstance(raw, str) and raw.startswith("refs1:"), raw
+    hex_body = raw[len("refs1:") :]
+    assert hex_body and len(hex_body) % 2 == 0, raw
+    payload = json.loads(bytes.fromhex(hex_body).decode("utf-8"))
+    assert isinstance(payload, dict), payload
+    return payload
+
+
+def raw_utf16_position(raw: bytes, byte_offset: int) -> tuple[int, int]:
+    """Independent raw-Git-blob byte-offset -> 0-based line/UTF-16 character."""
+    assert 0 <= byte_offset <= len(raw), (byte_offset, len(raw))
+    before = raw[:byte_offset].decode("utf-8")
+    line = before.count("\n")
+    line_start = before.rfind("\n") + 1
+    character = len(before[line_start:].encode("utf-16-le")) // 2
+    return line, character
+
+
+def check_refs_data_semantics(
+    data: dict,
+    *,
+    expected_snapshot: str | None = None,
+    expected_symbol_id: int | None = None,
+    expected_exact_path: str | None = None,
+    expected_origin: object = _UNSET,
+    expected_limit: int | None = None,
+    expected_offset: int | None = None,
+    cursor_page: bool = False,
+    raw_files: dict[str, bytes] | None = None,
+    expected_raw_token: str | None = None,
+) -> None:
+    """Cross-field refs invariants not expressible in standard JSON Schema."""
+    is_exact = "exact_path" in data
+    if is_exact:
+        assert "terminal" in data and "next_offset" not in data, data
+    else:
+        assert "terminal" not in data and "next_offset" in data, data
+        assert "origin" not in data and "limit" not in data, data
+    if expected_snapshot is not None:
+        assert data["snapshot_id"] == expected_snapshot, data
+    if expected_symbol_id is not None:
+        assert data["requested_symbol_id"] == expected_symbol_id, data
+    if is_exact:
+        if expected_exact_path is not None:
+            assert data["exact_path"] == expected_exact_path, data
+        if expected_origin is not _UNSET:
+            assert data["origin"] == expected_origin, data
+        if expected_limit is not None:
+            assert data["limit"] == expected_limit, data
+        assert data["terminal"] == data["complete"], data
+
+    references = data["references"]
+    serialized_sum = sum(
+        len(
+            json.dumps(
+                row, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+        )
+        for row in references
+    )
+    assert data["response_bytes"] == serialized_sum, (
+        data["response_bytes"],
+        serialized_sum,
+    )
+
+    if is_exact:
+        assert set(data["work"]) == {
+            "posting_rows",
+            "ref_rows",
+            "target_rows",
+            "evidence_rows",
+            "sqlite_vm_steps",
+        }, data["work"]
+    else:
+        assert set(data["work"]) == {
+            "ref_rows",
+            "target_rows",
+            "evidence_rows",
+        }, data["work"]
+
+    keys: list[tuple[str, int, int]] = []
+    for row in references:
+        key = (row["path"], row["start_byte"], row["end_byte"])
+        if keys:
+            assert keys[-1] < key, (keys[-1], key)
+        keys.append(key)
+        assert 0 <= row["start_byte"] <= row["end_byte"], row
+        assert 0 <= row["start_line"] <= row["end_line"], row
+        if row["start_line"] == row["end_line"]:
+            assert row["start_character"] <= row["end_character"], row
+        if raw_files is not None:
+            assert row["path"] in raw_files, row["path"]
+            raw = raw_files[row["path"]]
+            assert 0 <= row["start_byte"] <= row["end_byte"] <= len(raw), row
+            assert (
+                row["start_line"],
+                row["start_character"],
+            ) == raw_utf16_position(raw, row["start_byte"]), row
+            assert (
+                row["end_line"],
+                row["end_character"],
+            ) == raw_utf16_position(raw, row["end_byte"]), row
+            if expected_raw_token is not None:
+                assert (
+                    raw[row["start_byte"] : row["end_byte"]].decode("utf-8")
+                    == expected_raw_token
+                ), row
+
+        evidence = row["evidence"]
+        evidence_order = [
+            (
+                item["origin"],
+                item["relation"],
+                item["rank"],
+                item["target_symbol_id"],
+            )
+            for item in evidence
+        ]
+        assert evidence_order == sorted(evidence_order), evidence_order
+        for item in evidence:
+            assert (item["target_symbol_id"] != item["raw_target_symbol_id"]) == item[
+                "via_alias"
+            ], item
+            if item["relation"] in {"primary", "candidate"}:
+                assert (
+                    item["target_symbol_id"] == data["requested_symbol_id"]
+                ), item
+            else:
+                assert (
+                    item["target_symbol_id"] != data["requested_symbol_id"]
+                ), item
+            if item["relation"] in {"primary", "alias_primary"}:
+                assert item["status"] == "resolved" and item["rank"] == 0, item
+            elif item["relation"] in {"candidate", "alias_candidate"}:
+                assert not (
+                    item["status"] == "resolved" and item["rank"] == 0
+                ), item
+
+        assert row["origins"] == sorted(set(row["origins"])), row
+        assert row["untargeted_origins"] == sorted(
+            set(row["untargeted_origins"])
+        ), row
+        origins_truncated = "origins_truncated" in row
+        untargeted_truncated = "untargeted_origins_truncated" in row
+        if origins_truncated:
+            assert row["origins_truncated"] is True, row
+        if untargeted_truncated:
+            assert row["untargeted_origins_truncated"] is True, row
+        if not origins_truncated:
+            assert {item["origin"] for item in evidence} <= set(row["origins"]), row
+            assert set(row["untargeted_origins"]) <= set(row["origins"]), row
+            if not row["evidence_partial"] and not untargeted_truncated:
+                assert set(row["origins"]) == {
+                    item["origin"] for item in evidence
+                } | set(row["untargeted_origins"]), row
+
+        if not row["evidence_partial"]:
+            requested = data["requested_symbol_id"]
+            target_id = row["target_symbol_id"]
+            if row["relation"] == "other":
+                assert target_id is None, row
+            else:
+                assert target_id is not None, row
+                chosen = [
+                    item
+                    for item in evidence
+                    if item["target_symbol_id"] == target_id
+                ]
+                assert chosen, row
+                alias = target_id != requested
+                primary_name = "alias_primary" if alias else "primary"
+                candidate_name = "alias_candidate" if alias else "candidate"
+                all_primary = all(
+                    item["relation"] == primary_name for item in chosen
+                )
+                all_candidate = all(
+                    item["relation"] == candidate_name for item in chosen
+                )
+                expected_relation = (
+                    primary_name
+                    if all_primary
+                    else candidate_name
+                    if all_candidate
+                    else "alias_mixed"
+                    if alias
+                    else "mixed"
+                )
+                assert row["relation"] == expected_relation, row
+                ranks = {item["rank"] for item in chosen}
+                expected_rank = next(iter(ranks)) if len(ranks) == 1 else None
+                assert row["target_rank"] == expected_rank, row
+                scopes = {item["confidence_scope"] for item in chosen}
+                if len(scopes) == 1:
+                    assert row["confidence"] == "heuristic", row
+                    assert row["confidence_scope"] == next(iter(scopes)), row
+                else:
+                    assert row["confidence"] is None, row
+                    assert row["confidence_scope"] is None, row
+            resolved_primaries = {
+                item["target_symbol_id"]
+                for item in evidence
+                if item["status"] == "resolved" and item["rank"] == 0
+            }
+            any_ambiguous = any(
+                item["status"] == "ambiguous" for item in evidence
+            )
+            any_unsupported = any(
+                item["status"] == "unsupported" for item in evidence
+            )
+            if len(resolved_primaries) == 1:
+                expected_status = "resolved"
+            elif (
+                len(resolved_primaries) > 1
+                or any_ambiguous
+                or bool(evidence)
+            ):
+                expected_status = "ambiguous"
+            elif any_unsupported:
+                expected_status = "unsupported"
+            else:
+                expected_status = "unresolved"
+            assert row["status"] == expected_status, row
+            if row["primary_conflict"]:
+                assert (
+                    len(
+                        {
+                            item["target_symbol_id"]
+                            for item in evidence
+                            if item["status"] == "resolved" and item["rank"] == 0
+                        }
+                    )
+                    >= 2
+                ), row
+
+    cursor = data["next_cursor"]
+    if data["complete"]:
+        assert cursor is None, data
+        if not is_exact:
+            assert data["next_offset"] is None, data
+    else:
+        assert isinstance(cursor, str) and cursor, data
+        assert references, data
+        payload = decode_refs_cursor(cursor)
+        last = references[-1]
+        assert payload["snapshot_id"] == data["snapshot_id"], payload
+        assert payload["symbol_id"] == data["requested_symbol_id"], payload
+        expected_cursor_origin = (
+            data["origin"]
+            if is_exact
+            else (None if expected_origin is _UNSET else expected_origin)
+        )
+        assert payload["origin"] == expected_cursor_origin, payload
+        assert payload["path"] == last["path"], payload
+        assert payload["start_byte"] == last["start_byte"], payload
+        assert payload["end_byte"] == last["end_byte"], payload
+        if is_exact:
+            assert data["terminal"] is False, data
+            assert payload["v"] == 2, payload
+            assert payload.get("exact_path") == data["exact_path"], payload
+            assert set(payload) == {
+                "v",
+                "snapshot_id",
+                "symbol_id",
+                "origin",
+                "path",
+                "start_byte",
+                "end_byte",
+                "exact_path",
+            }, payload
+        else:
+            assert payload["v"] == 1, payload
+            assert "exact_path" not in payload, payload
+            assert set(payload) == {
+                "v",
+                "snapshot_id",
+                "symbol_id",
+                "origin",
+                "path",
+                "start_byte",
+                "end_byte",
+            }, payload
+
+    if not is_exact:
+        if cursor_page:
+            assert data["next_offset"] is None, data
+        elif expected_offset is not None:
+            expected_next = (
+                expected_offset + len(references)
+                if not data["complete"]
+                and references
+                and expected_offset + len(references) <= 10000
+                else None
+            )
+            assert data["next_offset"] == expected_next, (
+                data["next_offset"],
+                expected_next,
+            )
+        elif data["next_offset"] is not None:
+            assert not data["complete"], data
+
+
+def check_refs_cumulative_pages(
+    pages: list[dict], *, expected_count: int | None = None
+) -> list[tuple[str, int, int]]:
+    """Independent continuation-chain oracle for real refs pages."""
+    assert pages, pages
+    ordered: list[tuple[str, int, int]] = []
+    seen: set[tuple[str, int, int]] = set()
+    for index, page in enumerate(pages):
+        is_last = index == len(pages) - 1
+        if is_last:
+            assert page["complete"] is True, page
+            assert page["next_cursor"] is None, page
+        else:
+            assert page["complete"] is False, page
+            assert isinstance(page["next_cursor"], str) and page["next_cursor"], page
+        for row in page["references"]:
+            key = (row["path"], row["start_byte"], row["end_byte"])
+            if ordered:
+                assert ordered[-1] < key, (ordered[-1], key)
+            assert key not in seen, key
+            seen.add(key)
+            ordered.append(key)
+    if expected_count is not None:
+        assert len(ordered) == expected_count, (len(ordered), expected_count)
+    return ordered
 
 
 def raw_token_span(
@@ -5179,7 +5576,8 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 self.assertNotIn("data", batch["items"][1])
 
         # Item-local file/xref errors stay in the item error branch while
-        # valid siblings (including refs/relationships object-only data) remain.
+        # valid siblings (refs validated by shared schema, relationships
+        # object-only data) remain.
         items = [
             {"kind": "file", "path": "src/a.c"},
             {
@@ -5981,8 +6379,8 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check_xref_data_semantics(bad)
 
-        # Context response wrapper: file/xref nested schema is referenced only
-        # for ok=true; refs/relationships stay object-only; item error stays
+        # Context response wrapper: file/xref/refs nested schemas are referenced
+        # only for ok=true; relationships stays object-only; item error stays
         # unchanged and exclusive.
         status, raw_file_batch, batch_file = self.post_context_on(
             port, snap, [{"kind": "file", "path": self.crlf_path}]
@@ -6061,19 +6459,52 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             bad = copy.deepcopy(batch_xref)
             mutate_batch(bad)
             invalid(cv, bad, label)
-        for kind, data in (
-            ("refs", {}),
-            ("relationships", {"any": {"nested": [1, 2, 3]}}),
+        # #187: refs success data now uses the shared closed refs-response
+        # schema, while relationships remains object-only.
+        status, raw_refs_batch, batch_refs = self.post_context_on(
+            port,
+            snap,
+            [{"kind": "refs", "symbol_id": self.helper_symbol, "limit": 1}],
+        )
+        self.assertEqual(status, 200, batch_refs)
+        validate("context_response", batch_refs)
+        self.assertTrue(batch_refs["items"][0]["ok"], batch_refs)
+        validate("refs", batch_refs["items"][0]["data"])
+        check_refs_data_semantics(
+            batch_refs["items"][0]["data"],
+            expected_snapshot=snap,
+            expected_symbol_id=self.helper_symbol,
+            expected_origin=None,
+            expected_offset=0,
+        )
+        for label, mutate_refs in (
+            ("nested refs empty object", lambda d: d.clear()),
+            (
+                "nested refs missing references",
+                lambda d: d.pop("references"),
+            ),
+            ("nested refs extra field", lambda d: d.update(extra=1)),
+            (
+                "nested refs wrong status",
+                lambda d: d["references"][0].update(status="made_up"),
+            ),
+            (
+                "nested refs exact/legacy field mixing",
+                lambda d: d.update(exact_path="src/a.c"),
+            ),
         ):
+            bad = copy.deepcopy(batch_refs)
+            mutate_refs(bad["items"][0]["data"])
+            invalid(cv, bad, label)
+        bad = copy.deepcopy(batch_xref)
+        bad["items"][0]["kind"] = "relationships"
+        bad["items"][0]["data"] = {"any": {"nested": [1, 2, 3]}}
+        accept(cv, bad, "relationships object-only positive")
+        for bad_data in ([], None, "x"):
             bad = copy.deepcopy(batch_xref)
-            bad["items"][0]["kind"] = kind
-            bad["items"][0]["data"] = data
-            accept(cv, bad, f"{kind} object-only positive")
-            for bad_data in ([], None, "x"):
-                bad = copy.deepcopy(batch_xref)
-                bad["items"][0]["kind"] = kind
-                bad["items"][0]["data"] = bad_data
-                invalid(cv, bad, f"{kind} nonobject {bad_data!r}")
+            bad["items"][0]["kind"] = "relationships"
+            bad["items"][0]["data"] = bad_data
+            invalid(cv, bad, f"relationships nonobject {bad_data!r}")
 
         status, raw_err_batch, batch_err = self.post_context_on(
             port,
@@ -6290,6 +6721,2785 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             VALIDATORS["context_item_error"].validate(deadline_item["error"])
 
 
+@unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+class RefsDataContractHttpSchemaTest(unittest.TestCase):
+    """Real TCP/Git A/B + two-origin SCIP refs contract matrix (#187)."""
+
+    @classmethod
+    def _db_path(cls, index: Path) -> Path:
+        current = (index / "CURRENT").read_text(encoding="utf-8").strip()
+        return index / "generations" / current / "index.sqlite"
+
+    @classmethod
+    def _query(cls, index: Path, sql: str, params: tuple = ()):
+        con = sqlite3.connect(f"file:{cls._db_path(index)}?mode=ro", uri=True)
+        try:
+            rows = con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+        return rows
+
+    @classmethod
+    def _symbol_id(
+        cls, index: Path, name: str, path: str, scheme: str = "l1"
+    ) -> int:
+        rows = cls._query(
+            index,
+            "SELECT s.id FROM symbols s JOIN symbol_locations l ON l.symbol_id=s.id "
+            "JOIN files f ON f.id=l.file_id "
+            "WHERE s.scheme=? AND s.name=? AND f.path=? LIMIT 1",
+            (scheme, name, path),
+        )
+        assert rows, (index, scheme, name, path)
+        return rows[0][0]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.repo = root / "repo"
+        cls.index_a = root / "index-a"
+        cls.index_b = root / "index-b"
+        cls.scip_dir = root / "scip"
+        cls.scip_dir.mkdir()
+        init_git_repo(cls.repo)
+        cls.foo_h = "int foo(void);\n"
+        cls.foo_def_a = (
+            '#include "../include/foo.h"\nint foo(void) { return 0; }\n'
+        )
+        cls.foo_def_b = (
+            '#include "../include/foo.h"\nint foo(void) { return 1; }\n'
+        )
+        cls.a_c = (
+            '#include "../include/foo.h"\n'
+            "int a_one(void) { return foo(); }\n"
+            "int a_two(void) { return foo(); }\n"
+        )
+        cls.partial_c = (
+            "int foo(void) { return 0; }\n"
+            "int p(void) { return foo(); }\n"
+        )
+        cls.pair_c = (
+            '#include "../include/foo.h"\n'
+            "int pair_one(void) { return foo(); }\n"
+            "int pair_two(void) { return foo(); }\n"
+        )
+        cls.pair_extra = (
+            '#include "../include/foo.h"\n'
+            "int extra(void) { return foo(); }\n"
+        )
+        cls.unicode_call = (
+            '#include "../include/foo.h"\n'
+            "int cn(void) { return foo(); }\n"
+        )
+        cls.nested_call = (
+            '#include "../../include/foo.h"\n'
+            "int nested(void) { return foo(); }\n"
+        )
+        cls.case_call = (
+            '#include "../include/foo.h"\n'
+            "int case_fn(void) { return foo(); }\n"
+        )
+        cls.l1_fallback = (
+            "int fallback_fn(void) { return 0; }\n"
+            "int fallback_use(void) { return fallback_fn(); }\n"
+        )
+        cls.utf16_src = (
+            "/* 😀 */ int utf16_target(void) { return utf16_target(); }\n"
+            "int utf16_use(void) { return utf16_target(); }\n"
+        )
+        cls.legacy_target_src = (
+            "int legacy_target(void) { return 0; }\n"
+            + "".join(
+                f"int use_{i}(void) {{ return legacy_target(); }}\n"
+                for i in range(6)
+            )
+            + "int never_used(void) { return 0; }\n"
+        )
+        cls.many_src = "".join(
+            f"int many_{i:03}(void) {{ return foo(); }}\n" for i in range(205)
+        )
+        cls.same_a = (
+            "int same_name(void) { return 11; }\n"
+            "int same_use(void) { return same_name(); }\n"
+        )
+        cls.same_b = (
+            "/* B marker */\n"
+            "int same_name(void) { return 22; }\n"
+            "int same_use(void) { return same_name(); }\n"
+        )
+        files = {
+            "include/foo.h": cls.foo_h,
+            "src/foo_def.c": cls.foo_def_a,
+            "src/a.c": cls.a_c,
+            "src/partial.c": cls.partial_c,
+            "src/pair.c": cls.pair_c,
+            "src/pair.c.extra.c": cls.pair_extra,
+            "src/中文 空格+100%.c": cls.unicode_call,
+            "src/nfc/caf\u00e9.c": cls.nested_call,
+            "src/nfd/cafe\u0301.c": cls.nested_call,
+            "src/Case.c": cls.case_call,
+            "src/l1_fallback.c": cls.l1_fallback,
+            "src/utf16.c": cls.utf16_src,
+            "src/legacy_target.c": cls.legacy_target_src,
+            "src/many.c": cls.many_src,
+            "src/same.c": cls.same_a,
+        }
+        for rel, text in files.items():
+            write_repo_file(cls.repo, rel, text)
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "refs contract A")
+        cls.commit_a = git_run(cls.repo, "rev-parse", "HEAD")
+        build_xref_index(cls.repo, cls.index_a)
+        scip_a = cls.scip_dir / "refs-ctx-a.scip"
+        scip_b = cls.scip_dir / "refs-ctx-b.scip"
+        scip_a.write_bytes(build_refs_contract_scip(cls.repo, "ctx-a"))
+        scip_b.write_bytes(build_refs_contract_scip(cls.repo, "ctx-b"))
+        import_context_scip(cls.index_a, scip_a, "ctx-a")
+        import_context_scip(cls.index_a, scip_b, "ctx-b")
+        cls.snapshot_a = (cls.index_a / "CURRENT").read_text(
+            encoding="utf-8"
+        ).strip()
+
+        time.sleep(0.02)
+        write_repo_file(cls.repo, "src/foo_def.c", cls.foo_def_b)
+        write_repo_file(cls.repo, "src/same.c", cls.same_b)
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "refs contract B")
+        cls.commit_b = git_run(cls.repo, "rev-parse", "HEAD")
+        build_xref_index(cls.repo, cls.index_b)
+        import_context_scip(cls.index_b, scip_a, "ctx-a")
+        import_context_scip(cls.index_b, scip_b, "ctx-b")
+        cls.snapshot_b = (cls.index_b / "CURRENT").read_text(
+            encoding="utf-8"
+        ).strip()
+        assert cls.snapshot_a != cls.snapshot_b
+
+        # Future C + dirty worktree after fixed B must never leak into B.
+        cls.future_only = "int future_only(void) { return foo(); }\n"
+        write_repo_file(cls.repo, "src/future_only.c", cls.future_only)
+        write_repo_file(
+            cls.repo,
+            "src/same.c",
+            "/* C future marker */\n" + cls.same_b,
+        )
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "refs contract C future")
+        cls.commit_c = git_run(cls.repo, "rev-parse", "HEAD")
+        write_repo_file(
+            cls.repo,
+            "src/dirty_only.c",
+            "int dirty_only_marker(void) { return foo(); }\n",
+        )
+        write_repo_file(
+            cls.repo,
+            "src/future_only.c",
+            cls.future_only + "/* dirty future */\n",
+        )
+        assert git_run(cls.repo, "status", "--porcelain") != ""
+
+        def git_blob_map(commit: str) -> dict[str, bytes]:
+            result = subprocess.run(
+                ["git", "ls-tree", "-r", "-z", "--name-only", commit],
+                cwd=cls.repo,
+                capture_output=True,
+            )
+            assert result.returncode == 0, result.stderr
+            names = [
+                name
+                for name in result.stdout.decode("utf-8").split("\0")
+                if name
+            ]
+            return {name: git_blob(cls.repo, commit, name) for name in names}
+
+        cls.raw_a = git_blob_map(cls.commit_a)
+        cls.raw_b = git_blob_map(cls.commit_b)
+        assert "src/future_only.c" not in cls.raw_b
+        assert "src/dirty_only.c" not in cls.raw_b
+
+        actual_cafe = [
+            cls._query(
+                cls.index_b,
+                "SELECT path FROM files WHERE path LIKE 'src/nfc/%' LIMIT 1",
+            )[0][0],
+            cls._query(
+                cls.index_b,
+                "SELECT path FROM files WHERE path LIKE 'src/nfd/%' LIMIT 1",
+            )[0][0],
+            cls._query(
+                cls.index_b,
+                "SELECT path FROM files WHERE path LIKE 'src/中文%' LIMIT 1",
+            )[0][0],
+        ]
+        cls.unicode_path = actual_cafe[2]
+        assert cls.unicode_path in cls.raw_b
+
+        def flip_cafe(path: str) -> str:
+            if "caf\u00e9" in path:
+                return path.replace("caf\u00e9", "cafe\u0301")
+            return path.replace("cafe\u0301", "caf\u00e9")
+
+        cls.nfc_path = actual_cafe[0]
+        cls.nfd_path = actual_cafe[1]
+        cls.nfc_flipped = flip_cafe(cls.nfc_path)
+        cls.nfd_flipped = flip_cafe(cls.nfd_path)
+
+        cls.l1_foo_b = cls._symbol_id(
+            cls.index_b, "foo", "src/foo_def.c"
+        )
+        cls.l1_foo_a = cls._symbol_id(
+            cls.index_a, "foo", "src/foo_def.c"
+        )
+        cls.scip_foo_b = cls._query(
+            cls.index_b,
+            "SELECT t.symbol_id FROM refs r JOIN ref_targets t ON t.ref_id=r.id "
+            "JOIN files f ON f.id=r.file_id "
+            "WHERE f.path='src/a.c' AND r.origin='ctx-a' "
+            "ORDER BY r.line, r.start_byte LIMIT 1",
+        )[0][0]
+        cls.scip_foo_a = cls._query(
+            cls.index_a,
+            "SELECT t.symbol_id FROM refs r JOIN ref_targets t ON t.ref_id=r.id "
+            "JOIN files f ON f.id=r.file_id "
+            "WHERE f.path='src/a.c' AND r.origin='ctx-a' "
+            "ORDER BY r.line, r.start_byte LIMIT 1",
+        )[0][0]
+        cls.fallback_b = cls._symbol_id(
+            cls.index_b, "fallback_fn", "src/l1_fallback.c"
+        )
+        cls.fallback_a = cls._symbol_id(
+            cls.index_a, "fallback_fn", "src/l1_fallback.c"
+        )
+        cls.utf16_target_b = cls._symbol_id(
+            cls.index_b, "utf16_target", "src/utf16.c"
+        )
+        cls.legacy_target_b = cls._symbol_id(
+            cls.index_b, "legacy_target", "src/legacy_target.c"
+        )
+        cls.never_used_b = cls._symbol_id(
+            cls.index_b, "never_used", "src/legacy_target.c"
+        )
+        cls.same_name_b = cls._symbol_id(
+            cls.index_b, "same_name", "src/same.c"
+        )
+        cls.same_name_a = cls._symbol_id(
+            cls.index_a, "same_name", "src/same.c"
+        )
+
+        # Old format-22 copy: missing explicit-origin occurrence postings.
+        cls.old_index = root / "index-old"
+        copy_index_tree(cls.index_b, cls.old_index)
+        old_db = cls._db_path(cls.old_index)
+        con = sqlite3.connect(old_db)
+        try:
+            con.execute(
+                "DELETE FROM meta WHERE key='ref_origin_occurrence_keys'"
+            )
+            con.execute("DROP TABLE ref_origin_occurrence_keys")
+            con.commit()
+        finally:
+            con.close()
+
+        # Copied fixed-snapshot DB for real single-occurrence and aggregate
+        # evidence-budget paths (only ref_targets rows are added).
+        cls.edge_index = root / "index-edge"
+        copy_index_tree(cls.index_b, cls.edge_index)
+        edge_db = cls._db_path(cls.edge_index)
+        con = sqlite3.connect(edge_db)
+        try:
+            rid = con.execute(
+                "SELECT r.id FROM refs r JOIN files f ON f.id=r.file_id "
+                "WHERE f.path='src/partial.c' AND r.origin='ctx-a' "
+                "ORDER BY r.line DESC, r.start_byte LIMIT 1"
+            ).fetchone()[0]
+            cls.partial_symbol_id = con.execute(
+                "SELECT symbol_id FROM ref_targets WHERE ref_id=? "
+                "ORDER BY rank, symbol_id LIMIT 1",
+                (rid,),
+            ).fetchone()[0]
+            con.execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<600) "
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence) "
+                "SELECT 'scip','partial-ev-'||x,NULL,'c','partial_ev_'||x,'function','ctx-a','heuristic' FROM n"
+            )
+            con.execute(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence) "
+                "SELECT ?, id, 1, 'ctx-a', 'heuristic' FROM symbols "
+                "WHERE scheme='scip' AND key LIKE 'partial-ev-%'",
+                (rid,),
+            )
+            many_rids = [
+                row[0]
+                for row in con.execute(
+                    "SELECT r.id FROM refs r JOIN files f ON f.id=r.file_id "
+                    "WHERE f.path='src/many.c' AND r.origin='l1'"
+                ).fetchall()
+            ]
+            assert len(many_rids) == 205, len(many_rids)
+            con.execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<20) "
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence) "
+                "SELECT 'l1','many-ev-'||x,NULL,'c','many_ev_'||x,'function','l1','heuristic' FROM n"
+            )
+            extra_ids = [
+                row[0]
+                for row in con.execute(
+                    "SELECT id FROM symbols WHERE scheme='l1' AND key LIKE 'many-ev-%'"
+                ).fetchall()
+            ]
+            assert len(extra_ids) == 20
+            con.executemany(
+                "INSERT INTO ref_targets(ref_id,symbol_id,rank,origin,confidence) "
+                "VALUES(?,?,1,'l1','heuristic')",
+                [(ref_id, symbol_id) for ref_id in many_rids for symbol_id in extra_ids],
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        cls.server_a = XrefServe(cls.index_a, cls.repo)
+        cls.server_b = XrefServe(cls.index_b, cls.repo)
+        assert cls.server_a.snapshot_id() == cls.snapshot_a
+        assert cls.server_b.snapshot_id() == cls.snapshot_b
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        for server in (getattr(cls, "server_a", None), getattr(cls, "server_b", None)):
+            if server is not None:
+                server.close()
+        if hasattr(cls, "tmp"):
+            cls.tmp.cleanup()
+
+    def refs_get(
+        self,
+        port: int,
+        snapshot: str | None,
+        symbol_id: int,
+        *,
+        limit: int | None = None,
+        origin: str | None = None,
+        exact_path: str | None = None,
+        cursor: str | None = None,
+        offset: int | None = None,
+    ) -> tuple[int, object]:
+        parts: list[str] = []
+        if snapshot is not None:
+            parts.append(f"snapshot_id={query_encode(snapshot)}")
+        parts.append(f"symbol_id={symbol_id}")
+        if limit is not None:
+            parts.append(f"limit={limit}")
+        if exact_path is not None:
+            parts.append(f"exact_path={query_encode(exact_path)}")
+        if origin is not None:
+            parts.append(f"origin={query_encode(origin)}")
+        if cursor is not None:
+            parts.append(f"cursor={query_encode(cursor)}")
+        if offset is not None:
+            parts.append(f"offset={offset}")
+        target = "/api/v1/refs?" + "&".join(parts)
+        status, _headers, body = http_raw(port, "GET", target)
+        return status, json.loads(body) if body else None
+
+    @staticmethod
+    def refs_item(
+        symbol_id: int,
+        *,
+        limit: int | object = _UNSET,
+        origin: object = _UNSET,
+        exact_path: object = _UNSET,
+    ) -> dict:
+        item: dict[str, object] = {"kind": "refs", "symbol_id": symbol_id}
+        if limit is not _UNSET:
+            item["limit"] = limit
+        if origin is not _UNSET:
+            item["origin"] = origin
+        if exact_path is not _UNSET:
+            item["exact_path"] = exact_path
+        return item
+
+    def assert_batch_envelope(
+        self, raw: bytes, batch: object, *, complete: bool = True
+    ) -> dict:
+        self.assertIsInstance(batch, dict)
+        validate("context_response", batch)
+        self.assertEqual(batch["response_bytes"], len(raw))
+        self.assertEqual(batch["schema_version"], 1)
+        work = batch["work"]
+        self.assertEqual(work["items_requested"], len(batch["items"]))
+        self.assertEqual(
+            work["successful_items"] + work["failed_items"] + work["skipped_items"],
+            work["items_requested"],
+        )
+        self.assertEqual(
+            work["items_processed"],
+            work["successful_items"] + work["failed_items"],
+        )
+        self.assertEqual(
+            work["budget"],
+            {
+                "items": 16,
+                "request_bytes": 262144,
+                "response_bytes": 2097152,
+                "work_file_bytes": 8388608,
+                "deadline_ms": 5000,
+            },
+        )
+        kind_ok = {"file": 0, "xref": 0, "refs": 0, "relationships": 0}
+        for index, item in enumerate(batch["items"]):
+            self.assertEqual(item["index"], index)
+            if item["ok"]:
+                self.assertNotIn("error", item)
+                self.assertIsInstance(item["data"], dict)
+                kind_ok[item["kind"]] += 1
+            else:
+                self.assertNotIn("data", item)
+                VALIDATORS["context_item_error"].validate(item["error"])
+        self.assertEqual(work["file_items_ok"], kind_ok["file"])
+        self.assertEqual(work["xref_items_ok"], kind_ok["xref"])
+        self.assertEqual(work["refs_items_ok"], kind_ok["refs"])
+        self.assertEqual(work["relationships_items_ok"], kind_ok["relationships"])
+        self.assertEqual(sum(kind_ok.values()), work["successful_items"])
+        self.assertIs(batch["complete"], complete)
+        if complete:
+            self.assertIsNone(batch["partial_reason"])
+            self.assertEqual(
+                batch["limit_status"],
+                {"hit": False, "kind": None, "limit": None, "used": None},
+            )
+        return batch
+
+    def post_context_items(
+        self, port: int, snapshot: str, items: list[dict]
+    ) -> tuple[int, bytes, object]:
+        return http_post_json(
+            port,
+            "/api/v1/context",
+            {"snapshot_id": snapshot, "items": items},
+        )
+
+    def assert_refs_payload(
+        self,
+        data: dict,
+        *,
+        snapshot: str,
+        symbol_id: int,
+        origin: str | None = None,
+        exact_path: str | None = None,
+        limit: int | None = None,
+        expected_offset: int | None = None,
+        cursor_page: bool = False,
+        raw_files: dict[str, bytes] | None = None,
+        expected_raw_token: str | None = None,
+    ) -> None:
+        validate("refs", data)
+        check_refs_data_semantics(
+            data,
+            expected_snapshot=snapshot,
+            expected_symbol_id=symbol_id,
+            expected_exact_path=exact_path,
+            expected_origin=origin,
+            expected_limit=limit,
+            expected_offset=expected_offset,
+            cursor_page=cursor_page,
+            raw_files=raw_files,
+            expected_raw_token=expected_raw_token,
+        )
+
+    def assert_route_context_refs_parity(
+        self,
+        port: int,
+        snapshot: str,
+        symbol_id: int,
+        item: dict,
+        direct: dict,
+        *,
+        origin: str | None = None,
+        exact_path: str | None = None,
+        limit: int | None = None,
+        expected_offset: int | None = None,
+        raw_files: dict[str, bytes] | None = None,
+        expected_raw_token: str | None = None,
+    ) -> dict:
+        status, raw, batch = self.post_context_items(port, snapshot, [item])
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_batch_envelope(raw, batch, complete=True)
+        out = batch["items"][0]
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["kind"], "refs")
+        self.assertEqual(out["data"], direct)
+        self.assert_refs_payload(
+            out["data"],
+            snapshot=snapshot,
+            symbol_id=symbol_id,
+            origin=origin,
+            exact_path=exact_path,
+            limit=limit,
+            expected_offset=expected_offset,
+            raw_files=raw_files,
+            expected_raw_token=expected_raw_token,
+        )
+        return batch
+
+    def assert_typed_error(
+        self, status: int, payload: object, expected_status: int, code: str
+    ) -> None:
+        self.assertEqual(status, expected_status, payload)
+        validate("error", payload)
+        self.assertEqual(payload["code"], code)
+        self.assertFalse(payload["retryable"])
+
+    def test_refs_real_tcp_legacy_parity_origins_pages_and_errors(self) -> None:
+        snap = self.snapshot_b
+        port = self.server_b.port
+        raw = self.raw_b
+
+        # L1 fallback via default, explicit l1, explicit SCIP origin, and an
+        # unknown origin (legacy explicit-origin view has l1 fallback).
+        for origin in (None, "l1", "ctx-a", "missing-origin"):
+            status, direct = self.refs_get(
+                port, snap, self.fallback_b, limit=10, origin=origin
+            )
+            self.assertEqual(status, 200, direct)
+            self.assert_refs_payload(
+                direct,
+                snapshot=snap,
+                symbol_id=self.fallback_b,
+                origin=origin,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="fallback_fn",
+            )
+            self.assertEqual(len(direct["references"]), 1)
+            row = direct["references"][0]
+            self.assertEqual(row["path"], "src/l1_fallback.c")
+            self.assertEqual(row["origins"], ["l1"])
+            self.assertEqual(row["untargeted_origins"], [])
+            self.assertEqual(row["status"], "resolved")
+            self.assertEqual(row["relation"], "primary")
+            self.assertEqual(row["target_symbol_id"], self.fallback_b)
+            self.assertEqual(row["target_rank"], 0)
+            self.assertEqual(len(row["evidence"]), 1)
+            self.assertEqual(row["evidence"][0]["origin"], "l1")
+            self.assertEqual(row["evidence"][0]["target_symbol_id"], self.fallback_b)
+            self.assertEqual(row["evidence"][0]["raw_target_symbol_id"], self.fallback_b)
+            self.assertFalse(row["evidence"][0]["via_alias"])
+            self.assert_refs_payload(
+                direct,
+                snapshot=snap,
+                symbol_id=self.fallback_b,
+                origin=origin,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="fallback_fn",
+            )
+            item = self.refs_item(self.fallback_b, limit=10, origin=origin)
+            self.assert_route_context_refs_parity(
+                port,
+                snap,
+                self.fallback_b,
+                item,
+                direct,
+                origin=origin,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="fallback_fn",
+            )
+
+        # Two real SCIP origins merged / explicit / fallback views on legacy
+        # shape. The first row is the real multi-origin SCIP occurrence.
+        for origin in (None, "ctx-a", "ctx-b", "l1", "missing-origin"):
+            status, direct = self.refs_get(
+                port, snap, self.scip_foo_b, limit=10, origin=origin
+            )
+            self.assertEqual(status, 200, direct)
+            self.assert_refs_payload(
+                direct,
+                snapshot=snap,
+                symbol_id=self.scip_foo_b,
+                origin=origin,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            expected_origins = {
+                None: ["ctx-a", "ctx-b"],
+                "ctx-a": ["ctx-a"],
+                "ctx-b": ["ctx-b"],
+            }.get(origin)
+            if expected_origins is None:
+                self.assertEqual(direct["references"], [], (origin, direct))
+                self.assertTrue(direct["complete"])
+                self.assertIsNone(direct["next_cursor"])
+                self.assertIsNone(direct["next_offset"])
+            else:
+                self.assertEqual(len(direct["references"]), 1, direct)
+                row = direct["references"][0]
+                self.assertEqual(row["path"], "src/a.c")
+                self.assertEqual(row["origins"], expected_origins, origin)
+                self.assertEqual(row["status"], "resolved", origin)
+                self.assertEqual(row["relation"], "primary", origin)
+                self.assertEqual(row["target_symbol_id"], self.scip_foo_b)
+                self.assertEqual(row["target_rank"], 0)
+                self.assertEqual(row["confidence"], "heuristic")
+                self.assertEqual(row["confidence_scope"], "current")
+                evidence = row["evidence"]
+                self.assertEqual(
+                    [item["origin"] for item in evidence], expected_origins
+                )
+                self.assertEqual(len(evidence), len(expected_origins))
+                self.assertTrue(
+                    all(
+                        item["target_symbol_id"] == self.scip_foo_b
+                        and item["raw_target_symbol_id"] == self.scip_foo_b
+                        and item["status"] == "resolved"
+                        and item["rank"] == 0
+                        and item["relation"] == "primary"
+                        and not item["via_alias"]
+                        for item in evidence
+                    ),
+                    evidence,
+                )
+            item = self.refs_item(self.scip_foo_b, limit=10, origin=origin)
+            self.assert_route_context_refs_parity(
+                port,
+                snap,
+                self.scip_foo_b,
+                item,
+                direct,
+                origin=origin,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+
+        # Legal zero/empty result and terminal empty tail (never_used has no
+        # references; legacy offset beyond end is complete empty).
+        status, empty = self.refs_get(
+            port, snap, self.never_used_b, limit=10
+        )
+        self.assertEqual(status, 200, empty)
+        self.assert_refs_payload(
+            empty,
+            snapshot=snap,
+            symbol_id=self.never_used_b,
+            origin=None,
+            expected_offset=0,
+            raw_files=raw,
+        )
+        self.assertEqual(empty["references"], [])
+        self.assertTrue(empty["complete"])
+        self.assertIsNone(empty["next_cursor"])
+        self.assertIsNone(empty["next_offset"])
+        self.assert_route_context_refs_parity(
+            port,
+            snap,
+            self.never_used_b,
+            self.refs_item(self.never_used_b, limit=10),
+            empty,
+            origin=None,
+            expected_offset=0,
+            raw_files=raw,
+        )
+        status, tail = self.refs_get(
+            port, snap, self.legacy_target_b, limit=2, offset=6
+        )
+        self.assertEqual(status, 200, tail)
+        self.assert_refs_payload(
+            tail,
+            snapshot=snap,
+            symbol_id=self.legacy_target_b,
+            origin=None,
+            expected_offset=6,
+            raw_files=raw,
+            expected_raw_token="legacy_target",
+        )
+        self.assertEqual(tail["references"], [])
+        self.assertTrue(tail["complete"])
+        self.assertIsNone(tail["next_cursor"])
+        self.assertIsNone(tail["next_offset"])
+
+        # Legacy offset/keyset pagination on 6 real L1 references: context
+        # parity for first page, real cursor continuation, no duplicate/missing
+        # occurrences, and cursor binding to last returned occurrence.
+        status, page1 = self.refs_get(
+            port, snap, self.legacy_target_b, limit=2, offset=0
+        )
+        self.assertEqual(status, 200, page1)
+        self.assert_refs_payload(
+            page1,
+            snapshot=snap,
+            symbol_id=self.legacy_target_b,
+            origin=None,
+            expected_offset=0,
+            raw_files=raw,
+            expected_raw_token="legacy_target",
+        )
+        self.assertFalse(page1["complete"])
+        self.assertEqual(len(page1["references"]), 2)
+        self.assertEqual(page1["next_offset"], 2)
+        self.assertIsNotNone(page1["next_cursor"])
+        page1_payload = page1
+
+        # Context parity for the first legacy page also validates the wrapper
+        # and exact data equality.
+        self.assert_route_context_refs_parity(
+            port,
+            snap,
+            self.legacy_target_b,
+            self.refs_item(self.legacy_target_b, limit=2),
+            page1_payload,
+            origin=None,
+            expected_offset=0,
+            raw_files=raw,
+            expected_raw_token="legacy_target",
+        )
+
+        # Offset page 2 yields the same rows as cursor page 2 except next_offset.
+        status, offset_page2 = self.refs_get(
+            port, snap, self.legacy_target_b, limit=2, offset=2
+        )
+        self.assertEqual(status, 200, offset_page2)
+        self.assert_refs_payload(
+            offset_page2,
+            snapshot=snap,
+            symbol_id=self.legacy_target_b,
+            origin=None,
+            expected_offset=2,
+            raw_files=raw,
+            expected_raw_token="legacy_target",
+        )
+        self.assertEqual(offset_page2["next_offset"], 4)
+
+        pages = [page1]
+        cursor = page1["next_cursor"]
+        assert isinstance(cursor, str)
+        while True:
+            status, nxt = self.refs_get(
+                port,
+                snap,
+                self.legacy_target_b,
+                limit=2,
+                cursor=cursor,
+            )
+            self.assertEqual(status, 200, nxt)
+            self.assert_refs_payload(
+                nxt,
+                snapshot=snap,
+                symbol_id=self.legacy_target_b,
+                origin=None,
+                cursor_page=True,
+                raw_files=raw,
+                expected_raw_token="legacy_target",
+            )
+            self.assertIsNone(nxt["next_offset"])
+            pages.append(nxt)
+            if nxt["complete"]:
+                break
+            cursor = nxt["next_cursor"]
+            assert isinstance(cursor, str)
+        self.assertEqual([len(page["references"]) for page in pages], [2, 2, 2])
+        check_refs_cumulative_pages(pages, expected_count=6)
+        cursor_page2 = pages[1]
+        self.assertEqual(
+            [self._row_key(r) for r in cursor_page2["references"]],
+            [self._row_key(r) for r in offset_page2["references"]],
+        )
+        self.assertIsNone(cursor_page2["next_offset"])
+
+        # Same-name different symbol/pin and dirty/future C exclusion.
+        for srv, snap_value, raw_files, commit in (
+            (self.server_a, self.snapshot_a, self.raw_a, self.commit_a),
+            (self.server_b, self.snapshot_b, self.raw_b, self.commit_b),
+        ):
+            symbol = (
+                self.same_name_a
+                if srv is self.server_a
+                else self.same_name_b
+            )
+            status, same = self.refs_get(
+                srv.port, snap_value, symbol, limit=10
+            )
+            self.assertEqual(status, 200, same)
+            self.assert_refs_payload(
+                same,
+                snapshot=snap_value,
+                symbol_id=symbol,
+                origin=None,
+                expected_offset=0,
+                raw_files=raw_files,
+                expected_raw_token="same_name",
+            )
+            self.assertEqual(len(same["references"]), 1)
+            row = same["references"][0]
+            expected_line = 2 if srv is self.server_b else 1
+            self.assertEqual(row["path"], "src/same.c")
+            self.assertEqual(row["start_line"], expected_line)
+            expected_span = raw_token_span(
+                git_blob(self.repo, commit, "src/same.c"),
+                expected_line,
+                "same_name",
+            )
+            for field in (
+                "start_byte",
+                "end_byte",
+                "start_line",
+                "start_character",
+                "end_line",
+                "end_character",
+            ):
+                self.assertEqual(row[field], expected_span[field], field)
+            self.assert_route_context_refs_parity(
+                srv.port,
+                snap_value,
+                symbol,
+                self.refs_item(symbol, limit=10),
+                same,
+                origin=None,
+                expected_offset=0,
+                raw_files=raw_files,
+                expected_raw_token="same_name",
+            )
+        self.assertNotEqual(
+            self.refs_get(
+                self.server_a.port,
+                self.snapshot_a,
+                self.same_name_a,
+                limit=10,
+            )[1],
+            self.refs_get(
+                self.server_b.port,
+                self.snapshot_b,
+                self.same_name_b,
+                limit=10,
+            )[1],
+        )
+        dirty_serialized = json.dumps(
+            self.refs_get(
+                port, snap, self.scip_foo_b, limit=1000, origin=None
+            )[1],
+            ensure_ascii=False,
+        )
+        self.assertNotIn("dirty_only", dirty_serialized)
+        self.assertNotIn("future_only", dirty_serialized)
+        self.assertNotIn("C future marker", dirty_serialized)
+
+        # Typed GET/context errors and sibling preservation.
+        status, wrong_pin = self.refs_get(
+            port, self.snapshot_a, self.fallback_b, limit=10
+        )
+        self.assert_typed_error(status, wrong_pin, 409, "snapshot_mismatch")
+        status, missing = self.refs_get(
+            port, snap, 999_999_999, limit=10
+        )
+        self.assert_typed_error(status, missing, 404, "not_found")
+        status, raw_batch, batch = self.post_context_items(
+            port,
+            self.snapshot_a,
+            [self.refs_item(self.fallback_b, limit=10)],
+        )
+        self.assertEqual(status, 409, batch)
+        validate("error", batch)
+        self.assertEqual(batch["code"], "snapshot_mismatch")
+        self.assertNotIn("items", batch)
+
+        status, raw_batch, batch = self.post_context_items(
+            port,
+            snap,
+            [
+                self.refs_item(self.fallback_b, limit=10),
+                self.refs_item(999_999_999, limit=10),
+                self.refs_item(self.legacy_target_b, limit=2),
+            ],
+        )
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_batch_envelope(raw_batch, batch, complete=True)
+        self.assertTrue(batch["items"][0]["ok"])
+        self.assertFalse(batch["items"][1]["ok"])
+        self.assertNotIn("data", batch["items"][1])
+        validate("context_item_error", batch["items"][1]["error"])
+        self.assertEqual(batch["items"][1]["error"]["code"], "not_found")
+        self.assertTrue(batch["items"][2]["ok"])
+        validate("refs", batch["items"][0]["data"])
+        validate("refs", batch["items"][2]["data"])
+        self.assertEqual(batch["work"]["refs_items_ok"], 2)
+        self.assertEqual(batch["work"]["failed_items"], 1)
+
+    @staticmethod
+    def _row_key(row: dict) -> tuple[str, int, int]:
+        return (row["path"], row["start_byte"], row["end_byte"])
+
+    def test_refs_real_tcp_exact_path_parity_unicode_origins_pages_and_errors(
+        self,
+    ) -> None:
+        snap = self.snapshot_b
+        port = self.server_b.port
+        raw = self.raw_b
+
+        # Exact path scip route across merged/explicit/unknown origins.
+        for origin in (None, "ctx-a", "ctx-b", "l1", "missing-origin"):
+            status, direct = self.refs_get(
+                port,
+                snap,
+                self.scip_foo_b,
+                limit=10,
+                origin=origin,
+                exact_path="src/a.c",
+            )
+            self.assertEqual(status, 200, direct)
+            self.assert_refs_payload(
+                direct,
+                snapshot=snap,
+                symbol_id=self.scip_foo_b,
+                origin=origin,
+                exact_path="src/a.c",
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            if origin in (None, "ctx-a", "ctx-b"):
+                self.assertEqual(len(direct["references"]), 1)
+                row = direct["references"][0]
+                expected_origins = {
+                    None: ["ctx-a", "ctx-b"],
+                    "ctx-a": ["ctx-a"],
+                    "ctx-b": ["ctx-b"],
+                }[origin]
+                self.assertEqual(row["path"], "src/a.c")
+                self.assertEqual(row["origins"], expected_origins)
+                self.assertEqual(len(row["evidence"]), len(expected_origins))
+                self.assertEqual(
+                    [e["origin"] for e in row["evidence"]], expected_origins
+                )
+                self.assertTrue(row["primary_is_final"])
+                self.assertEqual(row["status"], "resolved")
+                self.assertEqual(row["target_symbol_id"], self.scip_foo_b)
+            else:
+                self.assertEqual(direct["references"], [])
+                self.assertTrue(direct["complete"])
+                self.assertTrue(direct["terminal"])
+                self.assertIsNone(direct["next_cursor"])
+            item = self.refs_item(
+                self.scip_foo_b,
+                limit=10,
+                origin=origin,
+                exact_path="src/a.c",
+            )
+            self.assert_route_context_refs_parity(
+                port,
+                snap,
+                self.scip_foo_b,
+                item,
+                direct,
+                origin=origin,
+                exact_path="src/a.c",
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+
+        # L1 fallback path (no SCIP coverage for pair.c) and exact prefix
+        # isolation: pair.c vs pair.c.extra.c.
+        for origin in (None, "ctx-a", "missing-origin"):
+            status, pair = self.refs_get(
+                port,
+                snap,
+                self.l1_foo_b,
+                limit=10,
+                origin=origin,
+                exact_path="src/pair.c",
+            )
+            self.assertEqual(status, 200, pair)
+            self.assert_refs_payload(
+                pair,
+                snapshot=snap,
+                symbol_id=self.l1_foo_b,
+                origin=origin,
+                exact_path="src/pair.c",
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            self.assertEqual(len(pair["references"]), 2)
+            for row in pair["references"]:
+                self.assertEqual(row["path"], "src/pair.c")
+                self.assertEqual(row["origins"], ["l1"])
+                self.assertEqual(row["evidence"][0]["origin"], "l1")
+                self.assertEqual(row["status"], "resolved")
+                self.assertEqual(row["relation"], "primary")
+            self.assert_route_context_refs_parity(
+                port,
+                snap,
+                self.l1_foo_b,
+                self.refs_item(
+                    self.l1_foo_b,
+                    limit=10,
+                    origin=origin,
+                    exact_path="src/pair.c",
+                ),
+                pair,
+                origin=origin,
+                exact_path="src/pair.c",
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+        status, pair_extra = self.refs_get(
+            port,
+            snap,
+            self.l1_foo_b,
+            limit=10,
+            exact_path="src/pair.c.extra.c",
+        )
+        self.assertEqual(status, 200, pair_extra)
+        self.assert_refs_payload(
+            pair_extra,
+            snapshot=snap,
+            symbol_id=self.l1_foo_b,
+            origin=None,
+            exact_path="src/pair.c.extra.c",
+            limit=10,
+            raw_files=raw,
+            expected_raw_token="foo",
+        )
+        self.assertEqual(len(pair_extra["references"]), 1)
+        self.assertEqual(pair_extra["references"][0]["path"], "src/pair.c.extra.c")
+
+        # Literal CJK/space/+/% path and NFC/NFD exact paths; flipped
+        # normalization, case and missing/future/dirty paths are complete empty.
+        for literal_path in (
+            self.unicode_path,
+            self.nfc_path,
+            self.nfd_path,
+        ):
+            status, literal = self.refs_get(
+                port,
+                snap,
+                self.l1_foo_b,
+                limit=10,
+                exact_path=literal_path,
+            )
+            self.assertEqual(status, 200, literal)
+            self.assert_refs_payload(
+                literal,
+                snapshot=snap,
+                symbol_id=self.l1_foo_b,
+                origin=None,
+                exact_path=literal_path,
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            self.assertEqual(literal["exact_path"], literal_path)
+            self.assertEqual(len(literal["references"]), 1)
+            self.assertEqual(literal["references"][0]["path"], literal_path)
+            self.assert_route_context_refs_parity(
+                port,
+                snap,
+                self.l1_foo_b,
+                self.refs_item(
+                    self.l1_foo_b,
+                    limit=10,
+                    exact_path=literal_path,
+                ),
+                literal,
+                origin=None,
+                exact_path=literal_path,
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+        for miss_path in (
+            self.nfc_flipped,
+            self.nfd_flipped,
+            "src/case.c",
+            "src/nonexistent.c",
+            "src/future_only.c",
+            "src/dirty_only.c",
+        ):
+            status, miss = self.refs_get(
+                port,
+                snap,
+                self.l1_foo_b,
+                limit=10,
+                exact_path=miss_path,
+            )
+            self.assertEqual(status, 200, (miss_path, miss))
+            self.assert_refs_payload(
+                miss,
+                snapshot=snap,
+                symbol_id=self.l1_foo_b,
+                origin=None,
+                exact_path=miss_path,
+                limit=10,
+                raw_files=raw,
+            )
+            self.assertEqual(miss["references"], [], miss_path)
+            self.assertTrue(miss["complete"], miss_path)
+            self.assertTrue(miss["terminal"], miss_path)
+            self.assertIsNone(miss["next_cursor"], miss_path)
+            self.assertEqual(miss["work"]["posting_rows"], 0, miss_path)
+            self.assertEqual(miss["exact_path"], miss_path)
+            self.assert_route_context_refs_parity(
+                port,
+                snap,
+                self.l1_foo_b,
+                self.refs_item(
+                    self.l1_foo_b, limit=10, exact_path=miss_path
+                ),
+                miss,
+                origin=None,
+                exact_path=miss_path,
+                limit=10,
+                raw_files=raw,
+            )
+        status, case_exact = self.refs_get(
+            port,
+            snap,
+            self.l1_foo_b,
+            limit=10,
+            exact_path="src/Case.c",
+        )
+        self.assertEqual(status, 200, case_exact)
+        self.assertEqual(len(case_exact["references"]), 1)
+        self.assertEqual(case_exact["references"][0]["path"], "src/Case.c")
+
+        # Raw UTF-16 vs byte coordinate oracle (emoji before identifier).
+        status, utf16 = self.refs_get(
+            port,
+            snap,
+            self.utf16_target_b,
+            limit=10,
+            exact_path="src/utf16.c",
+        )
+        self.assertEqual(status, 200, utf16)
+        self.assert_refs_payload(
+            utf16,
+            snapshot=snap,
+            symbol_id=self.utf16_target_b,
+            origin=None,
+            exact_path="src/utf16.c",
+            limit=10,
+            raw_files=raw,
+            expected_raw_token="utf16_target",
+        )
+        self.assertEqual(len(utf16["references"]), 2)
+        line0_row = next(
+            row for row in utf16["references"] if row["start_line"] == 0
+        )
+        self.assertNotEqual(line0_row["start_byte"], line0_row["start_character"])
+        self.assertEqual(line0_row["end_line"], 0)
+        self.assertEqual(line0_row["start_byte"] - line0_row["start_character"], 2)
+        self.assert_route_context_refs_parity(
+            port,
+            snap,
+            self.utf16_target_b,
+            self.refs_item(
+                self.utf16_target_b,
+                limit=10,
+                exact_path="src/utf16.c",
+            ),
+            utf16,
+            origin=None,
+            exact_path="src/utf16.c",
+            limit=10,
+            raw_files=raw,
+            expected_raw_token="utf16_target",
+        )
+
+        # Same-name different pin in exact mode too; wrong pin/404/validation
+        # errors stay typed and context item errors preserve valid siblings.
+        for srv, snap_value, raw_files, symbol, line in (
+            (
+                self.server_a,
+                self.snapshot_a,
+                self.raw_a,
+                self.same_name_a,
+                1,
+            ),
+            (
+                self.server_b,
+                self.snapshot_b,
+                self.raw_b,
+                self.same_name_b,
+                2,
+            ),
+        ):
+            status, same = self.refs_get(
+                srv.port,
+                snap_value,
+                symbol,
+                limit=10,
+                exact_path="src/same.c",
+            )
+            self.assertEqual(status, 200, same)
+            self.assert_refs_payload(
+                same,
+                snapshot=snap_value,
+                symbol_id=symbol,
+                origin=None,
+                exact_path="src/same.c",
+                limit=10,
+                raw_files=raw_files,
+                expected_raw_token="same_name",
+            )
+            self.assertEqual(len(same["references"]), 1)
+            self.assertEqual(same["references"][0]["start_line"], line)
+            self.assert_route_context_refs_parity(
+                srv.port,
+                snap_value,
+                symbol,
+                self.refs_item(
+                    symbol, limit=10, exact_path="src/same.c"
+                ),
+                same,
+                origin=None,
+                exact_path="src/same.c",
+                limit=10,
+                raw_files=raw_files,
+                expected_raw_token="same_name",
+            )
+
+        status, wrong_pin = self.refs_get(
+            port,
+            self.snapshot_a,
+            self.scip_foo_b,
+            limit=10,
+            exact_path="src/a.c",
+        )
+        self.assert_typed_error(status, wrong_pin, 409, "snapshot_mismatch")
+        status, missing_sym = self.refs_get(
+            port,
+            snap,
+            999_999_999,
+            limit=10,
+            exact_path="src/a.c",
+        )
+        self.assert_typed_error(status, missing_sym, 404, "not_found")
+        status, no_pin = self.refs_get(
+            port,
+            None,
+            self.scip_foo_b,
+            limit=10,
+            exact_path="src/a.c",
+        )
+        self.assert_typed_error(status, no_pin, 400, "bad_request")
+        status, bad_path = self.refs_get(
+            port,
+            snap,
+            self.l1_foo_b,
+            limit=10,
+            exact_path="../escape.c",
+        )
+        self.assert_typed_error(status, bad_path, 400, "bad_request")
+        status, offset_exact = self.refs_get(
+            port,
+            snap,
+            self.l1_foo_b,
+            limit=10,
+            exact_path="src/pair.c",
+            offset=1,
+        )
+        self.assert_typed_error(status, offset_exact, 400, "bad_request")
+
+        bad_items = [
+            {
+                "kind": "file",
+                "path": "src/a.c",
+                "start_line": 0,
+                "end_line": 1,
+            },
+            self.refs_item(
+                self.scip_foo_b,
+                limit=10,
+                exact_path="src/a.c",
+            ),
+            self.refs_item(self.scip_foo_b, exact_path=None),
+            self.refs_item(self.scip_foo_b, exact_path=5),
+            self.refs_item(self.scip_foo_b, exact_path=""),
+            self.refs_item(self.scip_foo_b, exact_path="../escape.c"),
+            self.refs_item(
+                self.scip_foo_b, limit=0, exact_path="src/a.c"
+            ),
+            self.refs_item(
+                self.scip_foo_b, limit=1001, exact_path="src/a.c"
+            ),
+            self.refs_item(
+                self.scip_foo_b,
+                limit=10,
+                exact_path="src/a.c",
+                origin="ctx-a",
+                # offset is only legal raw in request schema; inject raw
+            ),
+            self.refs_item(
+                999_999_999, limit=10, exact_path="src/a.c"
+            ),
+            self.refs_item(
+                self.l1_foo_b, limit=10, exact_path="src/pair.c"
+            ),
+        ]
+        bad_items[8]["offset"] = 1
+        status, raw_batch, batch = self.post_context_items(
+            port, snap, bad_items
+        )
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_batch_envelope(raw_batch, batch, complete=True)
+        self.assertTrue(batch["items"][0]["ok"])
+        validate("file", batch["items"][0]["data"])
+        self.assertTrue(batch["items"][1]["ok"])
+        validate("refs", batch["items"][1]["data"])
+        for index in (2, 3, 4, 5, 6, 7, 8):
+            item = batch["items"][index]
+            self.assertFalse(item["ok"], item)
+            self.assertNotIn("data", item)
+            validate("context_item_error", item["error"])
+            self.assertEqual(item["error"]["code"], "bad_request", item)
+        self.assertFalse(batch["items"][9]["ok"])
+        self.assertNotIn("data", batch["items"][9])
+        self.assertEqual(batch["items"][9]["error"]["code"], "not_found")
+        self.assertTrue(batch["items"][10]["ok"])
+        validate("refs", batch["items"][10]["data"])
+        self.assertEqual(batch["work"]["refs_items_ok"], 2)
+        self.assertEqual(batch["work"]["failed_items"], 8)
+
+        status, raw_batch, batch = self.post_context_items(
+            port,
+            self.snapshot_a,
+            [self.refs_item(self.scip_foo_b, limit=10, exact_path="src/a.c")],
+        )
+        self.assertEqual(status, 409, batch)
+        validate("error", batch)
+        self.assertEqual(batch["code"], "snapshot_mismatch")
+        self.assertNotIn("items", batch)
+
+    def test_refs_real_tcp_partial_budget_old_format22_and_cursor_isolation(
+        self,
+    ) -> None:
+        raw = self.raw_b
+        snap = self.snapshot_b
+        with XrefServe(self.edge_index, self.repo) as edge:
+            snap_edge = edge.snapshot_id()
+            self.assertEqual(snap_edge, snap)
+            # Single real occurrence partial (600 injected target tuples,
+            # observed evidence capped at 512): inner partial is legal complete
+            # data, top-level partial_reason stays null for this occurrence cut.
+            for exact_path in (None, "src/partial.c"):
+                status, partial = self.refs_get(
+                    edge.port,
+                    snap_edge,
+                    self.partial_symbol_id,
+                    limit=10,
+                    origin="ctx-a",
+                    exact_path=exact_path,
+                )
+                self.assertEqual(status, 200, partial)
+                self.assert_refs_payload(
+                    partial,
+                    snapshot=snap_edge,
+                    symbol_id=self.partial_symbol_id,
+                    origin="ctx-a",
+                    exact_path=exact_path,
+                    limit=10 if exact_path else None,
+                    expected_offset=0 if exact_path is None else None,
+                    raw_files=raw,
+                    expected_raw_token="foo",
+                )
+                self.assertEqual(len(partial["references"]), 1)
+                row = partial["references"][0]
+                self.assertTrue(partial["complete"])
+                self.assertIsNone(partial["next_cursor"])
+                self.assertTrue(partial["evidence_budget_reached"])
+                self.assertFalse(partial["evidence_complete"])
+                self.assertIsNone(partial["partial_reason"])
+                self.assertTrue(row["evidence_partial"])
+                self.assertFalse(row["primary_is_final"])
+                self.assertIn("evidence budget reached", row["partial_reason"])
+                self.assertEqual(len(row["evidence"]), 512)
+                item = self.refs_item(
+                    self.partial_symbol_id,
+                    limit=10,
+                    origin="ctx-a",
+                    **(
+                        {"exact_path": "src/partial.c"}
+                        if exact_path is not None
+                        else {}
+                    ),
+                )
+                batch = self.assert_route_context_refs_parity(
+                    edge.port,
+                    snap_edge,
+                    self.partial_symbol_id,
+                    item,
+                    partial,
+                    origin="ctx-a",
+                    exact_path=exact_path,
+                    limit=10 if exact_path else None,
+                    expected_offset=0 if exact_path is None else None,
+                    raw_files=raw,
+                    expected_raw_token="foo",
+                )
+                self.assertTrue(batch["complete"])
+
+            # Exact path aggregate page budget (22 evidence tuples/occurrence):
+            # page1 defers the cross-budget occurrence and reports a page-level
+            # partial_reason; cursor page2 completes all 205 real occurrences.
+            status, many1 = self.refs_get(
+                edge.port,
+                snap_edge,
+                self.l1_foo_b,
+                limit=200,
+                exact_path="src/many.c",
+            )
+            self.assertEqual(status, 200, many1)
+            self.assert_refs_payload(
+                many1,
+                snapshot=snap_edge,
+                symbol_id=self.l1_foo_b,
+                origin=None,
+                exact_path="src/many.c",
+                limit=200,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            self.assertEqual(len(many1["references"]), 186)
+            self.assertFalse(many1["complete"])
+            self.assertFalse(many1["terminal"])
+            self.assertTrue(many1["evidence_budget_reached"])
+            self.assertTrue(many1["evidence_complete"])
+            self.assertEqual(
+                many1["partial_reason"], "request evidence budget reached"
+            )
+            self.assertIsNotNone(many1["next_cursor"])
+            self.assertTrue(
+                all(len(row["evidence"]) == 22 for row in many1["references"])
+            )
+            self.assertTrue(
+                all(not row["evidence_partial"] for row in many1["references"])
+            )
+            self.assert_route_context_refs_parity(
+                edge.port,
+                snap_edge,
+                self.l1_foo_b,
+                self.refs_item(
+                    self.l1_foo_b, limit=200, exact_path="src/many.c"
+                ),
+                many1,
+                origin=None,
+                exact_path="src/many.c",
+                limit=200,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            pages = [many1]
+            cursor = many1["next_cursor"]
+            assert isinstance(cursor, str)
+            while True:
+                status, nxt = self.refs_get(
+                    edge.port,
+                    snap_edge,
+                    self.l1_foo_b,
+                    limit=200,
+                    exact_path="src/many.c",
+                    cursor=cursor,
+                )
+                self.assertEqual(status, 200, nxt)
+                self.assert_refs_payload(
+                    nxt,
+                    snapshot=snap_edge,
+                    symbol_id=self.l1_foo_b,
+                    origin=None,
+                    exact_path="src/many.c",
+                    limit=200,
+                    raw_files=raw,
+                    expected_raw_token="foo",
+                )
+                pages.append(nxt)
+                if nxt["complete"]:
+                    break
+                cursor = nxt["next_cursor"]
+                assert isinstance(cursor, str)
+            self.assertEqual([len(page["references"]) for page in pages], [186, 19])
+            self.assertTrue(pages[-1]["terminal"])
+            self.assertTrue(pages[-1]["complete"])
+            self.assertIsNone(pages[-1]["next_cursor"])
+            check_refs_cumulative_pages(pages, expected_count=205)
+
+            # Legacy shape aggregate page budget over real mixed-evidence
+            # occurrences (212 l1 foo occurrences; first page hits 4096 tuples
+            # and emits page-level partial_reason; cursor continuation completes).
+            status, legacy_many1 = self.refs_get(
+                edge.port,
+                snap_edge,
+                self.l1_foo_b,
+                limit=1000,
+            )
+            self.assertEqual(status, 200, legacy_many1)
+            self.assert_refs_payload(
+                legacy_many1,
+                snapshot=snap_edge,
+                symbol_id=self.l1_foo_b,
+                origin=None,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            self.assertEqual(len(legacy_many1["references"]), 187)
+            self.assertFalse(legacy_many1["complete"])
+            self.assertTrue(legacy_many1["evidence_budget_reached"])
+            self.assertTrue(legacy_many1["evidence_complete"])
+            self.assertEqual(
+                legacy_many1["partial_reason"], "request evidence budget reached"
+            )
+            self.assertEqual(legacy_many1["next_offset"], 187)
+            self.assertIsNotNone(legacy_many1["next_cursor"])
+            self.assert_route_context_refs_parity(
+                edge.port,
+                snap_edge,
+                self.l1_foo_b,
+                self.refs_item(self.l1_foo_b, limit=1000),
+                legacy_many1,
+                origin=None,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            legacy_pages = [legacy_many1]
+            cursor = legacy_many1["next_cursor"]
+            assert isinstance(cursor, str)
+            while True:
+                status, nxt = self.refs_get(
+                    edge.port,
+                    snap_edge,
+                    self.l1_foo_b,
+                    limit=1000,
+                    cursor=cursor,
+                )
+                self.assertEqual(status, 200, nxt)
+                self.assert_refs_payload(
+                    nxt,
+                    snapshot=snap_edge,
+                    symbol_id=self.l1_foo_b,
+                    origin=None,
+                    cursor_page=True,
+                    raw_files=raw,
+                    expected_raw_token="foo",
+                )
+                self.assertIsNone(nxt["next_offset"])
+                legacy_pages.append(nxt)
+                if nxt["complete"]:
+                    break
+                cursor = nxt["next_cursor"]
+                assert isinstance(cursor, str)
+            self.assertEqual(
+                [len(page["references"]) for page in legacy_pages],
+                [187, 25],
+            )
+            check_refs_cumulative_pages(legacy_pages, expected_count=212)
+
+            # Cursor mode isolation and binding errors on real TCP.
+            status, exact_first = self.refs_get(
+                edge.port,
+                snap_edge,
+                self.l1_foo_b,
+                limit=1,
+                exact_path="src/pair.c",
+            )
+            self.assertEqual(status, 200, exact_first)
+            exact_cursor = exact_first["next_cursor"]
+            assert isinstance(exact_cursor, str)
+            status, legacy_first = self.refs_get(
+                edge.port,
+                snap_edge,
+                self.legacy_target_b,
+                limit=1,
+            )
+            self.assertEqual(status, 200, legacy_first)
+            legacy_cursor = legacy_first["next_cursor"]
+            assert isinstance(legacy_cursor, str)
+            for args, code in (
+                (
+                    dict(
+                        symbol_id=self.legacy_target_b,
+                        limit=1,
+                        cursor=exact_cursor,
+                    ),
+                    "bad_request",
+                ),
+                (
+                    dict(
+                        symbol_id=self.l1_foo_b,
+                        limit=1,
+                        exact_path="src/pair.c",
+                        cursor=legacy_cursor,
+                    ),
+                    "bad_request",
+                ),
+                (
+                    dict(
+                        symbol_id=self.l1_foo_b,
+                        limit=1,
+                        exact_path="src/pair.c.extra.c",
+                        cursor=exact_cursor,
+                    ),
+                    "bad_request",
+                ),
+                (
+                    dict(
+                        symbol_id=self.l1_foo_b,
+                        limit=1,
+                        origin="ctx-a",
+                        exact_path="src/pair.c",
+                        cursor=exact_cursor,
+                    ),
+                    "bad_request",
+                ),
+                (
+                    dict(
+                        symbol_id=self.legacy_target_b,
+                        limit=1,
+                        exact_path="src/pair.c",
+                        cursor=exact_cursor,
+                    ),
+                    "bad_request",
+                ),
+            ):
+                status, err = self.refs_get(
+                    edge.port, snap_edge, **args
+                )
+                self.assert_typed_error(status, err, 400, code)
+            # Cross-pin cursor on real A server is typed 409.
+            status, cross_pin = self.refs_get(
+                self.server_a.port,
+                self.snapshot_a,
+                self.l1_foo_a,
+                limit=1,
+                exact_path="src/pair.c",
+                cursor=exact_cursor,
+            )
+            self.assert_typed_error(status, cross_pin, 409, "snapshot_mismatch")
+
+        # Old format-22 copy without explicit-origin occurrence postings:
+        # legacy default/explicit-origin and exact default remain supported;
+        # exact explicit-origin fails closed with typed unavailable and siblings
+        # survive; no implicit rebuild/write changes the snapshot DB.
+        old_current = (self.old_index / "CURRENT").read_text(
+            encoding="utf-8"
+        ).strip()
+        with XrefServe(self.old_index, self.repo) as old:
+            snap_old = old.snapshot_id()
+            self.assertEqual(snap_old, snap)
+            status, old_legacy_default = self.refs_get(
+                old.port, snap_old, self.scip_foo_b, limit=10
+            )
+            self.assertEqual(status, 200, old_legacy_default)
+            self.assert_refs_payload(
+                old_legacy_default,
+                snapshot=snap_old,
+                symbol_id=self.scip_foo_b,
+                origin=None,
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            self.assertGreater(len(old_legacy_default["references"]), 0)
+            status, old_legacy_origin = self.refs_get(
+                old.port,
+                snap_old,
+                self.scip_foo_b,
+                limit=10,
+                origin="ctx-a",
+            )
+            self.assertEqual(status, 200, old_legacy_origin)
+            self.assert_refs_payload(
+                old_legacy_origin,
+                snapshot=snap_old,
+                symbol_id=self.scip_foo_b,
+                origin="ctx-a",
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            self.assertGreater(len(old_legacy_origin["references"]), 0)
+            self.assert_route_context_refs_parity(
+                old.port,
+                snap_old,
+                self.scip_foo_b,
+                self.refs_item(
+                    self.scip_foo_b, limit=10, origin="ctx-a"
+                ),
+                old_legacy_origin,
+                origin="ctx-a",
+                expected_offset=0,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            status, old_exact_default = self.refs_get(
+                old.port,
+                snap_old,
+                self.scip_foo_b,
+                limit=10,
+                exact_path="src/a.c",
+            )
+            self.assertEqual(status, 200, old_exact_default)
+            self.assert_refs_payload(
+                old_exact_default,
+                snapshot=snap_old,
+                symbol_id=self.scip_foo_b,
+                origin=None,
+                exact_path="src/a.c",
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            self.assertGreater(len(old_exact_default["references"]), 0)
+            self.assert_route_context_refs_parity(
+                old.port,
+                snap_old,
+                self.scip_foo_b,
+                self.refs_item(
+                    self.scip_foo_b, limit=10, exact_path="src/a.c"
+                ),
+                old_exact_default,
+                origin=None,
+                exact_path="src/a.c",
+                limit=10,
+                raw_files=raw,
+                expected_raw_token="foo",
+            )
+            status, old_exact_origin = self.refs_get(
+                old.port,
+                snap_old,
+                self.scip_foo_b,
+                limit=10,
+                origin="ctx-a",
+                exact_path="src/a.c",
+            )
+            self.assert_typed_error(
+                status, old_exact_origin, 409, "refs_exact_path_unavailable"
+            )
+            self.assertIn(
+                "ref_origin_occurrence_keys", old_exact_origin["error"]
+            )
+            self.assertIn("rebuild", old_exact_origin["error"])
+
+            status, raw_batch, batch = self.post_context_items(
+                old.port,
+                snap_old,
+                [
+                    self.refs_item(
+                        self.scip_foo_b, limit=10, exact_path="src/a.c"
+                    ),
+                    self.refs_item(
+                        self.scip_foo_b,
+                        limit=10,
+                        origin="ctx-a",
+                        exact_path="src/a.c",
+                    ),
+                    self.refs_item(
+                        self.scip_foo_b, limit=10, origin="ctx-a"
+                    ),
+                    self.refs_item(
+                        self.scip_foo_b, limit=10, exact_path="src/a.c"
+                    ),
+                ],
+            )
+            self.assertEqual(status, 200, batch)
+            batch = self.assert_batch_envelope(raw_batch, batch, complete=True)
+            self.assertTrue(batch["items"][0]["ok"])
+            validate("refs", batch["items"][0]["data"])
+            self.assertEqual(
+                batch["items"][0]["data"], old_exact_default
+            )
+            self.assertFalse(batch["items"][1]["ok"])
+            self.assertNotIn("data", batch["items"][1])
+            validate("context_item_error", batch["items"][1]["error"])
+            self.assertEqual(
+                batch["items"][1]["error"]["code"],
+                "refs_exact_path_unavailable",
+            )
+            self.assertFalse(batch["items"][1]["error"]["retryable"])
+            self.assertTrue(batch["items"][2]["ok"])
+            validate("refs", batch["items"][2]["data"])
+            self.assertTrue(batch["items"][3]["ok"])
+            validate("refs", batch["items"][3]["data"])
+            self.assertEqual(batch["work"]["refs_items_ok"], 3)
+            self.assertEqual(batch["work"]["failed_items"], 1)
+
+        self.assertEqual(
+            (self.old_index / "CURRENT").read_text(encoding="utf-8").strip(),
+            old_current,
+        )
+        con = sqlite3.connect(f"file:{self._db_path(self.old_index)}?mode=ro", uri=True)
+        try:
+            self.assertEqual(
+                con.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                    "AND name='ref_origin_occurrence_keys'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                con.execute(
+                    "SELECT COUNT(*) FROM meta WHERE key='ref_origin_occurrence_keys'"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            con.close()
+
+
+    def test_refs_schema_mutations_semantic_oracle_and_wrapper(self) -> None:
+        snap = self.snapshot_b
+        port = self.server_b.port
+        raw = self.raw_b
+        validator = VALIDATORS["refs"]
+
+        def recompute_response_bytes(payload: dict) -> None:
+            payload["response_bytes"] = sum(
+                len(
+                    json.dumps(
+                        row, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                )
+                for row in payload["references"]
+            )
+
+        def encode_refs_cursor(payload: dict) -> str:
+            body = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            return "refs1:" + body.hex()
+
+        def accept(payload: dict, label: str) -> None:
+            validator.validate(payload)
+
+        def invalid(payload: dict, label: str) -> None:
+            with self.assertRaises(ValidationError, msg=label):
+                validator.validate(payload)
+
+        def expect_helper_reject(
+            payload: dict, label: str, **kwargs: object
+        ) -> None:
+            validator.validate(payload)
+            with self.assertRaises(AssertionError, msg=label):
+                check_refs_data_semantics(payload, **kwargs)
+
+        # Real legal payloads: complete legacy, legacy continuation, exact
+        # complete multi-row, exact continuation, exact empty, and edge partial
+        # (single occurrence + page-level aggregate budget).
+        status, legacy = self.refs_get(
+            port, snap, self.fallback_b, limit=10
+        )
+        self.assertEqual(status, 200, legacy)
+        status, exact = self.refs_get(
+            port, snap, self.scip_foo_b, limit=10, exact_path="src/a.c"
+        )
+        self.assertEqual(status, 200, exact)
+        status, legacy_cont = self.refs_get(
+            port, snap, self.legacy_target_b, limit=2, offset=0
+        )
+        self.assertEqual(status, 200, legacy_cont)
+        status, exact_pair = self.refs_get(
+            port, snap, self.l1_foo_b, limit=10, exact_path="src/pair.c"
+        )
+        self.assertEqual(status, 200, exact_pair)
+        status, exact_cont = self.refs_get(
+            port, snap, self.l1_foo_b, limit=1, exact_path="src/pair.c"
+        )
+        self.assertEqual(status, 200, exact_cont)
+        status, exact_empty = self.refs_get(
+            port, snap, self.l1_foo_b, limit=10, exact_path="src/nonexistent.c"
+        )
+        self.assertEqual(status, 200, exact_empty)
+        status, legacy_empty = self.refs_get(
+            port, snap, self.never_used_b, limit=10
+        )
+        self.assertEqual(status, 200, legacy_empty)
+
+        legacy_kwargs = dict(
+            expected_snapshot=snap,
+            expected_symbol_id=self.fallback_b,
+            expected_origin=None,
+            expected_offset=0,
+            raw_files=raw,
+            expected_raw_token="fallback_fn",
+        )
+        legacy_cont_kwargs = dict(
+            expected_snapshot=snap,
+            expected_symbol_id=self.legacy_target_b,
+            expected_origin=None,
+            expected_offset=0,
+            raw_files=raw,
+            expected_raw_token="legacy_target",
+        )
+        exact_kwargs = dict(
+            expected_snapshot=snap,
+            expected_symbol_id=self.scip_foo_b,
+            expected_exact_path="src/a.c",
+            expected_origin=None,
+            expected_limit=10,
+            raw_files=raw,
+            expected_raw_token="foo",
+        )
+        exact_pair_kwargs = dict(
+            expected_snapshot=snap,
+            expected_symbol_id=self.l1_foo_b,
+            expected_exact_path="src/pair.c",
+            expected_origin=None,
+            expected_limit=10,
+            raw_files=raw,
+            expected_raw_token="foo",
+        )
+        exact_cont_kwargs = dict(
+            expected_snapshot=snap,
+            expected_symbol_id=self.l1_foo_b,
+            expected_exact_path="src/pair.c",
+            expected_origin=None,
+            expected_limit=1,
+            raw_files=raw,
+            expected_raw_token="foo",
+        )
+        exact_empty_kwargs = dict(
+            expected_snapshot=snap,
+            expected_symbol_id=self.l1_foo_b,
+            expected_exact_path="src/nonexistent.c",
+            expected_origin=None,
+            expected_limit=10,
+            raw_files=raw,
+        )
+        for payload, kwargs, label in (
+            (legacy, legacy_kwargs, "legacy complete"),
+            (exact, exact_kwargs, "exact multi-evidence"),
+            (legacy_cont, legacy_cont_kwargs, "legacy continuation"),
+            (exact_pair, exact_pair_kwargs, "exact multi-row"),
+            (exact_cont, exact_cont_kwargs, "exact continuation"),
+            (exact_empty, exact_empty_kwargs, "exact empty"),
+        ):
+            validator.validate(payload)
+            check_refs_data_semantics(payload, **kwargs)
+            recompute_response_bytes(payload)
+
+        with XrefServe(self.edge_index, self.repo) as edge:
+            snap_edge = edge.snapshot_id()
+            status, partial_legacy = self.refs_get(
+                edge.port,
+                snap_edge,
+                self.partial_symbol_id,
+                limit=10,
+                origin="ctx-a",
+            )
+            self.assertEqual(status, 200, partial_legacy)
+            status, partial_exact = self.refs_get(
+                edge.port,
+                snap_edge,
+                self.partial_symbol_id,
+                limit=10,
+                origin="ctx-a",
+                exact_path="src/partial.c",
+            )
+            self.assertEqual(status, 200, partial_exact)
+            status, page_budget_exact = self.refs_get(
+                edge.port,
+                snap_edge,
+                self.l1_foo_b,
+                limit=200,
+                exact_path="src/many.c",
+            )
+            self.assertEqual(status, 200, page_budget_exact)
+            status, page_budget_legacy = self.refs_get(
+                edge.port, snap_edge, self.l1_foo_b, limit=1000
+            )
+            self.assertEqual(status, 200, page_budget_legacy)
+        for payload, label in (
+            (partial_legacy, "real legacy occurrence partial"),
+            (partial_exact, "real exact occurrence partial"),
+            (page_budget_exact, "real exact page-budget partial"),
+            (page_budget_legacy, "real legacy page-budget partial"),
+        ):
+            accept(payload, label)
+        self.assertTrue(partial_legacy["evidence_budget_reached"])
+        self.assertFalse(partial_legacy["evidence_complete"])
+        self.assertIsNone(partial_legacy["partial_reason"])
+        self.assertTrue(page_budget_exact["evidence_budget_reached"])
+        self.assertTrue(page_budget_exact["evidence_complete"])
+        self.assertEqual(
+            page_budget_exact["partial_reason"], "request evidence budget reached"
+        )
+
+        # Every required top-level key is required and closed in both real
+        # shapes; fields from the other mode are rejected.
+        for payload, label in (
+            (legacy, "legacy"),
+            (exact, "exact"),
+            (partial_legacy, "partial legacy"),
+            (partial_exact, "partial exact"),
+        ):
+            for field in list(payload):
+                bad = copy.deepcopy(payload)
+                bad.pop(field)
+                invalid(bad, f"{label} missing {field}")
+            for extra in ("extra", "items", "error", "data"):
+                bad = copy.deepcopy(payload)
+                bad[extra] = {}
+                invalid(bad, f"{label} extra {extra}")
+        for label, payload in (
+            ("legacy with exact_path", {**copy.deepcopy(legacy), "exact_path": "src/a.c"}),
+            ("legacy with terminal", {**copy.deepcopy(legacy), "terminal": False}),
+            ("legacy with origin", {**copy.deepcopy(legacy), "origin": None}),
+            ("legacy with limit", {**copy.deepcopy(legacy), "limit": 10}),
+            ("exact with next_offset", {**copy.deepcopy(exact), "next_offset": None}),
+        ):
+            invalid(payload, label)
+
+        # Legacy top-level wrong types, nulls, static ranges and work closure.
+        for field, value in (
+            ("snapshot_id", ""),
+            ("snapshot_id", 1),
+            ("snapshot_id", None),
+            ("requested_symbol_id", 0),
+            ("requested_symbol_id", -1),
+            ("requested_symbol_id", 1.5),
+            ("requested_symbol_id", "1"),
+            ("requested_symbol_id", None),
+            ("requested_symbol_id", 9223372036854775808),
+            ("references", {}),
+            ("references", None),
+            ("references", [None]),
+            ("next_cursor", ""),
+            ("next_cursor", 1),
+            ("next_cursor", []),
+            ("next_offset", 0),
+            ("next_offset", 10001),
+            ("next_offset", -1),
+            ("next_offset", 1.5),
+            ("next_offset", "1"),
+            ("complete", "true"),
+            ("complete", 1),
+            ("complete", None),
+            ("evidence_budget_reached", 1),
+            ("evidence_complete", "false"),
+            ("response_bytes", -1),
+            ("response_bytes", 2097153),
+            ("response_bytes", True),
+            ("response_bytes", "1"),
+            ("partial_reason", ""),
+            ("partial_reason", 1),
+            ("partial_reason", []),
+            ("work", []),
+            ("work", None),
+        ):
+            bad = copy.deepcopy(legacy)
+            bad[field] = value
+            invalid(bad, f"legacy {field}={value!r}")
+        for field in list(legacy["work"]):
+            bad = copy.deepcopy(legacy)
+            bad["work"].pop(field)
+            invalid(bad, f"legacy work missing {field}")
+        bad = copy.deepcopy(legacy)
+        bad["work"]["extra"] = 1
+        invalid(bad, "legacy work extra")
+        for field, value in (
+            ("ref_rows", -1),
+            ("ref_rows", 1.5),
+            ("ref_rows", "0"),
+            ("ref_rows", None),
+            ("ref_rows", 18446744073709551616),
+            ("target_rows", -1),
+            ("evidence_rows", -1),
+        ):
+            bad = copy.deepcopy(legacy)
+            bad["work"][field] = value
+            invalid(bad, f"legacy work {field}={value!r}")
+
+        # Exact top-level wrong types, nulls, static ranges and work closure.
+        for field, value in (
+            ("snapshot_id", ""),
+            ("snapshot_id", 1),
+            ("snapshot_id", None),
+            ("requested_symbol_id", 0),
+            ("requested_symbol_id", -1),
+            ("requested_symbol_id", 1.5),
+            ("requested_symbol_id", "1"),
+            ("requested_symbol_id", None),
+            ("requested_symbol_id", 9223372036854775808),
+            ("exact_path", ""),
+            ("exact_path", 1),
+            ("exact_path", None),
+            ("exact_path", "a" * 4097),
+            ("origin", 1),
+            ("origin", False),
+            ("origin", []),
+            ("limit", 0),
+            ("limit", 1001),
+            ("limit", -1),
+            ("limit", 1.5),
+            ("limit", "10"),
+            ("limit", None),
+            ("references", {}),
+            ("references", [{}]),
+            ("next_cursor", 1),
+            ("next_cursor", ""),
+            ("next_cursor", "x"),
+            ("terminal", 1),
+            ("terminal", "true"),
+            ("terminal", None),
+            ("complete", 1),
+            ("complete", "false"),
+            ("evidence_budget_reached", 1),
+            ("evidence_complete", "true"),
+            ("response_bytes", -1),
+            ("response_bytes", 2097153),
+            ("response_bytes", False),
+            ("partial_reason", ""),
+            ("partial_reason", 1),
+            ("partial_reason", False),
+            ("work", {}),
+            ("work", None),
+        ):
+            bad = copy.deepcopy(exact)
+            bad[field] = value
+            invalid(bad, f"exact {field}={value!r}")
+        for field in list(exact["work"]):
+            bad = copy.deepcopy(exact)
+            bad["work"].pop(field)
+            invalid(bad, f"exact work missing {field}")
+        bad = copy.deepcopy(exact)
+        bad["work"]["extra"] = 1
+        invalid(bad, "exact work extra")
+        for field, value in (
+            ("posting_rows", -1),
+            ("ref_rows", 1.5),
+            ("target_rows", "0"),
+            ("evidence_rows", None),
+            ("sqlite_vm_steps", 18446744073709551616),
+        ):
+            bad = copy.deepcopy(exact)
+            bad["work"][field] = value
+            invalid(bad, f"exact work {field}={value!r}")
+
+        # Continuation/terminal/variant consistency in both shapes.
+        for label, payload in (
+            ("legacy complete true keeps cursor", {**copy.deepcopy(legacy_cont), "complete": True}),
+            ("legacy complete false drops cursor", {**copy.deepcopy(legacy_cont), "next_cursor": None}),
+            ("legacy complete false empty refs", {**copy.deepcopy(legacy_cont), "references": []}),
+            ("legacy bad next_offset", {**copy.deepcopy(legacy_cont), "next_offset": 10001}),
+            (
+                "legacy complete true keeps next_offset",
+                {
+                    **copy.deepcopy(legacy_cont),
+                    "complete": True,
+                    "next_cursor": None,
+                },
+            ),
+            (
+                "exact terminal true incomplete",
+                {**copy.deepcopy(exact_cont), "terminal": True},
+            ),
+            (
+                "exact complete true keeps cursor",
+                {**copy.deepcopy(exact_cont), "complete": True},
+            ),
+            (
+                "exact complete true terminal false",
+                {
+                    **copy.deepcopy(exact_cont),
+                    "complete": True,
+                    "next_cursor": None,
+                },
+            ),
+            (
+                "exact complete false drops cursor",
+                {**copy.deepcopy(exact_cont), "next_cursor": None},
+            ),
+        ):
+            invalid(payload, label)
+        legal_legacy_terminal = copy.deepcopy(legacy_cont)
+        legal_legacy_terminal["complete"] = True
+        legal_legacy_terminal["next_cursor"] = None
+        legal_legacy_terminal["next_offset"] = None
+        accept(legal_legacy_terminal, "legal legacy terminal conversion")
+        legal_exact_terminal = copy.deepcopy(exact_cont)
+        legal_exact_terminal["complete"] = True
+        legal_exact_terminal["terminal"] = True
+        legal_exact_terminal["next_cursor"] = None
+        accept(legal_exact_terminal, "legal exact terminal conversion")
+
+        # Top-level evidence budget / partial reason / evidence complete coupling.
+        for label, updates in (
+            ("budget false partial string", {"partial_reason": "x"}),
+            ("budget false complete false", {"evidence_complete": False}),
+            ("budget true clean", {"evidence_budget_reached": True}),
+            (
+                "budget false partial and complete false",
+                {"partial_reason": "x", "evidence_complete": False},
+            ),
+            (
+                "budget true partial null complete false without row flag",
+                {
+                    "evidence_budget_reached": True,
+                    "evidence_complete": False,
+                    "partial_reason": None,
+                },
+            ),
+            (
+                "complete true with row flag",
+                {"evidence_complete": True},
+            ),
+        ):
+            bad = copy.deepcopy(legacy)
+            bad.update(updates)
+            if label == "complete true with row flag":
+                bad["references"][0]["evidence_partial"] = True
+                bad["references"][0]["partial_reason"] = "row partial"
+                bad["references"][0]["primary_is_final"] = False
+            invalid(bad, label)
+        page_level_schema = copy.deepcopy(legacy)
+        page_level_schema["partial_reason"] = "request evidence budget reached"
+        page_level_schema["evidence_budget_reached"] = True
+        accept(page_level_schema, "legal page-level partial schema control")
+        single_row_partial_schema = copy.deepcopy(partial_legacy)
+        accept(single_row_partial_schema, "legal single-occurrence partial")
+        clean_partial_schema = copy.deepcopy(legacy)
+        clean_partial_schema["partial_reason"] = "response byte budget reached; continue with next_cursor"
+        clean_partial_schema["evidence_budget_reached"] = True
+        accept(clean_partial_schema, "legal page byte partial schema control")
+
+        # Row-level mutations derived from the real complete fallback row.
+        base_row = legacy["references"][0]
+
+        def with_row(row: dict, base: dict | None = None) -> dict:
+            payload = copy.deepcopy(base or legacy)
+            payload["references"][0] = row
+            return payload
+
+        for field in list(base_row):
+            row = copy.deepcopy(base_row)
+            row.pop(field)
+            invalid(with_row(row), f"row missing {field}")
+        row = copy.deepcopy(base_row)
+        row["extra"] = 1
+        invalid(with_row(row), "row extra field")
+        for field, value in (
+            ("path", ""),
+            ("path", 1),
+            ("path", None),
+            ("kind", 1),
+            ("kind", None),
+            ("status", "made_up"),
+            ("status", None),
+            ("status", 1),
+            ("relation", "made_up"),
+            ("relation", None),
+            ("relation", 1),
+            ("target_symbol_id", 0),
+            ("target_symbol_id", -1),
+            ("target_symbol_id", 1.5),
+            ("target_symbol_id", "1"),
+            ("target_symbol_id", None),
+            ("target_symbol_id", 9223372036854775808),
+            ("target_rank", -1),
+            ("target_rank", 1),
+            ("target_rank", None),
+            ("target_rank", 1.5),
+            ("target_rank", "0"),
+            ("origins", "l1"),
+            ("origins", [1]),
+            ("origins", ["l1", "l1"]),
+            ("origins", []),
+            ("origins", [f"o{i}" for i in range(1025)]),
+            ("primary_conflict", "true"),
+            ("primary_conflict", 1),
+            ("primary_is_final", "true"),
+            ("primary_is_final", 1),
+            ("evidence", {}),
+            ("evidence", None),
+            ("evidence", [None]),
+            (
+                "evidence",
+                [copy.deepcopy(base_row["evidence"][0]) for _ in range(513)],
+            ),
+            ("evidence_partial", "true"),
+            ("evidence_partial", 1),
+            ("partial_reason", ""),
+            ("partial_reason", 1),
+            ("untargeted_origins", "l1"),
+            ("untargeted_origins", [1]),
+            ("untargeted_origins", ["l1", "l1"]),
+            ("candidates_truncated", "false"),
+            ("candidates_truncated", 1),
+            ("confidence", "exact"),
+            ("confidence", "current"),
+            ("confidence", 1),
+            ("confidence_scope", "unknown"),
+            ("confidence_scope", 1),
+            ("origins_truncated", False),
+            ("untargeted_origins_truncated", False),
+            ("start_byte", -1),
+            ("start_byte", 1.5),
+            ("start_byte", "0"),
+            ("start_byte", None),
+            ("start_byte", 4294967296),
+            ("end_byte", -1),
+            ("start_line", -1),
+            ("start_character", 1.5),
+            ("end_line", "0"),
+            ("end_character", None),
+        ):
+            row = copy.deepcopy(base_row)
+            row[field] = value
+            invalid(with_row(row), f"row {field}={value!r}")
+        # Relation/target/rank/confidence coupling and row evidence minItems.
+        row = copy.deepcopy(base_row)
+        row["relation"] = "other"
+        invalid(with_row(row), "relation other with target")
+        row = copy.deepcopy(base_row)
+        row["target_symbol_id"] = None
+        invalid(with_row(row), "non-other with null target")
+        row = copy.deepcopy(base_row)
+        row["relation"] = "candidate"
+        row["target_rank"] = None
+        row["evidence"] = []
+        invalid(with_row(row), "evidence empty non-other complete row")
+        row = copy.deepcopy(base_row)
+        row["relation"] = "other"
+        row["target_symbol_id"] = None
+        row["target_rank"] = None
+        row["confidence"] = None
+        row["confidence_scope"] = None
+        accept(with_row(row), "legal schema relation other control")
+        row = copy.deepcopy(base_row)
+        row["confidence"] = None
+        invalid(with_row(row), "confidence null with scope")
+        row = copy.deepcopy(base_row)
+        row["confidence_scope"] = None
+        invalid(with_row(row), "scope null with confidence")
+        row = copy.deepcopy(base_row)
+        row["evidence_partial"] = True
+        row["primary_is_final"] = False
+        invalid(with_row(row), "evidence_partial true without reason")
+        row = copy.deepcopy(base_row)
+        row["evidence_partial"] = True
+        row["partial_reason"] = "partial"
+        row["primary_is_final"] = False
+        # Top-level flags still say complete, so the schema's top-level
+        # evidence_complete coupling rejects this row-only mutation.
+        invalid(with_row(row), "row partial without top-level flag")
+        row = copy.deepcopy(base_row)
+        row["primary_is_final"] = False
+        invalid(with_row(row), "primary_is_final false without indicators")
+        row = copy.deepcopy(base_row)
+        row["origins_truncated"] = True
+        row["primary_is_final"] = False
+        row["origins"] = []
+        invalid(with_row(row), "origins_truncated row without top-level evidence_complete false")
+        row = copy.deepcopy(base_row)
+        row["untargeted_origins_truncated"] = False
+        invalid(with_row(row), "untargeted_origins_truncated false const")
+        # Legal synthetic truncation controls derived from real rows.
+        trunc_origins = copy.deepcopy(legacy)
+        row = trunc_origins["references"][0]
+        row["origins"] = []
+        row["origins_truncated"] = True
+        row["primary_is_final"] = False
+        trunc_origins["evidence_complete"] = False
+        trunc_origins["evidence_budget_reached"] = True
+        trunc_origins["partial_reason"] = (
+            "response item byte budget reached; some evidence or origin arrays are truncated"
+        )
+        recompute_response_bytes(trunc_origins)
+        accept(trunc_origins, "legal origins_truncated control")
+        check_refs_data_semantics(trunc_origins, **legacy_kwargs)
+        trunc_untargeted = copy.deepcopy(legacy)
+        row = trunc_untargeted["references"][0]
+        row["untargeted_origins"] = []
+        row["untargeted_origins_truncated"] = True
+        row["primary_is_final"] = False
+        trunc_untargeted["evidence_complete"] = False
+        trunc_untargeted["evidence_budget_reached"] = True
+        trunc_untargeted["partial_reason"] = (
+            "response item byte budget reached; some evidence or origin arrays are truncated"
+        )
+        recompute_response_bytes(trunc_untargeted)
+        accept(trunc_untargeted, "legal untargeted_origins_truncated control")
+        check_refs_data_semantics(trunc_untargeted, **legacy_kwargs)
+
+        # Evidence item closed shape, enums/ranges and relation/status/rank
+        # coupling.
+        base_evidence = base_row["evidence"][0]
+
+        def with_evidence(evidence_item: dict, base: dict | None = None) -> dict:
+            payload = copy.deepcopy(base or legacy)
+            payload["references"][0]["evidence"][0] = evidence_item
+            return payload
+
+        for field in list(base_evidence):
+            item = copy.deepcopy(base_evidence)
+            item.pop(field)
+            invalid(with_evidence(item), f"evidence missing {field}")
+        item = copy.deepcopy(base_evidence)
+        item["extra"] = 1
+        invalid(with_evidence(item), "evidence extra field")
+        for field, value in (
+            ("origin", 1),
+            ("origin", None),
+            ("target_symbol_id", 0),
+            ("target_symbol_id", -1),
+            ("target_symbol_id", "1"),
+            ("target_symbol_id", None),
+            ("raw_target_symbol_id", 0),
+            ("raw_target_symbol_id", None),
+            ("rank", -1),
+            ("rank", 1.5),
+            ("rank", "0"),
+            ("rank", None),
+            ("confidence", "exact"),
+            ("confidence", None),
+            ("confidence_scope", "unknown"),
+            ("confidence_scope", None),
+            ("status", "made_up"),
+            ("status", None),
+            ("relation", "mixed"),
+            ("relation", "alias_mixed"),
+            ("relation", "made_up"),
+            ("relation", None),
+            ("via_alias", "false"),
+            ("via_alias", 1),
+            ("via_alias", None),
+        ):
+            item = copy.deepcopy(base_evidence)
+            item[field] = value
+            invalid(with_evidence(item), f"evidence {field}={value!r}")
+        item = copy.deepcopy(base_evidence)
+        item["relation"] = "primary"
+        item["status"] = "ambiguous"
+        invalid(with_evidence(item), "evidence primary ambiguous")
+        item = copy.deepcopy(base_evidence)
+        item["relation"] = "primary"
+        item["rank"] = 1
+        invalid(with_evidence(item), "evidence primary rank 1")
+        item = copy.deepcopy(base_evidence)
+        item["relation"] = "candidate"
+        invalid(with_evidence(item), "evidence candidate resolved rank0")
+        item = copy.deepcopy(base_evidence)
+        item["relation"] = "candidate"
+        item["status"] = "ambiguous"
+        item["rank"] = 1
+        accept(with_evidence(item), "legal candidate ambiguous rank1 evidence")
+        item = copy.deepcopy(base_evidence)
+        item["relation"] = "other"
+        accept(with_evidence(item), "legal evidence other relation")
+
+        # Semantic oracle negative controls: schema accepts these payloads
+        # (they are opaque strings / static coordinate ranges / unordered
+        # arrays), but the independent cross-field oracle must reject them.
+        for label, kwargs in (
+            ("snapshot expected mismatch", {**legacy_kwargs, "expected_snapshot": "other"}),
+            ("symbol expected mismatch", {**legacy_kwargs, "expected_symbol_id": self.fallback_b + 1}),
+        ):
+            with self.assertRaises(AssertionError, msg=label):
+                check_refs_data_semantics(legacy, **kwargs)
+        for label, payload, kwargs in (
+            (
+                "exact expected path mismatch",
+                exact,
+                {**exact_kwargs, "expected_exact_path": "src/other.c"},
+            ),
+            (
+                "exact origin echo mismatch",
+                exact,
+                {**exact_kwargs, "expected_origin": "ctx-a"},
+            ),
+            (
+                "exact limit echo mismatch",
+                exact,
+                {**exact_kwargs, "expected_limit": 11},
+            ),
+            (
+                "exact snapshot expected mismatch",
+                exact,
+                {**exact_kwargs, "expected_snapshot": "other"},
+            ),
+            (
+                "exact symbol expected mismatch",
+                exact,
+                {**exact_kwargs, "expected_symbol_id": self.l1_foo_b},
+            ),
+            (
+                "legacy cursor origin mismatch",
+                legacy_cont,
+                {**legacy_cont_kwargs, "expected_origin": "ctx-a"},
+            ),
+        ):
+            with self.assertRaises(AssertionError, msg=label):
+                check_refs_data_semantics(payload, **kwargs)
+
+        bad = copy.deepcopy(legacy)
+        bad["response_bytes"] += 1
+        expect_helper_reject(bad, "wrong response_bytes", **legacy_kwargs)
+
+        for label, field, value in (
+            ("legacy cursor snapshot", "snapshot_id", "other"),
+            ("legacy cursor symbol", "symbol_id", self.legacy_target_b + 1),
+            ("legacy cursor origin", "origin", "ctx-a"),
+            ("legacy cursor path", "path", "src/other.c"),
+            ("legacy cursor start", "start_byte", 0),
+            ("legacy cursor end", "end_byte", 0),
+            ("legacy cursor version", "v", 2),
+        ):
+            bad = copy.deepcopy(legacy_cont)
+            payload = decode_refs_cursor(bad["next_cursor"])
+            payload[field] = value
+            bad["next_cursor"] = encode_refs_cursor(payload)
+            expect_helper_reject(bad, label, **legacy_cont_kwargs)
+        for label, update in (
+            ("exact cursor snapshot", {"snapshot_id": "other"}),
+            ("exact cursor symbol", {"symbol_id": self.scip_foo_b}),
+            ("exact cursor origin", {"origin": "ctx-a"}),
+            ("exact cursor path", {"path": "src/other.c"}),
+            ("exact cursor start", {"start_byte": 0}),
+            ("exact cursor version", {"v": 1}),
+            ("exact cursor missing exact_path", {"exact_path": None}),
+            ("exact cursor wrong exact_path", {"exact_path": "src/pair.c.extra.c"}),
+        ):
+            bad = copy.deepcopy(exact_cont)
+            payload = decode_refs_cursor(bad["next_cursor"])
+            payload.update(update)
+            if update.get("exact_path", "keep") is None:
+                payload.pop("exact_path", None)
+            bad["next_cursor"] = encode_refs_cursor(payload)
+            expect_helper_reject(bad, label, **exact_cont_kwargs)
+        bad = copy.deepcopy(legacy_cont)
+        payload = decode_refs_cursor(bad["next_cursor"])
+        payload["v"] = 2
+        payload["exact_path"] = "src/legacy_target.c"
+        bad["next_cursor"] = encode_refs_cursor(payload)
+        expect_helper_reject(bad, "v2 exact_path cursor in legacy shape", **legacy_cont_kwargs)
+
+        # Reference order/duplicate and raw coordinate oracle negatives.
+        for payload_base, kwargs, label in (
+            (exact_pair, exact_pair_kwargs, "exact"),
+            (legacy_cont, legacy_cont_kwargs, "legacy"),
+        ):
+            bad = copy.deepcopy(payload_base)
+            bad["references"].reverse()
+            recompute_response_bytes(bad)
+            expect_helper_reject(bad, f"{label} references reversed", **kwargs)
+            bad = copy.deepcopy(payload_base)
+            bad["references"][1] = copy.deepcopy(bad["references"][0])
+            recompute_response_bytes(bad)
+            expect_helper_reject(bad, f"{label} duplicate occurrence", **kwargs)
+        for label, mutate in (
+            ("raw byte beyond end", lambda row: row.update(start_byte=row["end_byte"] + 1)),
+            ("raw start character mismatch", lambda row: row.update(start_character=row["start_character"] + 1)),
+            (
+                "raw start line mismatch",
+                lambda row: row.update(start_line=0, start_character=0),
+            ),
+            ("raw end byte mismatch", lambda row: row.update(end_byte=row["end_byte"] + 1)),
+            ("raw path mismatch", lambda row: row.update(path="src/legacy_target.c")),
+        ):
+            bad = copy.deepcopy(legacy)
+            mutate(bad["references"][0])
+            recompute_response_bytes(bad)
+            expect_helper_reject(bad, label, **legacy_kwargs)
+
+        # Evidence order/identity/scalar summary/origins-set oracle negatives.
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["evidence"].reverse()
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "evidence order reversed", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["evidence"][0]["via_alias"] = True
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "via_alias true with equal raw/target", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["evidence"][0]["raw_target_symbol_id"] += 1
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "via_alias false with unequal raw/target", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["evidence"][0]["relation"] = "alias_primary"
+        bad["references"][0]["evidence"][0]["status"] = "resolved"
+        bad["references"][0]["evidence"][0]["rank"] = 0
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "alias relation targeting requested identity", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["evidence"][1]["relation"] = "candidate"
+        bad["references"][0]["evidence"][1]["status"] = "ambiguous"
+        bad["references"][0]["evidence"][1]["rank"] = 0
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "mixed evidence scalar relation mismatch", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["evidence"][1]["confidence_scope"] = "import"
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "mixed confidence scope scalar mismatch", **exact_kwargs)
+        bad = copy.deepcopy(legacy)
+        bad["references"][0]["status"] = "ambiguous"
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "status summary mismatch", **legacy_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["origins"].reverse()
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "origins order mismatch", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["origins"] = ["ctx-a"]
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "origins union mismatch", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["evidence"][0]["origin"] = "ctx-0"
+        recompute_response_bytes(bad)
+        expect_helper_reject(bad, "evidence origin missing from origins", **exact_kwargs)
+        bad = copy.deepcopy(exact)
+        bad["references"][0]["target_rank"] = None
+        recompute_response_bytes(bad)
+        invalid(bad, "schema already rejects primary null rank")
+        bad = copy.deepcopy(legacy)
+        bad["references"][0]["target_rank"] = 1
+        recompute_response_bytes(bad)
+        invalid(bad, "schema already rejects primary nonzero rank")
+
+        # Cumulative continuation oracle real pages and negative controls.
+        status, lp1 = self.refs_get(
+            port, snap, self.legacy_target_b, limit=2, offset=0
+        )
+        self.assertEqual(status, 200, lp1)
+        status, lp2 = self.refs_get(
+            port,
+            snap,
+            self.legacy_target_b,
+            limit=2,
+            cursor=lp1["next_cursor"],
+        )
+        self.assertEqual(status, 200, lp2)
+        status, lp3 = self.refs_get(
+            port,
+            snap,
+            self.legacy_target_b,
+            limit=2,
+            cursor=lp2["next_cursor"],
+        )
+        self.assertEqual(status, 200, lp3)
+        real_pages = [lp1, lp2, lp3]
+        for page in real_pages:
+            validator.validate(page)
+        check_refs_cumulative_pages(real_pages, expected_count=6)
+        bad_pages = copy.deepcopy(real_pages)
+        bad_pages[0]["complete"] = True
+        bad_pages[0]["next_cursor"] = None
+        bad_pages[0]["next_offset"] = None
+        validator.validate(bad_pages[0])
+        with self.assertRaises(AssertionError, msg="cumulative early complete"):
+            check_refs_cumulative_pages(bad_pages, expected_count=6)
+        bad_pages = copy.deepcopy(real_pages)
+        bad_pages[1]["references"][0] = copy.deepcopy(
+            bad_pages[0]["references"][0]
+        )
+        validator.validate(bad_pages[1])
+        with self.assertRaises(AssertionError, msg="cumulative duplicate"):
+            check_refs_cumulative_pages(bad_pages, expected_count=6)
+        bad_pages = copy.deepcopy(real_pages)
+        bad_pages[2]["references"] = bad_pages[2]["references"][:1]
+        validator.validate(bad_pages[2])
+        with self.assertRaises(AssertionError, msg="cumulative missing row"):
+            check_refs_cumulative_pages(bad_pages, expected_count=6)
+        with self.assertRaises(AssertionError, msg="cumulative reversed pages"):
+            check_refs_cumulative_pages(list(reversed(copy.deepcopy(real_pages))), expected_count=6)
+
+        # Context wrapper: refs legacy/exact validate through the closed shared
+        # refs schema; relationships stays object-only; error branch has no data.
+        status, raw_batch, batch = self.post_context_items(
+            port,
+            snap,
+            [
+                self.refs_item(self.fallback_b, limit=10),
+                self.refs_item(
+                    self.scip_foo_b, limit=10, exact_path="src/a.c"
+                ),
+                {
+                    "kind": "relationships",
+                    "symbol_id": self.scip_foo_b,
+                    "direction": "outgoing",
+                },
+            ],
+        )
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_batch_envelope(raw_batch, batch, complete=True)
+        self.assertTrue(all(item["ok"] for item in batch["items"]), batch)
+        validate("refs", batch["items"][0]["data"])
+        validate("refs", batch["items"][1]["data"])
+        check_refs_data_semantics(
+            batch["items"][0]["data"],
+            expected_snapshot=snap,
+            expected_symbol_id=self.fallback_b,
+            expected_origin=None,
+            expected_offset=0,
+            raw_files=raw,
+            expected_raw_token="fallback_fn",
+        )
+        check_refs_data_semantics(
+            batch["items"][1]["data"],
+            expected_snapshot=snap,
+            expected_symbol_id=self.scip_foo_b,
+            expected_exact_path="src/a.c",
+            expected_origin=None,
+            expected_limit=10,
+            raw_files=raw,
+            expected_raw_token="foo",
+        )
+        self.assertIsInstance(batch["items"][2]["data"], dict)
+        cv = VALIDATORS["context_response"]
+        for label, mutate in (
+            (
+                "wrapper refs legacy missing references",
+                lambda b: b["items"][0]["data"].pop("references"),
+            ),
+            (
+                "wrapper refs legacy empty object",
+                lambda b: b["items"][0].update(data={}),
+            ),
+            (
+                "wrapper refs exact missing exact_path",
+                lambda b: b["items"][1]["data"].pop("exact_path"),
+            ),
+            (
+                "wrapper refs exact status invalid",
+                lambda b: b["items"][1]["data"]["references"][0].update(
+                    status="made_up"
+                ),
+            ),
+            (
+                "wrapper refs legacy extra field",
+                lambda b: b["items"][0]["data"].update(extra=1),
+            ),
+        ):
+            bad = copy.deepcopy(batch)
+            mutate(bad)
+            with self.assertRaises(ValidationError, msg=label):
+                cv.validate(bad)
+        bad = copy.deepcopy(batch)
+        bad["items"][2]["data"] = {"any": {"nested": [1, 2, 3]}}
+        cv.validate(bad)
+        for bad_data in ([], None, "x"):
+            bad = copy.deepcopy(batch)
+            bad["items"][2]["data"] = bad_data
+            with self.assertRaises(ValidationError, msg=f"relationships data {bad_data!r}"):
+                cv.validate(bad)
+        bad = copy.deepcopy(batch)
+        bad["items"][2] = {
+            "index": 2,
+            "kind": "relationships",
+            "ok": False,
+            "error": {
+                "error": "x",
+                "code": "bad_request",
+                "retryable": False,
+            },
+        }
+        cv.validate(bad)
+        bad = copy.deepcopy(bad)
+        bad["items"][2]["data"] = {}
+        with self.assertRaises(ValidationError, msg="error item with data"):
+            cv.validate(bad)
+
+
 class ContextBatchContractTest(unittest.TestCase):
     """Draft2020-12 request/response contract and mutation controls (#183)."""
 
@@ -6313,6 +9523,59 @@ class ContextBatchContractTest(unittest.TestCase):
             "total_lines": 1,
             "lines": ["int a(void) { return 1; }"],
         }
+        refs_row = {
+            "path": "a.c",
+            "kind": "call",
+            "status": "resolved",
+            "relation": "primary",
+            "target_symbol_id": 1,
+            "target_rank": 0,
+            "origins": ["l1"],
+            "primary_conflict": False,
+            "primary_is_final": True,
+            "evidence": [
+                {
+                    "origin": "l1",
+                    "target_symbol_id": 1,
+                    "raw_target_symbol_id": 1,
+                    "rank": 0,
+                    "confidence": "heuristic",
+                    "confidence_scope": "current",
+                    "status": "resolved",
+                    "relation": "primary",
+                    "via_alias": False,
+                }
+            ],
+            "evidence_partial": False,
+            "partial_reason": None,
+            "untargeted_origins": [],
+            "candidates_truncated": False,
+            "confidence": "heuristic",
+            "confidence_scope": "current",
+            "start_byte": 0,
+            "end_byte": 3,
+            "start_line": 0,
+            "start_character": 0,
+            "end_line": 0,
+            "end_character": 3,
+        }
+        refs_data = {
+            "snapshot_id": "gen-contract",
+            "requested_symbol_id": 1,
+            "references": [refs_row],
+            "next_cursor": "opaque-page-token",
+            "next_offset": None,
+            "complete": False,
+            "evidence_budget_reached": False,
+            "evidence_complete": True,
+            "response_bytes": len(
+                json.dumps(
+                    refs_row, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+            ),
+            "partial_reason": None,
+            "work": {"ref_rows": 1, "target_rows": 1, "evidence_rows": 1},
+        }
         items = [
             {"index": 0, "kind": "file", "ok": True, "data": file_data},
             {
@@ -6321,7 +9584,7 @@ class ContextBatchContractTest(unittest.TestCase):
                 "ok": True,
                 # Inner refs page partial is legal data and must not be
                 # confused with batch complete.
-                "data": {"complete": False, "next_cursor": "opaque-page-token"},
+                "data": refs_data,
             },
             {
                 "index": 2,
@@ -6835,6 +10098,7 @@ class ContextBatchContractTest(unittest.TestCase):
                 "/api/v1/file",
                 "/api/v1/file/find",
                 "/api/v1/xref",
+                "/api/v1/refs",
                 "/api/v1/xref/spans",
                 "/api/v1/context",
                 "/api/v1/file/history/pages",
@@ -6856,13 +10120,15 @@ class ContextBatchContractTest(unittest.TestCase):
             op["responses"]["503"]["headers"]["Retry-After"]["schema"]["type"],
             "string",
         )
-        # Existing six paths remain present; #186 adds only the already-existing
-        # GET /api/v1/xref route documentation to the #183 path set (7 -> 8).
+        # Existing paths remain present; #186 added only the already-existing
+        # GET /api/v1/xref route (7 -> 8) and #187 adds only the already-existing
+        # GET /api/v1/refs route (8 -> 9) to share the closed schema.
         for route in (
             "/api/v1/search",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/xref",
+            "/api/v1/refs",
             "/api/v1/xref/spans",
             "/api/v1/file/history/pages",
             "/api/v1/directory/history/pages",
