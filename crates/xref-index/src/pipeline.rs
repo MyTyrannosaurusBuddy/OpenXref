@@ -2985,19 +2985,31 @@ impl BuildLock {
             .with_context(|| format!("open lock {}", path.display()))?;
         // Fail fast: a concurrent writer should be reported, not waited on.
         conn.busy_timeout(std::time::Duration::ZERO)?;
-        match conn.execute_batch("BEGIN EXCLUSIVE") {
-            Ok(()) => Ok(Self { conn }),
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.code == rusqlite::ErrorCode::DatabaseBusy
-                    || e.code == rusqlite::ErrorCode::DatabaseLocked =>
-            {
-                Err(anyhow::anyhow!(
-                    "another build, import, or activation is running on this index ({}); retry when it finishes",
-                    index_dir.display()
-                ))
+        // SQLite `BEGIN EXCLUSIVE` can livelock when two processes start at
+        // the same instant: both may acquire a SHARED lock before one upgrades
+        // to RESERVED and the other attempts EXCLUSIVE, with zero timeout
+        // returning BUSY to both (no winner). Retry a small bounded number of
+        // times so simultaneous contenders always elect exactly one winner;
+        // a persistently held lock still fails quickly with the same message.
+        const MAX_ACQUIRE_ATTEMPTS: u32 = 16;
+        for attempt in 0..MAX_ACQUIRE_ATTEMPTS {
+            match conn.execute_batch("BEGIN EXCLUSIVE") {
+                Ok(()) => return Ok(Self { conn }),
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy
+                        || e.code == rusqlite::ErrorCode::DatabaseLocked =>
+                {
+                    if attempt + 1 < MAX_ACQUIRE_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => Err(e.into()),
         }
+        Err(anyhow::anyhow!(
+            "another build, import, or activation is running on this index ({}); retry when it finishes",
+            index_dir.display()
+        ))
     }
 }
 
@@ -3615,6 +3627,42 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_build_lock_contenders_have_exactly_one_winner() {
+        use std::sync::{Arc, Barrier};
+        for round in 0..32 {
+            let dir = tempfile::tempdir().unwrap();
+            let start = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = dir.path().to_path_buf();
+                    let start = Arc::clone(&start);
+                    let done = Arc::clone(&done);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        let guard = BuildLock::acquire(&path);
+                        let won = guard.is_ok();
+                        // Winner holds the lock until the loser has finished
+                        // its bounded acquisition attempts.
+                        done.wait();
+                        drop(guard);
+                        won
+                    })
+                })
+                .collect();
+            let results: Vec<bool> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect();
+            assert_eq!(
+                results.iter().filter(|&&won| won).count(),
+                1,
+                "round {round}: simultaneous BuildLock contenders must have one winner: {results:?}"
+            );
+        }
     }
 
     #[test]

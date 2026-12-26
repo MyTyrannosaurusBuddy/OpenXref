@@ -1836,7 +1836,15 @@ fn activate_cli_real_cross_process_lock_and_expected_race() {
     let out_c = child_c.wait_with_output().unwrap();
     let b_ok = out_b.status.success();
     let c_ok = out_c.status.success();
-    assert_ne!(b_ok, c_ok, "exactly one concurrent activation must win");
+    assert_ne!(
+        b_ok,
+        c_ok,
+        "exactly one concurrent activation must win: b={:?} stderr={:?}; c={:?} stderr={:?}",
+        out_b.status,
+        String::from_utf8_lossy(&out_b.stderr),
+        out_c.status,
+        String::from_utf8_lossy(&out_c.stderr)
+    );
     let (winner_target, loser_stderr) = if b_ok {
         (&gen_b, String::from_utf8_lossy(&out_c.stderr).to_string())
     } else {
