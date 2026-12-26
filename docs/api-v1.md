@@ -4615,7 +4615,11 @@ body），文档如实记录而非 405。
   联合。`revision_status`/`revision`/observed/dirty/reason 从
   `source_revision` 的生产派生关系由 helper 对所有 payload 校验，独立期望
   oracle 拒绝错误 clean/dirty commit、override 冒充实际身份、同名 mount 篡改；
-  helper 另拒绝非规范化 mount、空/控制字符 name 与非法 override 声明。
+  helper 另拒绝非规范化 mount、空/控制字符 name 与非法 override 声明。严格
+  schema 另强制 `mount=null ⇒ source_revision=exact unknownSourceRevision、
+  revision/revision_status="unknown"、observed_head/dirty/revision_override=
+  null`；helper 拒绝 legacy null-mount 与正常 mounted repo 混杂列表，真实
+  whole-block legacy 与正常同名异 mount 保留。
 - **`selection`**：null 或闭集 5 字段 `schema_version=1`、`kind=
   "openxref-manifest-mount-subset"`、`mode="explicit_mounts"`、非空 unique
   `selected_mounts[]` string、u64 `captured_files`；合法选区还要求 mount 严格
@@ -4630,9 +4634,13 @@ body），文档如实记录而非 405。
   `source_revision` 推导 repo scalar（revision/status/observed/dirty/reason）、
   校验 clean commit==observed_head/head_before/head_after、matched_head_blobs==
   captured_files、modified/untracked/dirty 样本与计数/trunc 方程、mount 唯一、
-  selection selected_mounts 排序唯一且恰等于 repositories mounts 且
-  sum(files)==captured_files、minimal/full capture captured_files 与 repo/
-  top-level 实际文件数一致；worktree_dirty_sample 取 before 前 20 条而 count=
+  selection selected_mounts 排序唯一且恰等于 repositories mounts、
+  sum(files)==captured_files 且 captured_files==实际总数（expected_captured_files
+  非空优先，否则 top source capture.captured_files；无 expected 整 payload 的
+  协调变异同样拒绝）；非选区允许 unowned root 文件，仅要求 sum(repo.files)<=
+  实际总数；minimal/full capture captured_files 与固定快照预计算实际 mount
+  归属文件数（不信任 manifest files summary）及 top-level 实际文件数一致；
+  worktree_dirty_sample 取 before 前 20 条而 count=
   max(before,after)，真实 before→after 状态增长可合法产出空/短 sample +
   count>len + truncated=true（减少控制 sample=count/truncated=false；稳定
   changed=false 时要求 len==min(count,20)，稳定 dirty 短 sample 变异由 helper
@@ -4642,7 +4650,9 @@ body），文档如实记录而非 405。
   partial/extra 伪 clean、跨代 identity、同名 mount 互换/替换、clean commit
   错误、override 冒充 revision/UTF8 字节/控制字符/空白声明、runtime_build
   commit 冒充 source、clean capture count/head coupling、capture trunc/head_
-  changed 篡改、selection count/重复 mount 等。
+  changed 篡改、selection count/重复 mount、response-only 协调 selection/repo/
+  capture count 篡改（无 expected 整 payload）、null mount + clean identity
+  schema 拒绝、null-mount legacy 与 mounted repo 混杂列表 helper 拒绝等。
 - **真实 TCP/Git/.repo 测试**（`WorkspaceContractHttpSchemaTest`）：真实临时
   workspace（标准 `.repo/manifest.xml` include stub + manifests/default.xml、
   `shared/project` 同名两 mount 同相对路径不同 raw blob/commit、unique 项目
@@ -4662,8 +4672,10 @@ body），文档如实记录而非 405。
   forward extra、header-only repository clean）归一化为 7 字段 unknown、坏
   OID/fingerprint/count、空/控制 name、重复/非法 mount、非法 override
   （控制字符/UTF-8>1024 字节/空白）、selection extra/duplicate/unsorted/未知
-  mount/count 不一致 -> legacy fallback 或 null，同时正常同名异 mount、override、
-  subset 保留；实际 `format=21` 复制 index 被 CLI serve loader 以 incompatible
+  mount/count 不一致 -> legacy fallback 或 null；block bogus/missing mode 与
+  per-repo files/协同 count 篡改 -> legacy fallback + selection null；合法
+  unowned root file 非选区正控与同名异 mount 独立计数保留；实际 `format=21`
+  复制 index 被 CLI serve loader 以 incompatible
   format 21 (expected 22) 拒绝（与可加载降级区分）；无 pin/正确 pin、empty/
   whitespace/wrong/padded pin typed 409 无路径泄漏、GET-only HEAD 默认 200/409
   空 body；schema/helper 双向 mutation 覆盖缺/多字段/type/null/enum/静态范围

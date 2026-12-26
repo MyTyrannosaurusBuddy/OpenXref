@@ -943,9 +943,14 @@ as GET with an empty body.
   `revision`/observed/dirty/reason from `source_revision` is enforced by the
   semantic helper for all payloads and exact expected oracle rejects wrong
   clean/dirty commits, override masquerading as actual revision and tampered
-  mount identities. Helper unconditionally validates strict source shapes
-  (including captured_files==repository files and stable-false exact
-  worktree sample length) without requiring an expected copy.
+  mount identities. Strict schema also enforces mount=null => exact
+  unknownSourceRevision, revision/revision_status="unknown",
+  observed_head/dirty/revision_override=null; helper rejects a mixed list of
+  legacy null-mount repositories and normal mounted ones (real whole-block
+  legacy and normal same-name mounts remain positive). Helper unconditionally
+  validates strict source shapes (including captured_files==repository files
+  and stable-false exact worktree sample length) without requiring an expected
+  copy.
 - **`selection`**: null, or closed 5 fields const `schema_version=1`,
   `kind="openxref-manifest-mount-subset"`, `mode="explicit_mounts"`,
   non-empty unique `selected_mounts[]` strings and u64 `captured_files`.
@@ -969,8 +974,12 @@ as GET with an empty body.
   mutations (including consistent identity pollution) are rejected by strict
   schema patterns/lengths and helper checks; repository mount uniqueness;
   selection mounts sorted unique and exactly equal repository mounts,
-  sum(files)==captured_files and captured_files==fixed snapshot total
-  file_count; minimal/full capture captured_files agree with fixed-snapshot
+  sum(files)==captured_files and captured_files==actual total (explicit
+  expected_captured_files when provided, otherwise top source
+  capture.captured_files; response-only coordinated mutation rejected without
+  a full expected payload); non-selection workspace allows unowned root files
+  and only asserts sum(repo.files)<=actual total; minimal/full capture
+  captured_files agree with fixed-snapshot
   per-mount ownership counts (precomputed once at snapshot load from immutable
   file metadata + manifest mount prefixes; no per-request tree scan) and
   top-level captured file count; workspace_repositories block requires

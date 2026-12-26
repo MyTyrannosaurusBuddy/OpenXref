@@ -1092,11 +1092,36 @@ def check_workspace_data_semantics(
         assert repo["observed_head"] == source.get("observed_head"), repo
         assert repo["dirty"] == source.get("dirty"), repo
         assert repo["reason"] == source.get("reason"), repo
+        if repo["mount"] is None:
+            # Legacy fallback whole-list shape: mount=null only accompanies
+            # exact 7-field unknown source and null/unknown derived fields.
+            assert _workspace_has_exact_keys(
+                source, WORKSPACE_UNKNOWN_SOURCE_KEYS
+            ), repo
+            assert source.get("kind") == "unknown" and source.get("status") == "unknown", repo
+            assert repo["revision"] == "unknown", repo
+            assert repo["revision_status"] == "unknown", repo
+            assert repo["observed_head"] is None, repo
+            assert repo["dirty"] is None, repo
+            assert repo["revision_override"] is None, repo
+        else:
+            mounts.append(repo["mount"])
         if "capture" in source:
             _workspace_check_capture(source, repo["files"])
-        if repo["mount"] is not None:
-            mounts.append(repo["mount"])
     assert len(mounts) == len(set(mounts)), mounts
+    has_legacy_null_mount = any(
+        repo["mount"] is None for repo in repositories
+    )
+    if has_legacy_null_mount:
+        assert all(repo["mount"] is None for repo in repositories), repositories
+    actual_captured_files = expected_captured_files
+    if actual_captured_files is None:
+        top_capture = top_source.get("capture")
+        if isinstance(top_capture, dict) and _workspace_u64(
+            top_capture.get("captured_files")
+        ):
+            actual_captured_files = top_capture["captured_files"]
+    repo_files_sum = sum(repo["files"] for repo in repositories)
     if "capture" in top_source:
         _workspace_check_capture(top_source, expected_captured_files)
     selection = data["selection"]
@@ -1107,9 +1132,19 @@ def check_workspace_data_semantics(
         repo_mounts = [repo["mount"] for repo in repositories]
         assert all(isinstance(mount, str) for mount in repo_mounts), repo_mounts
         assert repo_mounts == selected, (repo_mounts, selected)
-        assert selection["captured_files"] == sum(
-            repo["files"] for repo in repositories
-        ), selection
+        assert selection["captured_files"] == repo_files_sum, selection
+        if actual_captured_files is not None:
+            assert selection["captured_files"] == actual_captured_files, (
+                selection,
+                actual_captured_files,
+            )
+    elif actual_captured_files is not None:
+        # Non-selection workspaces may have unowned root files, so repository
+        # counts only need to be <= the actual fixed captured total.
+        assert repo_files_sum <= actual_captured_files, (
+            repo_files_sum,
+            actual_captured_files,
+        )
 
 
 def fast_import_commits(
@@ -14467,10 +14502,11 @@ fn main() {
             with self.subTest(workspace_override_negative=label):
                 with self.assertRaises(AssertionError):
                     check_workspace_data_semantics(bad)
-        # Legacy repository mount=null / unknown source remains legal.
+        # Legacy repository mount=null is legal only with exact unknown
+        # source/derived fields; null mount with clean identity is rejected.
         bad = copy.deepcopy(base)
         bad["repositories"][base_clean_repo_index]["mount"] = None
-        validator.validate(bad)
+        expect_invalid("null mount with clean repository", bad)
         bad = copy.deepcopy(legacy_raw)
         validator.validate(bad)
 
@@ -14638,6 +14674,81 @@ fn main() {
                         expected=expected,
                         expected_captured_files=captured,
                     )
+        # #190 P2-1: selection captured count must match the actual total even
+        # without a full expected payload (top capture count or explicit
+        # expected_captured_files); coordinated response-only tamper of repo
+        # files + source capture counts + selection count stays schema-valid
+        # and must be rejected by the helper.
+        bad = copy.deepcopy(subset_base)
+        subset_repo = bad["repositories"][0]
+        subset_repo["files"] = 2
+        subset_repo["source_revision"]["capture"]["captured_files"] = 2
+        subset_repo["source_revision"]["capture"]["matched_head_blobs"] = 2
+        bad["selection"]["captured_files"] = 2
+        validator.validate(bad)
+        with self.subTest(workspace_semantic_negative="selection actual count without expected"):
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(bad)
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(
+                    bad, expected_captured_files=captured_subset
+                )
+
+        # Non-selection allows unowned root files (sum < actual), but repo
+        # counts still cannot exceed the actual fixed captured total.
+        bad = copy.deepcopy(base)
+        vendor_index = next(
+            i
+            for i, repo in enumerate(bad["repositories"])
+            if repo["mount"] == "vendor/non-git"
+        )
+        bad["repositories"][vendor_index]["files"] = 3
+        bad["repositories"][vendor_index]["source_revision"]["capture"][
+            "captured_files"
+        ] = 3
+        validator.validate(bad)
+        with self.subTest(workspace_semantic_negative="non-selection repo sum exceeds actual"):
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(bad)
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(
+                    bad, expected_captured_files=captured_base
+                )
+
+        # #190 P2-2: mount=null is only the whole-block legacy fallback shape.
+        # It may never carry clean/commit/full-capture identity; schema rejects
+        # null mount with clean fields or captured source, and helper rejects a
+        # mixed list of legacy null-mount + normal mounted repositories.
+        bad = copy.deepcopy(base)
+        bad["repositories"][base_clean_repo_index]["mount"] = None
+        expect_invalid("null mount with clean identity", bad)
+        bad = copy.deepcopy(base)
+        legacy_candidate = bad["repositories"][base_clean_repo_index]
+        legacy_candidate["mount"] = None
+        legacy_candidate["revision"] = "unknown"
+        legacy_candidate["revision_status"] = "unknown"
+        legacy_candidate["observed_head"] = None
+        legacy_candidate["dirty"] = None
+        legacy_candidate["revision_override"] = None
+        expect_invalid("null mount with captured source", bad)
+        mixed = copy.deepcopy(base)
+        legacy_source = workspace_unknown_source_revision(
+            "legacy fallback reason"
+        )
+        mixed_repo = mixed["repositories"][0]
+        mixed_repo["mount"] = None
+        mixed_repo["revision"] = "unknown"
+        mixed_repo["revision_status"] = "unknown"
+        mixed_repo["observed_head"] = None
+        mixed_repo["dirty"] = None
+        mixed_repo["reason"] = legacy_source["reason"]
+        mixed_repo["revision_override"] = None
+        mixed_repo["source_revision"] = legacy_source
+        validator.validate(mixed)
+        with self.subTest(workspace_semantic_negative="mixed legacy null mount and mounted repos"):
+            with self.assertRaises(AssertionError):
+                check_workspace_data_semantics(mixed)
+
         # Stable dirty real payload: before==after status, so count/sample
         # must be the exact min(count,20) prefix. A schema-valid mutation to
         # sample=[] + truncated=true (keeping count and changed=false) must be
