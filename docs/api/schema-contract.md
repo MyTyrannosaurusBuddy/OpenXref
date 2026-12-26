@@ -920,11 +920,16 @@ as GET with an empty body.
     and partial/intermediate capture shapes. The root union is `anyOf` because
     a header-valid unknown-shaped object is also a valid pass-through. Strict
     clean/dirty/commit==observed_head, full 16-field/minimal 2-field capture
-    shape, sample bounds/equations, commit-id format and blake3 fingerprint
-    checks are enforced by the semantic helper/oracle on supported production
-    builder shapes and by exact manifest comparison, not by rejecting loadable
-    pass-through fields statically; real intermediate 5-field capture + extra
-    field and header-only repository source fixtures prove acceptance.
+    shape, sample bounds/equations, full 40/64-hex Git commit-id format
+    (commit/observed_head/head_before/head_after and non-unknown repository
+    revision/observed_head) and 64-lowercase-hex blake3 fingerprint checks are
+    enforced unconditionally by the semantic helper (format checks do not
+    require an expected payload) and by exact manifest/raw-Git oracle
+    comparison on supported production builder shapes, not by rejecting
+    loadable pass-through fields statically; real intermediate 5-field capture
+    + extra field and header-only repository source fixtures prove acceptance,
+    while schema-valid short/nonhex commit or fingerprint mutations are rejected
+    by the helper.
 - **`repositories[]`** (closed 10 fields): `name` non-empty, `mount` non-empty
   string or null (null only legacy fallback), `files` u64, `revision` string
   (`"unknown"` or actual captured commit; strict Git identity checked against

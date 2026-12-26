@@ -416,6 +416,43 @@ def expected_workspace_from_manifest(
     }
 
 
+def _is_full_git_commit_id(value: str) -> bool:
+    return len(value) in (40, 64) and all(
+        char in "0123456789abcdefABCDEF" for char in value
+    )
+
+
+def _is_blake3_source_fingerprint(value: str) -> bool:
+    return len(value) == 64 and all(
+        char in "0123456789abcdef" for char in value
+    )
+
+
+def _workspace_check_revision_formats(source: dict) -> None:
+    for field in ("commit", "observed_head"):
+        value = source.get(field)
+        if isinstance(value, str):
+            assert _is_full_git_commit_id(value), (
+                f"source_revision.{field} is not a full 40/64-hex Git commit id",
+                value,
+            )
+    capture = source.get("capture")
+    if isinstance(capture, dict):
+        for field in ("head_before", "head_after"):
+            value = capture.get(field)
+            if isinstance(value, str):
+                assert _is_full_git_commit_id(value), (
+                    f"capture.{field} is not a full 40/64-hex Git commit id",
+                    value,
+                )
+        fingerprint = capture.get("source_fingerprint")
+        if isinstance(fingerprint, str):
+            assert _is_blake3_source_fingerprint(fingerprint), (
+                "capture.source_fingerprint is not 64 lowercase hex chars",
+                fingerprint,
+            )
+
+
 WORKSPACE_FULL_CAPTURE_FIELDS = {
     "captured_files",
     "matched_head_blobs",
@@ -516,8 +553,11 @@ def check_workspace_data_semantics(
         assert data == expected, (data, expected)
     repositories = data["repositories"]
     mounts: list[str] = []
+    top_source = data["source_revision"]
+    _workspace_check_revision_formats(top_source)
     for repo in repositories:
         source = repo["source_revision"]
+        _workspace_check_revision_formats(source)
         status = (
             source.get("status") if isinstance(source.get("status"), str) else "unknown"
         )
@@ -528,6 +568,16 @@ def check_workspace_data_semantics(
             else "unknown"
         )
         assert repo["revision"] == expected_revision, repo
+        if repo["revision"] != "unknown":
+            assert _is_full_git_commit_id(repo["revision"]), (
+                "repository.revision is not a full 40/64-hex Git commit id",
+                repo["revision"],
+            )
+        if isinstance(repo["observed_head"], str):
+            assert _is_full_git_commit_id(repo["observed_head"]), (
+                "repository.observed_head is not a full 40/64-hex Git commit id",
+                repo["observed_head"],
+            )
         assert repo["observed_head"] == source.get("observed_head"), repo
         assert repo["dirty"] == source.get("dirty"), repo
         assert repo["reason"] == source.get("reason"), repo
@@ -536,7 +586,6 @@ def check_workspace_data_semantics(
         if repo["mount"] is not None:
             mounts.append(repo["mount"])
     assert len(mounts) == len(set(mounts)), mounts
-    top_source = data["source_revision"]
     if "capture" in top_source:
         _workspace_check_capture(top_source, expected_captured_files)
     selection = data["selection"]
@@ -13301,6 +13350,36 @@ class WorkspaceContractHttpSchemaTest(unittest.TestCase):
                         expected=expected,
                         expected_captured_files=captured,
                     )
+        # Pass-through schema is intentionally type-only for captured strings,
+        # so the helper must independently reject non-Git ids/non-Blake3 hex
+        # without needing expected_edges-style full expected payloads.
+        format_mutations = []
+        bad = copy.deepcopy(base)
+        source = bad["repositories"][base_clean_repo_index]["source_revision"]
+        source["commit"] = "deadbeef"
+        source["observed_head"] = "deadbeef"
+        bad["repositories"][base_clean_repo_index]["revision"] = "deadbeef"
+        bad["repositories"][base_clean_repo_index]["observed_head"] = "deadbeef"
+        validator.validate(bad)
+        format_mutations.append(("short source commit format", bad))
+        bad = copy.deepcopy(base)
+        source = bad["repositories"][base_clean_repo_index]["source_revision"]
+        source["observed_head"] = "z" * 40
+        bad["repositories"][base_clean_repo_index]["observed_head"] = "z" * 40
+        validator.validate(bad)
+        format_mutations.append(("nonhex observed_head format", bad))
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["head_before"] = "deadbeef"
+        validator.validate(bad)
+        format_mutations.append(("short capture head format", bad))
+        bad = copy.deepcopy(base)
+        bad["source_revision"]["capture"]["source_fingerprint"] = "not-blake3"
+        validator.validate(bad)
+        format_mutations.append(("bad source fingerprint format", bad))
+        for label, payload in format_mutations:
+            with self.subTest(workspace_format_negative=label):
+                with self.assertRaises(AssertionError, msg=label):
+                    check_workspace_data_semantics(payload)
 
         # Override declaration masquerading as actual revision cannot pass
         # schema commit pattern and/or expected oracle.
