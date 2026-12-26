@@ -6,10 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -877,6 +879,191 @@ async fn cancelled_history_open_and_continuation_fail_closed_without_leaks() {
     assert_eq!(fresh_ids, expected_a);
     assert_eq!(service.history_stats().active_sessions, 0);
     assert_eq!(service.history_stats().pending_initial, 0);
+    assert!(service.release_resident(&fx.gen_a).unwrap());
+    assert_eq!(lease_count(&fx.index, &fx.gen_a), 0);
+    assert_eq!(lease_count(&fx.index, &fx.gen_b), 1);
+}
+
+#[tokio::test]
+async fn concurrent_continuation_while_delivery_pending_is_busy_and_fails_closed() {
+    let fx = Fixture::new();
+    let clock = GateClock::new();
+    let clock_for_options = Arc::clone(&clock);
+    let now_ms: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || clock_for_options.now());
+    let service = RetainedService::new(
+        &fx.index,
+        &fx.repo,
+        service_options(
+            1,
+            1,
+            Duration::from_secs(5),
+            FileHistoryPagesOptions {
+                max_active_sessions: 1,
+                page_size_default: 1,
+                page_size_max: 4,
+                now_ms: Some(now_ms),
+                ..Default::default()
+            },
+        ),
+    )
+    .unwrap();
+    let init_a = service.initialize_default(&fx.gen_a).unwrap();
+    drop(init_a);
+    let pinned_b = service.pin_generation(&fx.gen_b).unwrap();
+    drop(pinned_b);
+    let switched = service.switch_default(&fx.gen_a, &fx.gen_b).unwrap();
+    assert!(switched.target_reused_resident);
+    drop(switched);
+    let expected_a = fx.history_ids(&fx.commit_a);
+    assert_eq!(expected_a.len(), 5);
+    let pinned_a = service.pin_generation(&fx.gen_a).unwrap();
+    drop(pinned_a);
+    let opened = service
+        .open_history_session(
+            RequestGenerationSelector::Pinned(fx.gen_a.clone()),
+            TARGET,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        history_commit_ids(&opened.value.page),
+        vec![expected_a[0].clone()]
+    );
+    let session_id = opened.value.session_id.expect("A has more pages");
+    drop(opened);
+    assert_eq!(service.history_stats().active_sessions, 1);
+
+    // Park the first continuation worker after it consumed the real second
+    // Git page, release the gate so the blocking execution finishes and its
+    // permit returns, but never poll the caller future yet. The consumed page
+    // delivery guard owns the session's pending token while the future sits
+    // unpolled holding the JoinHandle output.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // lookup_session now(), worker expiry-check now(), worker post-page now().
+    clock.arm_after(3, entered_tx, release_rx);
+    let service_first = Arc::clone(&service);
+    let mut first_continue =
+        Box::pin(async move { service_first.continue_history_session(session_id).await });
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(
+        first_continue.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("first continuation worker did not reach post-page gate")
+        .unwrap();
+    release_tx.send(()).unwrap();
+    wait_admission_idle(&service).await;
+
+    // While page #2 is consumed but not yet handed to its caller, a second
+    // continuation must be typed Busy (no admission, no page consumption),
+    // cancel must also respect the pending owner, expiry cleanup must not
+    // remove the pending session, and unrelated B requests still work.
+    let stats_before_busy = service.admission_stats();
+    let busy = service
+        .continue_history_session(session_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        busy,
+        RetainedServiceError::HistorySessionBusy { session_id: busy_id } if busy_id == session_id
+    ));
+    assert_eq!(service.admission_stats(), stats_before_busy);
+    assert!(matches!(
+        service.cancel_history_session(session_id),
+        Err(RetainedServiceError::HistorySessionBusy { session_id: busy_id })
+            if busy_id == session_id
+    ));
+    assert_eq!(service.history_stats().active_sessions, 1);
+    assert_eq!(service.history_stats().pending_initial, 0);
+    let b_while_a_pending = assert_file_generation(
+        &service,
+        RequestGenerationSelector::Default,
+        &fx,
+        &fx.gen_b,
+        &fx.commit_b,
+    )
+    .await;
+    drop(b_while_a_pending);
+    assert!(matches!(
+        service.release_resident(&fx.gen_a),
+        Err(RetainedServiceError::Registry(
+            PoolRegistryError::PoolStillReferenced { .. }
+        ))
+    ));
+
+    // Resume/poll the first caller future: it commits its own pending token
+    // and returns the real second commit; the session is now reusable and
+    // the next continuation yields commit #3 in exact raw Git order.
+    let first_response = loop {
+        match first_continue.as_mut().poll(&mut cx) {
+            Poll::Ready(response) => break response.unwrap(),
+            Poll::Pending => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    };
+    assert_eq!(first_response.snapshot_id(), fx.gen_a);
+    assert_eq!(first_response.generation, fx.gen_a);
+    assert_eq!(first_response.value.page.recorded_commit, fx.commit_a);
+    assert_eq!(
+        history_commit_ids(&first_response.value.page),
+        vec![expected_a[1].clone()]
+    );
+    assert_eq!(first_response.value.session_id, Some(session_id));
+    drop(first_response);
+    assert_eq!(service.history_stats().active_sessions, 1);
+    let third_page = service.continue_history_session(session_id).await.unwrap();
+    assert_eq!(third_page.snapshot_id(), fx.gen_a);
+    assert_eq!(
+        history_commit_ids(&third_page.value.page),
+        vec![expected_a[2].clone()]
+    );
+    assert_eq!(third_page.value.session_id, Some(session_id));
+    drop(third_page);
+
+    // Second deterministic control: park a continuation whose worker consumed
+    // page #4, then drop its caller future without polling it again. The guard
+    // must fail closed and remove the session; a later continuation is typed
+    // unavailable and no later page can jump the unconsumed delivery.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    clock.arm_after(3, entered_tx, release_rx);
+    let service_drop = Arc::clone(&service);
+    let mut parked_drop =
+        Box::pin(async move { service_drop.continue_history_session(session_id).await });
+    assert!(matches!(parked_drop.as_mut().poll(&mut cx), Poll::Pending));
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("drop-control worker did not reach post-page gate")
+        .unwrap();
+    release_tx.send(()).unwrap();
+    wait_admission_idle(&service).await;
+    assert_eq!(service.history_stats().active_sessions, 1);
+    assert!(matches!(
+        service.continue_history_session(session_id).await,
+        Err(RetainedServiceError::HistorySessionBusy { .. })
+    ));
+    drop(parked_drop);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if service.history_stats().active_sessions == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dropped pending continuation did not remove session"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(service.history_stats().pending_initial, 0);
+    assert!(matches!(
+        service.continue_history_session(session_id).await,
+        Err(RetainedServiceError::HistorySessionUnavailable { .. })
+    ));
+    assert!(!service.cancel_history_session(session_id).unwrap());
     assert!(service.release_resident(&fx.gen_a).unwrap());
     assert_eq!(lease_count(&fx.index, &fx.gen_a), 0);
     assert_eq!(lease_count(&fx.index, &fx.gen_b), 1);
