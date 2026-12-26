@@ -64,6 +64,12 @@ xref activate -i .xref --expected-current gen-A --generation gen-B --apply --jso
   `mode=ro&immutable=1`）验证目标可真实打开：manifest/SQLite format、SQLite
   `meta.generation` 与文件身份绑定、segment 负载、content pack 存在与范围等；
   证明可打开固定 generation 而不是回落到旧 CURRENT。
+- **WAL 视图一致性**：生产 reader 使用普通 SQLite READ_ONLY（会读取未 checkpoint
+  的 WAL），而不可写预检 loader 使用 `mode=ro&immutable=1`（忽略 WAL）；为避免
+  预检与实际 reader 判定不一致，锁内要求目标 `index.sqlite-wal` 不存在或为
+  **零长度普通文件**（活跃只读 reader 正常产生的空 WAL/SHM 可接受），非空
+  未 checkpoint WAL、symlink/非普通文件或不可读元数据一律 fail-closed；不会
+  运行 checkpoint 或写 WAL/SHM。替换前再次检查 expected 与该 WAL 条件。
 - 预检失败不会创建/修改 WAL/SHM、manifest、pack、SQLite 或 generation 文件，
   也不要求读取源代码工作区。**这是结构/可读性预检，不是逐字节全库语义校验**；
   不新增全量内容 hash 扫描、不构建索引、不触发自动 retention/GC。

@@ -153,6 +153,40 @@ fn require_existing_index(index_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Production readers open SQLite with plain READ_ONLY (which reads a
+/// non-empty WAL), while the immutable preflight loader uses
+/// `mode=ro&immutable=1` (which ignores WAL). To keep preflight and normal
+/// readers on the same checkpointed view without writing/checkpointing WAL or
+/// SHM, accept only an absent or zero-length WAL; any non-empty WAL, symlink,
+/// non-regular entry or unreadable metadata fails closed in-lock.
+fn reject_uncheckpointed_generation_wal(generation_dir: &Path, generation: &str) -> Result<()> {
+    let wal_path = generation_dir.join("index.sqlite-wal");
+    match fs::symlink_metadata(&wal_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "generation '{generation}' has an unsafe index.sqlite-wal (must be a regular file or absent; symlinks/non-files rejected): {}",
+                    wal_path.display()
+                );
+            }
+            let len = meta.len();
+            if len > 0 {
+                bail!(
+                    "generation '{generation}' has a non-empty uncheckpointed index.sqlite-wal ({len} bytes); refusing to activate because the immutable preflight view may differ from normal read-only readers; close/checkpoint writers first"
+                );
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "stat generation '{generation}' index.sqlite-wal {}",
+                wal_path.display()
+            )
+        }),
+    }
+}
+
 fn preflight_target_generation(index_dir: &Path, generation: &str) -> Result<()> {
     validate_activation_component("target generation", generation)?;
     let generations_dir = index_dir.join("generations");
@@ -168,6 +202,7 @@ fn preflight_target_generation(index_dir: &Path, generation: &str) -> Result<()>
         &target_dir.join("index.sqlite"),
         &format!("generation '{generation}' index.sqlite"),
     )?;
+    reject_uncheckpointed_generation_wal(&target_dir, generation)?;
 
     let manifest: Value = serde_json::from_slice(
         &fs::read(&manifest_path)
@@ -424,7 +459,8 @@ pub fn activate_generation(opts: &ActivationOptions) -> Result<ActivationReport>
     file.flush().context("flush activation staging file")?;
     drop(file);
 
-    // Second expected check immediately before replacement (still under lock).
+    // Second expected check immediately before replacement (still under lock);
+    // also re-check the target WAL immediately before the pointer swap.
     let current_before_replace = read_current_exact(&opts.index_dir)?;
     if current_before_replace != opts.expected_current {
         bail!(
@@ -432,6 +468,10 @@ pub fn activate_generation(opts: &ActivationOptions) -> Result<ActivationReport>
             opts.expected_current
         );
     }
+    reject_uncheckpointed_generation_wal(
+        &opts.index_dir.join("generations").join(&opts.generation),
+        &opts.generation,
+    )?;
 
     maybe_fail_rename()?;
     fs::rename(&temp_path, opts.index_dir.join("CURRENT"))

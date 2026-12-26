@@ -164,6 +164,25 @@ fn temp_staging_files(index: &Path) -> Vec<String> {
         .collect()
 }
 
+fn wal_len(index: &Path, generation: &str) -> Option<u64> {
+    fs::metadata(
+        index
+            .join("generations")
+            .join(generation)
+            .join("index.sqlite-wal"),
+    )
+    .ok()
+    .map(|meta| meta.len())
+}
+
+fn assert_wal_absent_or_zero(index: &Path, generation: &str) {
+    assert!(
+        matches!(wal_len(index, generation), None | Some(0)),
+        "generation {generation} WAL must be absent or zero-length, got {:?}",
+        wal_len(index, generation)
+    );
+}
+
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
@@ -1049,6 +1068,10 @@ fn activate_cli_real_git_abc_pinned_readers_pagination_gc_plan_and_rollback() {
     assert!(search_hits(port_a, &gen_a, "dirty_only_marker").is_empty());
 
     // B->A atomic rollback while pinned A/B readers and paginations are live.
+    // Normal absent/zero-length WAL (including active read-only readers) is
+    // accepted; a non-empty uncheckpointed WAL is rejected separately.
+    assert_wal_absent_or_zero(idx.path(), &gen_a);
+    assert_wal_absent_or_zero(idx.path(), &gen_b);
     let out = run_cli(&[
         "activate",
         "-i",
@@ -1168,6 +1191,8 @@ fn activate_cli_real_git_abc_pinned_readers_pagination_gc_plan_and_rollback() {
 
     // A->B restore: old pinned readers still old; a newly started default
     // reader sees B and matches raw Git/original blob oracle.
+    assert_wal_absent_or_zero(idx.path(), &gen_a);
+    assert_wal_absent_or_zero(idx.path(), &gen_b);
     let out = run_cli(&[
         "activate",
         "-i",
@@ -1227,6 +1252,199 @@ fn activate_cli_real_git_abc_pinned_readers_pagination_gc_plan_and_rollback() {
     );
     let _ = commit_a0;
     let _ = repo_s;
+}
+
+#[test]
+fn activate_cli_rejects_uncheckpointed_wal_and_recovers_after_checkpoint() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    write(
+        repo.path(),
+        "src/a.c",
+        "int alpha_wal(void) {\n    return 41;\n}\n",
+    );
+    let commit_a = commit_all(repo.path(), "wal-A");
+    write(
+        repo.path(),
+        "src/a.c",
+        "int alpha_wal(void) {\n    return 42;\n}\n",
+    );
+    let commit_b = commit_all(repo.path(), "wal-B");
+    let idx = tempfile::tempdir().unwrap();
+    checkout(repo.path(), &commit_a);
+    let gen_a = build_generation(repo.path(), idx.path());
+    checkout(repo.path(), &commit_b);
+    let gen_b = build_generation(repo.path(), idx.path());
+    let idx_s = idx.path().to_str().unwrap();
+    let current_b = fs::read(idx.path().join("CURRENT")).unwrap();
+
+    // Normal checkpointed A (absent/zero-length WAL) is readable by the
+    // production loader and is accepted by activation later after recovery.
+    assert_wal_absent_or_zero(idx.path(), &gen_a);
+    let _ = Searcher::open_generation(Path::new(""), idx.path(), &gen_a).unwrap();
+
+    // Simulate a non-empty uncheckpointed WAL whose metadata/generation view
+    // differs from the main SQLite file: immutable preflight ignores WAL,
+    // normal production READ_ONLY readers see the WAL.
+    let a_sqlite = idx
+        .path()
+        .join("generations")
+        .join(&gen_a)
+        .join("index.sqlite");
+    let a_wal = idx
+        .path()
+        .join("generations")
+        .join(&gen_a)
+        .join("index.sqlite-wal");
+    let conn = rusqlite::Connection::open(&a_sqlite).unwrap();
+    conn.busy_timeout(Duration::ZERO).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    conn.execute(
+        "UPDATE meta SET value=?1 WHERE key='generation'",
+        rusqlite::params!["gen-wal-wrong-binding"],
+    )
+    .unwrap();
+    let nonempty_wal = fs::metadata(&a_wal).unwrap().len();
+    assert!(
+        nonempty_wal > 0,
+        "fixture must leave a non-empty uncheckpointed WAL"
+    );
+
+    // Proof the two loaders disagree while WAL is non-empty: immutable sees
+    // the old main-file binding and succeeds; normal reader sees wrong binding.
+    let immutable = Searcher::open_generation_immutable(idx.path(), &gen_a).unwrap();
+    assert_eq!(immutable.snapshot_id(), gen_a);
+    drop(immutable);
+    let normal_error = Searcher::open_generation(Path::new(""), idx.path(), &gen_a)
+        .err()
+        .expect("normal READ_ONLY reader must observe the wrong WAL binding");
+    assert!(
+        format!("{normal_error:#}").contains("generation")
+            || format!("{normal_error:#}").contains("match"),
+        "{normal_error:#}"
+    );
+
+    // Activation must fail closed, keep CURRENT bytes unchanged, and leave
+    // WAL/SHM/generation files byte-identical (no checkpoint/WAL/SHM writes).
+    let tree_before = tree_snapshot_excluding(idx.path(), &[".lock.sqlite"]);
+    let out = run_cli(&[
+        "activate",
+        "-i",
+        idx_s,
+        "--expected-current",
+        &gen_b,
+        "--generation",
+        &gen_a,
+        "--apply",
+    ]);
+    assert!(
+        !out.status.success(),
+        "activation must reject non-empty uncheckpointed WAL"
+    );
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("uncheckpointed index.sqlite-wal")
+            && stderr.contains("refusing to activate"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(fs::read(idx.path().join("CURRENT")).unwrap(), current_b);
+    assert_eq!(
+        tree_snapshot_excluding(idx.path(), &[".lock.sqlite"]),
+        tree_before,
+        "failed WAL preflight must not modify CURRENT/WAL/SHM/generation files"
+    );
+    assert!(temp_staging_files(idx.path()).is_empty());
+    assert!(
+        Searcher::open_generation(Path::new(""), idx.path(), &gen_a).is_err(),
+        "normal reader still observes the uncheckpointed WAL binding"
+    );
+
+    // Abnormal WAL entry type (directory) is also rejected fail-closed.
+    copy_generation(idx.path(), &gen_a, "gen-wal-directory", true);
+    let dir_wal = idx
+        .path()
+        .join("generations")
+        .join("gen-wal-directory")
+        .join("index.sqlite-wal");
+    if fs::symlink_metadata(&dir_wal).is_ok() {
+        fs::remove_file(&dir_wal).unwrap();
+    }
+    fs::create_dir(&dir_wal).unwrap();
+    let tree_before_dir = tree_snapshot_excluding(idx.path(), &[".lock.sqlite"]);
+    let out = run_cli(&[
+        "activate",
+        "-i",
+        idx_s,
+        "--expected-current",
+        &gen_b,
+        "--generation",
+        "gen-wal-directory",
+        "--apply",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unsafe index.sqlite-wal"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(idx.path().join("CURRENT")).unwrap(), current_b);
+    assert_eq!(
+        tree_snapshot_excluding(idx.path(), &[".lock.sqlite"]),
+        tree_before_dir
+    );
+
+    // Recovery: restore the valid binding and checkpoint/truncate the WAL via
+    // the writer fixture (not by activation); then rollback and normal reader
+    // succeed with A content matching raw Git/blob output.
+    conn.execute(
+        "UPDATE meta SET value=?1 WHERE key='generation'",
+        rusqlite::params![gen_a],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    assert_wal_absent_or_zero(idx.path(), &gen_a);
+    let normal = Searcher::open_generation(Path::new(""), idx.path(), &gen_a).unwrap();
+    assert_eq!(normal.snapshot_id(), gen_a);
+    drop(normal);
+
+    let out = run_cli(&[
+        "activate",
+        "-i",
+        idx_s,
+        "--expected-current",
+        &gen_b,
+        "--generation",
+        &gen_a,
+        "--apply",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "activation after WAL checkpoint recovery failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(idx.path().join("CURRENT")).unwrap(),
+        gen_a.as_bytes()
+    );
+    assert_wal_absent_or_zero(idx.path(), &gen_a);
+
+    let port = free_port();
+    let _server = start_server(idx.path(), repo.path(), port, &[]);
+    let expected_a_lines = raw_blob_lines(repo.path(), &commit_a, "src/a.c");
+    assert_eq!(file_lines(port, &gen_a, "src/a.c"), json!(expected_a_lines));
+    let (status, wrong) = http_get(
+        port,
+        &format!("/api/v1/file?path=src/a.c&snapshot_id={gen_b}"),
+    )
+    .unwrap();
+    assert_eq!(status, 409, "{wrong}");
+    assert_eq!(wrong["code"], "snapshot_mismatch");
+    let _ = commit_b;
 }
 
 #[test]
