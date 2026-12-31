@@ -831,7 +831,8 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
         "--mount-diff-root".to_string(),
         format!("{MOUNT_ONE}={mount_one_arg}"),
     ];
-    wait_cli_failure(binary, &no_snapshot, &["--snapshot", "CURRENT"]);
+    let stderr = wait_cli_failure(binary, &no_snapshot, &["--snapshot", "CURRENT"]);
+    assert!(!stderr.contains("is the index built"), "{stderr}");
     no_snapshot.clear();
     let mut no_old = vec![
         "serve".to_string(),
@@ -842,7 +843,8 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
         "--mount-diff-root".to_string(),
         format!("{MOUNT_ONE}={mount_one_arg}"),
     ];
-    wait_cli_failure(binary, &no_old, &["--mount-diff-old-snapshot"]);
+    let stderr = wait_cli_failure(binary, &no_old, &["--mount-diff-old-snapshot"]);
+    assert!(!stderr.contains("is the index built"), "{stderr}");
     no_old.clear();
     let no_roots = vec![
         "serve".to_string(),
@@ -853,7 +855,8 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
         "--mount-diff-old-snapshot".to_string(),
         fx.gen_a.clone(),
     ];
-    wait_cli_failure(binary, &no_roots, &["--mount-diff-root"]);
+    let stderr = wait_cli_failure(binary, &no_roots, &["--mount-diff-root"]);
+    assert!(!stderr.contains("is the index built"), "{stderr}");
     let index_arg = fx.index.to_string_lossy().into_owned();
     let unknown_old = vec![
         "serve".to_string(),
@@ -883,6 +886,38 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
         "127.0.0.1".to_string(),
     ];
     wait_cli_failure(binary, &unknown_new, &["unknown-new-generation"]);
+    let current_new = vec![
+        "serve".to_string(),
+        "-i".to_string(),
+        index_arg.clone(),
+        "--snapshot".to_string(),
+        "CURRENT".to_string(),
+        "--mount-diff-old-snapshot".to_string(),
+        fx.gen_a.clone(),
+        "--mount-diff-root".to_string(),
+        format!("{MOUNT_ONE}={mount_one_arg}"),
+        "--bind".to_string(),
+        "127.0.0.1".to_string(),
+    ];
+    wait_cli_failure(binary, &current_new, &["--snapshot", "CURRENT", "reserved"]);
+    let current_old = vec![
+        "serve".to_string(),
+        "-i".to_string(),
+        index_arg.clone(),
+        "--snapshot".to_string(),
+        fx.gen_b.clone(),
+        "--mount-diff-old-snapshot".to_string(),
+        " CURRENT ".to_string(),
+        "--mount-diff-root".to_string(),
+        format!("{MOUNT_ONE}={mount_one_arg}"),
+        "--bind".to_string(),
+        "127.0.0.1".to_string(),
+    ];
+    wait_cli_failure(
+        binary,
+        &current_old,
+        &["--mount-diff-old-snapshot", "CURRENT", "reserved"],
+    );
 
     // No-flag default serve: mount-diff not advertised or registered.
     let default_port = free_port();
@@ -978,7 +1013,8 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
             "capabilities leaked {needle}: {caps_text}"
         );
     }
-    assert!(!caps_text.contains("MOUNT_ONE") && !caps_text.contains("MOUNT_TWO"));
+    assert!(!caps_text.contains(MOUNT_ONE) && !caps_text.contains(MOUNT_TWO));
+    assert!(!caps_text.contains(SAME_PATH) && !caps_text.contains(fx.one_b.as_str()));
 
     let searcher_a = Searcher::open_generation(&fx.root, &fx.index, &fx.gen_a).unwrap();
     let searcher_b = Searcher::open_generation(&fx.root, &fx.index, &fx.gen_b).unwrap();
@@ -1298,6 +1334,8 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
         fx.gen_a.clone(),
         "--mount-diff-root".to_string(),
         format!("{MOUNT_ONE}={mount_one_arg}"),
+        "--root".to_string(),
+        mount_one_arg.clone(),
         "--mount-history-root".to_string(),
         format!("{MOUNT_TWO}={mount_two_arg}"),
         "--mount-blame-root".to_string(),
@@ -1348,6 +1386,29 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
         ),
     );
     assert_eq!(status, 200, "{body}");
+    // The reverse borrow is also rejected: history/blame must not accept
+    // mount-one merely because the mount-diff list authorizes it.
+    for uri in [
+        format!(
+            "/api/v1/file/mount-history?snapshot_id={}&path={}",
+            query_encode(&fx.gen_b),
+            query_encode(&format!("{MOUNT_ONE}/{SAME_PATH}"))
+        ),
+        format!(
+            "/api/v1/file/mount-blame?snapshot_id={}&path={}&start_line=1&end_line=1",
+            query_encode(&fx.gen_b),
+            query_encode(&format!("{MOUNT_ONE}/{SAME_PATH}"))
+        ),
+    ] {
+        let (status, _, err) = get_json(combo_port, uri.as_str());
+        assert_error(
+            status,
+            &err,
+            409,
+            "mount_file_authorization_unavailable",
+            &forbidden,
+        );
+    }
 
     // Wrong pin at startup server, unknown query and old pin never fall back.
     let (status, _, err) = get_json(

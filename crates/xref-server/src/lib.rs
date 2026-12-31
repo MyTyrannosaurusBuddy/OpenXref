@@ -2547,26 +2547,30 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
                 "--mount-diff-old-snapshot/--mount-diff-root cannot be combined with --file-diff-old-snapshot (single-repo fixed file diff) in one serve; choose one fixed diff configuration"
             );
         }
-        if opts
-            .snapshot
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
+        let new_pin = opts.snapshot.as_deref().map(str::trim).unwrap_or("");
+        if new_pin.is_empty() {
             anyhow::bail!(
                 "--mount-diff-old-snapshot/--mount-diff-root require an explicit non-empty --snapshot <new-generation>; implicit CURRENT is not allowed for mount file diff"
             );
         }
-        if opts
+        if new_pin == "CURRENT" {
+            anyhow::bail!(
+                "--snapshot must name an explicit retained generation for mount file diff; reserved CURRENT pointer selection is not allowed"
+            );
+        }
+        let old_pin = opts
             .mount_diff_old_snapshot
             .as_deref()
             .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
+            .unwrap_or("");
+        if old_pin.is_empty() {
             anyhow::bail!(
                 "--mount-diff-root requires an explicit non-empty --mount-diff-old-snapshot <old-generation>"
+            );
+        }
+        if old_pin == "CURRENT" {
+            anyhow::bail!(
+                "--mount-diff-old-snapshot must name an explicit retained generation; reserved CURRENT pointer selection is not allowed"
             );
         }
         if !mount_diff_enabled {

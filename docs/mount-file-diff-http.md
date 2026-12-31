@@ -120,8 +120,8 @@ xref serve -i <index> --bind 127.0.0.1 --snapshot <NEW_GENERATION> \
 ```
 
 - 必须同时给出显式 `--snapshot <NEW_GENERATION>`（serving 端，拒绝缺失/空/纯空白，
-  不允许隐式 CURRENT）、`--mount-diff-old-snapshot <OLD_GENERATION>`（old 端，
-  非空，拒绝未知 generation）与至少一个 repeatable
+  不允许隐式或保留名 CURRENT）、`--mount-diff-old-snapshot <OLD_GENERATION>`（old 端，
+  非空、拒绝保留名 CURRENT 与未知 generation）与至少一个 repeatable
   `--mount-diff-root MOUNT=ABSOLUTE_LOCAL_ROOT`；缺少任一伙伴参数在 index load/
   bind 前 typed 非零退出并指明对应 flag。
 - `--mount-diff-root` 使用与 history/blame 相同的结构校验（首 `=` 分割、规范化

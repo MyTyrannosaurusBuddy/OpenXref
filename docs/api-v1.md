@@ -3423,8 +3423,8 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   Git stderr/账号/机器配置；身份/provenance/授权/hash preflight 拒绝零 Git。
 - **CLI（#294）**：`xref serve -i <index> --bind 127.0.0.1 --snapshot <new> \
   --mount-diff-old-snapshot <old> --mount-diff-root MOUNT=ABSOLUTE_LOCAL_ROOT ...`
-  显式 opt-in；要求显式新代（无隐式 CURRENT）、非空旧代和至少一个独立映射，
-  缺少伙伴/非法/重复/相对 mapping/非 loopback/未知 generation 在 index load/bind
+  显式 opt-in；要求显式新代（无隐式或字面 CURRENT）、非空非 CURRENT 旧代和至少一个
+  独立映射，缺少伙伴/非法/重复/相对 mapping/非 loopback/未知 generation 在 index load/bind
   前非零拒绝；三套 history/blame/diff 授权列表互不借用，existing `--root`、
   mount-history/blame、paged/symbol/tree/h2c/static/CORS 等旗标保持语义并可共存；
   单仓 `--file-diff-old-snapshot` 与 mount-diff 不支持同进程组合，启动前非零拒绝

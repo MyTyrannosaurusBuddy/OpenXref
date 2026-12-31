@@ -85,6 +85,16 @@ fn programmatic_serve_mount_diff_roots_validate_and_require_loopback_before_inde
     opts.mount_diff_old_snapshot = Some("gen-old".to_string());
     opts.snapshot = Some("   ".to_string());
     check(opts, &["--snapshot", "CURRENT"]);
+    let mut opts = base_options(missing_index.clone(), "127.0.0.1");
+    opts.mount_diff_roots = valid.clone();
+    opts.mount_diff_old_snapshot = Some("gen-old".to_string());
+    opts.snapshot = Some("CURRENT".to_string());
+    check(opts, &["--snapshot", "reserved CURRENT"]);
+    let mut opts = base_options(missing_index.clone(), "127.0.0.1");
+    opts.mount_diff_roots = valid.clone();
+    opts.mount_diff_old_snapshot = Some(" CURRENT ".to_string());
+    opts.snapshot = Some("gen-new".to_string());
+    check(opts, &["--mount-diff-old-snapshot", "reserved CURRENT"]);
 
     // Single-repo fixed file-diff combination is unsupported and rejected
     // before index loading/bind (diagnostic names both diff flags).

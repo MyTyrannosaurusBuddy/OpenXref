@@ -18386,9 +18386,18 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             file_diff_pair=pair,
             mount_file_history=True,
             mount_file_blame=True,
+            mount_file_diff=True,
+            mount_file_diff_pair=pair,
         )
         validate("capabilities", all_dynamic)
         check_capabilities_data_semantics(all_dynamic)
+        self.assertEqual(len(all_dynamic["endpoints"]), 38)
+        self.assertEqual(len(all_dynamic["features"]), 36)
+        self.assertEqual(len(all_dynamic["limits"]), 76)
+        self.assertIn("/api/v1/file/mount-history", all_dynamic["endpoints"])
+        self.assertIn("/api/v1/file/mount-blame", all_dynamic["endpoints"])
+        self.assertIn("/api/v1/file/mount-diff", all_dynamic["endpoints"])
+        self.assertEqual(all_dynamic["mount_file_diff_pair"], pair)
         mount_payload = _expected_capabilities(
             "gen-x", build, mount_file_history=True
         )
