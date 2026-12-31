@@ -42,7 +42,11 @@ info:
     single-file literal-path history contract, and #223 documents only the
     already-existing GET /api/v1/file/diff route with its shared
     file-diff-response.schema.json fixed-snapshot-pair bounded same-path text
-    diff contract, and #226 documents only the already-existing GET
+    diff contract, #292 documents only the independent explicit embedder
+    opt-in GET /api/v1/file/mount-diff route with its shared
+    mount-file-diff-response.schema.json fixed-mount-pair single-authorized-
+    mount bounded same-path text diff contract, and #226 documents only the
+    already-existing GET
     /api/v1/directory/history route with its shared
     directory-history-response.schema.json fixed-snapshot first-parent
     single-directory history contract, and #228 documents only the
@@ -2002,6 +2006,172 @@ paths:
                         const: false
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/file/mount-diff:
+    get:
+      operationId: getMountFileDiff
+      summary: Explicit opt-in fixed-pair fixed-mount single-file text diff
+      description: >-
+        Independent explicit embedder opt-in read-only route (#292) and thin
+        adapter over #290 pinned_mount_file_diff_for_snapshots. It is NOT
+        registered or advertised by default/retained routers, single-repo
+        /api/v1/file/diff, CLI/Web/MCP or any other mount opt-in; only an
+        embedder explicitly calling router_with_workers_and_mount_file_diff
+        with already-loaded immutable fixed old and new snapshot pools (one
+        shared caller-authorized AuthorizedMountRoot mount->local Git root
+        list) registers it. Requests can only supply the two exact fixed pins,
+        literal workspace path and bounded #80 FileDiffOptions
+        (max_output_bytes 1..=1048576 default 262144; max_lines 1..=10000
+        default 2000; timeout_ms 1..=30000 default 5000; context_lines fixed
+        3). Strict query whitelist/once-only form percent decoding rejects
+        unknown/duplicate/malformed/root/mount/project/commit/revision/HEAD/
+        CURRENT/context_lines parameters with 400 bad_request before
+        admission. Missing/empty/trim-blank pins or empty path are 400;
+        non-blank raw pins are compared byte-literally with old/new direction
+        (swapped, padded, unknown, wrong equal pins are 409 snapshot_mismatch;
+        explicit configured A=A accepts only A/A as a normal fixed same-pair
+        diff with same_blob=true). No CURRENT/live HEAD/worktree fetch or
+        fallback, no implicit generation loading, no cross-mount or full-tree
+        diff and no request root override. The shared admission worker
+        acquires both fixed pooled readers and delegates to #290 identity,
+        provenance, authorization, captured-bytes/hash and fixed-blob evidence
+        validation before any Git child; then delegates unchanged to #80
+        pinned_file_diff fixed flags/parser/budgets/partial semantics.
+        Responses are the closed 26-field mount-file-diff-response.schema.json
+        object preserving old/new pins, public mount/project/recorded commits,
+        literal workspace_path/repo_relative_path/path, old/new commit/blob,
+        same_blob, fixed-budget echoes, hunks/lines, output_bytes, line_count,
+        complete/truncated/shallow, fixed diff_note and incomplete_reasons.
+        Never exposes local roots, authorization mappings, workspace
+        provenance blocks, Git stderr, accounts or host paths. Typed errors:
+        400 bad_request; 404 not_found/mount_file_uncaptured; 409
+        snapshot_mismatch/snapshot_revision_unavailable/
+        history_repository_unavailable/history_repository_unsupported/
+        history_object_missing/file_diff_repository_identity_mismatch/
+        file_diff_unsupported_change/file_diff_non_text_blob/
+        file_diff_input_too_large/mount_file_provenance_unavailable/
+        mount_file_authorization_unavailable; 500 history_git_unsupported/
+        internal sanitized; 503 busy. HEAD is explicit 405 Allow: GET with an
+        empty body and zero admission/store/Git work; other methods 405.
+      parameters:
+        - name: old_snapshot_id
+          in: query
+          required: true
+          description: Required exact fixed old snapshot pin decoded once; missing/empty/trim-blank 400, any non-blank raw pin byte-literal mismatch/swapped/padded 409 snapshot_mismatch before Git.
+          schema:
+            type: string
+            minLength: 1
+        - name: new_snapshot_id
+          in: query
+          required: true
+          description: Required exact fixed new serving snapshot pin decoded once; missing/empty/trim-blank 400, any non-blank raw pin byte-literal mismatch/swapped/padded 409 snapshot_mismatch before Git.
+          schema:
+            type: string
+            minLength: 1
+        - name: path
+          in: query
+          required: true
+          description: Required literal normalized workspace-relative path (mount + '/' + repo-relative path) decoded once; missing/empty 400, invalid path/invalid query 400, unknown non-mount path 404 not_found, mount-owned uncaptured/missing-side path 404 mount_file_uncaptured without deletion/empty fabrication.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 4096
+        - name: max_output_bytes
+          in: query
+          required: false
+          description: Optional bounded #80 diff stdout byte cap 1..=1048576, default 262144; strict decimal, never clamped.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1048576
+        - name: max_lines
+          in: query
+          required: false
+          description: Optional bounded #80 returned diff-line cap 1..=10000, default 2000; strict decimal, never clamped.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+        - name: timeout_ms
+          in: query
+          required: false
+          description: Optional bounded #80 Git child-process timeout ms 1..=30000, default 5000; strict decimal, never clamped.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 30000
+      responses:
+        "200":
+          description: Closed 26-field fixed mount-pair single-authorized-mount same-path bounded diff response.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/mount-file-diff-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Typed 404 (retryable=false) not_found or mount_file_uncaptured; no fake deletion/empty success.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - not_found
+                          - mount_file_uncaptured
+                      retryable:
+                        const: false
+        "409":
+          description: Typed 409 (retryable=false) snapshot_mismatch, snapshot_revision_unavailable, history_repository_unavailable, history_repository_unsupported, history_object_missing, file_diff_repository_identity_mismatch, file_diff_unsupported_change, file_diff_non_text_blob, file_diff_input_too_large, mount_file_provenance_unavailable, mount_file_authorization_unavailable; sanitized messages without roots/Git stderr.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - snapshot_mismatch
+                          - snapshot_revision_unavailable
+                          - history_repository_unavailable
+                          - history_repository_unsupported
+                          - history_object_missing
+                          - file_diff_repository_identity_mismatch
+                          - file_diff_unsupported_change
+                          - file_diff_non_text_blob
+                          - file_diff_input_too_large
+                          - mount_file_provenance_unavailable
+                          - mount_file_authorization_unavailable
+                      retryable:
+                        const: false
+        "500":
+          description: Sanitized typed 500 (retryable=false) history_git_unsupported or internal; no roots/host paths/Git stderr/source bytes.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - history_git_unsupported
+                          - internal
+                      retryable:
+                        const: false
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    head:
+      operationId: getMountFileDiffHead
+      summary: HEAD is 405 Allow GET with zero side effects
+      description: Dedicated HEAD handler returns 405 with Allow GET and an empty body touching no admission/store/reader/Git state.
+      responses:
+        "405":
+          description: Method Not Allowed with Allow GET and empty body.
+          headers:
+            Allow:
+              schema:
+                const: GET
   /api/v1/files:
     get:
       operationId: listFiles

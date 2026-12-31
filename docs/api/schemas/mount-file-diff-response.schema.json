@@ -1,0 +1,574 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/mount-file-diff-response.schema.json",
+  "title": "OpenXref API v1 fixed-mount-pair single-authorized-mount single-file text diff response",
+  "description": "Closed 26-field response for explicit opt-in GET /api/v1/file/mount-diff (#292), thin adapter over #290 pinned_mount_file_diff_for_snapshots. Preserves both fixed snapshot pins, public mount/project/recorded commits, literal workspace/repo-relative path, and the complete bounded #80 FileDiff fields with request-bounded FileDiffOptions (context_lines=3, max_output_bytes 1..=1048576, max_lines 1..=10000, timeout_ms 1..=30000). Never exposes local roots, authorization mappings, workspace provenance blocks, Git stderr or host paths. Dynamic hunk/line/output/same_blob/partial invariants are enforced by check_mount_file_diff_data_semantics (delegating shared diff checks to check_file_diff_data_semantics).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "old_snapshot_id",
+    "new_snapshot_id",
+    "mount",
+    "project_name",
+    "old_recorded_commit",
+    "new_recorded_commit",
+    "workspace_path",
+    "repo_relative_path",
+    "path",
+    "old_commit",
+    "new_commit",
+    "old_blob",
+    "new_blob",
+    "same_blob",
+    "context_lines",
+    "max_output_bytes",
+    "max_lines",
+    "timeout_ms",
+    "hunks",
+    "output_bytes",
+    "line_count",
+    "complete",
+    "truncated",
+    "shallow",
+    "diff_note",
+    "incomplete_reasons"
+  ],
+  "properties": {
+    "old_snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Fixed old snapshot pin echoed verbatim; non-empty opaque string, equal to new_snapshot_id only for an explicit A=A fixed pair."
+    },
+    "new_snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Fixed new serving snapshot pin echoed verbatim; non-empty opaque string."
+    },
+    "mount": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Public captured workspace-relative canonical mount identity; no local root mapping is exposed.",
+      "pattern": "^(?!/)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\\\:])(?!.*(?:^|/)\\.{1,2}(?:/|$))[\\s\\S]+$(?![\\s\\S])"
+    },
+    "project_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Public captured project metadata; must not have an absolute-path/control shape, no host path is exposed.",
+      "pattern": "^(?!/)(?![A-Za-z]:)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\\\])[\\s\\S]+$(?![\\s\\S])"
+    },
+    "old_recorded_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Full lowercase 40/64-hex recorded clean mount commit on the old fixed snapshot. Never a live HEAD."
+    },
+    "new_recorded_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Full lowercase 40/64-hex recorded clean mount commit on the new fixed snapshot. Never a live HEAD."
+    },
+    "workspace_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Original literal normalized workspace-relative path requested and captured; equals mount + \"/\" + repo_relative_path.",
+      "pattern": "^(?!/)(?![\\s\\S]*/$)(?!.*//)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\\\:])(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|$))[\\s\\S]+$(?![\\s\\S])"
+    },
+    "repo_relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Literal normalized mount-relative path; equals path and workspace_path suffix under mount.",
+      "pattern": "^(?!/)(?![\\s\\S]*/$)(?!.*//)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\\\:])(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|$))[\\s\\S]+$(?![\\s\\S])"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Literal mount-relative normalized repo-relative path echoed verbatim; equals repo_relative_path and workspace_path == mount + \"/\" + repo_relative_path.",
+      "pattern": "^(?!/)(?![\\s\\S]*/$)(?!.*//)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\\\:])(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|$))[\\s\\S]+$(?![\\s\\S])"
+    },
+    "old_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Full lowercase 40/64-hex Git commit OID of old recorded commit; must equal old_recorded_commit."
+    },
+    "new_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Full lowercase 40/64-hex Git commit OID of new recorded commit; must equal new_recorded_commit."
+    },
+    "old_blob": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Full lowercase 40- or 64-hex Git blob OID of the path at old_commit; exact value/mode/TYPE is verified with an independent ls-tree + cat-file blob oracle."
+    },
+    "new_blob": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Full lowercase 40- or 64-hex Git blob OID of the path at new_commit; exact value/mode/TYPE is verified with an independent ls-tree + cat-file blob oracle."
+    },
+    "same_blob": {
+      "type": "boolean",
+      "description": "True iff old_blob == new_blob (same content across commits, including same-commit B/B). The semantic helper enforces same_blob == (old_blob == new_blob). When true, hunks must be empty, line_count=0, output_bytes=0, truncated=false, and incomplete_reasons is either empty (complete=true) or exactly [shallow_repository] (shallow=true, complete=false); a shallow same_blob result is explicitly incomplete because the library same-blob branch still records the shallow repository state. When false and complete=true (no reasons), at least one hunk and positive output_bytes are required; an empty hunks array with differing blobs requires at least one cap reason (output_byte_limit_reached/line_limit_reached/timeout_reached)."
+    },
+    "context_lines": {
+      "const": 3,
+      "description": "Fixed 3-line context (-U3); not request-tunable."
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1048576,
+      "description": "Effective bounded FileDiffOptions max_output_bytes request echo; default 262144, max 1048576, values are never clamped."
+    },
+    "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "Effective bounded FileDiffOptions max_lines request echo; default 2000, max 10000, values are never clamped."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 30000,
+      "description": "Effective bounded FileDiffOptions timeout_ms request echo; default 5000, max 30000, values are never clamped."
+    },
+    "hunks": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "$ref": "#/$defs/hunk"
+      },
+      "description": "Ordered non-overlapping complete diff hunks only (an incomplete trailing hunk is dropped and never returned); each hunk is the closed six-field object modeled by $defs/hunk. Empty is legal for same_blob and for cap/timeout partials with no complete hunk. The semantic helper enforces header/line count/coordinate/marker/ordering rules and line_count == sum; exact raw Git hunk attribution/header suffix/text is verified by the independent Git oracle."
+    },
+    "output_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1048576,
+      "description": "Bytes read from the bounded git diff stdout pipe (0 for same_blob). Local rules enforced by the helper: 0 <= output_bytes <= 262144; output_byte_limit_reached without timeout_reached requires output_bytes == 262144; output_byte_limit_reached with timeout_reached allows only 0 or 262144 and 0 cannot contain hunks/line_count>0 or line_limit_reached; timeout_reached with 0 bytes requires empty hunks/line_count=0 and no line_limit_reached; non-empty hunks require output_bytes > 0; reaching exactly 262144 bytes at natural EOF does not itself require output_byte_limit_reached; line_limit_reached requires output_bytes > 0 because it can only fire after parsing a complete hunk. For complete (non-cap) runs exact raw stdout byte length is verified by the raw Git oracle."
+    },
+    "line_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000,
+      "description": "Sum of lines arrays across returned hunks (context/deletion/addition/no_newline markers all count; raw diff header lines do not count) and <= max_lines=2000. The semantic helper enforces the exact sum; line_limit_reached may return significantly fewer than 2000 lines because truncation is hunk-granular (a whole next hunk that would exceed 2000 is dropped, possibly yielding hunks=[] for the first oversized hunk) and no partial hunk is ever returned."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True iff incomplete_reasons is empty. False requires at least one incomplete reason; shallow-only partials have complete=false, truncated=false, shallow=true; same_blob shallow is complete=false with only shallow_repository."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff incomplete_reasons contains output_byte_limit_reached, line_limit_reached or timeout_reached. Shallow-only incomplete results (including shallow same_blob) have truncated=false."
+    },
+    "shallow": {
+      "type": "boolean",
+      "description": "Whether the repository was detected as shallow; true iff incomplete_reasons contains shallow_repository. Shallow alone forces complete=false without forcing truncated=true, works for both same_blob and differing blobs, and keeps any cap reasons in their fixed order before shallow_repository."
+    },
+    "diff_note": {
+      "const": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+      "description": "Fixed production DIFF_SEMANTICS_NOTE describing the bounded same-path text diff contract."
+    },
+    "incomplete_reasons": {
+      "type": "array",
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "output_byte_limit_reached",
+          "line_limit_reached",
+          "timeout_reached",
+          "shallow_repository"
+        ]
+      },
+      "description": "Unique subset of production incomplete reasons in fixed push order [output_byte_limit_reached, line_limit_reached, timeout_reached, shallow_repository]; the schema enforces allowed values/uniqueness/boolean membership and the semantic helper enforces exact order and cap/status coupling. Partial output keeps only complete hunks and never becomes complete/same_blob; no pagination/cursor/next_* field exists."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": true
+          }
+        },
+        "required": [
+          "complete"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          },
+          "shallow": {
+            "const": false
+          },
+          "incomplete_reasons": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": false
+          }
+        },
+        "required": [
+          "complete"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": [
+                "output_byte_limit_reached",
+                "line_limit_reached",
+                "timeout_reached"
+              ]
+            },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": false
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": [
+                "output_byte_limit_reached",
+                "line_limit_reached",
+                "timeout_reached"
+              ]
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "shallow": {
+            "const": true
+          }
+        },
+        "required": [
+          "shallow"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "shallow_repository"
+            },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "shallow": {
+            "const": false
+          }
+        },
+        "required": [
+          "shallow"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "shallow_repository"
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "same_blob": {
+            "const": true
+          }
+        },
+        "required": [
+          "same_blob"
+        ]
+      },
+      "then": {
+        "properties": {
+          "hunks": {
+            "maxItems": 0
+          },
+          "output_bytes": {
+            "const": 0
+          },
+          "line_count": {
+            "const": 0
+          },
+          "truncated": {
+            "const": false
+          },
+          "incomplete_reasons": {
+            "items": {
+              "const": "shallow_repository"
+            },
+            "maxItems": 1
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "hunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "old_start",
+        "old_lines",
+        "new_start",
+        "new_lines",
+        "header",
+        "lines"
+      ],
+      "properties": {
+        "old_start": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4194304,
+          "description": "Old-side hunk start line from the unified diff header. Must equal the independently parsed header range; lines>0 requires start>=1 while lines==0 allows start 0 or a non-negative insertion anchor as produced by real unified diff (zero count/start 0 handled by the helper, not forced all-positive)."
+        },
+        "old_lines": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "Number of old-side content lines consumed by this hunk (context+deletion); must equal the parsed header count and the exact count consumed by lines[]."
+        },
+        "new_start": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4194304,
+          "description": "New-side hunk start line from the unified diff header; must equal the independently parsed header range with lines>0 requiring start>=1 and zero-count/start-0 real unified diff rules accepted."
+        },
+        "new_lines": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "Number of new-side content lines consumed by this hunk (context+addition); must equal the parsed header count and the exact count consumed by lines[]."
+        },
+        "header": {
+          "type": "string",
+          "pattern": "^@@ -[0-9]+(?:,[0-9]+)? \\+[0-9]+(?:,[0-9]+)? @@[^\\n]*$(?![\\s\\S])",
+          "description": "Raw git unified diff hunk header line including the opaque trailing function-context suffix (may be empty; no trailing LF). Independent @@ -start[,count] +start[,count] @@ parsing (omitted count=1, zero count/start 0 rules, numeric match against the four hunk fields) is enforced by the semantic helper; exact header bytes/suffix attribution is checked against raw Git in tests."
+        },
+        "lines": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10000,
+          "items": {
+            "$ref": "#/$defs/line"
+          },
+          "contains": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "deletion",
+                  "addition"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "minContains": 1,
+          "description": "Ordered diff lines for this complete hunk; at least one line and at least one deletion/addition (a real Git hunk always changes at least one side; context-only/no_newline-only hunks are rejected by the schema contains constraint and helper). Only complete hunks are returned, and line_count is the exact sum of these arrays across all hunks (including no_newline markers while they consume no old/new content counts)."
+        }
+      }
+    },
+    "line": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "old_line",
+        "new_line",
+        "text"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "context",
+            "deletion",
+            "addition",
+            "no_newline"
+          ],
+          "description": "Diff line kind: context consumes one old and one new line; deletion consumes one old line; addition consumes one new line; no_newline is the EOF marker that consumes neither side yet counts in line_count."
+        },
+        "old_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 4194304,
+          "description": "1-based old-side line number for context/deletion; null for addition/no_newline (and null when not applicable). Sequential cursor equality against hunk header is enforced by the semantic helper."
+        },
+        "new_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 4194304,
+          "description": "1-based new-side line number for context/addition; null for deletion/no_newline. Sequential cursor equality against hunk header is enforced by the semantic helper."
+        },
+        "text": {
+          "type": "string",
+          "pattern": "^[^\\u0000\\n]*$(?![\\s\\S])",
+          "description": "Opaque diff line text without unified-diff marker or trailing LF; may be empty, contain UTF-8 text, spaces, tabs or CR from CRLF content. For no_newline it is the fixed marker text 'No newline at end of file'; exact text and marker placement/raw stdout attribution are verified against the independent raw Git/blob oracle."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "context"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "old_line": {
+                "type": "integer"
+              },
+              "new_line": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "deletion"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "old_line": {
+                "type": "integer"
+              },
+              "new_line": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "addition"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "old_line": {
+                "const": null
+              },
+              "new_line": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "no_newline"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "old_line": {
+                "const": null
+              },
+              "new_line": {
+                "const": null
+              },
+              "text": {
+                "const": "No newline at end of file"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

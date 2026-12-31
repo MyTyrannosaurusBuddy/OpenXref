@@ -1,0 +1,129 @@
+# 固定多仓快照 pair 同授权 mount 单文件 diff HTTP 适配（#292）
+
+这是 #290 库接口 `pinned_mount_file_diff_for_snapshots` 的显式 opt-in HTTP
+薄适配：`GET /api/v1/file/mount-diff`。仅新增 HTTP opt-in 路由、服务侧构造器
+与契约测试/文档；不新增 CLI/Web/MCP 入口，不做自动选代/retained 热切、跨
+mount/全仓 diff、公开部署或授权扩大，不改变默认/retained/单仓
+`GET /api/v1/file/diff`（#81/#240）、mount-history（#262/#266）或
+mount-blame（#283/#285）。
+
+## 显式服务侧构造
+
+```rust
+pub fn router_with_workers_and_mount_file_diff(
+    old_pool: Arc<SearcherPool>, // 已加载不可变固定 old 快照（持有 reader lease）
+    new_pool: Arc<SearcherPool>, // 已加载不可变固定 serving new 快照（持有 reader lease）
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    authorized_mount_roots: Vec<AuthorizedMountRoot>,
+) -> Router
+```
+
+- 只有显式调用该构造器时才注册路由并 advertise；默认 router、retained
+  router、单仓 file-diff、仅有 mount-history/blame opt-in、无 static 配置等
+  均不注册。无 `static_dir` 时未注册路径为 404；配置 `static_dir` 时沿用
+  SPA static fallback（HTML，不是 mount-diff JSON）。
+- 构造时一次性捕获 `old_snapshot_id`/`new_snapshot_id`、两端 pool 与唯一共享
+  `AuthorizedMountRoot` 列表；之后运行期移动 CURRENT、live HEAD/工作树和 dirty
+  worktree 都不影响固定 pair。A=A 是合法固定 pair（两端 pool 须分别已加载且
+  请求必须精确 old=A&new=A），走同一双端 preflight 路径，结果 `same_blob=true`，
+  不创建第二套隐式 loader。
+- 每次请求经共享 admission + spawn_blocking：`run()` 先取得 new pooled
+  connection，再由 #290 检查并取得 old pooled connection；成功、失败、取消、
+  预检拒绝和 HEAD（不进入 worker）都会释放两端连接，不泄漏 reader lease。
+
+## 请求
+
+- 严格 query whitelist：必填 `old_snapshot_id`、`new_snapshot_id`、literal
+  workspace `path`；可选的明确 bounded #80 options：
+  `max_output_bytes`（1..=1048576，default 262144）、`max_lines`
+  （1..=10000，default 2000）、`timeout_ms`（1..=30000，default 5000）；
+  `context_lines` 固定 3。未知 key（含 `root`/`mount`/`project`/`commit`/
+  `revision`/`HEAD`/`CURRENT`/`context_lines`/`limit`/`cursor` 等）、重复 key、
+  畸形 percent/非法 UTF-8、空/符号/小数/溢出/超上限值均 typed 400，不 clamp。
+- 只做一次 form/percent decode，不写回、不二次 decode；`+` 按标准 form 解码为
+  空格，字面 `+` 用 `%2B`。
+- 缺/空/纯空白（Rust `trim().is_empty()`）`old_snapshot_id`/`new_snapshot_id`
+  或空 `path` 为 400；非空 raw pin 逐字节比较，不 trim。错/交换（配置 old≠new
+  时 old/new 互换）、同端重复导致不匹配、padded/未知 pin 均 409
+  `snapshot_mismatch`，在 admission/reader/Git 之前。`path` 必须为 literal
+  normalized workspace-relative path（`mount + '/' + repo-relative`），不接受
+  请求指定 root/repo/mount/commit/revision/HEAD/CURRENT。
+- HEAD 显式 `405 Method Not Allowed` + `Allow: GET` + 空 body，无 admission/
+  store/reader/Git 工作；其他非 GET 方法 405。
+
+## 响应（闭集 26 字段）
+
+`docs/api/schemas/mount-file-diff-response.schema.json` 定义成功 200 闭集：
+
+- 固定身份/路径：`old_snapshot_id`、`new_snapshot_id`、`mount`、`project_name`、
+  `old_recorded_commit`、`new_recorded_commit`、`workspace_path`、
+  `repo_relative_path`、`path`。不含 local root、authorization mapping、
+  workspace provenance block、Git stderr 或主机绝对路径；`workspace_path =
+  mount + '/' + repo_relative_path`，`path == repo_relative_path`。
+- 完整 bounded diff：`old_commit`、`new_commit`、`old_blob`、`new_blob`、
+  `same_blob`、`context_lines`、`max_output_bytes`、`max_lines`、`timeout_ms`、
+  `hunks`（6 字段 hunk / 4 字段 line）、`output_bytes`、`line_count`、
+  `complete`、`truncated`、`shallow`、固定 `diff_note`、
+  `incomplete_reasons`（固定顺序/唯一）。
+- `old_commit == old_recorded_commit`、`new_commit == new_recorded_commit`、
+  `same_blob == (old_blob == new_blob)`、`same_blob=true` 时 `hunks=[]`/
+  `line_count=0`/`output_bytes=0`/`truncated=false`（shallow same-blob 仍
+  `complete=false, incomplete_reasons=["shallow_repository"]`），预算 partial
+  只含完整 hunk 且永不冒充 complete；不返回历史全量/分页/cursor/源码文本/
+  commit message/根目录。
+- 独立 `check_mount_file_diff_data_semantics`（`tools/test_api_v1_schema.py`）
+  校验闭集 26 字段、mount/project/path 身份关系、recorded commit/commit 一致、
+  动态 options 边界，并把共享 diff 字段投影到 `check_file_diff_data_semantics`
+  使用实际 options 预算校验全部 hunk/line/partial/same_blob/output 不变量。
+
+## 错误映射（全部脱敏，无 root/Git stderr/账号/主机路径）
+
+- 400 `bad_request`：query 白名单/编码/重复/未知、缺失/空/blank pin 或空 path、
+  非法 workspace path、非法 options。
+- 404 `not_found`：workspace path 不属于任何捕获 mount（`MountNotFound`）；
+  404 `mount_file_uncaptured`：有效 mount 路径但任一端未捕获/该侧实际缺失
+  （`UncapturedFile`；不猜 deletion/rename/空文件，不提供可补参数重试的暗示）。
+- 409：`snapshot_mismatch`（错/交换/padded pin、serving/old/new 身份不符）、
+  `snapshot_revision_unavailable`（dirty/unknown/legacy/非 Git/非法 commit）、
+  `history_repository_unavailable`（非 Git/worktree root）、
+  `history_repository_unsupported`（partial/promisor/不支持的 effective diff
+  配置）、`history_object_missing`（缺 commit/tree/blob 对象）、
+  `file_diff_repository_identity_mismatch`（跨端 mount/project/root 身份不一致
+  或底层 repository identity mismatch）、`file_diff_unsupported_change`
+  （add/delete/rename/mode-only/symlink/非普通 blob/binary attribute）、
+  `file_diff_non_text_blob`（NUL/非 UTF-8）、`file_diff_input_too_large`
+  （单端 blob >4MiB）、`mount_file_provenance_unavailable`（legacy/dirty/
+  unknown/invalid/重叠/nested provenance、ambiguous mount、captured blob
+  与固定 Git blob 不一致）、`mount_file_authorization_unavailable`（缺失/
+  重复/相对/错误/alternate root 授权映射或 mount root mismatch）。
+- 500 `history_git_unsupported`（Git <2.45）、sanitized `internal`；503 `busy`
+  （admission 队列超时，retryable=true + Retry-After）。所有身份/provenance/
+  授权/hash preflight 拒绝均发生在任何 Git 子进程之前（零 Git）。
+
+## Capabilities
+
+默认 capabilities 仍为 34 endpoints / 32 features / 71 limits，不宣称本路由。
+仅当显式构造注册时增加：`endpoints` 中 `/api/v1/file/mount-diff`、
+`features.mount_file_diff=true`、闭集 `mount_file_diff_pair:
+{old_snapshot_id,new_snapshot_id}`（最多两个公开 snapshot ID；A=A 允许；new 必须
+等于顶层 `snapshot_id`）；不暴露 roots、mappings、commit 或 host 路径。与
+`file_diff`/`file_diff_pair`、`mount_file_history`、`mount_file_blame` 独立
+耦合，可并存。
+
+## 测试
+
+- `crates/xref-server/tests/file_mount_diff.rs`：真实临时 Git 两个同名相邻
+  mount（`mount-one`/`mount-two`）固定 A/B、Unicode/空格/`+`/`%2B`、CRLF、无
+  末尾 LF、unchanged、mode-only、binary/add/delete/rename、C/dirty live；真实
+  loopback TCP 与 #290 库、raw `git diff`/blob oracle 对拍 26 字段；覆盖
+  options 默认/自定义/partial、A=A、capabilities、默认 router 无 route/claim、
+  错/交换/padded/未知 pin、严格 query/path/options、404 uncaptured/not_found、
+  provenance/authorization/alternate root、missing blob typed
+  `history_object_missing`、`GIT_TRACE` 零 Git 身份拒绝与正例只读命令、
+  双端 pool available connections 释放。
+- `tools/test_api_v1_schema.py`：`MountFileDiffSchemaContractTest` 覆盖
+  schema/OpenAPI/语义 checker 正负控与 capabilities 独立耦合；现有
+  `check_file_diff_data_semantics` 改为参数化预算并被投影复用，旧 #81/#240/#283
+  默认行为/测试保持不变。

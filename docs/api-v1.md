@@ -3376,6 +3376,62 @@ HTTP；默认 CLI/retained/Web/MCP/context/热切/跨挂载 diff/blame/全树/�
 `core.precomposeunicode=false`/`core.ignorecase=false`/`core.quotepath=false`/
 `commit.gpgsign=false`）；真实执行依赖本机 git >=2.45。
 
+## 4.10 `GET /api/v1/file/mount-diff`（#292，显式 embedder fixed-pair opt-in）
+
+独立只读 HTTP 薄适配，调用 #290
+`pinned_mount_file_diff_for_snapshots`；不改变 §4.4 单仓 `file/diff`、
+§4.8/§4.9 mount-history/blame 或默认/retained router，不新增 CLI/Web/MCP，
+不做热切、自动选代、跨 mount/全仓 diff 或授权扩大。仅显式调用
+`router_with_workers_and_mount_file_diff(old_pool, new_pool, static_dir,
+workers, cors_origins, authorized_mount_roots)` 时注册；old/new 均为已加载
+不可变固定 pool（各自持有 reader lease），请求不可指定 root/mount/project/
+commit/revision/HEAD/CURRENT。A=A 为合法固定 pair，走同一双端 pin/授权/preflight
+路径，结果 `same_blob=true`。
+
+- **请求**：严格白名单必填 `old_snapshot_id`/`new_snapshot_id`/literal workspace
+  `path`，可选 bounded #80 `max_output_bytes`（1..=1048576 default 262144）、
+  `max_lines`（1..=10000 default 2000）、`timeout_ms`（1..=30000 default 5000），
+  `context_lines` 固定 3；一次 form/percent decode，不 trim、不二次 decode；
+  未知/重复/畸形/超限/空/符号/小数 option 400 不 clamp；缺/空/纯空白 pin 或空
+  path 400；非空 raw pin 逐字节比较，错/交换/重复端/padded/未知 pin 409
+  `snapshot_mismatch`（Git 前）；HEAD 显式 405 `Allow: GET` 空 body，零
+  admission/store/reader/Git 工作。
+- **200**：闭集 26 字段 `mount-file-diff-response.schema.json`：`old_snapshot_id`、
+  `new_snapshot_id`、`mount`、`project_name`、`old_recorded_commit`、
+  `new_recorded_commit`、`workspace_path`、`repo_relative_path`、`path`、
+  `old_commit`、`new_commit`、`old_blob`、`new_blob`、`same_blob`、
+  `context_lines`、`max_output_bytes`、`max_lines`、`timeout_ms`、`hunks`、
+  `output_bytes`、`line_count`、`complete`、`truncated`、`shallow`、`diff_note`、
+  `incomplete_reasons`。完整保留 #80/#290 bounded diff 语义（add/delete/rename/
+  mode-only/binary typed fail-closed；预算 partial 保留完整 hunk 且不冒充完整；
+  shallow same_blob 显式 incomplete）；不返回 local root/授权映射/provenance 块/
+  Git stderr/主机路径。独立 `check_mount_file_diff_data_semantics` 委托
+  `check_file_diff_data_semantics`（参数化实际预算）并校验身份/path/commit/
+  options 关系。
+- **错误**：400 `bad_request`；404 `not_found`（无 mount 归属）或
+  `mount_file_uncaptured`（任一端未捕获/该侧缺失均不猜 deletion/rename/空 blob）；
+  409 `snapshot_mismatch`/`snapshot_revision_unavailable`/
+  `history_repository_unavailable`/`history_repository_unsupported`/
+  `history_object_missing`/`file_diff_repository_identity_mismatch`/
+  `file_diff_unsupported_change`/`file_diff_non_text_blob`/
+  `file_diff_input_too_large`/`mount_file_provenance_unavailable`/
+  `mount_file_authorization_unavailable`；500 `history_git_unsupported`/
+  sanitized `internal`；503 `busy`。所有错误消息脱敏，绝不回显 root/映射/
+  Git stderr/账号/机器配置；身份/provenance/授权/hash preflight 拒绝零 Git。
+- **capabilities**：默认仍 34 endpoints / 32 features / 71 limits；仅注册时增加
+  `/api/v1/file/mount-diff`、`features.mount_file_diff=true` 与闭集
+  `mount_file_diff_pair{old_snapshot_id,new_snapshot_id}`（new 必须等于顶层
+  `snapshot_id`，A=A 允许），不暴露 roots/mappings/limits。与现有
+  `file_diff_pair`/mount-history/mount-blame 独立。
+- **测试**：`crates/xref-server/tests/file_mount_diff.rs`（真实两同名相邻
+  mount、固定 A/B、Unicode/CRLF/no-LF、same blob、mode-only、missing blob、
+  错/交换 pin、未捕获/真正缺失、授权/alternate root、A=A、旧 pin/dirty live、
+  raw Git/库 JSON oracle、真实 loopback TCP、`GIT_TRACE` 零 Git/只读命令与
+  双 pool 连接释放）及 `tools/test_api_v1_schema.py` 的
+  `MountFileDiffSchemaContractTest`。详见 `docs/mount-file-diff-http.md`。
+  明确限制：仅显式 embedder HTTP opt-in fixed pair；无 CLI/Web/MCP、retained
+  自动路由、hot switch、跨 mount/全仓 diff、分页/cursor 或公开部署扩大。
+
 ## 5. `GET /api/v1/xref/spans`
 
 请求：`path`、`start_line`、`end_line`、`origin?`、`snapshot_id?`、`cap?`。

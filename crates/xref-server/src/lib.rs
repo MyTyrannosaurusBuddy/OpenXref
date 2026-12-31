@@ -39,14 +39,16 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use xref_index::history::{
     directory_first_parent_history_for_snapshot, pinned_file_blame_for_snapshot,
     pinned_file_diff_for_snapshots, pinned_mount_file_blame_for_snapshot,
-    recent_file_history_for_snapshot, recent_mount_file_history_for_snapshot, AuthorizedMountRoot,
-    BlameError, DiffError, DirectoryHistoryError, DirectoryHistoryOptions, FileBlameOptions,
-    FileDiffHunk, FileDiffLineKind, FileDiffOptions, FileHistoryEntry, FileHistoryOptions,
-    HistoryError, MountFileBlame, MountFileBlameError, MountFileHistory, MountFileHistoryError,
-    DEFAULT_BLAME_MAX_LINES, DEFAULT_BLAME_MAX_OUTPUT_BYTES, DEFAULT_BLAME_TIMEOUT_MS,
-    DEFAULT_DIFF_MAX_LINES, DEFAULT_DIFF_MAX_OUTPUT_BYTES, DEFAULT_DIFF_TIMEOUT_MS,
-    DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_COMMITS_SCANNED, DEFAULT_MAX_OUTPUT_BYTES,
-    DIFF_CONTEXT_LINES, MAX_COMMITS_SCANNED, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
+    pinned_mount_file_diff_for_snapshots, recent_file_history_for_snapshot,
+    recent_mount_file_history_for_snapshot, AuthorizedMountRoot, BlameError, DiffError,
+    DirectoryHistoryError, DirectoryHistoryOptions, FileBlameOptions, FileDiffHunk,
+    FileDiffLineKind, FileDiffOptions, FileHistoryEntry, FileHistoryOptions, HistoryError,
+    MountFileBlame, MountFileBlameError, MountFileDiffError, MountFileHistory,
+    MountFileHistoryError, DEFAULT_BLAME_MAX_LINES, DEFAULT_BLAME_MAX_OUTPUT_BYTES,
+    DEFAULT_BLAME_TIMEOUT_MS, DEFAULT_DIFF_MAX_LINES, DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+    DEFAULT_DIFF_TIMEOUT_MS, DEFAULT_HISTORY_LIMIT, DEFAULT_MAX_COMMITS_SCANNED,
+    DEFAULT_MAX_OUTPUT_BYTES, DIFF_CONTEXT_LINES, MAX_COMMITS_SCANNED, MAX_DIFF_MAX_LINES,
+    MAX_DIFF_MAX_OUTPUT_BYTES, MAX_DIFF_TIMEOUT_MS, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, validate_full_text_query, AstPlannerBudget,
@@ -148,6 +150,16 @@ pub const MOUNT_FILE_HISTORY_ENDPOINT: &str = "/api/v1/file/mount-history";
 /// `pinned_mount_file_blame_for_snapshot` and never changes #78/#217
 /// `GET /api/v1/file/blame` or #262/#266/#279 mount-history.
 pub const MOUNT_FILE_BLAME_ENDPOINT: &str = "/api/v1/file/mount-blame";
+/// Independent explicit embedder opt-in fixed-pair fixed-snapshot
+/// single-authorized-mount same-path text diff route (#292). Not registered by
+/// the default router, retained adapters or existing single-repo file diff;
+/// only a router explicitly constructed with an already-loaded fixed old/new
+/// pool pair and one shared authorized mount-root mapping registers it and
+/// advertises `features.mount_file_diff`, this endpoint and the public
+/// two-snapshot `mount_file_diff_pair` (never local roots/mappings). It is a
+/// thin adapter over #290 `pinned_mount_file_diff_for_snapshots` and never
+/// changes #81/#240 `GET /api/v1/file/diff`.
+pub const MOUNT_FILE_DIFF_ENDPOINT: &str = "/api/v1/file/mount-diff";
 /// Cooperative full-text search execution deadline (from worker start, not
 /// admission queue wait). Queue waiting remains governed by queue_timeout.
 const DEFAULT_SEARCH_EXECUTION_DEADLINE_MS: u64 = 5_000;
@@ -634,6 +646,11 @@ pub struct AppState {
     /// `mount_file_history` roots/configuration; `None` means the route is not
     /// registered at all.
     mount_file_blame: Option<Arc<MountFileBlameConfig>>,
+    /// Explicit embedder opt-in for the independent #292
+    /// `GET /api/v1/file/mount-diff` adapter. Captures the fixed old/new pool
+    /// pair and one shared caller-authorized mount→local Git root mapping;
+    /// `None` keeps the route unregistered and unadvertised.
+    mount_file_diff: Option<Arc<MountFileDiffConfig>>,
     /// Explicit operator opt-in for the loopback-only #108 substring route
     /// `GET /api/v1/symbols/name-substring`. `false` keeps the route disabled
     /// with typed `symbol_name_substring_unavailable`.
@@ -667,6 +684,19 @@ struct MountFileHistoryConfig {
 #[derive(Debug, Clone)]
 struct MountFileBlameConfig {
     fixed_snapshot_id: String,
+    authorized_mount_roots: Vec<AuthorizedMountRoot>,
+}
+
+/// Fixed two-snapshot pair plus one shared authorization list for the
+/// independent #292 `GET /api/v1/file/mount-diff` adapter. The old pool stays
+/// alive inside this configuration (and its read-only reader lease with it),
+/// while the new pool is the serving AppState pool; both snapshot ids and the
+/// authorized roots are immutable for the router lifetime and never read from
+/// CURRENT, re-derived from requests or exposed in capabilities/errors.
+struct MountFileDiffConfig {
+    old_snapshot_id: String,
+    new_snapshot_id: String,
+    old_pool: Arc<SearcherPool>,
     authorized_mount_roots: Vec<AuthorizedMountRoot>,
 }
 
@@ -704,6 +734,7 @@ impl AppState {
             false,
             None,
             None,
+            None,
         )
     }
 
@@ -731,6 +762,7 @@ impl AppState {
             false,
             None,
             None,
+            None,
         )
     }
 
@@ -752,6 +784,7 @@ impl AppState {
         tree_descendants: bool,
         mount_file_history: Option<Arc<MountFileHistoryConfig>>,
         mount_file_blame: Option<Arc<MountFileBlameConfig>>,
+        mount_file_diff: Option<Arc<MountFileDiffConfig>>,
     ) -> Arc<Self> {
         let queue_timeout = queue_timeout.unwrap_or_else(|| {
             let ms = std::env::var("OPENXREF_QUEUE_TIMEOUT_MS")
@@ -783,6 +816,7 @@ impl AppState {
             tree_descendants,
             mount_file_history,
             mount_file_blame,
+            mount_file_diff,
             readiness_cache: Mutex::new(None),
         })
     }
@@ -1766,6 +1800,7 @@ pub fn router_with_workers_and_mount_file_history(
         false,
         Some(authorized_mount_roots),
         None,
+        None,
     )
 }
 
@@ -1822,6 +1857,52 @@ pub fn router_with_workers_and_mount_file_blame(
         false,
         None,
         Some(authorized_mount_roots),
+        None,
+    )
+}
+
+/// Build the axum app with the explicit embedder opt-in for the independent
+/// fixed-pair fixed-snapshot single-authorized-mount same-path text diff route
+/// `GET /api/v1/file/mount-diff` (#292).
+///
+/// `new_pool` is the already-loaded immutable fixed serving snapshot pool and
+/// `old_pool` is the already-loaded immutable fixed old snapshot pool (each
+/// keeps its reader ownership for the router lifetime; A=A is a valid fixed
+/// pair). `authorized_mount_roots` is the one complete caller-authorized
+/// mount identity→local Git worktree root mapping shared by both ends; it is
+/// never request-selectable, and no root/mapping is exposed in capabilities or
+/// errors. Requests may only supply `old_snapshot_id`, `new_snapshot_id`,
+/// literal `path` and the bounded #80 options (max_output_bytes/max_lines/
+/// timeout_ms). The route is GET with explicit HEAD 405 + `Allow: GET`, absent
+/// from default/retained/single-repo diff routers, and only registered here.
+/// Capabilities add `features.mount_file_diff`, the endpoint and the closed
+/// public `mount_file_diff_pair` only when this constructor is used; existing
+/// `GET /api/v1/file/diff` and mount-history/mount-blame routes are unchanged.
+pub fn router_with_workers_and_mount_file_diff(
+    old_pool: Arc<SearcherPool>,
+    new_pool: Arc<SearcherPool>,
+    static_dir: Option<PathBuf>,
+    workers: usize,
+    cors_origins: Vec<String>,
+    authorized_mount_roots: Vec<AuthorizedMountRoot>,
+) -> Router {
+    router_with_workers_settings_with_mount_history(
+        new_pool,
+        static_dir,
+        workers,
+        cors_origins,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        Some((old_pool, authorized_mount_roots)),
     )
 }
 
@@ -1858,6 +1939,7 @@ pub fn router_with_workers_and_mount_file_history_and_blame(
         false,
         Some(authorized_mount_history_roots),
         Some(authorized_mount_blame_roots),
+        None,
     )
 }
 
@@ -1976,6 +2058,7 @@ fn router_with_workers_settings(
         tree_descendants,
         None,
         None,
+        None,
     )
 }
 
@@ -1996,6 +2079,7 @@ fn router_with_workers_settings_with_mount_history(
     tree_descendants: bool,
     mount_file_history: Option<Vec<AuthorizedMountRoot>>,
     mount_file_blame: Option<Vec<AuthorizedMountRoot>>,
+    mount_file_diff: Option<(Arc<SearcherPool>, Vec<AuthorizedMountRoot>)>,
 ) -> Router {
     let workers = effective_workers(workers, pool.workers());
     let file_diff_pair = old_diff_pool.map(|old| file_diff_pair_from_pools(&pool, old));
@@ -2013,6 +2097,15 @@ fn router_with_workers_settings_with_mount_history(
     let mount_file_blame = mount_file_blame.map(|authorized_mount_roots| {
         Arc::new(MountFileBlameConfig {
             fixed_snapshot_id: pool.snapshot_id().to_string(),
+            authorized_mount_roots,
+        })
+    });
+    let mount_file_diff_enabled = mount_file_diff.is_some();
+    let mount_file_diff = mount_file_diff.map(|(old_pool, authorized_mount_roots)| {
+        Arc::new(MountFileDiffConfig {
+            old_snapshot_id: old_pool.snapshot_id().to_string(),
+            new_snapshot_id: pool.snapshot_id().to_string(),
+            old_pool,
             authorized_mount_roots,
         })
     });
@@ -2045,6 +2138,7 @@ fn router_with_workers_settings_with_mount_history(
         tree_descendants,
         mount_file_history,
         mount_file_blame,
+        mount_file_diff,
     );
     let mut v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
@@ -2134,6 +2228,14 @@ fn router_with_workers_settings_with_mount_history(
         v1 = v1.route(
             MOUNT_FILE_BLAME_ENDPOINT,
             get(v1_file_mount_blame).head(v1_file_mount_blame_head_not_allowed),
+        );
+    }
+    if mount_file_diff_enabled {
+        // #292 explicit embedder fixed-pair opt-in only; independent from
+        // default/retained/single-repo file diff and mount history/blame.
+        v1 = v1.route(
+            MOUNT_FILE_DIFF_ENDPOINT,
+            get(v1_file_mount_diff).head(v1_file_mount_diff_head_not_allowed),
         );
     }
     #[cfg(test)]
@@ -2458,6 +2560,7 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         opts.tree_descendants,
         mount_file_history,
         mount_file_blame,
+        None,
     );
     let rt = tokio::runtime::Runtime::new()?;
     let h2c_search_cancel = opts.h2c_search_cancel;
@@ -5089,6 +5192,397 @@ fn mount_file_blame_api_error(error: MountFileBlameError) -> ApiError {
             "failed to read fixed snapshot metadata for mount file blame".to_string(),
         ),
     }
+}
+
+#[derive(Deserialize)]
+struct V1FileMountDiff {
+    old_snapshot_id: Option<String>,
+    new_snapshot_id: Option<String>,
+    path: Option<String>,
+    max_output_bytes: Option<String>,
+    max_lines: Option<String>,
+    timeout_ms: Option<String>,
+}
+
+async fn v1_file_mount_diff_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+/// Strict query whitelist and once-only form/percent decoding validation for
+/// `GET /api/v1/file/mount-diff` (#292): required old_snapshot_id,
+/// new_snapshot_id and path plus the bounded #80 options max_output_bytes,
+/// max_lines and timeout_ms only. No root/mount/project/commit/revision/HEAD/
+/// CURRENT or arbitrary option parameter is accepted.
+fn validate_mount_file_diff_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(
+            key.as_str(),
+            "old_snapshot_id"
+                | "new_snapshot_id"
+                | "path"
+                | "max_output_bytes"
+                | "max_lines"
+                | "timeout_ms"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by {MOUNT_FILE_DIFF_ENDPOINT}; only old_snapshot_id, new_snapshot_id, path, max_output_bytes, max_lines and timeout_ms are supported and roots, mounts, commits, revisions, HEAD and CURRENT are fixed by the embedding server"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by {MOUNT_FILE_DIFF_ENDPOINT}"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_mount_file_diff_budget(
+    raw: Option<&str>,
+    name: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid {name} {raw:?}: expected an integer between 1 and {max}; values are not clamped"
+        )));
+    }
+    let value: u64 = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid {name} {raw:?}: expected an integer between 1 and {max}; values are not clamped"
+        ))
+    })?;
+    if value == 0 || value > max as u64 {
+        return Err(ApiError::bad_request(format!(
+            "{name} {value} must be between 1 and {max}; values are not clamped"
+        )));
+    }
+    usize::try_from(value).map_err(|_| {
+        ApiError::bad_request(format!("{name} {value} exceeds the platform integer range"))
+    })
+}
+
+fn parse_mount_file_diff_timeout(
+    raw: Option<&str>,
+    default: u64,
+    max: u64,
+) -> Result<u64, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid timeout_ms {raw:?}: expected an integer between 1 and {max}; values are not clamped"
+        )));
+    }
+    let value: u64 = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid timeout_ms {raw:?}: expected an integer between 1 and {max}; values are not clamped"
+        ))
+    })?;
+    if value == 0 || value > max {
+        return Err(ApiError::bad_request(format!(
+            "timeout_ms {value} must be between 1 and {max}; values are not clamped"
+        )));
+    }
+    Ok(value)
+}
+
+fn validate_mount_file_diff_request<'a>(
+    p: &'a V1FileMountDiff,
+    config: &MountFileDiffConfig,
+) -> Result<(&'a str, &'a str, &'a str), ApiError> {
+    let old_snapshot = p.old_snapshot_id.as_deref().unwrap_or("");
+    if old_snapshot.trim().is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "old_snapshot_id is required for {MOUNT_FILE_DIFF_ENDPOINT} and must be non-empty"
+        )));
+    }
+    let new_snapshot = p.new_snapshot_id.as_deref().unwrap_or("");
+    if new_snapshot.trim().is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "new_snapshot_id is required for {MOUNT_FILE_DIFF_ENDPOINT} and must be non-empty"
+        )));
+    }
+    let path = p.path.as_deref().unwrap_or("");
+    if path.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "path is required for {MOUNT_FILE_DIFF_ENDPOINT} and must be a non-empty literal workspace path"
+        )));
+    }
+    if config.old_snapshot_id != config.new_snapshot_id
+        && old_snapshot == config.new_snapshot_id
+        && new_snapshot == config.old_snapshot_id
+    {
+        return Err(ApiError::conflict(format!(
+            "old_snapshot_id/new_snapshot_id are swapped relative to the configured fixed mount diff pair for {MOUNT_FILE_DIFF_ENDPOINT}"
+        )));
+    }
+    if old_snapshot != config.old_snapshot_id || new_snapshot != config.new_snapshot_id {
+        return Err(ApiError::conflict(format!(
+            "old_snapshot_id/new_snapshot_id must exactly match the configured fixed mount diff pair for {MOUNT_FILE_DIFF_ENDPOINT}"
+        )));
+    }
+    Ok((old_snapshot, new_snapshot, path))
+}
+
+fn mount_file_diff_json(result: &xref_index::history::MountFileDiff) -> Value {
+    let diff = &result.diff;
+    json!({
+        "old_snapshot_id": result.old_snapshot.snapshot_id,
+        "new_snapshot_id": result.new_snapshot.snapshot_id,
+        "mount": result.mount,
+        "project_name": result.project_name,
+        "old_recorded_commit": result.old_recorded_commit,
+        "new_recorded_commit": result.new_recorded_commit,
+        "workspace_path": result.workspace_path,
+        "repo_relative_path": result.repo_relative_path,
+        "path": diff.path,
+        "old_commit": diff.old_commit,
+        "new_commit": diff.new_commit,
+        "old_blob": diff.old_blob,
+        "new_blob": diff.new_blob,
+        "same_blob": diff.same_blob,
+        "context_lines": diff.context_lines,
+        "max_output_bytes": diff.max_output_bytes,
+        "max_lines": diff.max_lines,
+        "timeout_ms": diff.timeout_ms,
+        "hunks": diff.hunks.iter().map(file_diff_hunk_json).collect::<Vec<_>>(),
+        "output_bytes": diff.output_bytes,
+        "line_count": diff.line_count,
+        "complete": diff.complete,
+        "truncated": diff.truncated,
+        "shallow": diff.shallow,
+        "diff_note": diff.diff_note,
+        "incomplete_reasons": diff
+            .incomplete_reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn mount_file_diff_git_api_error(error: HistoryError) -> ApiError {
+    match error {
+        HistoryError::InvalidLimit { .. }
+        | HistoryError::InvalidCommitScanCap { .. }
+        | HistoryError::InvalidOutputByteCap { .. } => {
+            ApiError::bad_request("invalid bounded option for mount file diff".to_string())
+        }
+        HistoryError::InvalidPath { .. } => ApiError::bad_request(
+            "workspace path for mount file diff must be a normalized literal workspace-relative path"
+                .to_string(),
+        ),
+        HistoryError::InvalidCommitId { .. } | HistoryError::SnapshotRevisionUnavailable { .. } => {
+            ApiError::snapshot_revision_unavailable(
+                "recorded mount revision is not a usable clean git commit".to_string(),
+            )
+        }
+        HistoryError::NotGitRepository { .. } => ApiError::history_repository_unavailable(
+            "authorized mount root is not a single git worktree root".to_string(),
+        ),
+        HistoryError::UnsupportedRepository { .. } => ApiError::history_repository_unsupported(
+            "authorized mount repository is not supported for read-only diff".to_string(),
+        ),
+        HistoryError::UnsupportedGitVersion { .. } => ApiError::history_git_unsupported(
+            "git version is not supported; upgrade git to >= 2.45 (GIT_NO_LAZY_FETCH is available from git 2.45)"
+                .to_string(),
+        ),
+        HistoryError::PathUnavailable { .. } => ApiError::not_found(
+            "path is not a tracked blob at the recorded mount commit".to_string(),
+        ),
+        HistoryError::CommitUnavailable { commit, .. } => ApiError::history_object_missing(format!(
+            "recorded mount commit {commit} is not available in the authorized mount repository"
+        )),
+        HistoryError::MissingObject { object, .. } => ApiError::history_object_missing(format!(
+            "required git object {object} is missing or unreadable in the authorized mount repository"
+        )),
+        HistoryError::MalformedCommit { .. } | HistoryError::GitCommand { .. } => {
+            ApiError::internal("mount file diff git operation failed".to_string())
+        }
+    }
+}
+
+fn mount_file_diff_diff_api_error(error: DiffError) -> ApiError {
+    match error {
+        DiffError::History(inner) => mount_file_diff_git_api_error(inner),
+        DiffError::RepositoryIdentityMismatch { .. } => {
+            ApiError::file_diff_repository_identity_mismatch(
+                "old/new fixed mount snapshots do not identify the same authorized git checkout"
+                    .to_string(),
+            )
+        }
+        DiffError::UnsupportedChange { .. } => ApiError::file_diff_unsupported_change(
+            "unsupported diff change: only same-path regular text blobs are supported".to_string(),
+        ),
+        DiffError::UnsupportedConfiguration { .. } => ApiError::history_repository_unsupported(
+            "effective git diff configuration is not supported for read-only mount diff"
+                .to_string(),
+        ),
+        DiffError::NonTextBlob { .. } => ApiError::file_diff_non_text_blob(
+            "non-text or non-UTF-8 blob cannot be diffed".to_string(),
+        ),
+        DiffError::InputBlobTooLarge { .. } => ApiError::file_diff_input_too_large(
+            "one side of the diff exceeds the fixed 4 MiB text-diff input limit".to_string(),
+        ),
+        DiffError::InvalidMaxOutputBytes { .. }
+        | DiffError::InvalidMaxLines { .. }
+        | DiffError::InvalidTimeoutMs { .. } => {
+            ApiError::bad_request("invalid bounded diff option".to_string())
+        }
+        DiffError::MalformedOutput { .. } => {
+            ApiError::internal("mount file diff output parsing failed".to_string())
+        }
+    }
+}
+
+fn mount_file_diff_api_error(error: MountFileDiffError) -> ApiError {
+    match error {
+        MountFileDiffError::History(inner) => mount_file_diff_git_api_error(inner),
+        MountFileDiffError::Diff(inner) => mount_file_diff_diff_api_error(inner),
+        MountFileDiffError::SnapshotMismatch { .. } => ApiError::conflict(format!(
+            "snapshot pin does not match the loaded fixed snapshot for {MOUNT_FILE_DIFF_ENDPOINT}"
+        )),
+        MountFileDiffError::WorkspaceRepositoriesUnavailable { .. }
+        | MountFileDiffError::InvalidWorkspaceRepositories { .. }
+        | MountFileDiffError::AmbiguousMount { .. }
+        | MountFileDiffError::MountProvenanceUnavailable { .. }
+        | MountFileDiffError::CapturedBlobMismatch { .. } => {
+            ApiError::mount_file_provenance_unavailable(
+                "fixed snapshots do not have matching verified mount provenance for mount file diff"
+                    .to_string(),
+            )
+        }
+        MountFileDiffError::InvalidMountAuthorization { .. }
+        | MountFileDiffError::MountNotAuthorized { .. }
+        | MountFileDiffError::MountRootMismatch { .. } => {
+            ApiError::mount_file_authorization_unavailable(
+                "caller-authorized mount mapping is missing or does not match for mount file diff"
+                    .to_string(),
+            )
+        }
+        MountFileDiffError::MountNotFound { .. } => ApiError::not_found(
+            "workspace path does not belong to any captured mount in both fixed snapshots"
+                .to_string(),
+        ),
+        MountFileDiffError::UncapturedFile { .. } => ApiError::mount_file_uncaptured(
+            "workspace path is uncaptured or missing on at least one fixed snapshot side; add/delete/rename are not inferred and no request parameter can restore it".to_string(),
+        ),
+        MountFileDiffError::MountMismatch { .. }
+        | MountFileDiffError::ProjectMismatch { .. }
+        | MountFileDiffError::RepositoryRootMismatch { .. } => {
+            ApiError::file_diff_repository_identity_mismatch(
+                "old/new fixed snapshots do not resolve the same mount, project or authorized checkout"
+                    .to_string(),
+            )
+        }
+        MountFileDiffError::SnapshotStore { .. } => ApiError::internal(
+            "failed to read fixed snapshot metadata for mount file diff".to_string(),
+        ),
+    }
+}
+
+fn v1_file_mount_diff_in(
+    searcher: &Searcher,
+    config: &MountFileDiffConfig,
+    old_snapshot_id: &str,
+    new_snapshot_id: &str,
+    workspace_path: &str,
+    options: FileDiffOptions,
+) -> Result<Json<Value>, ApiError> {
+    if searcher.snapshot_id() != config.new_snapshot_id {
+        return Err(ApiError::conflict(format!(
+            "serving snapshot does not match the configured new_snapshot_id for {MOUNT_FILE_DIFF_ENDPOINT}"
+        )));
+    }
+    let old_searcher = config.old_pool.acquire().ok_or_else(|| {
+        ApiError::internal("no idle connection for fixed old mount diff snapshot".to_string())
+    })?;
+    let result = pinned_mount_file_diff_for_snapshots(
+        &old_searcher,
+        old_snapshot_id,
+        searcher,
+        new_snapshot_id,
+        workspace_path,
+        &config.authorized_mount_roots,
+        options,
+    )
+    .map_err(mount_file_diff_api_error)?;
+    Ok(Json(mount_file_diff_json(&result)))
+}
+
+async fn v1_file_mount_diff(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1FileMountDiff>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_mount_file_diff_query_parameters(raw.as_deref())?;
+    let config = st
+        .mount_file_diff
+        .clone()
+        .ok_or_else(|| ApiError::internal("mount file diff route is not configured".to_string()))?;
+    let (old_snapshot_id, new_snapshot_id, workspace_path) =
+        validate_mount_file_diff_request(&p, &config)?;
+    let options = FileDiffOptions {
+        max_output_bytes: parse_mount_file_diff_budget(
+            p.max_output_bytes.as_deref(),
+            "max_output_bytes",
+            DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+            MAX_DIFF_MAX_OUTPUT_BYTES,
+        )?,
+        max_lines: parse_mount_file_diff_budget(
+            p.max_lines.as_deref(),
+            "max_lines",
+            DEFAULT_DIFF_MAX_LINES,
+            MAX_DIFF_MAX_LINES,
+        )?,
+        timeout_ms: parse_mount_file_diff_timeout(
+            p.timeout_ms.as_deref(),
+            DEFAULT_DIFF_TIMEOUT_MS,
+            MAX_DIFF_TIMEOUT_MS,
+        )?,
+    };
+    let old_snapshot_id = old_snapshot_id.to_string();
+    let new_snapshot_id = new_snapshot_id.to_string();
+    let workspace_path = workspace_path.to_string();
+    run(&st, move |searcher| {
+        v1_file_mount_diff_in(
+            searcher,
+            &config,
+            &old_snapshot_id,
+            &new_snapshot_id,
+            &workspace_path,
+            options,
+        )
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -10459,6 +10953,21 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             endpoints.push(json!(MOUNT_FILE_BLAME_ENDPOINT));
         }
     }
+    if let Some(diff) = &st.mount_file_diff {
+        // #292 minimal discovery for this independent explicit embedder
+        // opt-in route: feature + endpoint + public closed two-snapshot pair.
+        // Never expose authorized roots, mappings, commits or host paths.
+        if let Some(features) = caps.get_mut("features").and_then(Value::as_object_mut) {
+            features.insert("mount_file_diff".to_string(), json!(true));
+        }
+        if let Some(endpoints) = caps.get_mut("endpoints").and_then(Value::as_array_mut) {
+            endpoints.push(json!(MOUNT_FILE_DIFF_ENDPOINT));
+        }
+        caps["mount_file_diff_pair"] = json!({
+            "old_snapshot_id": diff.old_snapshot_id,
+            "new_snapshot_id": diff.new_snapshot_id,
+        });
+    }
     Ok(Json(caps))
 }
 
@@ -13507,6 +14016,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             None,
         )
@@ -19299,5 +19809,160 @@ mod tests {
                 && h2c_search_cancel::test_observation::stream_task_set_len() == 0
         })
         .await;
+    }
+    #[test]
+    fn mount_file_diff_error_mapping_is_typed_and_redacted() {
+        let sensitive = [
+            "secret-mount-a",
+            "secret-mount-b",
+            "secret/project",
+            "C:\\Users\\alice\\private-root",
+            "fatal: git stderr secret",
+            "workspace-secret-path",
+            "old-requested-pin",
+            "new-loaded-pin",
+            "secret-object-or-reason",
+        ];
+        let cases: Vec<(MountFileDiffError, u16, &str)> = vec![
+            (
+                MountFileDiffError::SnapshotMismatch {
+                    side: "old",
+                    requested: "old-requested-pin".to_string(),
+                    loaded: "new-loaded-pin".to_string(),
+                },
+                409,
+                "snapshot_mismatch",
+            ),
+            (
+                MountFileDiffError::WorkspaceRepositoriesUnavailable {
+                    reason: "secret-object-or-reason".to_string(),
+                },
+                409,
+                "mount_file_provenance_unavailable",
+            ),
+            (
+                MountFileDiffError::InvalidWorkspaceRepositories {
+                    reason: "secret-object-or-reason".to_string(),
+                },
+                409,
+                "mount_file_provenance_unavailable",
+            ),
+            (
+                MountFileDiffError::AmbiguousMount {
+                    path: "workspace-secret-path".to_string(),
+                    mounts: vec!["secret-mount-a".to_string()],
+                },
+                409,
+                "mount_file_provenance_unavailable",
+            ),
+            (
+                MountFileDiffError::MountProvenanceUnavailable {
+                    mount: "secret-mount-a".to_string(),
+                    kind: "git".to_string(),
+                    status: "dirty".to_string(),
+                    reason: "fatal: git stderr secret".to_string(),
+                },
+                409,
+                "mount_file_provenance_unavailable",
+            ),
+            (
+                MountFileDiffError::CapturedBlobMismatch {
+                    side: "old",
+                    commit: "new-loaded-pin".to_string(),
+                    path: "workspace-secret-path".to_string(),
+                    reason: "secret-object-or-reason".to_string(),
+                },
+                409,
+                "mount_file_provenance_unavailable",
+            ),
+            (
+                MountFileDiffError::InvalidMountAuthorization {
+                    reason: "C:\\Users\\alice\\private-root".to_string(),
+                },
+                409,
+                "mount_file_authorization_unavailable",
+            ),
+            (
+                MountFileDiffError::MountNotAuthorized {
+                    mount: "secret-mount-a".to_string(),
+                },
+                409,
+                "mount_file_authorization_unavailable",
+            ),
+            (
+                MountFileDiffError::MountRootMismatch {
+                    mount: "secret-mount-a".to_string(),
+                    reason: "fatal: git stderr secret".to_string(),
+                },
+                409,
+                "mount_file_authorization_unavailable",
+            ),
+            (
+                MountFileDiffError::MountNotFound {
+                    path: "workspace-secret-path".to_string(),
+                },
+                404,
+                "not_found",
+            ),
+            (
+                MountFileDiffError::UncapturedFile {
+                    path: "workspace-secret-path".to_string(),
+                },
+                404,
+                "mount_file_uncaptured",
+            ),
+            (
+                MountFileDiffError::MountMismatch {
+                    old_mount: "secret-mount-a".to_string(),
+                    new_mount: "secret-mount-b".to_string(),
+                },
+                409,
+                "file_diff_repository_identity_mismatch",
+            ),
+            (
+                MountFileDiffError::ProjectMismatch {
+                    old_project: "secret/project".to_string(),
+                    new_project: "secret/other-project".to_string(),
+                },
+                409,
+                "file_diff_repository_identity_mismatch",
+            ),
+            (
+                MountFileDiffError::RepositoryRootMismatch {
+                    reason: "C:\\Users\\alice\\private-root".to_string(),
+                },
+                409,
+                "file_diff_repository_identity_mismatch",
+            ),
+            (
+                MountFileDiffError::SnapshotStore {
+                    reason: "secret-object-or-reason".to_string(),
+                },
+                500,
+                "internal",
+            ),
+        ];
+        for (error, expected_status, expected_code) in cases {
+            let api = mount_file_diff_api_error(error);
+            assert_eq!(api.status.as_u16(), expected_status, "{expected_code}");
+            assert_eq!(api.code, expected_code);
+            for needle in sensitive {
+                assert!(
+                    !api.message.contains(needle),
+                    "mapped message leaked {needle:?}: {}",
+                    api.message
+                );
+            }
+            assert_eq!(
+                api.status == StatusCode::SERVICE_UNAVAILABLE,
+                expected_status == 503
+            );
+        }
+        let uncaptured = mount_file_diff_api_error(MountFileDiffError::UncapturedFile {
+            path: "workspace-secret-path".to_string(),
+        });
+        assert!(uncaptured
+            .message
+            .contains("no request parameter can restore it"));
     }
 }

@@ -96,6 +96,7 @@ SCHEMAS = {
     "file_basename": load_schema("file-basename-response.schema.json"),
     "file_basename_prefix": load_schema("file-basename-prefix-response.schema.json"),
     "file_diff": load_schema("file-diff-response.schema.json"),
+    "mount_file_diff": load_schema("mount-file-diff-response.schema.json"),
     "xref": load_schema("xref-response.schema.json"),
     "refs": load_schema("refs-response.schema.json"),
     "relationships": load_schema("relationships-response.schema.json"),
@@ -1567,6 +1568,7 @@ class ApiSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -2941,6 +2943,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -14237,6 +14240,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -16534,6 +16538,7 @@ fn main() {
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -17415,6 +17420,7 @@ class ContextBatchContractTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -17588,17 +17594,20 @@ CAPABILITIES_INDEX_FORMAT = 22
 CAPABILITIES_ENDPOINTS = ['/api/v1/capabilities', '/api/v1/health', '/api/v1/stats', '/api/v1/search', '/api/v1/search/ast', '/api/v1/file', '/api/v1/file/find', '/api/v1/file/history', '/api/v1/directory/history', '/api/v1/file/history/pages', '/api/v1/directory/history/pages', '/api/v1/file/blame', '/api/v1/file/diff', '/api/v1/file/symbols', '/api/v1/tree', '/api/v1/tree/descendants', '/api/v1/include', '/api/v1/xref', '/api/v1/xref/spans', '/api/v1/context', '/api/v1/symbols', '/api/v1/symbols/name-prefix', '/api/v1/symbols/location', '/api/v1/symbols/details', '/api/v1/symbols/name-substring', '/api/v1/symbols/name-qualified', '/api/v1/files', '/api/v1/files/prefix', '/api/v1/files/basename', '/api/v1/files/basename-prefix', '/api/v1/refs', '/api/v1/relationships', '/api/v1/workspace', '/api/v1/snapshots']
 CAPABILITIES_MOUNT_HISTORY_ENDPOINT = '/api/v1/file/mount-history'
 CAPABILITIES_MOUNT_BLAME_ENDPOINT = '/api/v1/file/mount-blame'
+CAPABILITIES_MOUNT_DIFF_ENDPOINT = '/api/v1/file/mount-diff'
 CAPABILITIES_OPTIONAL_ENDPOINT_BY_FEATURE = {
     'mount_file_history': CAPABILITIES_MOUNT_HISTORY_ENDPOINT,
     'mount_file_blame': CAPABILITIES_MOUNT_BLAME_ENDPOINT,
+    'mount_file_diff': CAPABILITIES_MOUNT_DIFF_ENDPOINT,
 }
 CAPABILITIES_ALL_ENDPOINTS = CAPABILITIES_ENDPOINTS + [
     CAPABILITIES_MOUNT_HISTORY_ENDPOINT,
     CAPABILITIES_MOUNT_BLAME_ENDPOINT,
+    CAPABILITIES_MOUNT_DIFF_ENDPOINT,
 ]
 CAPABILITIES_FIXED_FEATURE_KEYS = ['context_batch', 'context_relationships', 'definition_search', 'directory_history', 'file_basename_prefix_top_k', 'file_basename_top_k', 'file_blame', 'file_history', 'file_literal_find', 'file_outline', 'file_path_prefix_cursor', 'file_path_search', 'full_text', 'include_resolution', 'query_ast_text_path', 'references', 'refs_exact_path', 'refs_keyset_cursor', 'relationships', 'snapshot_catalog', 'symbol_location_by_id', 'symbol_name_prefix_top_k', 'symbol_search', 'tree_direct_children_pagination', 'workspace_catalog']
 CAPABILITIES_DYNAMIC_FEATURE_KEYS = ['cors', 'directory_history_pages', 'file_diff', 'file_history_pages', 'symbol_name_qualified_top_k', 'symbol_name_substring_top_k', 'tree_descendant_top_k']
-CAPABILITIES_OPTIONAL_FEATURE_KEYS = ['mount_file_history', 'mount_file_blame']
+CAPABILITIES_OPTIONAL_FEATURE_KEYS = ['mount_file_history', 'mount_file_blame', 'mount_file_diff']
 CAPABILITIES_DEFAULT_LIMITS = {'basename_limit_default': 20, 'basename_limit_max': 100, 'basename_prefix_limit_default': 20, 'basename_prefix_limit_max': 100, 'blame_max_lines': 200, 'blame_max_output_bytes': 262144, 'blame_timeout_ms': 5000, 'context_batch_deadline_ms': 5000, 'context_body_read_timeout_ms': 5000, 'context_items_max': 16, 'context_request_bytes_max': 262144, 'context_response_bytes_max': 2097152, 'context_work_file_bytes_max': 8388608, 'diff_context_lines': 3, 'diff_max_lines': 2000, 'diff_max_output_bytes': 262144, 'diff_timeout_ms': 5000, 'directory_history_commit_scan_default': 256, 'directory_history_commit_scan_max': 4096, 'directory_history_output_bytes_default': 262144, 'directory_history_output_bytes_max': 1048576, 'directory_history_pages_commit_scan_limit': 256, 'directory_history_pages_idle_timeout_ms': 300000, 'directory_history_pages_max_active_sessions': 32, 'directory_history_pages_max_lifetime_ms': 1800000, 'directory_history_pages_output_bytes_limit': 262144, 'directory_history_pages_page_size_default': 20, 'directory_history_pages_page_size_max': 100, 'file_find_limit_default': 20, 'file_find_limit_max': 200, 'file_find_needle_max_bytes': 4096, 'file_find_path_max_bytes': 4096, 'file_find_scan_budget_bytes': 8388608, 'file_lines_max': 5000, 'file_symbols_max': 2000, 'files_limit_max': 500, 'history_commit_scan_default': 256, 'history_commit_scan_max': 4096, 'history_limit_default': 20, 'history_limit_max': 100, 'history_output_bytes_default': 262144, 'history_output_bytes_max': 1048576, 'history_pages_commit_scan_limit': 256, 'history_pages_idle_timeout_ms': 300000, 'history_pages_max_active_sessions': 32, 'history_pages_max_lifetime_ms': 1800000, 'history_pages_output_bytes_limit': 262144, 'history_pages_page_size_default': 20, 'history_pages_page_size_max': 100, 'offset_max': 10000, 'refs_limit_max': 1000, 'relationship_limit_default': 20, 'relationship_limit_max': 100, 'search_execution_deadline_ms': 5000, 'search_limit_max': 200, 'spans_max': 20000, 'symbol_name_prefix_limit_default': 20, 'symbol_name_prefix_limit_max': 100, 'symbol_name_qualified_limit_default': 20, 'symbol_name_qualified_limit_max': 100, 'symbol_name_qualified_max_bytes': 4096, 'symbol_name_qualified_scan_rows': 4096, 'symbol_name_substring_limit_default': 20, 'symbol_name_substring_limit_max': 100, 'symbol_name_substring_max_bytes': 4096, 'symbol_name_substring_scan_rows': 4096, 'symbols_limit_max': 500, 'tree_descendant_limit_default': 20, 'tree_descendant_limit_max': 100, 'tree_descendant_max_bytes': 4096, 'tree_page_size_max': 500}
 CAPABILITIES_FIXED_LIMIT_KEYS = ['basename_limit_default', 'basename_limit_max', 'basename_prefix_limit_default', 'basename_prefix_limit_max', 'blame_max_lines', 'blame_max_output_bytes', 'blame_timeout_ms', 'context_batch_deadline_ms', 'context_body_read_timeout_ms', 'context_items_max', 'context_request_bytes_max', 'context_response_bytes_max', 'context_work_file_bytes_max', 'diff_context_lines', 'diff_max_lines', 'diff_max_output_bytes', 'diff_timeout_ms', 'directory_history_commit_scan_default', 'directory_history_commit_scan_max', 'directory_history_output_bytes_default', 'directory_history_output_bytes_max', 'file_find_limit_default', 'file_find_limit_max', 'file_find_needle_max_bytes', 'file_find_path_max_bytes', 'file_find_scan_budget_bytes', 'file_lines_max', 'file_symbols_max', 'files_limit_max', 'history_commit_scan_default', 'history_commit_scan_max', 'history_limit_default', 'history_limit_max', 'history_output_bytes_default', 'history_output_bytes_max', 'offset_max', 'refs_limit_max', 'relationship_limit_default', 'relationship_limit_max', 'search_limit_max', 'spans_max', 'symbol_name_prefix_limit_default', 'symbol_name_prefix_limit_max', 'symbol_name_qualified_limit_default', 'symbol_name_qualified_limit_max', 'symbol_name_qualified_max_bytes', 'symbol_name_qualified_scan_rows', 'symbol_name_substring_limit_default', 'symbol_name_substring_limit_max', 'symbol_name_substring_max_bytes', 'symbol_name_substring_scan_rows', 'symbols_limit_max', 'tree_descendant_limit_default', 'tree_descendant_limit_max', 'tree_descendant_max_bytes', 'tree_page_size_max']
 CAPABILITIES_DYNAMIC_LIMIT_KEYS = ['directory_history_pages_commit_scan_limit', 'directory_history_pages_idle_timeout_ms', 'directory_history_pages_max_active_sessions', 'directory_history_pages_max_lifetime_ms', 'directory_history_pages_output_bytes_limit', 'directory_history_pages_page_size_default', 'directory_history_pages_page_size_max', 'history_pages_commit_scan_limit', 'history_pages_idle_timeout_ms', 'history_pages_max_active_sessions', 'history_pages_max_lifetime_ms', 'history_pages_output_bytes_limit', 'history_pages_page_size_default', 'history_pages_page_size_max', 'search_execution_deadline_ms']
@@ -17640,6 +17649,8 @@ def _expected_capabilities(
     file_diff_pair: dict | None = None,
     mount_file_history: bool = False,
     mount_file_blame: bool = False,
+    mount_file_diff: bool = False,
+    mount_file_diff_pair: dict | None = None,
 ) -> dict:
     dynamic_features = dynamic_features or {}
     features = {key: True for key in CAPABILITIES_FIXED_FEATURE_KEYS}
@@ -17652,6 +17663,9 @@ def _expected_capabilities(
     if mount_file_blame:
         features["mount_file_blame"] = True
         optional_endpoints.append(CAPABILITIES_MOUNT_BLAME_ENDPOINT)
+    if mount_file_diff:
+        features["mount_file_diff"] = True
+        optional_endpoints.append(CAPABILITIES_MOUNT_DIFF_ENDPOINT)
     expected_limits = dict(CAPABILITIES_DEFAULT_LIMITS)
     if limits is not None:
         expected_limits.update(limits)
@@ -17689,6 +17703,10 @@ def _expected_capabilities(
         if file_diff_pair is None:
             raise AssertionError("expected payload with file_diff=true needs a pair")
         expected["file_diff_pair"] = dict(file_diff_pair)
+    if mount_file_diff:
+        if mount_file_diff_pair is None:
+            raise AssertionError("expected payload with mount_file_diff=true needs a pair")
+        expected["mount_file_diff_pair"] = dict(mount_file_diff_pair)
     return expected
 
 
@@ -17847,6 +17865,33 @@ def check_capabilities_data_semantics(
             raise AssertionError(
                 "file_diff_pair.new_snapshot_id "
                 f"{pair['new_snapshot_id']!r} != snapshot_id {snapshot_id!r}"
+            )
+    mount_diff_pair_present = "mount_file_diff_pair" in payload
+    mount_diff_feature_present = "mount_file_diff" in features
+    if mount_diff_feature_present and features["mount_file_diff"] is not True:
+        raise AssertionError("features.mount_file_diff must be true when present")
+    if mount_diff_feature_present != mount_diff_pair_present:
+        raise AssertionError(
+            "features.mount_file_diff and mount_file_diff_pair presence disagree"
+        )
+    if mount_diff_pair_present:
+        mount_pair = payload["mount_file_diff_pair"]
+        if not isinstance(mount_pair, dict) or set(mount_pair) != {
+            "old_snapshot_id",
+            "new_snapshot_id",
+        }:
+            raise AssertionError(
+                f"mount_file_diff_pair must be closed 2-field object: {mount_pair!r}"
+            )
+        for key in ("old_snapshot_id", "new_snapshot_id"):
+            if not isinstance(mount_pair[key], str) or not mount_pair[key]:
+                raise AssertionError(
+                    f"mount_file_diff_pair.{key} must be non-empty string"
+                )
+        if mount_pair["new_snapshot_id"] != snapshot_id:
+            raise AssertionError(
+                "mount_file_diff_pair.new_snapshot_id "
+                f"{mount_pair['new_snapshot_id']!r} != snapshot_id {snapshot_id!r}"
             )
 
 
@@ -18044,14 +18089,14 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
         )
         self.assertEqual(len(CAPABILITIES_ENDPOINTS), 34)
         self.assertEqual(len(set(CAPABILITIES_ENDPOINTS)), 34)
-        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 36)
-        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 36)
+        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 37)
+        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 37)
         self.assertEqual(
             schema["properties"]["endpoints"]["items"]["enum"],
             CAPABILITIES_ALL_ENDPOINTS,
         )
         self.assertEqual(schema["properties"]["endpoints"]["minItems"], 34)
-        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 36)
+        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 37)
         self.assertEqual(len(CAPABILITIES_DEFAULT_LIMITS), 71)
         self.assertEqual(len(CAPABILITIES_FIXED_LIMIT_KEYS), 56)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_LIMIT_KEYS), 15)
@@ -18084,7 +18129,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             )
         self.assertEqual(len(CAPABILITIES_FIXED_FEATURE_KEYS), 25)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_FEATURE_KEYS), 7)
-        self.assertEqual(len(CAPABILITIES_OPTIONAL_FEATURE_KEYS), 2)
+        self.assertEqual(len(CAPABILITIES_OPTIONAL_FEATURE_KEYS), 3)
         self.assertEqual(len(CAPABILITIES_LANGUAGES), 18)
         self.assertEqual(
             len(schema["properties"]["languages"]["items"]["oneOf"]), 18
@@ -18553,6 +18598,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -18565,7 +18611,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/capabilities"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -20636,6 +20682,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -20648,7 +20695,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/stats"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -21244,6 +21291,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -21256,7 +21304,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/health"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -22923,6 +22971,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -22935,7 +22984,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -24930,6 +24979,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -24942,7 +24992,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/files"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -27883,6 +27933,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -27895,7 +27946,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/tree"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -30014,6 +30065,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -30026,7 +30078,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/include"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -31406,6 +31458,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -31418,7 +31471,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/file/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -33337,6 +33390,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -33349,7 +33403,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/tree/descendants"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -35906,6 +35960,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -35918,7 +35973,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/file/blame"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -39776,6 +39831,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -39788,7 +39844,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"]["/api/v1/file/history"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -40213,6 +40269,10 @@ def check_file_diff_data_semantics(
     requested_old_snapshot_id: object = FILE_DIFF_UNSET,
     requested_new_snapshot_id: object = FILE_DIFF_UNSET,
     requested_path: object = FILE_DIFF_UNSET,
+    expected_context_lines: int = FILE_DIFF_CONTEXT_LINES,
+    expected_max_output_bytes: int = FILE_DIFF_MAX_OUTPUT_BYTES,
+    expected_max_lines: int = FILE_DIFF_MAX_LINES,
+    expected_timeout_ms: int = FILE_DIFF_TIMEOUT_MS,
 ) -> None:
     """Independent semantic checker for GET /api/v1/file/diff (#223).
 
@@ -40376,16 +40436,16 @@ def check_file_diff_data_semantics(
             raise AssertionError(
                 f"file diff same_blob {same_blob!r} != expected {expected_same_blob!r}"
             )
-    for field, expected_const in (
-        ("context_lines", FILE_DIFF_CONTEXT_LINES),
-        ("max_output_bytes", FILE_DIFF_MAX_OUTPUT_BYTES),
-        ("max_lines", FILE_DIFF_MAX_LINES),
-        ("timeout_ms", FILE_DIFF_TIMEOUT_MS),
+    for field, expected_value in (
+        ("context_lines", expected_context_lines),
+        ("max_output_bytes", expected_max_output_bytes),
+        ("max_lines", expected_max_lines),
+        ("timeout_ms", expected_timeout_ms),
     ):
         value = payload[field]
-        if isinstance(value, bool) or not isinstance(value, int) or value != expected_const:
+        if isinstance(value, bool) or not isinstance(value, int) or value != expected_value:
             raise AssertionError(
-                f"file diff {field} must be fixed integer {expected_const}: {value!r}"
+                f"file diff {field} must be expected integer {expected_value}: {value!r}"
             )
     if payload["diff_note"] != FILE_DIFF_NOTE:
         raise AssertionError(
@@ -40394,9 +40454,9 @@ def check_file_diff_data_semantics(
     hunks = payload["hunks"]
     if not isinstance(hunks, list):
         raise AssertionError("file diff hunks must be an array")
-    if len(hunks) > FILE_DIFF_MAX_LINES:
+    if len(hunks) > expected_max_lines:
         raise AssertionError(
-            f"file diff hunks length {len(hunks)} exceeds {FILE_DIFF_MAX_LINES}"
+            f"file diff hunks length {len(hunks)} exceeds {expected_max_lines}"
         )
     line_count_sum = 0
     returned_min_raw_bytes = 0
@@ -40428,9 +40488,9 @@ def check_file_diff_data_semantics(
             raise AssertionError(
                 f"file diff hunks[{hunk_index}].header numeric ranges {parsed[:4]!r} != fields {(old_start, old_lines, new_start, new_lines)!r}: {header!r}"
             )
-        if old_lines > FILE_DIFF_MAX_LINES or new_lines > FILE_DIFF_MAX_LINES:
+        if old_lines > expected_max_lines or new_lines > expected_max_lines:
             raise AssertionError(
-                f"file diff hunks[{hunk_index}] header line counts old={old_lines}/new={new_lines} exceed {FILE_DIFF_MAX_LINES}"
+                f"file diff hunks[{hunk_index}] header line counts old={old_lines}/new={new_lines} exceed {expected_max_lines}"
             )
         if old_start > FILE_DIFF_MAX_LINE_NUMBER or new_start > FILE_DIFF_MAX_LINE_NUMBER:
             raise AssertionError(
@@ -40482,9 +40542,9 @@ def check_file_diff_data_semantics(
             raise AssertionError(
                 f"file diff hunks[{hunk_index}].lines must be a non-empty complete hunk array"
             )
-        if len(lines) > FILE_DIFF_MAX_LINES:
+        if len(lines) > expected_max_lines:
             raise AssertionError(
-                f"file diff hunks[{hunk_index}].lines length {len(lines)} exceeds {FILE_DIFF_MAX_LINES}"
+                f"file diff hunks[{hunk_index}].lines length {len(lines)} exceeds {expected_max_lines}"
             )
         old_cursor = old_start if old_lines > 0 else 0
         new_cursor = new_start if new_lines > 0 else 0
@@ -40636,14 +40696,14 @@ def check_file_diff_data_semantics(
             )
         line_count_sum += len(lines)
     output_bytes = _file_diff_require_u64(payload["output_bytes"], "output_bytes")
-    if output_bytes > FILE_DIFF_MAX_OUTPUT_BYTES:
+    if output_bytes > expected_max_output_bytes:
         raise AssertionError(
-            f"file diff output_bytes {output_bytes} exceeds {FILE_DIFF_MAX_OUTPUT_BYTES}"
+            f"file diff output_bytes {output_bytes} exceeds {expected_max_output_bytes}"
         )
     line_count = _file_diff_require_u64(payload["line_count"], "line_count")
-    if line_count > FILE_DIFF_MAX_LINES:
+    if line_count > expected_max_lines:
         raise AssertionError(
-            f"file diff line_count {line_count} exceeds {FILE_DIFF_MAX_LINES}"
+            f"file diff line_count {line_count} exceeds {expected_max_lines}"
         )
     if line_count != line_count_sum:
         raise AssertionError(
@@ -40706,13 +40766,13 @@ def check_file_diff_data_semantics(
         raise AssertionError(
             f"file diff shallow {shallow!r} must equal presence of shallow_repository in {reasons!r}"
         )
-    if has_output and not has_timeout and output_bytes != FILE_DIFF_MAX_OUTPUT_BYTES:
+    if has_output and not has_timeout and output_bytes != expected_max_output_bytes:
         raise AssertionError(
-            f"file diff output_byte_limit_reached without timeout_reached requires output_bytes == {FILE_DIFF_MAX_OUTPUT_BYTES}, got {output_bytes}"
+            f"file diff output_byte_limit_reached without timeout_reached requires output_bytes == {expected_max_output_bytes}, got {output_bytes}"
         )
-    if has_output and has_timeout and output_bytes not in (0, FILE_DIFF_MAX_OUTPUT_BYTES):
+    if has_output and has_timeout and output_bytes not in (0, expected_max_output_bytes):
         raise AssertionError(
-            f"file diff output_byte_limit_reached with timeout_reached requires output_bytes 0 or {FILE_DIFF_MAX_OUTPUT_BYTES} (stalled/empty pipe or killed at cap), got {output_bytes}"
+            f"file diff output_byte_limit_reached with timeout_reached requires output_bytes 0 or {expected_max_output_bytes} (stalled/empty pipe or killed at cap), got {output_bytes}"
         )
     if has_line and output_bytes == 0:
         raise AssertionError(
@@ -40720,11 +40780,11 @@ def check_file_diff_data_semantics(
         )
     if has_line:
         line_limit_min_bytes = returned_min_raw_bytes + 2 * (
-            FILE_DIFF_MAX_LINES + 1 - line_count
+            expected_max_lines + 1 - line_count
         )
         if output_bytes < line_limit_min_bytes:
             raise AssertionError(
-                f"file diff line_limit_reached requires at least {line_limit_min_bytes} raw stdout bytes (returned hunk lower bound {returned_min_raw_bytes} plus 2*({FILE_DIFF_MAX_LINES}+1-{line_count}) dropped complete-hunk lines), got output_bytes={output_bytes}"
+                f"file diff line_limit_reached requires at least {line_limit_min_bytes} raw stdout bytes (returned hunk lower bound {returned_min_raw_bytes} plus 2*({expected_max_lines}+1-{line_count}) dropped complete-hunk lines), got output_bytes={output_bytes}"
             )
     if (has_output or has_timeout) and output_bytes == 0:
         if hunks or line_count != 0 or has_line:
@@ -40786,6 +40846,288 @@ def check_file_diff_data_semantics(
             "file diff hunks mismatch against independent raw Git oracle: "
             f"actual_len={len(hunks)} expected_len={len(expected_hunks) if isinstance(expected_hunks, list) else type(expected_hunks).__name__}"
         )
+
+
+MOUNT_FILE_DIFF_FIELDS = frozenset(
+    {
+        "old_snapshot_id",
+        "new_snapshot_id",
+        "mount",
+        "project_name",
+        "old_recorded_commit",
+        "new_recorded_commit",
+        "workspace_path",
+        "repo_relative_path",
+        "path",
+        "old_commit",
+        "new_commit",
+        "old_blob",
+        "new_blob",
+        "same_blob",
+        "context_lines",
+        "max_output_bytes",
+        "max_lines",
+        "timeout_ms",
+        "hunks",
+        "output_bytes",
+        "line_count",
+        "complete",
+        "truncated",
+        "shallow",
+        "diff_note",
+        "incomplete_reasons",
+    }
+)
+MOUNT_FILE_DIFF_MAX_OUTPUT_BYTES = 1048576
+MOUNT_FILE_DIFF_MAX_LINES = 10000
+MOUNT_FILE_DIFF_MAX_TIMEOUT_MS = 30000
+MOUNT_FILE_DIFF_DEFAULT_OUTPUT_BYTES = 262144
+MOUNT_FILE_DIFF_DEFAULT_LINES = 2000
+MOUNT_FILE_DIFF_DEFAULT_TIMEOUT_MS = 5000
+
+
+def _mount_file_diff_check_relative_path(
+    value: object,
+    label: str,
+    *,
+    allow_colon: bool = True,
+) -> str:
+    if not isinstance(value, str) or not value:
+        raise AssertionError(f"mount file diff {label} must be a non-empty string: {value!r}")
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise AssertionError(f"mount file diff {label} is not UTF-8 encodable: {error}") from error
+    if len(raw) > 4096:
+        raise AssertionError(f"mount file diff {label} exceeds 4096 UTF-8 bytes")
+    if any(ch in value for ch in ("\x00", "\\")):
+        raise AssertionError(f"mount file diff {label} contains forbidden NUL/backslash: {value!r}")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+        raise AssertionError(f"mount file diff {label} contains control characters: {value!r}")
+    if not allow_colon and ":" in value:
+        raise AssertionError(f"mount file diff {label} must not contain colon: {value!r}")
+    if value.startswith("/") or value.endswith("/"):
+        raise AssertionError(f"mount file diff {label} must not be absolute/trailing slash: {value!r}")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise AssertionError(f"mount file diff {label} has empty/dot/dotdot component: {value!r}")
+    return value
+
+
+def check_mount_file_diff_data_semantics(
+    payload: object,
+    *,
+    expected_old_snapshot_id: str | None = None,
+    expected_new_snapshot_id: str | None = None,
+    expected_mount: str | None = None,
+    expected_project_name: str | None = None,
+    expected_old_recorded_commit: str | None = None,
+    expected_new_recorded_commit: str | None = None,
+    expected_workspace_path: object = FILE_DIFF_UNSET,
+    expected_path: object = FILE_DIFF_UNSET,
+    expected_old_commit: str | None = None,
+    expected_new_commit: str | None = None,
+    expected_old_blob: str | None = None,
+    expected_new_blob: str | None = None,
+    expected_same_blob: bool | None = None,
+    expected_hunks: list | None = None,
+    expected_output_bytes: int | None = None,
+    expected_line_count: int | None = None,
+    expected_complete: bool | None = None,
+    expected_truncated: bool | None = None,
+    expected_shallow: bool | None = None,
+    expected_incomplete_reasons: list | None = None,
+    requested_old_snapshot_id: object = FILE_DIFF_UNSET,
+    requested_new_snapshot_id: object = FILE_DIFF_UNSET,
+    requested_path: object = FILE_DIFF_UNSET,
+) -> None:
+    """Independent semantic checker for GET /api/v1/file/mount-diff (#292).
+
+    Enforces closed 26-field top-level shape, public mount/project/recorded
+    commit/workspace/repo-relative path identity, no host-root mapping fields,
+    exact old/new recorded commit <-> diff commit equality, dynamic bounded
+    FileDiffOptions ranges (context_lines=3, max_output_bytes 1..=1048576,
+    max_lines 1..=10000, timeout_ms 1..=30000), and delegates all shared
+    hunk/line/partial/same_blob/output_bytes invariants to
+    check_file_diff_data_semantics with the payload's effective budgets.
+    Explicit optional expected/requested context rejects locally legal but
+    oracle-mismatched identities/paths/commits/hunks/partials. It does NOT
+    authenticate raw Git blobs/roots; real HTTP tests use independent raw Git
+    ls-tree/cat-file/diff and library JSON parity.
+    """
+    if not isinstance(payload, dict):
+        raise AssertionError("mount file diff payload must be an object")
+    if set(payload) != MOUNT_FILE_DIFF_FIELDS:
+        raise AssertionError(
+            "mount file diff top-level fields mismatch: "
+            f"missing={sorted(MOUNT_FILE_DIFF_FIELDS - set(payload))} "
+            f"extra={sorted(set(payload) - MOUNT_FILE_DIFF_FIELDS)}"
+        )
+    old_snapshot_id = payload["old_snapshot_id"]
+    new_snapshot_id = payload["new_snapshot_id"]
+    for name, value in (
+        ("old_snapshot_id", old_snapshot_id),
+        ("new_snapshot_id", new_snapshot_id),
+    ):
+        if not isinstance(value, str) or not value:
+            raise AssertionError(f"mount file diff {name} must be a non-empty string: {value!r}")
+        if "\r" in value or "\n" in value:
+            raise AssertionError(f"mount file diff {name} must not contain CR/LF: {value!r}")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise AssertionError(f"mount file diff {name} is not UTF-8 encodable: {error}") from error
+    for name, expected in (
+        ("old_snapshot_id", expected_old_snapshot_id),
+        ("new_snapshot_id", expected_new_snapshot_id),
+    ):
+        if expected is not None and payload[name] != expected:
+            raise AssertionError(f"mount file diff {name} {payload[name]!r} != expected {expected!r}")
+    for name, requested, actual in (
+        ("old_snapshot_id", requested_old_snapshot_id, old_snapshot_id),
+        ("new_snapshot_id", requested_new_snapshot_id, new_snapshot_id),
+    ):
+        if requested is FILE_DIFF_UNSET:
+            continue
+        if not isinstance(requested, str):
+            raise AssertionError(f"requested mount file diff {name} must be a string: {requested!r}")
+        if not file_history_rust_trim(requested):
+            raise AssertionError(f"requested mount file diff {name} is empty after Rust trim: {requested!r}")
+        if actual != requested:
+            raise AssertionError(
+                f"mount file diff {name} {actual!r} != raw requested pin {requested!r} (byte-literal)"
+            )
+    mount = _mount_file_diff_check_relative_path(payload["mount"], "mount", allow_colon=False)
+    project_name = payload["project_name"]
+    if not isinstance(project_name, str) or not project_name:
+        raise AssertionError(f"mount file diff project_name must be non-empty string: {project_name!r}")
+    try:
+        project_name.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise AssertionError(f"mount file diff project_name is not UTF-8 encodable: {error}") from error
+    if (
+        len(project_name.encode("utf-8")) > 4096
+        or any(ch in project_name for ch in ("\x00", "\\"))
+        or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in project_name)
+        or project_name.startswith("/")
+        or (len(project_name) >= 2 and project_name[1] == ":" and project_name[0].isalpha())
+        or project_name in (".", "..")
+    ):
+        raise AssertionError(f"mount file diff project_name has absolute/control path shape: {project_name!r}")
+    if expected_mount is not None and mount != expected_mount:
+        raise AssertionError(f"mount file diff mount {mount!r} != expected {expected_mount!r}")
+    if expected_project_name is not None and project_name != expected_project_name:
+        raise AssertionError(
+            f"mount file diff project_name {project_name!r} != expected {expected_project_name!r}"
+        )
+    for field in ("old_recorded_commit", "new_recorded_commit"):
+        if not file_diff_valid_oid(payload[field]):
+            raise AssertionError(
+                f"mount file diff {field} must be lowercase full 40/64-hex OID: {payload[field]!r}"
+            )
+    for field, expected in (
+        ("old_recorded_commit", expected_old_recorded_commit),
+        ("new_recorded_commit", expected_new_recorded_commit),
+    ):
+        if expected is not None and payload[field] != expected:
+            raise AssertionError(f"mount file diff {field} {payload[field]!r} != expected {expected!r}")
+    workspace_path = _mount_file_diff_check_relative_path(
+        payload["workspace_path"], "workspace_path"
+    )
+    repo_relative_path = _mount_file_diff_check_relative_path(
+        payload["repo_relative_path"], "repo_relative_path"
+    )
+    path = _mount_file_diff_check_relative_path(payload["path"], "path")
+    if path != repo_relative_path:
+        raise AssertionError(
+            f"mount file diff path {path!r} != repo_relative_path {repo_relative_path!r}"
+        )
+    if workspace_path != f"{mount}/{repo_relative_path}":
+        raise AssertionError(
+            f"mount file diff workspace_path {workspace_path!r} != mount + '/' + repo_relative_path"
+        )
+    if workspace_path != payload["workspace_path"]:
+        raise AssertionError("mount file diff workspace_path normalization mismatch")
+    if expected_workspace_path is not FILE_DIFF_UNSET and workspace_path != expected_workspace_path:
+        raise AssertionError(
+            f"mount file diff workspace_path {workspace_path!r} != expected {expected_workspace_path!r}"
+        )
+    if expected_path is not FILE_DIFF_UNSET and path != expected_path:
+        raise AssertionError(f"mount file diff path {path!r} != expected {expected_path!r}")
+    if requested_path is not FILE_DIFF_UNSET and requested_path != workspace_path:
+        raise AssertionError(
+            f"mount file diff workspace_path {workspace_path!r} != requested path {requested_path!r}"
+        )
+    if payload["old_commit"] != payload["old_recorded_commit"]:
+        raise AssertionError("mount file diff old_commit must equal old_recorded_commit")
+    if payload["new_commit"] != payload["new_recorded_commit"]:
+        raise AssertionError("mount file diff new_commit must equal new_recorded_commit")
+    for field in ("context_lines", "max_output_bytes", "max_lines", "timeout_ms"):
+        value = payload[field]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise AssertionError(f"mount file diff {field} must be integer: {value!r}")
+    if payload["context_lines"] != FILE_DIFF_CONTEXT_LINES:
+        raise AssertionError(
+            f"mount file diff context_lines must be {FILE_DIFF_CONTEXT_LINES}: {payload['context_lines']!r}"
+        )
+    if not 1 <= payload["max_output_bytes"] <= MOUNT_FILE_DIFF_MAX_OUTPUT_BYTES:
+        raise AssertionError(
+            f"mount file diff max_output_bytes out of range 1..={MOUNT_FILE_DIFF_MAX_OUTPUT_BYTES}: {payload['max_output_bytes']!r}"
+        )
+    if not 1 <= payload["max_lines"] <= MOUNT_FILE_DIFF_MAX_LINES:
+        raise AssertionError(
+            f"mount file diff max_lines out of range 1..={MOUNT_FILE_DIFF_MAX_LINES}: {payload['max_lines']!r}"
+        )
+    if not 1 <= payload["timeout_ms"] <= MOUNT_FILE_DIFF_MAX_TIMEOUT_MS:
+        raise AssertionError(
+            f"mount file diff timeout_ms out of range 1..={MOUNT_FILE_DIFF_MAX_TIMEOUT_MS}: {payload['timeout_ms']!r}"
+        )
+    diff_view = {
+        "old_snapshot_id": old_snapshot_id,
+        "new_snapshot_id": new_snapshot_id,
+        "path": path,
+        "old_commit": payload["old_commit"],
+        "new_commit": payload["new_commit"],
+        "old_blob": payload["old_blob"],
+        "new_blob": payload["new_blob"],
+        "same_blob": payload["same_blob"],
+        "context_lines": payload["context_lines"],
+        "max_output_bytes": payload["max_output_bytes"],
+        "max_lines": payload["max_lines"],
+        "timeout_ms": payload["timeout_ms"],
+        "hunks": payload["hunks"],
+        "output_bytes": payload["output_bytes"],
+        "line_count": payload["line_count"],
+        "complete": payload["complete"],
+        "truncated": payload["truncated"],
+        "shallow": payload["shallow"],
+        "diff_note": payload["diff_note"],
+        "incomplete_reasons": payload["incomplete_reasons"],
+    }
+    check_file_diff_data_semantics(
+        diff_view,
+        expected_old_snapshot_id=expected_old_snapshot_id,
+        expected_new_snapshot_id=expected_new_snapshot_id,
+        expected_path=path,
+        expected_old_commit=expected_old_commit,
+        expected_new_commit=expected_new_commit,
+        expected_old_blob=expected_old_blob,
+        expected_new_blob=expected_new_blob,
+        expected_same_blob=expected_same_blob,
+        expected_hunks=expected_hunks,
+        expected_output_bytes=expected_output_bytes,
+        expected_line_count=expected_line_count,
+        expected_complete=expected_complete,
+        expected_truncated=expected_truncated,
+        expected_shallow=expected_shallow,
+        expected_incomplete_reasons=expected_incomplete_reasons,
+        requested_old_snapshot_id=requested_old_snapshot_id,
+        requested_new_snapshot_id=requested_new_snapshot_id,
+        requested_path=path if requested_path is not FILE_DIFF_UNSET else FILE_DIFF_UNSET,
+        expected_context_lines=FILE_DIFF_CONTEXT_LINES,
+        expected_max_output_bytes=payload["max_output_bytes"],
+        expected_max_lines=payload["max_lines"],
+        expected_timeout_ms=payload["timeout_ms"],
+    )
 
 
 @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
@@ -43929,6 +44271,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -43941,7 +44284,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -47835,6 +48178,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -47847,7 +48191,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -50452,11 +50796,12 @@ class SymbolNamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -54308,11 +54653,12 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -57446,11 +57792,12 @@ class FileBasenamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -60401,11 +60748,12 @@ class SymbolLocationContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsLocation")
@@ -62284,7 +62632,7 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
 
         # OpenAPI/error/capabilities contract and inventory counts.
         spec = openapi_spec()
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         self.assertIn(self.ROUTE, spec["paths"])
         path = spec["paths"][self.ROUTE]
         op = path["get"]
@@ -62341,10 +62689,10 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
         self.assertIn("symbol-details-response.schema.json", info)
         caps_schema = SCHEMAS["capabilities"]
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 36
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 37
         )
         self.assertEqual(caps_schema["properties"]["endpoints"]["minItems"], 34)
-        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 36)
+        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 37)
         self.assertIn(
             self.ROUTE, caps_schema["properties"]["endpoints"]["items"]["enum"]
         )
@@ -63493,11 +63841,12 @@ class FilesPrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getFilesPrefix")
@@ -67134,11 +67483,12 @@ class SymbolNameSubstringContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsNameSubstring")
@@ -69793,11 +70143,12 @@ class SymbolNameQualifiedContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -73722,6 +74073,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -73734,7 +74086,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -76323,6 +76675,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/history",
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
@@ -76335,7 +76688,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 36)
+        self.assertEqual(len(spec["paths"]), 37)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -78205,20 +78558,21 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         self.assertNotIn("mount_file_history", default_payload["features"])
         self.assertNotIn("mount_file_blame", default_payload["features"])
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 36
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 37
         )
         self.assertEqual(
-            caps_schema["properties"]["endpoints"]["maxItems"], 36
+            caps_schema["properties"]["endpoints"]["maxItems"], 37
         )
         for endpoint in (
             "/api/v1/file/mount-history",
             "/api/v1/file/mount-blame",
+            "/api/v1/file/mount-diff",
         ):
             self.assertIn(
                 endpoint,
                 caps_schema["properties"]["endpoints"]["items"]["enum"],
             )
-        for feature_key in ("mount_file_history", "mount_file_blame"):
+        for feature_key in ("mount_file_history", "mount_file_blame", "mount_file_diff"):
             feature_schema = caps_schema["properties"]["features"]["properties"][
                 feature_key
             ]
@@ -79585,6 +79939,274 @@ class SearchMountHttpSchemaTest(unittest.TestCase):
             )
             self.assertEqual(status, 200, unscoped_unsupported)
             validate("search", unscoped_unsupported)
+
+
+class MountFileDiffSchemaContractTest(unittest.TestCase):
+    """Schema/OpenAPI/capabilities/semantic contract for opt-in #292 GET /api/v1/file/mount-diff."""
+
+    @staticmethod
+    def _sample(**overrides: object) -> dict:
+        payload = {
+            "old_snapshot_id": "gen-a",
+            "new_snapshot_id": "gen-b",
+            "mount": "mount-one",
+            "project_name": "shared/project",
+            "old_recorded_commit": "1" * 40,
+            "new_recorded_commit": "2" * 40,
+            "workspace_path": "mount-one/src/a.c",
+            "repo_relative_path": "src/a.c",
+            "path": "src/a.c",
+            "old_commit": "1" * 40,
+            "new_commit": "2" * 40,
+            "old_blob": "a" * 40,
+            "new_blob": "b" * 40,
+            "same_blob": False,
+            "context_lines": 3,
+            "max_output_bytes": 262144,
+            "max_lines": 2000,
+            "timeout_ms": 5000,
+            "hunks": [
+                {
+                    "old_start": 1,
+                    "old_lines": 1,
+                    "new_start": 1,
+                    "new_lines": 1,
+                    "header": "@@ -1,1 +1,1 @@",
+                    "lines": [
+                        {"kind": "deletion", "old_line": 1, "new_line": None, "text": "old"},
+                        {"kind": "addition", "old_line": None, "new_line": 1, "text": "new"},
+                    ],
+                }
+            ],
+            "output_bytes": 200,
+            "line_count": 2,
+            "complete": True,
+            "truncated": False,
+            "shallow": False,
+            "diff_note": FILE_DIFF_NOTE,
+            "incomplete_reasons": [],
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_mount_file_diff_schema_positive_and_negative_controls(self) -> None:
+        schema = SCHEMAS["mount_file_diff"]
+        sample = self._sample()
+        validate("mount_file_diff", sample)
+        check_mount_file_diff_data_semantics(
+            sample,
+            expected_old_snapshot_id="gen-a",
+            expected_new_snapshot_id="gen-b",
+            expected_mount="mount-one",
+            expected_project_name="shared/project",
+            expected_old_recorded_commit="1" * 40,
+            expected_new_recorded_commit="2" * 40,
+            expected_workspace_path="mount-one/src/a.c",
+            expected_path="src/a.c",
+            expected_old_commit="1" * 40,
+            expected_new_commit="2" * 40,
+            expected_old_blob="a" * 40,
+            expected_new_blob="b" * 40,
+            expected_same_blob=False,
+            expected_output_bytes=200,
+            expected_line_count=2,
+            expected_complete=True,
+            expected_truncated=False,
+            expected_shallow=False,
+            expected_incomplete_reasons=[],
+            requested_old_snapshot_id="gen-a",
+            requested_new_snapshot_id="gen-b",
+            requested_path="mount-one/src/a.c",
+        )
+        # Custom bounded options (non-default) and A=A are valid.
+        custom = self._sample(
+            old_snapshot_id="gen-a",
+            new_snapshot_id="gen-a",
+            old_recorded_commit="1" * 40,
+            new_recorded_commit="1" * 40,
+            old_commit="1" * 40,
+            new_commit="1" * 40,
+            old_blob="a" * 40,
+            new_blob="a" * 40,
+            same_blob=True,
+            hunks=[],
+            output_bytes=0,
+            line_count=0,
+            max_output_bytes=1048576,
+            max_lines=10000,
+            timeout_ms=30000,
+        )
+        validate("mount_file_diff", custom)
+        check_mount_file_diff_data_semantics(custom)
+
+        negatives = [
+            ("extra root field", lambda p: p.update({"root": "/tmp/x"})),
+            ("missing mount field", lambda p: p.pop("mount")),
+            ("workspace path mismatch", lambda p: p.update({"workspace_path": "mount-two/src/a.c"})),
+            ("repo path mismatch", lambda p: p.update({"path": "src/b.c"})),
+            ("recorded commit mismatch", lambda p: p.update({"old_commit": "3" * 40})),
+            ("absolute project", lambda p: p.update({"project_name": "/abs/project"})),
+            ("colon mount", lambda p: p.update({"mount": "mount:one"})),
+            ("same blob false mismatch", lambda p: p.update({"new_blob": "a" * 40})),
+            ("max_output_bytes zero", lambda p: p.update({"max_output_bytes": 0})),
+            ("max_output_bytes too high", lambda p: p.update({"max_output_bytes": 1048577})),
+            ("max_lines too high", lambda p: p.update({"max_lines": 10001})),
+            ("timeout too high", lambda p: p.update({"timeout_ms": 30001})),
+            ("uppercase oid", lambda p: p.update({"old_recorded_commit": "A" * 40})),
+            ("hunk budget over max_lines", lambda p: p.update({"max_lines": 1})),
+            ("same_blob contradictory", lambda p: p.update({"same_blob": True})),
+            ("line_count mismatch", lambda p: p.update({"line_count": 1})),
+            ("wrong budget echo", lambda p: p.update({"max_output_bytes": 100})),
+        ]
+        for label, mutate in negatives:
+            bad = self._sample()
+            mutate(bad)
+            schema_errors = list(VALIDATORS["mount_file_diff"].iter_errors(bad))
+            with self.assertRaises(AssertionError, msg=f"checker accepted {label}"):
+                check_mount_file_diff_data_semantics(bad)
+            if label in (
+                "extra root field",
+                "missing mount field",
+                "absolute project",
+                "colon mount",
+                "max_output_bytes zero",
+                "max_output_bytes too high",
+                "max_lines too high",
+                "timeout too high",
+                "uppercase oid",
+            ):
+                self.assertTrue(schema_errors, f"schema accepted {label}")
+        for kwargs in (
+            {"expected_mount": "mount-two"},
+            {"expected_project_name": "other/project"},
+            {"expected_old_recorded_commit": "3" * 40},
+            {"expected_new_recorded_commit": "3" * 40},
+            {"expected_workspace_path": "mount-one/src/b.c"},
+            {"expected_path": "src/b.c"},
+            {"expected_old_commit": "3" * 40},
+            {"expected_new_commit": "3" * 40},
+            {"expected_old_blob": "c" * 40},
+            {"expected_new_blob": "c" * 40},
+            {"expected_same_blob": True},
+            {"expected_output_bytes": 201},
+            {"expected_line_count": 1},
+            {"expected_complete": False},
+            {"expected_truncated": True},
+            {"expected_shallow": True},
+            {"expected_incomplete_reasons": ["shallow_repository"]},
+            {"requested_old_snapshot_id": "gen-c"},
+            {"requested_new_snapshot_id": "gen-c"},
+            {"requested_path": "mount-one/src/b.c"},
+        ):
+            with self.subTest(mount_file_diff_expected_mismatch=kwargs):
+                with self.assertRaises(AssertionError):
+                    check_mount_file_diff_data_semantics(sample, **kwargs)
+        schema_text = " ".join(schema["description"].split())
+        self.assertIn("check_mount_file_diff_data_semantics", schema_text)
+        self.assertIn("check_file_diff_data_semantics", schema_text)
+        self.assertIn("Never exposes local roots", schema_text)
+
+    def test_mount_file_diff_openapi_docs_and_capabilities_contract(self) -> None:
+        spec = openapi_spec()
+        path = spec["paths"]["/api/v1/file/mount-diff"]
+        self.assertEqual(set(path), {"get", "head"})
+        op = path["get"]
+        self.assertEqual(op["operationId"], "getMountFileDiff")
+        self.assertEqual(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/mount-file-diff-response.schema.json",
+        )
+        self.assertEqual(
+            [p["name"] for p in op["parameters"]],
+            [
+                "old_snapshot_id",
+                "new_snapshot_id",
+                "path",
+                "max_output_bytes",
+                "max_lines",
+                "timeout_ms",
+            ],
+        )
+        self.assertEqual(
+            [p.get("required", False) for p in op["parameters"]],
+            [True, True, True, False, False, False],
+        )
+        for status, codes in (
+            (404, {"not_found", "mount_file_uncaptured"}),
+            (
+                409,
+                {
+                    "snapshot_mismatch",
+                    "snapshot_revision_unavailable",
+                    "history_repository_unavailable",
+                    "history_repository_unsupported",
+                    "history_object_missing",
+                    "file_diff_repository_identity_mismatch",
+                    "file_diff_unsupported_change",
+                    "file_diff_non_text_blob",
+                    "file_diff_input_too_large",
+                    "mount_file_provenance_unavailable",
+                    "mount_file_authorization_unavailable",
+                },
+            ),
+            (500, {"history_git_unsupported", "internal"}),
+        ):
+            typed = op["responses"][str(status)]["content"]["application/json"]["schema"]["allOf"][1]["properties"]
+            self.assertEqual(set(typed["code"]["enum"]), codes)
+            self.assertIs(typed["retryable"]["const"], False)
+        head = path["head"]
+        self.assertEqual(head["operationId"], "getMountFileDiffHead")
+        self.assertNotIn("content", head["responses"]["405"])
+        desc = " ".join(op["description"].split())
+        for needle in (
+            "pinned_mount_file_diff_for_snapshots",
+            "router_with_workers_and_mount_file_diff",
+            "FileDiffOptions",
+            "mount-file-diff-response.schema.json",
+            "Never exposes local roots",
+        ):
+            self.assertIn(needle, desc)
+        info = " ".join(spec["info"]["description"].split())
+        self.assertIn("mount-file-diff-response.schema.json", info)
+        self.assertIn("#292", info)
+
+        build = {"version": "0.1.0", "commit": "a" * 40, "dirty": "false"}
+        pair = {"old_snapshot_id": "gen-a", "new_snapshot_id": "gen-x"}
+        caps = _expected_capabilities(
+            "gen-x",
+            build,
+            mount_file_diff=True,
+            mount_file_diff_pair=pair,
+        )
+        validate("capabilities", caps)
+        check_capabilities_data_semantics(caps)
+        self.assertEqual(len(caps["endpoints"]), 35)
+        self.assertEqual(len(caps["features"]), 33)
+        self.assertEqual(len(caps["limits"]), 71)
+        self.assertEqual(caps["mount_file_diff_pair"], pair)
+        self.assertIn("/api/v1/file/mount-diff", caps["endpoints"])
+        self.assertIs(caps["features"]["mount_file_diff"], True)
+        self.assertNotIn("mount_file_history", caps["features"])
+        self.assertNotIn("mount_file_blame", caps["features"])
+        self.assertNotIn("/api/v1/file/mount-history", caps["endpoints"])
+        self.assertNotIn("/api/v1/file/mount-blame", caps["endpoints"])
+        for label, mutate, schema_rejects in (
+            ("feature without pair", lambda c: c.pop("mount_file_diff_pair"), True),
+            ("pair without feature", lambda c: c["features"].pop("mount_file_diff"), True),
+            ("feature without endpoint", lambda c: c["endpoints"].remove("/api/v1/file/mount-diff"), True),
+            ("pair new pin mismatch", lambda c: c["mount_file_diff_pair"].update({"new_snapshot_id": "gen-y"}), False),
+            ("pair extra field", lambda c: c["mount_file_diff_pair"].update({"root": "/tmp/x"}), True),
+            ("feature false", lambda c: c["features"].update({"mount_file_diff": False}), True),
+        ):
+            bad = copy.deepcopy(caps)
+            mutate(bad)
+            if schema_rejects:
+                self.assertTrue(
+                    list(VALIDATORS["capabilities"].iter_errors(bad)),
+                    f"capabilities schema accepted {label}",
+                )
+            with self.assertRaises(AssertionError, msg=f"capabilities checker accepted {label}"):
+                check_capabilities_data_semantics(bad)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 本接口是 `xref-index::history` 的 library-only 切片，复用 #80 bounded same-path
 text diff evaluator/parser、安全只读 Git 配置和 #281/#261 多仓 mount provenance，
 不新增 HTTP/CLI/Web/MCP 路由、不做跨 mount 或全仓 diff、不导入/激活/修改索引。
+独立 HTTP opt-in 薄适配见 `docs/mount-file-diff-http.md`（#292）。
 
 ```rust
 use xref_index::history::{

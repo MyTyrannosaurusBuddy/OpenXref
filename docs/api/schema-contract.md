@@ -79,6 +79,27 @@ a change to any response:
   default/retained/no-opt-in capabilities stay 34/32/71 and only actual
   mount-blame registration adds coupled features.mount_file_blame=true +
   endpoint independently from #279)
+- `GET /api/v1/file/mount-diff` → `mount-file-diff-response.schema.json`
+  (#292; closed twenty-six-field explicit embedder fixed-pair opt-in
+  fixed-snapshot single-authorized-mount same-path text diff response:
+  old/new snapshot pins, public mount/project_name/old_recorded_commit/
+  new_recorded_commit/workspace_path/repo_relative_path/path identity plus the
+  complete #80 diff core projection with dynamic bounded FileDiffOptions
+  (context_lines fixed 3, max_output_bytes 1..=1048576 default 262144,
+  max_lines 1..=10000 default 2000, timeout_ms 1..=30000 default 5000) and
+  fixed DIFF_SEMANTICS_NOTE; registered only by explicit
+  router_with_workers_and_mount_file_diff with already-loaded fixed old/new
+  pools and one shared AuthorizedMountRoot mapping; unregistered in
+  default/retained/other opt-ins (404 or static SPA HTML); explicit HEAD
+  405/Allow GET; strict required three-parameter query whitelist plus three
+  bounded #80 options with once form/percent decode, duplicate/unknown/
+  malformed/out-of-range 400, raw byte-literal pins (swapped/padded/unknown
+  409 snapshot_mismatch before Git), A=A legal fixed pair, never exposes local
+  roots/mappings/Git stderr/host paths; independent
+  check_mount_file_diff_data_semantics projects shared diff fields into
+  check_file_diff_data_semantics with effective budgets; default capabilities
+  stay 34/32/71 and registration adds only endpoint/feature/closed
+  mount_file_diff_pair, 35/33/71)
 - `GET /api/v1/file/diff` → `file-diff-response.schema.json` (#223; closed
   twenty-field fixed-snapshot-pair single-file text diff response with closed
   six-field hunks and four-field lines, fixed context_lines=3/
@@ -2140,14 +2161,16 @@ production behavior besides fixing the reported effective search deadline).
   and `stats.build.index_format`; a future format change must update this
   contract rather than silently widening the current-format schema.
 - **Fixed inventories**: `endpoints` is the default 34 unique `/api/v1/...`
-  strings (schema enum 36 values + 34..=36 items + uniqueItems), optionally
+  strings (schema enum 37 values + 34..=37 items + uniqueItems), optionally
   extended with `/api/v1/file/mount-history` iff the explicit opt-in
-  mount-history route is registered and/or `/api/v1/file/mount-blame` iff the
-  independent explicit embedding mount-blame route (#283) is registered (each
-  optional endpoint present iff its own feature is present; mount-history-only
-  registration never advertises mount-blame and vice versa; both routes can be
-  registered together with independent authorization roots); `limits` has 71
-  keys unchanged by mount-history/mount-blame opt-in: 56 compile-time fixed
+  mount-history route is registered, `/api/v1/file/mount-blame` iff the
+  independent explicit embedding mount-blame route (#283) is registered and/or
+  `/api/v1/file/mount-diff` iff the independent explicit embedder fixed-pair
+  mount-diff route (#292) is registered (each optional endpoint present iff its
+  own feature is present; each route is independent and never advertises
+  another; all three routes can be registered together with independent
+  authorization roots); `limits` has 71
+  keys unchanged by mount-history/mount-blame/mount-diff opt-in: 56 compile-time fixed
   `const` integers and 15 dynamic runtime-effective limits with static
   production clamp bounds (`search_execution_deadline_ms` 0..=u64::MAX; for each of
   `history_pages_*` and `directory_history_pages_*`:
@@ -2160,12 +2183,15 @@ production behavior besides fixing the reported effective search deadline).
   consts and 7 dynamic booleans (`symbol_name_substring_top_k`,
   `symbol_name_qualified_top_k`, `tree_descendant_top_k`,
   `file_history_pages`, `directory_history_pages`, `file_diff`, `cors`), plus
-  optional independent `mount_file_history=true` and/or
-  `mount_file_blame=true` present iff their own explicit route is registered;
-  schema `allOf` and the independent semantic checker enforce exact per-route
-  coupling between each feature and its optional endpoint (default/retained/
-  no-opt-in payloads stay 34/32/71 and contain neither; one route gives
-  35/33; both give 36/34). `languages` is exactly 18 closed rows (id/name/
+  optional independent `mount_file_history=true`, `mount_file_blame=true`
+  and/or `mount_file_diff=true` present iff their own explicit route is
+  registered; schema `allOf` and the independent semantic checker enforce exact
+  per-route coupling between each feature and its optional endpoint (default/
+  retained/no-opt-in payloads stay 34/32/71 and contain none; one route gives
+  35/33; two give 36/34; all three give 37/35). Optional `mount_file_diff_pair`
+  is present iff `features.mount_file_diff` is true and contains only the
+  closed two-field `{old_snapshot_id,new_snapshot_id}` (new must equal
+  top-level `snapshot_id`, A=A allowed; never roots/mappings). `languages` is exactly 18 closed rows (id/name/
   extensions/filenames/l0_search/l1_parse/l1_xref/l2_import/
   l2_verified_producer/render_highlight/notes) with exact per-row consts
   (oneOf + uniqueItems), the compiled capability matrix rather than corpus
@@ -3036,3 +3062,57 @@ only; explicit CLI opt-in exists (#285) but default enablement,
 Web/MCP/context/retained/hot-switch/cross-mount diff or blame/full-tree/
 automatic authorization remain disabled; relocated clones, same-OID alternate
 roots and Repo+shallow/promisor combinations remain unsupported.
+
+## Explicit embedder fixed-pair opt-in fixed-snapshot single-authorized-mount file diff contract (#292)
+
+`mount-file-diff-response.schema.json` documents the independent explicit
+opt-in `GET /api/v1/file/mount-diff` 200 response (#292), a thin HTTP adapter
+over #290 `pinned_mount_file_diff_for_snapshots` and not a change to #81/#223
+`GET /api/v1/file/diff` or mount-history/mount-blame. OpenAPI path set grows
+from 36 to 37 by adding only this opt-in path with an explicit `head` 405
+`Allow: GET` operation. The route is registered only by
+`router_with_workers_and_mount_file_diff(old_pool, new_pool, ..., authorized_mount_roots)`
+with already-loaded immutable fixed old/new snapshot pools (each holding its
+reader lease) and one shared caller-authorized mount mapping; default/retained
+routers and other mount opt-ins never register or advertise it, and when a
+static dir is configured an unregistered path keeps the SPA HTML fallback.
+A=A is a legal fixed pair handled by the same dual-end preflight path.
+
+Query is the strict three-required-parameter whitelist `old_snapshot_id`,
+`new_snapshot_id`, literal workspace `path` plus the three bounded #80
+options `max_output_bytes` 1..=1048576 default 262144, `max_lines` 1..=10000
+default 2000 and `timeout_ms` 1..=30000 default 5000 (`context_lines` fixed 3),
+decoded once with form/percent decoding; unknown/duplicate/malformed keys or
+values, missing/empty/trim-blank pins and empty path are 400, out-of-range
+options are 400 without clamping, non-blank raw pins are compared
+byte-literally without trimming, and wrong/swapped/same-end/padded/unknown
+pins are 409 `snapshot_mismatch` before admission/reader/Git. Paths are
+literal normalized workspace-relative (`mount + "/" + repo_relative_path`)
+and cannot select roots/mounts/projects/commits/revisions/HEAD/CURRENT.
+
+The closed 26-field response preserves the complete #80 diff core with
+dynamic bounded options and fixed `DIFF_SEMANTICS_NOTE`, plus public
+mount/project/recorded-commit/workspace/repo-relative identity; it never
+contains local roots, authorization mappings, workspace provenance blocks,
+Git stderr, accounts or host paths. `check_mount_file_diff_data_semantics` in
+`tools/test_api_v1_schema.py` validates the closed identity/path/commit/option
+relations and projects the shared diff fields into
+`check_file_diff_data_semantics` with the payload effective budgets; it does
+not authenticate Git provenance (the real TCP/raw-Git/library oracle test in
+`crates/xref-server/tests/file_mount_diff.rs` does). Typed errors:
+400 `bad_request`; 404 `not_found`/`mount_file_uncaptured`; 409
+`snapshot_mismatch`/`snapshot_revision_unavailable`/
+`history_repository_unavailable`/`history_repository_unsupported`/
+`history_object_missing`/`file_diff_repository_identity_mismatch`/
+`file_diff_unsupported_change`/`file_diff_non_text_blob`/
+`file_diff_input_too_large`/`mount_file_provenance_unavailable`/
+`mount_file_authorization_unavailable`; 500 `history_git_unsupported`/
+sanitized `internal`; 503 `busy`. Messages are fixed redacted strings;
+identity/provenance/authorization/captured-hash preflight failures happen
+before any Git subprocess. `MountFileDiffSchemaContractTest` validates the
+schema/OpenAPI/codes and the independent coupled capabilities claim
+(`features.mount_file_diff=true`, endpoint and closed two-pin
+`mount_file_diff_pair`; default 34/32/71 unchanged). Scope is HTTP opt-in
+fixed-pair fixed-snapshot single-authorized-mount same-path text diff only:
+no CLI/Web/MCP entry, auto generation selection/hot switch, cross-mount or
+full-tree diff, pagination/cursor or authorization expansion.
