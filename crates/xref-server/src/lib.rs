@@ -15651,34 +15651,6 @@ mod tests {
         assert_eq!(st.admission_stats().executing_now, 0);
         assert_eq!(st.admission_stats().in_flight_now, 0);
         assert_eq!(st.admission_stats().queue_entries_total, 3);
-
-        // Worker-side value validation consumes one admission queue entry for
-        // each ordinary request; non-empty wrong pin still wins 409 over
-        // malformed selector/origin/direction/budget fields.
-        let mut expected_queue = st.admission_stats().queue_entries_total;
-        for bad_extra in [
-            "&depth=",
-            "&depth=abc",
-            "&depth=0",
-            "&depth=999999999999999999999999",
-            "&max_nodes=0",
-            "&max_edges=1.5",
-            "&max_output_bytes=262145",
-        ] {
-            let (status, body) = router_response(&app, &format!("{uri}{bad_extra}")).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_extra}: {body}");
-            assert_eq!(body["code"], "bad_request", "{bad_extra}: {body}");
-            expected_queue += 1;
-            assert_eq!(st.admission_stats().queue_entries_total, expected_queue);
-        }
-        let wrong_pin_uri = format!(
-            "{RELATIONSHIP_NEIGHBORHOOD_ENDPOINT}?snapshot_id=wrong&symbol_id=0&origin=&direction=both&depth=9"
-        );
-        let (status, body) = router_response(&app, &wrong_pin_uri).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "snapshot_mismatch", "{body}");
-        expected_queue += 1;
-        assert_eq!(st.admission_stats().queue_entries_total, expected_queue);
     }
 
     #[tokio::test]
@@ -15780,6 +15752,34 @@ mod tests {
         assert_eq!(st.admission_stats().executing_now, 0);
         assert_eq!(st.admission_stats().in_flight_now, 0);
         assert_eq!(st.admission_stats().queue_entries_total, 3);
+
+        // Worker-side value validation consumes one admission queue entry for
+        // each ordinary request; non-empty wrong pin still wins 409 over
+        // malformed selector/origin/direction/budget fields.
+        let mut expected_queue = st.admission_stats().queue_entries_total;
+        for bad_extra in [
+            "&depth=",
+            "&depth=abc",
+            "&depth=0",
+            "&depth=999999999999999999999999",
+            "&max_nodes=0",
+            "&max_edges=1.5",
+            "&max_output_bytes=262145",
+        ] {
+            let (status, body) = router_response(&app, &format!("{uri}{bad_extra}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_extra}: {body}");
+            assert_eq!(body["code"], "bad_request", "{bad_extra}: {body}");
+            expected_queue += 1;
+            assert_eq!(st.admission_stats().queue_entries_total, expected_queue);
+        }
+        let wrong_pin_uri = format!(
+            "{RELATIONSHIP_NEIGHBORHOOD_ENDPOINT}?snapshot_id=wrong&symbol_id=0&origin=&direction=both&depth=9"
+        );
+        let (status, body) = router_response(&app, &wrong_pin_uri).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "snapshot_mismatch", "{body}");
+        expected_queue += 1;
+        assert_eq!(st.admission_stats().queue_entries_total, expected_queue);
     }
 
     #[test]
