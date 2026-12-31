@@ -1754,3 +1754,79 @@ test('late scoped basename responses cannot overwrite newer query/mode/file/pin 
   await expect(page.locator('#results')).toBeHidden()
   expect(new URL(page.url()).searchParams.get('path')).toBe('src/file.c')
 })
+
+
+test('empty-query scoped URL replacement atomically records new literal mount + exact pin and survives reload from verified and unresolved prompts (#302 P2)', async ({
+  page,
+}) => {
+  const requests = apiRequests(page)
+  await installBasenameMountMocks(page)
+  await openApp(page)
+
+  // 1) Verified empty-query scoped URL: selecting a different verified mount
+  // updates the URL immediately (zero request) so reload restores the new
+  // intent rather than the previous mount.
+  await page.goto(
+    `./?mode=basename&snapshot_id=${encodeURIComponent(SNAPSHOT)}&mount=a`,
+  )
+  await expect(page.locator('#search-mount')).toHaveValue('a')
+  await expect(page.locator('#search')).toHaveValue('')
+  expect(basenameRequests(requests)).toHaveLength(0)
+  await page.locator('#search-mount').selectOption('b')
+  await expect(page.locator('#search-mount')).toHaveValue('b')
+  await page.waitForTimeout(100)
+  expect(basenameRequests(requests)).toHaveLength(0)
+  let replaced = new URL(page.url())
+  expect(replaced.searchParams.get('mode')).toBe('basename')
+  expect(replaced.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(replaced.searchParams.get('mount')).toBe('b')
+  expect(replaced.searchParams.has('q')).toBe(false)
+
+  await page.reload()
+  await expect(page.locator('#search-mount')).toHaveValue('b')
+  expect(new URL(page.url()).searchParams.get('mount')).toBe('b')
+  await page.locator('#search').fill('needle.c')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'b/src/needle.c',
+  ])
+  let sent = basenameRequests(requests)
+  expect(sent).toHaveLength(1)
+  expect(sent[0].searchParams.get('mount')).toBe('b')
+  expect(sent[0].searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(sent[0].searchParams.get('basename')).toBe('needle.c')
+
+  // 2) Empty-query unresolved prompt (uncaptured mount): selecting a valid
+  // mount replaces the prompt and records the new literal mount + exact pin,
+  // never clearing to an unscoped welcome. Reload preserves the replacement.
+  const beforeUnresolved = basenameRequests(requests).length
+  await page.goto(
+    `./?mode=basename&snapshot_id=${encodeURIComponent(SNAPSHOT)}&mount=not-captured`,
+  )
+  await expect(page.locator('.basename-mount-unavailable')).toBeVisible()
+  await expect(page.locator('#search-mount')).toHaveValue('')
+  await page.locator('#search-mount').selectOption('a/tools')
+  await expect(page.locator('.basename-mount-unavailable')).toHaveCount(0)
+  await expect(page.locator('#search-mount')).toHaveValue('a/tools')
+  await page.waitForTimeout(100)
+  expect(basenameRequests(requests)).toHaveLength(beforeUnresolved)
+  replaced = new URL(page.url())
+  expect(replaced.searchParams.get('mode')).toBe('basename')
+  expect(replaced.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(replaced.searchParams.get('mount')).toBe('a/tools')
+  expect(replaced.searchParams.has('q')).toBe(false)
+
+  await page.reload()
+  await expect(page.locator('#search-mount')).toHaveValue('a/tools')
+  expect(new URL(page.url()).searchParams.get('mount')).toBe('a/tools')
+  await page.locator('#search').fill('needle.c')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.basename-hit .tx')).toHaveText([
+    'a/tools/src/needle.c',
+  ])
+  sent = basenameRequests(requests)
+  expect(sent).toHaveLength(beforeUnresolved + 1)
+  expect(sent.at(-1)!.searchParams.get('mount')).toBe('a/tools')
+  expect(sent.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(sent.at(-1)!.searchParams.get('basename')).toBe('needle.c')
+})

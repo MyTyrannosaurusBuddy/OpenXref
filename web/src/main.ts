@@ -5046,8 +5046,13 @@ function userSelectBasenameMount(next: string | null) {
     return
   }
   const pendingBefore = pendingBasenameMountScope
+  const unresolvedBefore = unresolvedBasenameMountScope
+  const currentParams = new URLSearchParams(location.search)
+  const currentUrlScoped =
+    currentParams.has('mount') &&
+    normalizeSearchMode(currentParams.get('mode')) === 'basename'
   const hadUnresolvedPrompt =
-    (pendingBefore !== null || unresolvedBasenameMountScope !== null) &&
+    (pendingBefore !== null || unresolvedBefore !== null) &&
     resultsEl.querySelector(
       '.basename-mount-unavailable, .basename-mount-error',
     ) !== null
@@ -5057,15 +5062,75 @@ function userSelectBasenameMount(next: string | null) {
   syncMountSelectorUi()
   const q =
     pendingBefore?.query ?? (searchMode === 'basename' ? searchQuery : '')
+  if (
+    !q &&
+    next !== null &&
+    (pendingBefore !== null ||
+      unresolvedBefore !== null ||
+      currentUrlScoped)
+  ) {
+    // Empty-query scope replacement (#302 P2): explicitly choosing a verified
+    // non-empty mount while restoring/replacing an existing scoped URL (or an
+    // unresolved/pending literal intent) must atomically record the new literal
+    // mount + exact pin, never leave the old URL to resurrect on reload and
+    // never clear an unresolved prompt into an unscoped welcome. No basename
+    // request is sent before the user submits a query.
+    const requestedPin =
+      pendingBefore?.pin ??
+      unresolvedBefore?.pin ??
+      (currentParams.get('snapshot_id') || null) ??
+      viewPinnedSnapshotId ??
+      (snapshotId || null)
+    const replacementUrlState: UrlState = {
+      mode: 'basename',
+      mount: next,
+      ...(requestedPin ? { snapshot: requestedPin } : {}),
+    }
+    if (requestedPin !== null && requestedPin === snapshotId && catalog) {
+      invalidateAllSearchUiForScopeChange()
+      searchMode = 'basename'
+      searchModeEl.value = 'basename'
+      syncSymbolQualifiedContainerInput()
+      searchInput.value = ''
+      searchQuery = ''
+      searchContainer = ''
+      searchMount = null
+      searchPin = snapshotId
+      searchOffset = 0
+      searchShown = 0
+      searchPending = null
+      recordState(replacementUrlState, 'push')
+      currentPath = null
+      clearXref()
+      clearSpanDecorations()
+      show('welcome')
+      resultsEl.replaceChildren()
+      syncMountSelectorUi()
+      return
+    }
+    // Exact pin is still missing or unavailable: keep the new literal mount and
+    // existing exact pin intent in the URL/reason and keep the explicit
+    // unresolved state rather than silently degrading to unscoped.
+    if (requestedPin !== null) recordState(replacementUrlState, 'push')
+    showBasenameMountScopeUnavailable({
+      q: '',
+      mount: next,
+      pin: requestedPin,
+      reason:
+        requestedPin === null
+          ? 'scoped exact filename URL is missing the exact snapshot_id pin'
+          : `pinned snapshot ${requestedPin} does not match the loaded snapshot ${snapshotId || '(none)'}`,
+      urlState: replacementUrlState,
+    })
+    return
+  }
   if (q) {
     void runSearch(q, true, 'basename')
   } else {
     invalidateAllSearchUiForScopeChange()
-    const currentParams = new URLSearchParams(location.search)
     const clearingScopedUrl =
       next === null &&
-      currentParams.has('mount') &&
-      normalizeSearchMode(currentParams.get('mode')) === 'basename'
+      currentUrlScoped
     // Empty-query verified scoped URLs hide/welcome results; clearing scope
     // must still remove stale mount from the URL instead of leaving reload to
     // resurrect the old scope. Unresolved empty-clears keep pure `/` welcome.

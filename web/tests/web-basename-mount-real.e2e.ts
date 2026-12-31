@@ -1736,4 +1736,76 @@ test.describe.serial('real Git/TCP/Chromium Web exact-basename explicit mount se
     expect(reqs.at(-1)!.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
     expect(new URL(page.url()).searchParams.get('mount')).toBe(MOUNT_UNICODE)
   })
+
+  test('empty-query scoped URL replacement records new literal mount + exact pin and survives reload from verified and unresolved prompts (#302 P2)', async ({
+    page,
+  }) => {
+    // Real Git/TCP: start from an empty-query verified scoped URL for mount a,
+    // select mount b explicitly (zero basename request), reload, then submit
+    // shared.c; the single scoped request and rendered path must be mount b,
+    // not the previous mount resurrected from the stale URL.
+    const records = recordApiRequests(page)
+    await page.goto(
+      `${serverB!.url}/?mode=basename&snapshot_id=${encodeURIComponent(fixture.genB)}&mount=${encodeURIComponent(MOUNT_PARENT)}`,
+    )
+    await expect(page.locator('#search-mount')).toHaveValue(MOUNT_PARENT)
+    await expect(page.locator('#search')).toHaveValue('')
+    expect(recordsOf(records, '/api/v1/files/basename')).toHaveLength(0)
+    await page.locator('#search-mount').selectOption(MOUNT_OTHER)
+    await expect(page.locator('#search-mount')).toHaveValue(MOUNT_OTHER)
+    await page.waitForTimeout(120)
+    expect(recordsOf(records, '/api/v1/files/basename')).toHaveLength(0)
+    let replaced = new URL(page.url())
+    expect(replaced.searchParams.get('mode')).toBe('basename')
+    expect(replaced.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(replaced.searchParams.get('mount')).toBe(MOUNT_OTHER)
+    expect(replaced.searchParams.has('q')).toBe(false)
+    await page.reload()
+    await expect(page.locator('#search-mount')).toHaveValue(MOUNT_OTHER)
+    expect(new URL(page.url()).searchParams.get('mount')).toBe(MOUNT_OTHER)
+    await page.locator('#search').fill('shared.c')
+    await page.locator('#search').press('Enter')
+    await expect(page.locator('.basename-hit .tx')).toHaveText([
+      `${MOUNT_OTHER}/src/shared.c`,
+    ])
+    let sent = recordsOf(records, '/api/v1/files/basename')
+    expect(sent).toHaveLength(1)
+    expect(sent[0].url.searchParams.get('mount')).toBe(MOUNT_OTHER)
+    expect(sent[0].url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(sent[0].url.searchParams.get('basename')).toBe('shared.c')
+
+    // Empty-query unresolved prompt (uncaptured mount): selecting a valid
+    // mount replaces the prompt and persists the new literal mount + exact pin;
+    // reload then submits scoped to the replacement, never unscoped.
+    const beforeUnresolved = sent.length
+    await page.goto(
+      `${serverB!.url}/?mode=basename&snapshot_id=${encodeURIComponent(fixture.genB)}&mount=not-captured`,
+    )
+    await expect(page.locator('.basename-mount-unavailable')).toBeVisible()
+    await expect(page.locator('#search-mount')).toHaveValue('')
+    await page.locator('#search-mount').selectOption(MOUNT_NESTED)
+    await expect(page.locator('.basename-mount-unavailable')).toHaveCount(0)
+    await expect(page.locator('#search-mount')).toHaveValue(MOUNT_NESTED)
+    await page.waitForTimeout(120)
+    expect(recordsOf(records, '/api/v1/files/basename')).toHaveLength(
+      beforeUnresolved,
+    )
+    replaced = new URL(page.url())
+    expect(replaced.searchParams.get('mode')).toBe('basename')
+    expect(replaced.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(replaced.searchParams.get('mount')).toBe(MOUNT_NESTED)
+    expect(replaced.searchParams.has('q')).toBe(false)
+    await page.reload()
+    await expect(page.locator('#search-mount')).toHaveValue(MOUNT_NESTED)
+    await page.locator('#search').fill('shared.c')
+    await page.locator('#search').press('Enter')
+    await expect(page.locator('.basename-hit .tx')).toHaveText([
+      `${MOUNT_NESTED}/src/shared.c`,
+    ])
+    sent = recordsOf(records, '/api/v1/files/basename')
+    expect(sent).toHaveLength(beforeUnresolved + 1)
+    expect(sent.at(-1)!.url.searchParams.get('mount')).toBe(MOUNT_NESTED)
+    expect(sent.at(-1)!.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(sent.at(-1)!.url.searchParams.get('basename')).toBe('shared.c')
+  })
 })
