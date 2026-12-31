@@ -3935,6 +3935,7 @@ fn validate_relationship_neighborhood_response(
         ));
     }
     let mut node_depth: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut node_index: HashMap<i64, usize> = HashMap::new();
     let mut ordered_node_ids = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         let Some(node) = node.as_object() else {
@@ -3961,6 +3962,7 @@ fn validate_relationship_neighborhood_response(
                 "backend relationship neighborhood duplicate node {node_id}"
             )));
         }
+        node_index.insert(node_id, ordered_node_ids.len());
         ordered_node_ids.push(node_id);
     }
     if ordered_node_ids.first().copied() != Some(root_symbol_id)
@@ -3969,6 +3971,16 @@ fn validate_relationship_neighborhood_response(
         return Err(relationship_neighborhood_internal_error(
             "backend relationship neighborhood root node must be first at depth 0",
         ));
+    }
+    for pair in ordered_node_ids.windows(2) {
+        let left_depth = node_depth[&pair[0]];
+        let right_depth = node_depth[&pair[1]];
+        if left_depth > right_depth {
+            return Err(relationship_neighborhood_internal_error(format!(
+                "backend relationship neighborhood nodes must be in nondecreasing BFS discovery depth order: {} (depth {left_depth}) before {} (depth {right_depth})",
+                pair[0], pair[1]
+            )));
+        }
     }
 
     let edges = object
@@ -4006,6 +4018,7 @@ fn validate_relationship_neighborhood_response(
     ];
     let mut edge_ids = HashSet::new();
     let mut seen_parent = HashSet::new();
+    let mut edge_batches: Vec<(usize, i64, i64)> = Vec::new();
     for (index, edge) in edges.iter().enumerate() {
         let Some(edge) = edge.as_object() else {
             return Err(relationship_neighborhood_internal_error(format!(
@@ -4058,6 +4071,12 @@ fn validate_relationship_neighborhood_response(
                 "backend relationship neighborhood edge {relationship_id} endpoints must both be present in nodes"
             )));
         };
+        let (owner_id, other_id) = if direction == "outgoing" {
+            (source_id, target_id)
+        } else {
+            (target_id, source_id)
+        };
+        edge_batches.push((node_index[&owner_id], relationship_id, other_id));
         let _ = relationship_neighborhood_require_i64(
             edge.get("source_file_id"),
             &format!("edges[{index}].source_file_id"),
@@ -4239,6 +4258,57 @@ fn validate_relationship_neighborhood_response(
             "backend relationship neighborhood work.sqlite_vm_steps < expanded_nodes",
         ));
     }
+    // BFS output order is independently checkable without re-running BFS:
+    // edges are grouped by expanded node in node discovery order, each expanded
+    // node's batch has strictly ascending local relationship_id values (global
+    // ids need not ascend), and first appearance of each non-root endpoint in
+    // that edge order is exactly the node discovery order.
+    let mut previous_owner: Option<usize> = None;
+    let mut previous_local_relationship_id: Option<i64> = None;
+    let mut discovered_nodes: HashSet<i64> = HashSet::new();
+    discovered_nodes.insert(root_symbol_id);
+    let mut next_discovered_node = 1usize;
+    for (owner_index, relationship_id, other_id) in &edge_batches {
+        if *owner_index as u64 >= expanded_nodes {
+            return Err(relationship_neighborhood_internal_error(format!(
+                "backend relationship neighborhood edge {relationship_id} owner index {owner_index} >= expanded_nodes {expanded_nodes}"
+            )));
+        }
+        if let Some(previous_owner_index) = previous_owner {
+            if *owner_index < previous_owner_index {
+                return Err(relationship_neighborhood_internal_error(format!(
+                    "backend relationship neighborhood edge {relationship_id} owner index {owner_index} precedes previous batch owner index {previous_owner_index}"
+                )));
+            }
+            if *owner_index == previous_owner_index
+                && previous_local_relationship_id
+                    .is_some_and(|previous| *relationship_id <= previous)
+            {
+                return Err(relationship_neighborhood_internal_error(format!(
+                    "backend relationship neighborhood edge {relationship_id} is not strictly ascending after {previous_local_relationship_id:?} in expanded node batch {owner_index}"
+                )));
+            }
+        }
+        previous_owner = Some(*owner_index);
+        previous_local_relationship_id = Some(*relationship_id);
+        if discovered_nodes.insert(*other_id) {
+            if next_discovered_node >= ordered_node_ids.len()
+                || ordered_node_ids[next_discovered_node] != *other_id
+            {
+                return Err(relationship_neighborhood_internal_error(format!(
+                    "backend relationship neighborhood node discovery order mismatch: edge {relationship_id} discovers {other_id}, expected {:?}",
+                    ordered_node_ids.get(next_discovered_node)
+                )));
+            }
+            next_discovered_node += 1;
+        }
+    }
+    if next_discovered_node != ordered_node_ids.len() {
+        return Err(relationship_neighborhood_internal_error(format!(
+            "backend relationship neighborhood nodes not discovered in returned edge order: discovered {next_discovered_node} of {}",
+            ordered_node_ids.len()
+        )));
+    }
     if partial.is_null() {
         if unexpanded_nodes != 0 {
             return Err(relationship_neighborhood_internal_error(
@@ -4290,10 +4360,58 @@ fn validate_relationship_neighborhood_response(
                 "backend relationship neighborhood partial/work expanded/unexpanded mismatch",
             ));
         }
-        if reason == "node_budget" && nodes.len() as u64 != max_nodes {
-            return Err(relationship_neighborhood_internal_error(
-                "backend relationship neighborhood node_budget partial requires len(nodes)==max_nodes",
-            ));
+        match reason.as_str() {
+            "node_budget" => {
+                if nodes.len() as u64 != max_nodes {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood node_budget partial requires len(nodes)==max_nodes",
+                    ));
+                }
+                if edges.len() as u64 >= max_edges {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood node_budget partial requires len(edges)<max_edges",
+                    ));
+                }
+                if rows_evaluated != edges.len() as u64 + 1 {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood node_budget partial requires exactly one evaluated non-appended candidate edge",
+                    ));
+                }
+            }
+            "output_byte_budget" => {
+                if edges.len() as u64 >= max_edges {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood output_byte_budget partial requires len(edges)<max_edges",
+                    ));
+                }
+                if rows_evaluated != edges.len() as u64 + 1 {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood output_byte_budget partial requires exactly one evaluated non-appended candidate edge",
+                    ));
+                }
+            }
+            "edge_budget" => {
+                if edges.len() as u64 != max_edges {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood edge_budget partial requires len(edges)==max_edges",
+                    ));
+                }
+                if rows_evaluated != edges.len() as u64 {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood edge_budget partial requires all returned edges evaluated",
+                    ));
+                }
+                if rows_read != rows_evaluated + 1 {
+                    return Err(relationship_neighborhood_internal_error(
+                        "backend relationship neighborhood edge_budget partial requires one unevaluated lookahead row",
+                    ));
+                }
+            }
+            _ => {
+                return Err(relationship_neighborhood_internal_error(
+                    "backend relationship neighborhood partial.reason is invalid",
+                ));
+            }
         }
     }
     Ok(())

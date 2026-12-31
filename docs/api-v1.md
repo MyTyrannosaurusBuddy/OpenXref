@@ -3492,12 +3492,19 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   前缀且不冒充完整；unknown origin 与已知 handle 零匹配边返回完整 root-only
   200（`expanded_nodes=1`、`adjacency_queries=1`）。独立
   `check_relationship_neighborhood_data_semantics` 校验闭集/节点最小发现深度与
-  父边证据/边两端在节点集/origin 纯洁性/方向深度约束/精确 compact bytes/双侧
-  work 界（`expanded_nodes>=1`、`adjacency_queries==expanded_nodes`、
+  父边证据/BFS 顺序（节点 depth 非降、边按 expanded node discovery 顺序分批且组内
+  `relationship_id` 严格升序而不要求全局 ID 升序、非 root 节点首现顺序等于节点
+  discovery 顺序，保留 diamond/cycle/平行边与 incoming 方向）/边两端在节点集/
+  origin 纯洁性/方向深度约束/精确 compact bytes/双侧 work 界
+  （`expanded_nodes>=1`、`adjacency_queries==expanded_nodes`、
   `expanded+unexpanded==in-scope 非叶节点数`、`rows_evaluated<=rows_read<=
   expanded_nodes*(max_edges+1)`、`rows_evaluated>=len(edges)`、complete 时
   `unexpanded=0` 且 `rows_read==rows_evaluated`、`sqlite_vm_steps>=expanded_nodes`、
-  partial 与 work 展开计数一致、node_budget 时 `len(nodes)==max_nodes`）。
+  partial 与 work 展开计数一致）及 cap 专属必要条件（`node_budget`/
+  `output_byte_budget` 要求 `len(edges)<max_edges` 且恰多评价一条未加入候选边；
+  `edge_budget` 要求 `len(edges)==max_edges`、全部返回边已评价且恰有 1 条未评价
+  lookahead 行；`node_budget` 另外要求 `len(nodes)==max_nodes`；未知 origin 0/0
+  root-only 只能为 complete `partial=null`）。
 - **错误**：400 `bad_request`；404 `not_found`（未知 symbol_id）；409
   `snapshot_mismatch` 或 `relationship_origin_index_missing`（旧 format-22 缺
   Outgoing `idx_relationships_source_origin` / Incoming
@@ -7948,10 +7955,16 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     max_output_bytes/nodes/edges/partial/work/output_bytes`）并**直接作为
     `structuredContent` 与 `response`（无 wrapper，text JSON 相等）**，绝不二次计算、
     裁剪或伪造；节点 discovery order/root first/min depth、边 12 字段/origin 纯度/
-    两端节点存在/方向深度与父边证据、精确 compact core `output_bytes`、nullable
-    partial 与 work 计数/上下界/耦合（完整/节点/边/byte budget 与 root-only
-    67B exact cap/66B cap-1）均 fail-closed 校验；畸形/额外/缺失字段或局部可证
-    不符返回 typed internal，200 错 snapshot_id 返回 typed 409 `snapshot_mismatch`
+    两端节点存在/方向深度与父边证据、BFS 节点 depth 非降与边按 expanded node
+    discovery 顺序分批/组内局部 `relationship_id` 严格升序（不要求全局 ID 升序，
+    保留 diamond/cycle/平行边与 incoming 方向）/非 root 节点首现顺序等于节点
+    discovery 顺序、精确 compact core `output_bytes`、nullable partial 与 work
+    计数/上下界/耦合（完整/节点/边/byte budget 与 root-only 67B exact cap/66B
+    cap-1；`node_budget`/`output_byte_budget` 要求 `len(edges)<max_edges` 且恰多
+    评价一条未加入候选边，`edge_budget` 要求 `len(edges)==max_edges`、全部返回边
+    已评价且恰有 1 条未评价 lookahead 行，未知 origin 0/0 root-only 仅 complete
+    `partial=null`）均 fail-closed 校验；畸形/额外/缺失字段或局部可证不符返回
+    typed internal，200 错 snapshot_id 返回 typed 409 `snapshot_mismatch`
     + re-pin hint；未知 origin/handle、旧 format-22 缺 origin index typed 409 与
     其余后端 typed 400/404/409/503/500 原样透传并带 `_meta.http_status`/
     retryability，partial 绝不当完整。真实临时 Git+SCIP 两 origins 两固定快照、
@@ -7959,8 +7972,11 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     depth1/2、节点/边/byte K/K+1、67/66B、unknown origin work/partial、unknown
     handle、raw padded/whitespace/LF/CR/wrong pin 409、相邻 >2^53 exact IDs、
     Unicode/`+`/`%2B` origin 编码、old-format typed error/503、本地 malformed
-    零请求、mock 畸形响应 fail-closed）在
-    `crates/xref-cli/tests/mcp_relationship_neighborhood_serve.rs`；官方 SDK 1.27.0
+    零请求、mock 畸形响应、同组 13 正控/13 负控共享 fixture 与真实 depth=2 HTTP
+    派生顺序负控 fail-closed）在
+    `crates/xref-cli/tests/mcp_relationship_neighborhood_serve.rs`；Rust validator
+    与 Python helper 共用 `tools/fixtures/relationship-neighborhood-validator-parity.json`
+    做 parity 断言；官方 SDK 1.27.0
     真实调用/直连 HTTP 对拍与本地 400 零请求/错 pin 409/相邻 >2^53 ID/schema 校验
     同步于 `tools/verify_mcp_sdk_interop.py`；历史 report verifier 保留 23-tool
     档位并只对当前 24-tool clean binary 接受新工具集合。

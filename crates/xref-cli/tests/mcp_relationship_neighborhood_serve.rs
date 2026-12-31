@@ -999,6 +999,64 @@ impl McpClient {
     }
 }
 
+fn neighborhood_core_bytes(response: &Value) -> usize {
+    const NODE_FIELDS: [&str; 2] = ["symbol_id", "depth"];
+    const EDGE_FIELDS: [&str; 12] = [
+        "relationship_id",
+        "origin",
+        "source_symbol",
+        "target_symbol",
+        "source_symbol_id",
+        "target_symbol_id",
+        "source_file_id",
+        "source_file",
+        "is_reference",
+        "is_implementation",
+        "is_type_definition",
+        "is_definition",
+    ];
+    let object = response.as_object().unwrap();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"{\"root_symbol_id\":");
+    out.extend_from_slice(&serde_json::to_vec(&object["root_symbol_id"]).unwrap());
+    out.extend_from_slice(b",\"nodes\":[");
+    for (index, node) in object["nodes"].as_array().unwrap().iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        let node = node.as_object().unwrap();
+        out.push(b'{');
+        for (field_index, field) in NODE_FIELDS.iter().enumerate() {
+            if field_index > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(serde_json::to_string(field).unwrap().as_bytes());
+            out.push(b':');
+            out.extend_from_slice(&serde_json::to_vec(&node[*field]).unwrap());
+        }
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"],\"edges\":[");
+    for (index, edge) in object["edges"].as_array().unwrap().iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        let edge = edge.as_object().unwrap();
+        out.push(b'{');
+        for (field_index, field) in EDGE_FIELDS.iter().enumerate() {
+            if field_index > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(serde_json::to_string(field).unwrap().as_bytes());
+            out.push(b':');
+            out.extend_from_slice(&serde_json::to_vec(&edge[*field]).unwrap());
+        }
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    out.len()
+}
+
 fn assert_text_matches_structured(result: &Value) {
     let text = result["content"][0]["text"].as_str().unwrap();
     assert_eq!(
@@ -1296,6 +1354,75 @@ fn mcp_relationship_neighborhood_real_git_scip_http_parity_options_and_errors() 
     let full_bytes = full["output_bytes"].as_u64().unwrap();
     assert!(full_nodes > 1, "{full}");
     assert!(full_edges > 0, "{full}");
+    let full_nodes_array = full["nodes"].as_array().unwrap();
+    assert!(
+        full_nodes_array
+            .iter()
+            .any(|node| node["depth"].as_u64() == Some(1)),
+        "{full}"
+    );
+    assert!(
+        full_nodes_array
+            .iter()
+            .any(|node| node["depth"].as_u64() == Some(2)),
+        "{full}"
+    );
+    assert_eq!(
+        neighborhood_core_bytes(&full),
+        full["output_bytes"].as_u64().unwrap() as usize,
+        "{full}"
+    );
+
+    // Adjacent negative controls derived from the actual depth-2 HTTP result:
+    // keep nodes/edges/work/bytes internally consistent except for BFS order.
+    let assert_order_mutant_rejected = |label: &str, mutant: Value| {
+        let respond = mutant.clone();
+        let mock = MockBackend::start(move |_request| mock_json(200, "OK", &respond));
+        let mut mutant_client = McpClient::start(binary, &mock.url());
+        mutant_client.init();
+        let result = mutant_client.call_tool(
+            "openxref_relationship_neighborhood",
+            json!({
+                "snapshot_id": fx.gen_a,
+                "symbol_id": root,
+                "origin": ORIGIN_A,
+                "direction": "outgoing",
+                "depth": 2,
+                "max_nodes": 64,
+                "max_edges": 100,
+                "max_output_bytes": 262144,
+            }),
+        );
+        assert_eq!(result["result"]["isError"], true, "{label}: {result}");
+        assert_eq!(
+            result["result"]["structuredContent"]["code"], "internal",
+            "{label}: {result}"
+        );
+        assert_text_matches_structured(&result["result"]);
+        assert_eq!(mock.requests().len(), 1, "{label}");
+        let _ = mutant_client.finish();
+    };
+
+    let mut reversed_nonroot_nodes = full.clone();
+    {
+        let nodes = reversed_nonroot_nodes["nodes"].as_array_mut().unwrap();
+        let depth_one_indices: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node["depth"].as_u64() == Some(1))
+            .map(|(index, _)| index)
+            .collect();
+        assert!(depth_one_indices.len() >= 2, "{full}");
+        nodes.swap(depth_one_indices[0], depth_one_indices[1]);
+    }
+    reversed_nonroot_nodes["output_bytes"] =
+        json!(neighborhood_core_bytes(&reversed_nonroot_nodes));
+    assert_order_mutant_rejected("reversed_nonroot_nodes", reversed_nonroot_nodes);
+
+    let mut reversed_edges = full.clone();
+    reversed_edges["edges"].as_array_mut().unwrap().reverse();
+    reversed_edges["output_bytes"] = json!(neighborhood_core_bytes(&reversed_edges));
+    assert_order_mutant_rejected("reversed_edges", reversed_edges);
 
     // Node/edge/byte K and K-1 bounds: K completes, K-1 returns typed partial with
     // exact HTTP parity and never fabricated complete data.
@@ -1958,4 +2085,48 @@ fn mcp_relationship_neighborhood_typed_errors_and_malformed_payloads_fail_closed
         let _ = case_client.finish();
     }
     let _ = client.finish();
+}
+
+#[test]
+fn mcp_relationship_neighborhood_shared_validator_parity_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tools/fixtures/relationship-neighborhood-validator-parity.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        fixture["schema"],
+        "openxref-relationship-neighborhood-validator-parity-v1"
+    );
+    let cases = fixture["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 26);
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let accept = case["accept"].as_bool().unwrap();
+        let args = case["args"].clone();
+        let payload = case["payload"].clone();
+        let respond = payload.clone();
+        let mock = MockBackend::start(move |_request| mock_json(200, "OK", &respond));
+        let mut client = McpClient::start(binary, &mock.url());
+        client.init();
+        let result = client.call_tool("openxref_relationship_neighborhood", args);
+        if accept {
+            accepted += 1;
+            let structured = assert_success(&result);
+            assert_eq!(structured, &payload, "{name}: {result}");
+        } else {
+            rejected += 1;
+            assert_eq!(result["result"]["isError"], true, "{name}: {result}");
+            assert_eq!(
+                result["result"]["structuredContent"]["code"], "internal",
+                "{name}: {result}"
+            );
+            assert_text_matches_structured(&result["result"]);
+        }
+        assert_eq!(mock.requests().len(), 1, "{name}");
+        let _ = client.finish();
+    }
+    assert_eq!((accepted, rejected), (13, 13));
 }

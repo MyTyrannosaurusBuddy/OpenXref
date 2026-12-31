@@ -3179,14 +3179,26 @@ origin purity and both endpoints in nodes, exact compact UTF-8 core bytes of
 `{root_symbol_id,nodes,edges}`, closed 3-field partial and 7-field work
 (algorithm `sqlite_symbol_relationships_origin_index_bfs`). The independent
 `check_relationship_neighborhood_data_semantics` helper checks closed shapes,
-lower and upper measured-work bounds (`expanded_nodes>=1`, `expanded_nodes <=
-nodes.len()`, `adjacency_queries==expanded_nodes`, `expanded+unexpanded ==
-in-scope non-leaf nodes`, `rows_evaluated<=rows_read<=expanded*(max_edges+1)`,
+BFS order (nondecreasing node discovery depth, edges batched by expanded node in
+node discovery order with strictly ascending per-batch relationship_id without
+requiring global id order, first non-root endpoint appearance matching node
+discovery order, preserving diamond/cycle/parallel edges and incoming raw
+source->target orientation), lower and upper measured-work bounds
+(`expanded_nodes>=1`, `expanded_nodes <= nodes.len()`,
+`adjacency_queries==expanded_nodes`, `expanded+unexpanded == in-scope non-leaf
+nodes`, `rows_evaluated<=rows_read<=expanded*(max_edges+1)`,
 `rows_evaluated>=len(edges)`, complete `unexpanded=0` and
 `rows_read==rows_evaluated`, `sqlite_vm_steps>=expanded_nodes`, partial/work
-count equality, node_budget requiring nodes.len()==max_nodes) plus optional
-expected/requested oracle context; real raw SQLite/BFS parity lives in
-`crates/xref-server/tests/relationship_neighborhood.rs`.
+count equality), and cap-specific measured-work necessities (node_budget:
+`nodes.len()==max_nodes`, `edges.len()<max_edges`, exactly one evaluated
+non-appended candidate edge; output_byte_budget: `edges.len()<max_edges`,
+exactly one evaluated non-appended candidate edge; edge_budget:
+`edges.len()==max_edges`, all returned edges evaluated, exactly one unevaluated
+lookahead row) plus optional expected/requested oracle context; real raw
+SQLite/BFS parity lives in
+`crates/xref-server/tests/relationship_neighborhood.rs`, and the shared
+`tools/fixtures/relationship-neighborhood-validator-parity.json` fixture is
+checked by both this Python helper and the #296 MCP validator.
 `RelationshipNeighborhoodSchemaContractTest` validates schema/OpenAPI/codes,
 capabilities defaults 35/33/76 and that removing the relationship neighborhood
 feature/endpoint or changing its five limits is rejected. Scope is default

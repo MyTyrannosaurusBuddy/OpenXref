@@ -67,15 +67,23 @@ shared admission worker 执行，pin mismatch 409 优先于其他字段校验；
 `adjacency_queries=1`、`candidate_rows_read=evaluated=0`，不是部分/空错误。
 
 独立 `check_relationship_neighborhood_data_semantics`（`tools/test_api_v1_schema.py`）
-校验闭集/类型/范围、节点发现顺序与最小深度/父边证据、边端点存在/origin 纯度/
-方向深度约束、精确 compact bytes、双侧 work 下上界（`expanded_nodes>=1`、
-`expanded<=len(nodes)`、`adjacency_queries==expanded_nodes`、
-`expanded+unexpanded==in-scope 非叶节点数`、`rows_evaluated<=rows_read<=
-expanded_nodes*(max_edges+1)`、`rows_evaluated>=len(edges)`、complete 时
-`unexpanded=0` 且 `rows_read==rows_evaluated`、zero-edge complete 零行读取、
-`sqlite_vm_steps>=expanded_nodes`、partial/work 计数一致、node_budget 节点窗口
-填满）及 optional expected/requested oracle context；不认证 SQLite/Git
-provenance（真实测试用独立 raw SQLite/BFS oracle）。
+校验闭集/类型/范围、节点 discovery order/最小深度与父边证据、BFS 顺序契约
+（节点 depth 非降；边按 expanded node 节点 discovery 顺序分批且组内
+`relationship_id` 严格升序，不要求全局 ID 升序；各非 root 节点在返回边序列中
+的首次出现顺序等于节点 discovery 顺序；保留 diamond/cycle/平行边与 incoming
+原 source→target 方向）、边端点存在/origin 纯度/方向深度约束、精确 compact
+bytes、双侧 work 下上界（`expanded_nodes>=1`、`expanded<=len(nodes)`、
+`adjacency_queries==expanded_nodes`、`expanded+unexpanded==in-scope 非叶节点数`、
+`rows_evaluated<=rows_read<=expanded_nodes*(max_edges+1)`、
+`rows_evaluated>=len(edges)`、complete 时 `unexpanded=0` 且
+`rows_read==rows_evaluated`、zero-edge complete 零行读取、
+`sqlite_vm_steps>=expanded_nodes`、partial/work 计数一致）及 cap 专属必要条件
+（`node_budget`：`len(nodes)==max_nodes`、`len(edges)<max_edges` 且恰多评价
+一条未加入候选边；`output_byte_budget`：`len(edges)<max_edges` 且恰多评价
+一条未加入候选边；`edge_budget`：`len(edges)==max_edges`、全部返回边已评价且
+恰有 1 条未评价 lookahead 行；未知 origin 的 0/0 root-only 只能是 complete
+`partial=null`）及 optional expected/requested oracle context；不认证
+SQLite/Git provenance（真实测试用独立 raw SQLite/BFS oracle）。
 
 ## 错误映射（全部脱敏，无 SQL/路径/账号/机器配置）
 
@@ -145,5 +153,9 @@ Rust validator fail-closed 镜像 `check_relationship_neighborhood_data_semantic
 padded/whitespace/LF/CR pin 409、相邻 `2^53` vs `2^53+1` exact IDs、Unicode/`+`/
 `%2B` origin 编码、old-format typed error/503、本地 malformed 零请求、mock 畸形
 响应 fail-closed）在 `crates/xref-cli/tests/mcp_relationship_neighborhood_serve.rs`；
-官方 SDK 1.27.0 真实调用/直连 HTTP 对拍及历史 23/24-tool 库存档位在
-`tools/verify_mcp_sdk_interop.py` / `tools/verify_mcp_real_project_report.py`。
+Rust validator 与 Python helper 共用
+`tools/fixtures/relationship-neighborhood-validator-parity.json`（13 正控/13 负控）
+做同组 fixture 判定 parity 断言；真实 depth=2 HTTP 响应另派生逆序非 root 节点/
+逆序 raw edge 数组的相邻负控。官方 SDK 1.27.0 真实调用/直连 HTTP 对拍及历史
+23/24-tool 库存档位在 `tools/verify_mcp_sdk_interop.py` /
+`tools/verify_mcp_real_project_report.py`。

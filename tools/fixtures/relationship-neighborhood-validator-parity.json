@@ -1,0 +1,1880 @@
+{
+  "schema": "openxref-relationship-neighborhood-validator-parity-v1",
+  "cases": [
+    {
+      "name": "complete_depth2_outgoing",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          },
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 3,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 11,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 3,
+          "candidate_rows_evaluated": 3,
+          "sqlite_vm_steps": 120
+        },
+        "output_bytes": 1044
+      }
+    },
+    {
+      "name": "complete_depth2_outgoing_non_global_ids",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 100,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 101,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 5,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 11,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 3,
+          "candidate_rows_evaluated": 3,
+          "sqlite_vm_steps": 120
+        },
+        "output_bytes": 1049
+      }
+    },
+    {
+      "name": "complete_depth2_incoming",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "incoming",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "incoming",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 10",
+            "source_symbol_id": 11,
+            "target_symbol_id": 10,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          },
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 12",
+            "target_symbol": "raw target 10",
+            "source_symbol_id": 12,
+            "target_symbol_id": 10,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 3,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 13",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 13,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 3,
+          "candidate_rows_evaluated": 3,
+          "sqlite_vm_steps": 111
+        },
+        "output_bytes": 1044
+      }
+    },
+    {
+      "name": "complete_depth2_diamond_cycle_parallel",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          },
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 3,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 4,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 11,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 5,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 10",
+            "source_symbol_id": 11,
+            "target_symbol_id": 10,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 6,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 12",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 12,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 6,
+          "candidate_rows_evaluated": 6,
+          "sqlite_vm_steps": 200
+        },
+        "output_bytes": 1939
+      }
+    },
+    {
+      "name": "complete_zero_edge_unknown_origin",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-unknown@9",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-unknown@9",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          }
+        ],
+        "edges": [],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 0,
+          "candidate_rows_evaluated": 0,
+          "sqlite_vm_steps": 36
+        },
+        "output_bytes": 69
+      }
+    },
+    {
+      "name": "complete_exact_edge_cap",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 2,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 2,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          },
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 2,
+          "sqlite_vm_steps": 50
+        },
+        "output_bytes": 718
+      }
+    },
+    {
+      "name": "complete_zero_remaining_edge_probe",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 2,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 2,
+          "candidate_rows_read": 1,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 60
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "partial_node_budget_root_only",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 1,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 1,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          }
+        ],
+        "edges": [],
+        "partial": {
+          "reason": "node_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 1,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 30
+        },
+        "output_bytes": 69
+      }
+    },
+    {
+      "name": "partial_node_budget_with_edge",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 2,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 2,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "node_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 2,
+          "sqlite_vm_steps": 40
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "partial_edge_budget_lookahead",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "edge_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 35
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "partial_edge_budget_zero_remaining_probe",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "edge_budget",
+          "expanded_nodes": 2,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 2,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 2,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 45
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "partial_output_byte_budget_root_only_exact_cap",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 69
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 69,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          }
+        ],
+        "edges": [],
+        "partial": {
+          "reason": "output_byte_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 1,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 30
+        },
+        "output_bytes": 69
+      }
+    },
+    {
+      "name": "partial_output_byte_budget_with_edge_exact_cap",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 393
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 393,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "output_byte_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 2,
+          "sqlite_vm_steps": 40
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "reject_node_budget_zero_work",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 1,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 1,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          }
+        ],
+        "edges": [],
+        "partial": {
+          "reason": "node_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 0,
+          "candidate_rows_evaluated": 0,
+          "sqlite_vm_steps": 30
+        },
+        "output_bytes": 69
+      }
+    },
+    {
+      "name": "reject_edge_budget_zero_work",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          }
+        ],
+        "edges": [],
+        "partial": {
+          "reason": "edge_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 0,
+          "candidate_rows_evaluated": 0,
+          "sqlite_vm_steps": 30
+        },
+        "output_bytes": 69
+      }
+    },
+    {
+      "name": "reject_output_byte_budget_zero_work",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 69
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 69,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          }
+        ],
+        "edges": [],
+        "partial": {
+          "reason": "output_byte_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 0,
+          "candidate_rows_evaluated": 0,
+          "sqlite_vm_steps": 30
+        },
+        "output_bytes": 69
+      }
+    },
+    {
+      "name": "reject_edge_budget_without_lookahead",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "edge_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 1,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 35
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "reject_edge_budget_edges_below_cap",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 2,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 2,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "edge_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 35
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "reject_node_budget_edges_at_cap",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 2,
+        "max_edges": 1,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 2,
+        "max_edges": 1,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "node_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 2,
+          "sqlite_vm_steps": 40
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "reject_output_byte_budget_edges_at_cap",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 393
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 1,
+        "max_output_bytes": 393,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "output_byte_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 2,
+          "candidate_rows_evaluated": 2,
+          "sqlite_vm_steps": 40
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "reject_node_budget_missing_candidate_eval",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 2,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 2,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": {
+          "reason": "node_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 1,
+          "candidate_rows_evaluated": 1,
+          "sqlite_vm_steps": 40
+        },
+        "output_bytes": 393
+      }
+    },
+    {
+      "name": "reject_output_byte_budget_missing_candidate_eval",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 69
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 1,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 69,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          }
+        ],
+        "edges": [],
+        "partial": {
+          "reason": "output_byte_budget",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0
+        },
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 1,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 1,
+          "candidate_rows_read": 1,
+          "candidate_rows_evaluated": 0,
+          "sqlite_vm_steps": 30
+        },
+        "output_bytes": 69
+      }
+    },
+    {
+      "name": "reject_reversed_nonroot_nodes",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          },
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 3,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 11,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 3,
+          "candidate_rows_evaluated": 3,
+          "sqlite_vm_steps": 120
+        },
+        "output_bytes": 1044
+      }
+    },
+    {
+      "name": "reject_reversed_edge_array",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 3,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 11,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 3,
+          "candidate_rows_evaluated": 3,
+          "sqlite_vm_steps": 120
+        },
+        "output_bytes": 1044
+      }
+    },
+    {
+      "name": "reject_local_relationship_ids_descending",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          },
+          {
+            "relationship_id": 3,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 11,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 3,
+          "candidate_rows_evaluated": 3,
+          "sqlite_vm_steps": 120
+        },
+        "output_bytes": 1044
+      }
+    },
+    {
+      "name": "reject_owner_batch_interleaved",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-parity",
+        "symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144
+      },
+      "payload": {
+        "snapshot_id": "gen-parity",
+        "root_symbol_id": 10,
+        "origin": "producer-a@1",
+        "direction": "outgoing",
+        "depth": 2,
+        "max_nodes": 64,
+        "max_edges": 100,
+        "max_output_bytes": 262144,
+        "nodes": [
+          {
+            "symbol_id": 10,
+            "depth": 0
+          },
+          {
+            "symbol_id": 11,
+            "depth": 1
+          },
+          {
+            "symbol_id": 12,
+            "depth": 1
+          },
+          {
+            "symbol_id": 13,
+            "depth": 2
+          }
+        ],
+        "edges": [
+          {
+            "relationship_id": 1,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 11",
+            "source_symbol_id": 10,
+            "target_symbol_id": 11,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": true
+          },
+          {
+            "relationship_id": 2,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 3,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 11",
+            "target_symbol": "raw target 13",
+            "source_symbol_id": 11,
+            "target_symbol_id": 13,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": false,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          },
+          {
+            "relationship_id": 4,
+            "origin": "producer-a@1",
+            "source_symbol": "raw source 10",
+            "target_symbol": "raw target 12",
+            "source_symbol_id": 10,
+            "target_symbol_id": 12,
+            "source_file_id": 7,
+            "source_file": "src/fixture.c",
+            "is_reference": true,
+            "is_implementation": false,
+            "is_type_definition": false,
+            "is_definition": false
+          }
+        ],
+        "partial": null,
+        "work": {
+          "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+          "expanded_nodes": 3,
+          "unexpanded_nodes": 0,
+          "adjacency_queries": 3,
+          "candidate_rows_read": 4,
+          "candidate_rows_evaluated": 4,
+          "sqlite_vm_steps": 150
+        },
+        "output_bytes": 1342
+      }
+    }
+  ]
+}

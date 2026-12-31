@@ -52810,14 +52810,25 @@ def check_relationship_neighborhood_data_semantics(
     non-empty NUL-free raw origin, direction, exact option ranges/defaults,
     node discovery order/uniqueness/minimum depth with parent evidence, raw
     edge identity/uniqueness/origin purity/endpoints-present/direction depth
-    constraints, exact recomputed compact UTF-8 core output_bytes, and both
-    upper and lower measured-work bounds: expanded_nodes >= 1, expanded <=
-    nodes, adjacency_queries == expanded_nodes, expanded+unexpanded == in-scope
-    non-leaf node count (unexpanded=0 when partial is null), rows_evaluated <=
-    rows_read <= expanded_nodes*(max_edges+1), rows_evaluated >= len(edges),
+    constraints, exact recomputed compact UTF-8 core output_bytes, BFS output
+    order (nondecreasing node discovery depth, expanded-prefix batches in node
+    discovery order, strictly ascending per-batch relationship_id without
+    requiring global id order, first edge appearance matching node discovery
+    order, with diamond/cycle/parallel edges and incoming source->target origin
+    orientation preserved), both upper and lower measured-work bounds:
+    expanded_nodes >= 1, expanded <= nodes, adjacency_queries ==
+    expanded_nodes, expanded+unexpanded == in-scope non-leaf node count
+    (unexpanded=0 when partial is null), rows_evaluated <= rows_read <=
+    expanded_nodes*(max_edges+1), rows_evaluated >= len(edges),
     rows_read==rows_evaluated when partial is null, partial/work expanded and
     unexpanded equality, sqlite_vm_steps >= expanded_nodes > 0, and
-    node_budget partial requiring nodes.len()==max_nodes. It also enforces
+    cap-specific measured-work necessities (node_budget: nodes.len()==max_nodes,
+    edges.len()<max_edges, exactly one evaluated non-appended candidate edge;
+    output_byte_budget: edges.len()<max_edges, exactly one evaluated
+    non-appended candidate edge; edge_budget: edges.len()==max_edges, all
+    returned edges evaluated, exactly one unevaluated lookahead row), so a
+    zero-work/empty partial or an unknown-origin complete root-only 0/0 result
+    cannot be conflated. It also enforces
     optional oracle/request context (expected/requested pin, symbol, origin,
     direction, options, nodes, edges, bytes, partial, work) without
     authenticating raw SQLite/Git provenance; real HTTP parity comes from the
@@ -52936,6 +52947,7 @@ def check_relationship_neighborhood_data_semantics(
             f"relationship neighborhood nodes {len(nodes)} > max_nodes {max_nodes}"
         )
     node_depth: dict[int, int] = {}
+    node_index: dict[int, int] = {}
     ordered_node_ids: list[int] = []
     for index, node in enumerate(nodes):
         if not isinstance(node, dict) or set(node) != RELATIONSHIP_NEIGHBORHOOD_NODE_FIELDS:
@@ -52954,11 +52966,18 @@ def check_relationship_neighborhood_data_semantics(
         if node_id in node_depth:
             raise AssertionError(f"relationship neighborhood duplicate node {node_id}")
         node_depth[node_id] = node_d
+        node_index[node_id] = len(ordered_node_ids)
         ordered_node_ids.append(node_id)
     if ordered_node_ids[0] != root_symbol_id or node_depth[root_symbol_id] != 0:
         raise AssertionError(
             f"relationship neighborhood root node must be first at depth 0: {nodes[:2]!r}"
         )
+    for left_id, right_id in zip(ordered_node_ids, ordered_node_ids[1:]):
+        if node_depth[left_id] > node_depth[right_id]:
+            raise AssertionError(
+                f"relationship neighborhood nodes must be in nondecreasing BFS discovery depth order: "
+                f"{left_id} (depth {node_depth[left_id]}) before {right_id} (depth {node_depth[right_id]})"
+            )
     if expected_nodes is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
         if nodes != expected_nodes:
             raise AssertionError(f"relationship neighborhood nodes mismatch: {nodes!r} != {expected_nodes!r}")
@@ -52970,6 +52989,7 @@ def check_relationship_neighborhood_data_semantics(
         )
     edge_ids: set[int] = set()
     seen_parent: set[int] = set()
+    edge_batches: list[tuple[int, int, int]] = []
     for index, edge in enumerate(edges):
         if not isinstance(edge, dict) or set(edge) != RELATIONSHIP_NEIGHBORHOOD_EDGE_FIELDS:
             raise AssertionError(
@@ -53009,6 +53029,9 @@ def check_relationship_neighborhood_data_semantics(
             raise AssertionError(
                 f"relationship neighborhood edge {relationship_id} endpoints {source_id}->{target_id} must both be present in nodes"
             )
+        owner_id = source_id if direction == "outgoing" else target_id
+        other_id = target_id if direction == "outgoing" else source_id
+        edge_batches.append((node_index[owner_id], relationship_id, other_id))
         source_file_id = _relationship_neighborhood_int(
             edge["source_file_id"],
             f"edges[{index}].source_file_id",
@@ -53141,6 +53164,54 @@ def check_relationship_neighborhood_data_semantics(
         raise AssertionError(
             f"relationship neighborhood work.sqlite_vm_steps {vm_steps} < expanded_nodes {expanded_nodes}"
         )
+    # BFS output order is independently checkable without re-running BFS:
+    # edges are grouped by expanded node in node discovery order, each expanded
+    # node's batch has strictly ascending local relationship_id values (global
+    # ids need not ascend), and first appearance of each non-root endpoint in
+    # that edge order is exactly the node discovery order.
+    previous_owner: int | None = None
+    previous_local_relationship_id: int | None = None
+    discovered_nodes: set[int] = {root_symbol_id}
+    next_discovered_node = 1
+    for owner_index, relationship_id, other_id in edge_batches:
+        if owner_index >= expanded_nodes:
+            raise AssertionError(
+                f"relationship neighborhood edge {relationship_id} owner index {owner_index} "
+                f">= expanded_nodes {expanded_nodes}"
+            )
+        if previous_owner is not None:
+            if owner_index < previous_owner:
+                raise AssertionError(
+                    f"relationship neighborhood edge {relationship_id} owner index {owner_index} "
+                    f"precedes previous batch owner index {previous_owner}"
+                )
+            if (
+                owner_index == previous_owner
+                and previous_local_relationship_id is not None
+                and relationship_id <= previous_local_relationship_id
+            ):
+                raise AssertionError(
+                    f"relationship neighborhood edge {relationship_id} is not strictly ascending "
+                    f"after {previous_local_relationship_id} in expanded node batch {owner_index}"
+                )
+        previous_owner = owner_index
+        previous_local_relationship_id = relationship_id
+        if other_id not in discovered_nodes:
+            discovered_nodes.add(other_id)
+            if (
+                next_discovered_node >= len(ordered_node_ids)
+                or ordered_node_ids[next_discovered_node] != other_id
+            ):
+                raise AssertionError(
+                    f"relationship neighborhood node discovery order mismatch: edge {relationship_id} "
+                    f"discovers {other_id}, expected {ordered_node_ids[next_discovered_node] if next_discovered_node < len(ordered_node_ids) else None}"
+                )
+            next_discovered_node += 1
+    if next_discovered_node != len(ordered_node_ids):
+        raise AssertionError(
+            f"relationship neighborhood nodes not discovered in returned edge order: "
+            f"discovered {next_discovered_node} of {len(ordered_node_ids)}"
+        )
     if partial is None:
         if unexpanded_nodes != 0:
             raise AssertionError(
@@ -53173,10 +53244,43 @@ def check_relationship_neighborhood_data_semantics(
             raise AssertionError(
                 f"relationship neighborhood partial/work expanded/unexpanded mismatch: {partial!r} vs expanded={expanded_nodes} unexpanded={unexpanded_nodes}"
             )
-        if reason == "node_budget" and len(nodes) != max_nodes:
-            raise AssertionError(
-                f"relationship neighborhood node_budget partial requires len(nodes)==max_nodes ({len(nodes)} vs {max_nodes})"
-            )
+        if reason == "node_budget":
+            if len(nodes) != max_nodes:
+                raise AssertionError(
+                    f"relationship neighborhood node_budget partial requires len(nodes)==max_nodes ({len(nodes)} vs {max_nodes})"
+                )
+            if len(edges) >= max_edges:
+                raise AssertionError(
+                    f"relationship neighborhood node_budget partial requires len(edges)<max_edges ({len(edges)} vs {max_edges})"
+                )
+            if rows_evaluated != len(edges) + 1:
+                raise AssertionError(
+                    f"relationship neighborhood node_budget partial requires exactly one evaluated "
+                    f"non-appended candidate edge ({rows_evaluated} vs len(edges)+1 {len(edges) + 1})"
+                )
+        elif reason == "output_byte_budget":
+            if len(edges) >= max_edges:
+                raise AssertionError(
+                    f"relationship neighborhood output_byte_budget partial requires len(edges)<max_edges ({len(edges)} vs {max_edges})"
+                )
+            if rows_evaluated != len(edges) + 1:
+                raise AssertionError(
+                    f"relationship neighborhood output_byte_budget partial requires exactly one evaluated "
+                    f"non-appended candidate edge ({rows_evaluated} vs len(edges)+1 {len(edges) + 1})"
+                )
+        elif reason == "edge_budget":
+            if len(edges) != max_edges:
+                raise AssertionError(
+                    f"relationship neighborhood edge_budget partial requires len(edges)==max_edges ({len(edges)} vs {max_edges})"
+                )
+            if rows_evaluated != len(edges):
+                raise AssertionError(
+                    f"relationship neighborhood edge_budget partial requires all returned edges evaluated ({rows_evaluated} vs {len(edges)})"
+                )
+            if rows_read != rows_evaluated + 1:
+                raise AssertionError(
+                    f"relationship neighborhood edge_budget partial requires one unevaluated lookahead row ({rows_read} vs {rows_evaluated + 1})"
+                )
     if expected_work is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
         if not isinstance(expected_work, dict):
             raise AssertionError(f"expected_work must be dict: {expected_work!r}")
@@ -81114,6 +81218,39 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
             "every non-GET method (including HEAD) is explicitly rejected with 405 Allow GET",
         ):
             self.assertIn(needle, schema_text)
+
+    def test_relationship_neighborhood_shared_validator_parity_fixture(self) -> None:
+        fixture_path = (
+            Path(__file__).resolve().parent
+            / "fixtures"
+            / "relationship-neighborhood-validator-parity.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            fixture["schema"],
+            "openxref-relationship-neighborhood-validator-parity-v1",
+        )
+        cases = fixture["cases"]
+        self.assertEqual(len(cases), 26)
+        seen_names: set[str] = set()
+        accepted = 0
+        rejected = 0
+        validate = VALIDATORS["relationship_neighborhood"]
+        for case in cases:
+            name = case["name"]
+            self.assertNotIn(name, seen_names)
+            seen_names.add(name)
+            payload = case["payload"]
+            with self.subTest(case=name):
+                if case["accept"]:
+                    accepted += 1
+                    validate.validate(payload)
+                    check_relationship_neighborhood_data_semantics(payload)
+                else:
+                    rejected += 1
+                    with self.assertRaises(AssertionError):
+                        check_relationship_neighborhood_data_semantics(payload)
+        self.assertEqual((accepted, rejected), (13, 13))
 
     def test_relationship_neighborhood_openapi_docs_and_capabilities_contract(self) -> None:
         spec = openapi_spec()
