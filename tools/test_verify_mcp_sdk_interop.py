@@ -79,9 +79,9 @@ class FixtureAndOracleTest(unittest.TestCase):
         self.assertEqual(self.files_a, M.build_fixture_files("A", self.marker))
         self.assertNotEqual(self.files_a, self.files_b)
 
-    def test_required_tool_inventory_is_twenty_four_with_relationship_neighborhood(self) -> None:
-        self.assertEqual(len(M.REQUIRED_TOOLS), 24)
-        self.assertEqual(len(set(M.REQUIRED_TOOLS)), 24)
+    def test_required_tool_inventory_is_twenty_five_with_mount_file_diff(self) -> None:
+        self.assertEqual(len(M.REQUIRED_TOOLS), 25)
+        self.assertEqual(len(set(M.REQUIRED_TOOLS)), 25)
         self.assertIn("openxref_file_history_pages", M.REQUIRED_TOOLS)
         self.assertIn("openxref_directory_history_pages", M.REQUIRED_TOOLS)
         self.assertIn("openxref_search_ast", M.REQUIRED_TOOLS)
@@ -91,6 +91,7 @@ class FixtureAndOracleTest(unittest.TestCase):
         self.assertIn("openxref_files_basename", M.REQUIRED_TOOLS)
         self.assertIn("openxref_symbol_details", M.REQUIRED_TOOLS)
         self.assertIn("openxref_relationship_neighborhood", M.REQUIRED_TOOLS)
+        self.assertIn("openxref_mount_file_diff", M.REQUIRED_TOOLS)
         self.assertEqual(M.HISTORY_PAGES_PATH, M.HISTORY_PAGES_DIR + "/file.txt")
         self.assertIn("+%[1]", M.HISTORY_PAGES_DIR)
         self.assertIn(b"return value + 4;", self.files_a["src/target.c"])
@@ -542,8 +543,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 24)
-        self.assertEqual(len(report["checks"]), 104)
+        self.assertEqual(report["tools"]["count"], 25)
+        self.assertEqual(len(report["checks"]), 106)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
@@ -555,6 +556,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["tools"]["files_basename_idempotent_hint"], True)
         self.assertIs(report["tools"]["symbol_details_idempotent_hint"], True)
         self.assertIs(report["tools"]["relationship_neighborhood_idempotent_hint"], True)
+        self.assertIs(report["tools"]["mount_file_diff_idempotent_hint"], True)
         self.assertEqual(report["tools"]["non_idempotent_tool_count"], 2)
         self.assertNotRegex(result.stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
         checks = {c["name"]: c for c in report["checks"]}
@@ -661,6 +663,8 @@ class RealBinarySmokeTest(unittest.TestCase):
             "typed_error_404_not_found",
             "relationship_neighborhood",
             "relationship_neighborhood_local_validation_and_typed_errors",
+            "mount_file_diff",
+            "mount_file_diff_local_validation_and_typed_errors",
         ):
             self.assertIn(required, checks)
             self.assertTrue(checks[required]["ok"])
@@ -855,6 +859,33 @@ class RealBinarySmokeTest(unittest.TestCase):
         )
         self.assertEqual(
             checks["relationship_neighborhood_local_validation_and_typed_errors"]["retryable"], False
+        )
+        self.assertEqual(checks["mount_file_diff"]["steps"], 4)
+        self.assertIs(checks["mount_file_diff"]["explicit_pair_each_step"], True)
+        self.assertEqual(checks["mount_file_diff"]["closed_fields"], 26)
+        self.assertIs(checks["mount_file_diff"]["same_blob_not_complete"], True)
+        self.assertIs(checks["mount_file_diff"]["partial_line_limit_not_unchanged"], True)
+        self.assertIs(checks["mount_file_diff"]["unicode_path_encoded_once"], True)
+        self.assertEqual(
+            checks["mount_file_diff_local_validation_and_typed_errors"]["local_http_requests"], 0
+        )
+        self.assertEqual(
+            checks["mount_file_diff_local_validation_and_typed_errors"]["local_case_count"], 24
+        )
+        self.assertIs(
+            checks["mount_file_diff_local_validation_and_typed_errors"]["wrong_swapped_padded_pin_409"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_diff_local_validation_and_typed_errors"]["uncaptured_404"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_diff_local_validation_and_typed_errors"]["mode_only_409"],
+            True,
+        )
+        self.assertEqual(
+            checks["mount_file_diff_local_validation_and_typed_errors"]["retryable"], False
         )
         self.assertEqual(checks["symbols_prefix_forwarded_literal_400"]["case_count"], 3)
         self.assertIs(checks["symbols_prefix_wrong_pin_409"]["pin_priority_with_invalid_prefix_and_limit"], True)

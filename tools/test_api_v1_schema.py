@@ -80779,6 +80779,38 @@ class MountFileDiffSchemaContractTest(unittest.TestCase):
         self.assertIn("check_file_diff_data_semantics", schema_text)
         self.assertIn("Never exposes local roots", schema_text)
 
+    def test_mount_file_diff_shared_validator_parity_fixture(self) -> None:
+        fixture_path = (
+            Path(__file__).resolve().parent
+            / "fixtures"
+            / "mount-file-diff-validator-parity.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            fixture["schema"],
+            "openxref-mount-file-diff-validator-parity-v1",
+        )
+        cases = fixture["cases"]
+        self.assertEqual(len(cases), 32)
+        seen_names: set[str] = set()
+        accepted = 0
+        rejected = 0
+        for case in cases:
+            name = case["name"]
+            self.assertNotIn(name, seen_names)
+            seen_names.add(name)
+            payload = case["payload"]
+            with self.subTest(case=name):
+                if case["accept"]:
+                    accepted += 1
+                    validate("mount_file_diff", payload)
+                    check_mount_file_diff_data_semantics(payload)
+                else:
+                    rejected += 1
+                    with self.assertRaises(AssertionError):
+                        check_mount_file_diff_data_semantics(payload)
+        self.assertEqual((accepted, rejected), (8, 24))
+
     def test_mount_file_diff_openapi_docs_and_capabilities_contract(self) -> None:
         spec = openapi_spec()
         path = spec["paths"]["/api/v1/file/mount-diff"]

@@ -182,3 +182,42 @@ xref serve -i <index> --bind 127.0.0.1 --snapshot <NEW_GENERATION> \
   schema/OpenAPI/语义 checker 正负控与 capabilities 独立耦合；现有
   `check_file_diff_data_semantics` 改为参数化预算并被投影复用，旧 #81/#240/#283
   默认行为/测试保持不变。
+
+## MCP sibling（#298，`openxref_mount_file_diff`）
+
+`xref mcp` 新增第 25 个只读本地工具 `openxref_mount_file_diff`，薄映射本文默认
+`GET /api/v1/file/mount-diff`；不改变 HTTP/库/索引/授权、旧 24 工具、context、
+CLI/Web/retained router，不做跨 mount/全仓 diff、pair 发现、自动换代/热切、
+自动重试/分页或单仓 `file/diff` fallback。严格闭集 schema：required 显式 raw
+非空 `old_snapshot_id`/`new_snapshot_id` 与 literal normalized workspace
+`path`（`mount/repo-relative`）；缺/空/纯空白/错类型 pin、非法 path（空/
+>4096 UTF-8 bytes/控制/NUL/反斜杠/绝对/穿越/`.`/`..`/空段）及未知字段本地 typed
+400 零 backend 请求；非空白 padded/wrong/swapped/CR/LF pin 原样一次编码转发，
+由后端返回 typed 409 `snapshot_mismatch`；path 字面量不 trim/不大小写/Unicode
+归一化/不二次 decode，一次 percent/form 编码；optional strict integer
+`max_output_bytes` 1..=1048576 default 262144、`max_lines` 1..=10000 default
+2000、`timeout_ms` 1..=30000 default 5000（`context_lines` 固定 3 不可传；省略
+不发送沿用 HTTP 默认，绝不 clamp；null/float/string/bool/array/object/越界本地
+400 零请求）。`additionalProperties=false`；每次结构合法调用恰一次 GET，无
+capability preflight、隐式 pin/自动 pair 发现、自动 re-pin/retry/fallback/分页
+或额外读取。200 响应完整闭集 26 字段直接作为 `structuredContent` 与 `response`
+（无 wrapper，text JSON 相等），不重造 diff 或猜测缺失历史；Rust validator 校验
+双 pin/workspace path 与 `mount + '/' + repo_relative_path` 身份、mount/project/
+recorded commit/old+new commit+blob/same_blob/OID/dynamic options/固定 diff_note、
+6 字段 hunk + 4 字段 line/header 数值/cursor/no_newline/EOF/顺序/行数/byte 下界、
+complete/truncated/shallow/incomplete_reasons 与 output/line/timeout/shallow cap
+耦合；`same_blob` 不等于完整，零 hunk partial 绝不报 unchanged/complete；200 错
+pair 映射 typed 409 `snapshot_mismatch` + re-pin hint，畸形/局部矛盾返回 typed
+internal，后端 typed 400/404/409/500/503 原样透传并带 `_meta.http_status`/
+retryability，错误不泄露 roots/mappings/Git stderr/主机路径。Rust validator 与
+Python `check_mount_file_diff_data_semantics` 共用
+`tools/fixtures/mount-file-diff-validator-parity.json`（8 正控/24 负控）做 parity
+断言；真实临时多仓 Git A/B/C、两同名相邻 mounts、#294 显式 operator pair、
+`xref serve`→记录 loopback TCP→stdio MCP 与直连 HTTP 完整 JSON 对拍（Unicode/
+空格/`+`/`%2B`/CRLF/no-final-LF、same_blob、真实 line_limit partial、mode-only/
+missing object/uncaptured/not_found、错/交换/padded pin、A=A 连续调用、旧 pin/
+dirty live 隔离、本地 malformed 零请求、每合法恰一 GET）在
+`crates/xref-cli/tests/mcp_mount_file_diff_serve.rs`；官方 SDK 1.27.0 独立多仓
+mount server fixture 真实调用/直连 HTTP 对拍与本地 400 零请求/错/交换/padded pin
+409/uncaptured 404/mode-only 409 校验同步于 `tools/verify_mcp_sdk_interop.py`；
+历史 report verifier 保留 24-tool 档位。

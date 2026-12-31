@@ -1,0 +1,1773 @@
+{
+  "schema": "openxref-mount-file-diff-validator-parity-v1",
+  "cases": [
+    {
+      "name": "complete_modified_defaults",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "same_blob_custom_options_aa",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-a",
+        "path": "mount-one/src/a.c",
+        "max_output_bytes": 1048576,
+        "max_lines": 10000,
+        "timeout_ms": 30000
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-a",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "1111111111111111111111111111111111111111",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "same_blob": true,
+        "context_lines": 3,
+        "max_output_bytes": 1048576,
+        "max_lines": 10000,
+        "timeout_ms": 30000,
+        "hunks": [],
+        "output_bytes": 0,
+        "line_count": 0,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "same_blob_shallow_incomplete",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "same_blob": true,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [],
+        "output_bytes": 0,
+        "line_count": 0,
+        "complete": false,
+        "truncated": false,
+        "shallow": true,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "complete_context_del_add_suffix",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 2,
+            "new_start": 1,
+            "new_lines": 2,
+            "header": "@@ -1,2 +1,2 @@ func",
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 1,
+                "new_line": 1,
+                "text": "same"
+              },
+              {
+                "kind": "deletion",
+                "old_line": 2,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 2,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 300,
+        "line_count": 3,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "zero_hunk_partial_line_limit",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c",
+        "max_lines": 1
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 1,
+        "timeout_ms": 5000,
+        "hunks": [],
+        "output_bytes": 4,
+        "line_count": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "line_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "zero_hunk_partial_output_byte_exact_cap",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c",
+        "max_output_bytes": 4
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 4,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [],
+        "output_bytes": 4,
+        "line_count": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "zero_hunk_partial_timeout",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [],
+        "output_bytes": 0,
+        "line_count": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "timeout_reached"
+        ]
+      }
+    },
+    {
+      "name": "complete_no_newline_marker",
+      "accept": true,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "no_newline",
+                "old_line": null,
+                "new_line": null,
+                "text": "No newline at end of file"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 210,
+        "line_count": 3,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_extra_root_field",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [],
+        "root": "/tmp/x"
+      }
+    },
+    {
+      "name": "reject_missing_mount_field",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_workspace_path_mismatch",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-two/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-two/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_repo_path_mismatch",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/b.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_recorded_commit_mismatch",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "3333333333333333333333333333333333333333",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_absolute_project_name",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "/abs/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_colon_mount",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount:one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_uppercase_oid",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_same_blob_contradiction",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_line_count_mismatch",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 1,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_hunk_header_field_mismatch",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 2,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -2,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_hunk_cursor_mismatch",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 2,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_context_only_hunk",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "context",
+                "old_line": 1,
+                "new_line": 1,
+                "text": "same"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 50,
+        "line_count": 1,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_zero_output_with_hunks",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 0,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_same_blob_with_hunks",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "same_blob": true,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 0,
+        "line_count": 0,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_empty_hunks_complete_different_blob",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [],
+        "output_bytes": 0,
+        "line_count": 0,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_complete_with_shallow_reason",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": true,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "reject_output_cap_wrong_bytes",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "reject_line_cap_zero_output",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [],
+        "output_bytes": 0,
+        "line_count": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "line_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "reject_equal_pins_different_commits",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-a",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-a",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_equal_commits_different_blobs",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "1111111111111111111111111111111111111111",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_no_newline_first",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "no_newline",
+                "old_line": null,
+                "new_line": null,
+                "text": "No newline at end of file"
+              },
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 220,
+        "line_count": 3,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_incomplete_reason_order",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "old"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": [
+          "line_limit_reached",
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "reject_lf_in_diff_text",
+      "accept": false,
+      "args": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "path": "mount-one/src/a.c"
+      },
+      "payload": {
+        "old_snapshot_id": "gen-a",
+        "new_snapshot_id": "gen-b",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "old_recorded_commit": "1111111111111111111111111111111111111111",
+        "new_recorded_commit": "2222222222222222222222222222222222222222",
+        "workspace_path": "mount-one/src/a.c",
+        "repo_relative_path": "src/a.c",
+        "path": "src/a.c",
+        "old_commit": "1111111111111111111111111111111111111111",
+        "new_commit": "2222222222222222222222222222222222222222",
+        "old_blob": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "same_blob": false,
+        "context_lines": 3,
+        "max_output_bytes": 262144,
+        "max_lines": 2000,
+        "timeout_ms": 5000,
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "header": "@@ -1,1 +1,1 @@",
+            "lines": [
+              {
+                "kind": "deletion",
+                "old_line": 1,
+                "new_line": null,
+                "text": "bad\nline"
+              },
+              {
+                "kind": "addition",
+                "old_line": null,
+                "new_line": 1,
+                "text": "new"
+              }
+            ]
+          }
+        ],
+        "output_bytes": 200,
+        "line_count": 2,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "diff_note": "bounded same-repository same-path text diff for two clean pinned commits; fixed 3-line context, myers algorithm, external diff and textconv disabled; only same-mode regular UTF-8 non-NUL blobs; no renames/moves/copies/additions/deletions/mode changes; same blob yields no hunks; shallow is explicit incomplete",
+        "incomplete_reasons": []
+      }
+    }
+  ]
+}

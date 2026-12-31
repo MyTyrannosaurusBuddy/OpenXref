@@ -44,7 +44,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   occurrence 触发既有 refs evidence budget partial（不修改 fixture 以外的任何
   行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 二十四工具精确
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 二十五工具精确
   列表/annotations/inputSchema（含 workspace mode、context 六分支（#264 新增
   `search` required string `q` + optional strict integer `limit` 1..=200
   default 100，无 item 级 `snapshot_id`/`root`/`offset`/`cursor`；#269 refs
@@ -68,7 +68,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `oneOf` 均 `additionalProperties=false`（首次 required `snapshot_id`/`path`
   + 可选 page_size 1..=100 default 20；续页仅 required `page_token` minLength 1；
   顶层属性并集四字段且无预算/cursor/root 字段；仅这两个单次消费分页工具
-  `idempotentHint=false`，其余 22 个工具保持 `idempotentHint=true`；#245 新增只读 `openxref_search_ast` 的 closed schema（required snapshot_id/q、optional limit 1..=500 default 500、optional opaque cursor）保持 `idempotentHint=true`；#247 新增只读 `openxref_include` 的 closed schema（required snapshot_id/path/target、optional integer line 0..=4294967295、optional boolean quoted default false，无 path/target minLength/maxLength）保持 `idempotentHint=true`；#249 新增只读 `openxref_file_symbols` 的 closed schema（required snapshot_id/path、optional strict u64 limit 0..=18446744073709551615 default 500、independent boolean include_variables/include_fields default false，closed #213 4/9 fields）保持 `idempotentHint=true`；#251 新增只读 `openxref_symbols_substring` 的 closed schema（required snapshot_id/substring、optional strict integer limit 1..=100 default 20）保持 `idempotentHint=true`；#253 新增只读 `openxref_files_basename` 的 closed schema（required snapshot_id/basename、optional strict exact 64-bit integer limit 1..=100 default 20，保留重复/非规范化 opaque path 与重复相同四字段投影）保持 `idempotentHint=true`；#289 新增只读 `openxref_symbol_details` 的 closed schema（required snapshot_id/signed i64 symbol_id、optional strict exact 64-bit integer location_limit 1..=100 default 20 / max_output_bytes 1..=262144 default 262144 / max_source_read_bytes 1..=67108864 default 8388608；`structuredContent` 直接等于 #286 闭集 24 字段，无 wrapper）保持 `idempotentHint=true`；#296 新增只读 `openxref_relationship_neighborhood` 的 closed schema（required raw non-empty snapshot_id / strict positive signed i64 symbol_id 1..=i64::MAX / raw origin / direction incoming|outgoing，optional strict integer depth 1..=2 default 1 / max_nodes 1..=64 default 64 / max_edges 1..=100 default 100 / max_output_bytes 1..=262144 default 262144；`structuredContent` 直接等于 #293 闭集 13 字段，无 wrapper）保持 `idempotentHint=true`），并计算
+  `idempotentHint=false`，其余 23 个工具保持 `idempotentHint=true`；#245 新增只读 `openxref_search_ast` 的 closed schema（required snapshot_id/q、optional limit 1..=500 default 500、optional opaque cursor）保持 `idempotentHint=true`；#247 新增只读 `openxref_include` 的 closed schema（required snapshot_id/path/target、optional integer line 0..=4294967295、optional boolean quoted default false，无 path/target minLength/maxLength）保持 `idempotentHint=true`；#249 新增只读 `openxref_file_symbols` 的 closed schema（required snapshot_id/path、optional strict u64 limit 0..=18446744073709551615 default 500、independent boolean include_variables/include_fields default false，closed #213 4/9 fields）保持 `idempotentHint=true`；#251 新增只读 `openxref_symbols_substring` 的 closed schema（required snapshot_id/substring、optional strict integer limit 1..=100 default 20）保持 `idempotentHint=true`；#253 新增只读 `openxref_files_basename` 的 closed schema（required snapshot_id/basename、optional strict exact 64-bit integer limit 1..=100 default 20，保留重复/非规范化 opaque path 与重复相同四字段投影）保持 `idempotentHint=true`；#289 新增只读 `openxref_symbol_details` 的 closed schema（required snapshot_id/signed i64 symbol_id、optional strict exact 64-bit integer location_limit 1..=100 default 20 / max_output_bytes 1..=262144 default 262144 / max_source_read_bytes 1..=67108864 default 8388608；`structuredContent` 直接等于 #286 闭集 24 字段，无 wrapper）保持 `idempotentHint=true`；#296 新增只读 `openxref_relationship_neighborhood` 的 closed schema（required raw non-empty snapshot_id / strict positive signed i64 symbol_id 1..=i64::MAX / raw origin / direction incoming|outgoing，optional strict integer depth 1..=2 default 1 / max_nodes 1..=64 default 64 / max_edges 1..=100 default 100 / max_output_bytes 1..=262144 default 262144；`structuredContent` 直接等于 #293 闭集 13 字段，无 wrapper）保持 `idempotentHint=true`；#298 新增只读 `openxref_mount_file_diff` 的 closed schema（required raw non-empty old_snapshot_id/new_snapshot_id + literal workspace path mount/repo-relative、optional strict integer max_output_bytes 1..=1048576 default 262144 / max_lines 1..=10000 default 2000 / timeout_ms 1..=30000 default 5000，context_lines 固定 3；`structuredContent` 直接等于 #292 闭集 26 字段，无 wrapper）保持 `idempotentHint=true`），并计算
   schema digest。
 - 最终 JSON 报告输出边界递归脱敏（只作用于打印副本，不改 MCP 响应或真实
   HTTP 请求）：嵌套 error `details`/`message`/`target`/`expected` 中的 raw
@@ -339,9 +339,10 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
     http 外发文本），搜索与文件读取原值返回、仅两次请求、标记文件未创建、无
     额外命令/请求。
 - 所有成功调用的 `structuredContent` 与其 `content` text JSON 解码逐字段相等。
-- 工具发现当前为二十四工具（#249 起二十、#251 起二十一、#253 起二十二个
-  工具全部保留，并新增只读 `openxref_symbol_details`（#289）与只读
-  `openxref_relationship_neighborhood`（#296））；#178 起历史
+- 工具发现当前为二十五工具（#249 起二十、#251 起二十一、#253 起二十二个
+  工具全部保留，并新增只读 `openxref_symbol_details`（#289）、只读
+  `openxref_relationship_neighborhood`（#296）与只读
+  `openxref_mount_file_diff`（#298））；#178 起历史
   十七个新增只读 `openxref_directory_history_pages`，schema 两支 `oneOf` 均
   `additionalProperties=false`，首次只允许 snapshot_id/path/page_size，续页仅
   允许 page_token；#176 的 `openxref_file_history_pages` 保留同档；#174 实现
@@ -358,15 +359,17 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `e3ce794...`/`8f05066...`/`c6c61f8...`（旧 22-tool 报告不改写为 23）；
   #289/#293/#294/#295 21 个精确历史二十三档提交（如 `e37e413...`/
   `c6da53b...`/`8d57ac8...`/`71a088e...`，完整集合在 verifier）保持历史 23 档
-  （旧 23-tool 报告不改写为 24）；两个单次消费分页工具 annotations
-  `idempotentHint=false`（其余 22 个 true）；
+  （旧 23-tool 报告不改写为 24）；#296 精确历史二十四档提交
+  `d95eb82...`/`5b73ce6...` 保持历史 24 档（旧 24-tool 报告不改写为 25）；
+  两个单次消费分页工具 annotations `idempotentHint=false`（其余 23 个 true）；
   #160/#161 冻结归档保持十工具、#163 基线 `73e9e06...` 保持十一工具、#165 基线
   `2ebdf92...` 保持十二工具、#167 基线 `904bed80...`（及同档实现提交
   `c52a390...`）保持十三工具、#170 基线 `d9ad404...`（及同档实现提交
-  `cf28c0f...`）保持十四工具；其它当前 clean binary 为二十四工具（含
-  `openxref_symbol_details` 与 `openxref_relationship_neighborhood`），A/B 混合、
-  旧档冒充/错档或伪装均由 `tools/verify_mcp_real_project_report.py` 拒绝。
-- `openxref_search_ast`（#245）：真实 SDK 调用/opaque cursor 续页（limit 2→5）/错误 pin 409 与直连 `GET /api/v1/search/ast` 全字段对拍，缺 pin 本地 400 零请求；真实 Git A/B 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_search_ast_serve.rs` 覆盖。`openxref_symbol_details`（#289）：真实 SDK 调用 `openxref_symbol_details` 与直连 `GET /api/v1/symbols/details` 的闭集 24 字段 structuredContent 逐字段对拍，并覆盖本地结构 400 零请求、显式 location_limit 选项回显、错 pin 409 与转发 typed 400。`openxref_relationship_neighborhood`（#296）：真实 SDK 调用默认参数 / 显式 depth=2＋node/edge/output 选项 / 未知 Unicode+`+`/`%2B` origin，与直连 `GET /api/v1/symbols/relationship-neighborhood` 闭集 13 字段 structuredContent 逐字段对拍；覆盖本地结构 400 零请求、raw padded pin 409、pinned wrong pin 409 与 re-pin hint、相邻 `2^53`/`2^53+1` exact IDs 404 parity。`openxref_include`（#247）：真实 SDK 调用/省略 line 与 quoted 的 heuristic/line 不匹配的固定 invalid-occurrence reason/错误 pin 409 与直连 `GET /api/v1/include` 逐字段对拍，缺 pin 与本地非法结构 400 零请求；真实 Git A/B+SQLite/raw-blob oracle、64/65 候选、Java/Kotlin dotted heuristic（Kotlin 无 indexed occurrence 诚实标注）、显式 candidate file GET 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_include_serve.rs` 覆盖。
+  `cf28c0f...`）保持十四工具；其它当前 clean binary 为二十五工具（含
+  `openxref_symbol_details`、`openxref_relationship_neighborhood` 与
+  `openxref_mount_file_diff`），A/B 混合、旧档冒充/错档或伪装均由
+  `tools/verify_mcp_real_project_report.py` 拒绝。
+- `openxref_search_ast`（#245）：真实 SDK 调用/opaque cursor 续页（limit 2→5）/错误 pin 409 与直连 `GET /api/v1/search/ast` 全字段对拍，缺 pin 本地 400 零请求；真实 Git A/B 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_search_ast_serve.rs` 覆盖。`openxref_symbol_details`（#289）：真实 SDK 调用 `openxref_symbol_details` 与直连 `GET /api/v1/symbols/details` 的闭集 24 字段 structuredContent 逐字段对拍，并覆盖本地结构 400 零请求、显式 location_limit 选项回显、错 pin 409 与转发 typed 400。`openxref_relationship_neighborhood`（#296）：真实 SDK 调用默认参数 / 显式 depth=2＋node/edge/output 选项 / 未知 Unicode+`+`/`%2B` origin，与直连 `GET /api/v1/symbols/relationship-neighborhood` 闭集 13 字段 structuredContent 逐字段对拍；覆盖本地结构 400 零请求、raw padded pin 409、pinned wrong pin 409 与 re-pin hint、相邻 `2^53`/`2^53+1` exact IDs 404 parity。`openxref_mount_file_diff`（#298）：独立真实临时多仓 workspace fixture（两个同名相邻 mount `mount-one`/`mount-two`、固定 A/B 代、Unicode/空格/`+`/`%2B` 路径、unchanged、mode-only）启动显式 `--mount-diff-*` serve + 官方 SDK client；真实 SDK 调用默认 / Unicode path / `max_lines=1` 真实 partial / same_blob+自定义 options 与直连 `GET /api/v1/file/mount-diff` 闭集 26 字段 structuredContent 逐字段对拍；覆盖本地结构 400 零请求、错/交换/padded pin 409 + re-pin hint、未捕获 404、mode-only 409、每调用恰一 GET 与 workspace 路径脱敏。`openxref_include`（#247）：真实 SDK 调用/省略 line 与 quoted 的 heuristic/line 不匹配的固定 invalid-occurrence reason/错误 pin 409 与直连 `GET /api/v1/include` 逐字段对拍，缺 pin 与本地非法结构 400 零请求；真实 Git A/B+SQLite/raw-blob oracle、64/65 候选、Java/Kotlin dotted heuristic（Kotlin 无 indexed occurrence 诚实标注）、显式 candidate file GET 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_include_serve.rs` 覆盖。
 - 真实与 mock 明确区分：SDK 互操作脚本全程连接真实 `xref serve` 与真实
   `xref mcp`（仅使用临时合成 Git A/B fixture）；`openxref_file_history` 的
   401/404/409/500、空 partial/shallow、固定预算 `commit_scan_limit_reached`

@@ -735,6 +735,7 @@ class McpClient:
             "openxref_files_basename",
             "openxref_symbol_details",
             "openxref_relationship_neighborhood",
+            "openxref_mount_file_diff",
         }
         if names != expected_tools:
             raise WorkflowError(

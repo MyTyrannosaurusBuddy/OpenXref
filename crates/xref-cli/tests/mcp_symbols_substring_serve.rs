@@ -897,7 +897,7 @@ fn assert_symbols_substring_inventory(init: &Value, listed: &Value) {
         );
     }
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24, "exactly twenty-four read-only tools");
+    assert_eq!(tools.len(), 25, "exactly twenty-five read-only tools");
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -906,6 +906,7 @@ fn assert_symbols_substring_inventory(init: &Value, listed: &Value) {
         "openxref_workspace",
         "openxref_symbol_details",
         "openxref_relationship_neighborhood",
+        "openxref_mount_file_diff",
         "openxref_file",
         "openxref_xref",
         "openxref_refs",
