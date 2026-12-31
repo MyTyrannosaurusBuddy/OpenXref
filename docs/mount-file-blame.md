@@ -176,3 +176,49 @@ cargo clippy --locked -p xref-index -p xref-server -p xref-cli --all-targets -- 
   clone 或同 commit OID 的 alternate checkout 均 fail-closed。
 - 真实执行依赖本机 `git` >=2.45 与既有只读 adapter 保护；不提供隐式 fetch 或
   网络探测/写入。
+## MCP sibling（#299，`openxref_mount_file_blame`）
+
+`xref mcp` 新增第 26 个只读本地工具 `openxref_mount_file_blame`，薄映射本文默认
+`GET /api/v1/file/mount-blame`；不改变 HTTP/库/索引/授权、旧 25 工具、context、
+CLI/Web/retained router，不新增第二套 Git 语义，不做跨 mount/全仓归属、自动
+热切/部署或单仓 blame fallback。严格闭集 schema：required 显式 raw 非空
+`snapshot_id`、literal normalized workspace `path`（`mount/repo-relative`；非空、
+<=4096 UTF-8 bytes、无控制/NUL/反斜杠/绝对/穿越/`.`/`..`/空段）与 strict
+positive 1-based closed integer `start_line`/`end_line`（`end_line >= start_line`、
+span<=200，绝不 clamp）；fixed budgets max_lines=200/max_output_bytes=262144/
+timeout_ms=5000 不可传/覆盖。缺/空/纯空白/错类型 pin、非法 path、null/float/string/
+bool/负数/0/超 u64/反向/超 200 行及未知字段（含 root/repo/mount/project/commit/
+revision/budget/Git args）本地 typed 400 零 backend；非空白 padded/wrong/CR/LF/
+CURRENT pin 原样一次编码转发，由后端返回 typed 409 snapshot_mismatch；path 字面量
+不 trim/不大小写/Unicode 归一化/不二次 decode，一次 percent/form 编码，保留
+Unicode/空格/`+`/`%`/colon。`additionalProperties=false`；每次结构合法调用恰一次
+GET，无 capability preflight、隐式补 pin、自动 re-pin、retry、fallback、分页、
+额外请求或 live tree/HEAD/CURRENT/root 读取。
+
+200 响应对拍 #283 闭集 19 字段（snapshot_id/mount/project_name/recorded_commit/
+workspace_path/repo_relative_path/start_line/end_line/max_lines/max_output_bytes/
+timeout_ms/lines/output_bytes/complete/truncated/shallow/moves_copies_followed/
+attribution_note/incomplete_reasons）并直接作为 `structuredContent` 与
+`response`（无 wrapper，text JSON 相等）；fail-closed 校验 mount/project/commit/
+path/range/固定预算/4 字段 lines 连续覆盖/source_path 原样与 rename 保留/
+output_bytes 下界与 cap/complete/truncated/shallow/incomplete_reasons 耦合；
+partial/shallow/空 prefix 不压成 complete 空成功，未捕获/缺对象/越 EOF/旧 pin/
+未启用不当作成功；200 错 snapshot_id 返回 typed 409 snapshot_mismatch + re-pin
+hint，畸形/局部矛盾返回 typed internal，后端 typed 400/404/409/500/503 原样透传并
+带 `_meta.http_status`/retryability，不泄露 roots/授权映射/Git stderr/主机路径。
+
+测试：`crates/xref-cli/tests/mcp_mount_file_blame_serve.rs` 覆盖受控 mock 本地
+范围/路径/pin/未知字段/畸形响应与真实多仓 fixture（两同名相邻 mount、shallow/
+missing mounts、A/B+C/dirty、`--mount-blame-root` 独立授权不借用、Unicode/空格/
+`+`/`%2B`、CRLF/no-final-LF、rename、range/EOF/span=200、固定 output cap partial、
+错/旧/padded pin、未捕获/not_found/缺对象/provenance/授权/未启用、本地 malformed
+零 GET、恰一 GET、只读指纹、raw git blame porcelain/raw blob oracle 与直连 HTTP
+19 字段对拍）；Rust validator 与 Python `check_mount_blame_data_semantics` 共用
+`tools/fixtures/mount-file-blame-validator-parity.json`（8 正控/32 负控）做 parity
+断言；官方 SDK 1.27.0 独立多仓 mount-blame server 真实调用/直连 HTTP/raw oracle
+对拍与本地 400 零请求/错/padded/旧 pin 409/past-EOF 400/uncaptured/not_found/
+missing object/root-not-borrowed/disabled typed error 校验同步于
+`tools/verify_mcp_sdk_interop.py`；历史 report verifier 保留 #297/#298 的
+25-tool 历史档位并只对当前 26-tool clean binary 接受新工具集合。真实 Git 测试与
+受控 mock 明确分开：真实 fixture 覆盖上述 Git/HTTP/TCP/stdio 行为，mock 仅覆盖
+真实路由难以稳定触发的畸形 200 shape/本地 400/typed 500/503 等。

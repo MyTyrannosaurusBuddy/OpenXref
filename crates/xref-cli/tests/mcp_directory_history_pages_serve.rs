@@ -1239,7 +1239,7 @@ fn assert_tool_inventory_and_schema(init: &Value, listed: &Value) {
         );
     }
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 25, "exactly twenty-five read-only tools");
+    assert_eq!(tools.len(), 26, "exactly twenty-six read-only tools");
     let mut non_idempotent = 0usize;
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);

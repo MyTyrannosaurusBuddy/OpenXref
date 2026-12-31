@@ -3011,8 +3011,9 @@ loopback-only CLI flag `--mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT` (first
 normalized workspace-relative mount key, malformed/duplicate/relative
 rejected before bind/index load; `ServerOptions.mount_blame_roots` is
 independent from `mount_history_roots`). It is absent from the default
-router, default CLI `serve()` without the flag, retained HTTP, Web/MCP, and
-mount-history-only opt-in. Non-empty blame roots require a loopback `--bind`
+router, default CLI `serve()` without the flag, retained HTTP, Web UI, and
+mount-history-only opt-in; #299 adds only the explicit read-only MCP thin
+adapter `openxref_mount_file_blame` over this same opt-in route. Non-empty blame roots require a loopback `--bind`
 (IPv4/IPv6; wildcard/non-loopback fail before bind/index load) in CLI and
 programmatic `serve()`. Even when both mount routes are registered, each route
 uses only its own root list and cannot borrow the other's authorization; a
@@ -3075,10 +3076,13 @@ Real Git/TCP/oracle/zero-Git evidence lives in
 `mount_blame_serve_config.rs` (real `xref serve --mount-blame-root`
 subprocess four-mode CLI/loopback wiring), plus `docs/api-v1.md` §4.9.
 Supported scope is fixed-snapshot single-authorized-mount line-range blame
-only; explicit CLI opt-in exists (#285) but default enablement,
-Web/MCP/context/retained/hot-switch/cross-mount diff or blame/full-tree/
-automatic authorization remain disabled; relocated clones, same-OID alternate
-roots and Repo+shallow/promisor combinations remain unsupported.
+only; explicit CLI opt-in exists (#285) and #299 adds only the thin read-only
+MCP adapter `openxref_mount_file_blame` (closed 19-field pass-through, local
+typed 400 zero-GET validation, exactly one GET, no root/repo/commit/revision/
+Git args or live tree/HEAD/CURRENT reads); default enablement, Web UI/context/
+retained/hot-switch/cross-mount diff or blame/full-tree/automatic
+authorization remain disabled; relocated clones, same-OID alternate roots and
+Repo+shallow/promisor combinations remain unsupported.
 
 ## Explicit embedder fixed-pair opt-in fixed-snapshot single-authorized-mount file diff contract (#292)
 

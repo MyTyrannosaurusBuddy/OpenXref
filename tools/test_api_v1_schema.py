@@ -79608,6 +79608,38 @@ class MountBlameSchemaContractTest(unittest.TestCase):
         ):
             self.assertIn(needle, description)
 
+    def test_mount_blame_shared_validator_parity_fixture(self) -> None:
+        fixture_path = (
+            Path(__file__).resolve().parent
+            / "fixtures"
+            / "mount-file-blame-validator-parity.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            fixture["schema"],
+            "openxref-mount-file-blame-validator-parity-v1",
+        )
+        cases = fixture["cases"]
+        self.assertEqual(len(cases), 40)
+        seen_names: set[str] = set()
+        accepted = 0
+        rejected = 0
+        for case in cases:
+            name = case["name"]
+            self.assertNotIn(name, seen_names)
+            seen_names.add(name)
+            payload = case["payload"]
+            with self.subTest(case=name):
+                if case["accept"]:
+                    accepted += 1
+                    validate("mount_blame", payload)
+                    check_mount_blame_data_semantics(payload)
+                else:
+                    rejected += 1
+                    with self.assertRaises(AssertionError):
+                        check_mount_blame_data_semantics(payload)
+        self.assertEqual((accepted, rejected), (8, 32))
+
     def test_mount_blame_cli_docs_openapi_and_help_contract(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         api_doc = (ROOT / "docs" / "api-v1.md").read_text(encoding="utf-8")

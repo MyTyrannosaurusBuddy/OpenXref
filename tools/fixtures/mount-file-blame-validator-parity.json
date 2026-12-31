@@ -1,0 +1,1693 @@
+{
+  "schema": "openxref-mount-file-blame-validator-parity-v1",
+  "cases": [
+    {
+      "name": "complete_two_lines_with_renamed_source",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "complete_64_hex_oid_and_u64_max_coordinates",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 18446744073709551615,
+        "end_line": 18446744073709551615
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 18446744073709551615,
+        "end_line": 18446744073709551615,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 18446744073709551615,
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "source_path": "src/old name.c",
+            "original_line": 18446744073709551615
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "shallow_only_incomplete_full_range",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": false,
+        "truncated": false,
+        "shallow": true,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "output_cap_truncated_complete_record_prefix",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          }
+        ],
+        "output_bytes": 262144,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "timeout_truncated_empty_prefix",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [],
+        "output_bytes": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "timeout_reached"
+        ]
+      }
+    },
+    {
+      "name": "timeout_with_output_cap_zero_prefix",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [],
+        "output_bytes": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached",
+          "timeout_reached"
+        ]
+      }
+    },
+    {
+      "name": "shallow_plus_output_cap_truncated",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          }
+        ],
+        "output_bytes": 262144,
+        "complete": false,
+        "truncated": true,
+        "shallow": true,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached",
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "unicode_space_plus_percent_colon_path",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B:x.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B:x.c",
+        "repo_relative_path": "src/中文 空格+a+%2B:x.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/中文 空格+a+%2B:x.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/中文 空格+a+%2B:x.c",
+            "original_line": 2
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_extra_root_field",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [],
+        "root": "/host/abs"
+      }
+    },
+    {
+      "name": "reject_missing_mount_field",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_mount_colon",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount:one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount:one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_workspace_path_mismatch",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-two/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_repo_relative_path_not_normalized",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/../same.c",
+        "repo_relative_path": "src/../same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_absolute_project_name_posix",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "/tmp/local/repo",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_absolute_project_name_windows_drive",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "C:repo",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_absolute_project_name_unc",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "\\\\server\\share\\repo",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_empty_snapshot_id",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_uppercase_recorded_commit",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_recorded_commit_trailing_lf",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111\n",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_bad_max_lines",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 199,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_bad_max_output_bytes",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262143,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_bad_timeout_ms",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5001,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_start_line_zero",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 0,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_end_line_before_start_line",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 2,
+        "end_line": 1,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_range_span_over_200",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 201,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_line_extra_field",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1,
+            "extra": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_line_number_nonconsecutive",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 3,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_line_commit_uppercase",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_source_path_not_string",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": 5,
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_output_bytes_below_conservative_minimum",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 1,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_non_truncated_short_shallow",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          }
+        ],
+        "output_bytes": 200,
+        "complete": false,
+        "truncated": false,
+        "shallow": true,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "reject_complete_with_shallow_reason",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": true,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "reject_truncated_flag_mismatch",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_shallow_flag_mismatch",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": true,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_output_cap_wrong_bytes",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          }
+        ],
+        "output_bytes": 200,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "reject_output_cap_timeout_intermediate_bytes",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [],
+        "output_bytes": 200,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached",
+          "timeout_reached"
+        ]
+      }
+    },
+    {
+      "name": "reject_incomplete_reason_order",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          }
+        ],
+        "output_bytes": 262144,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "timeout_reached",
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "reject_duplicate_incomplete_reason",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [],
+        "output_bytes": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": [
+          "timeout_reached",
+          "timeout_reached"
+        ]
+      }
+    },
+    {
+      "name": "reject_moves_copies_followed_true",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": true,
+        "attribution_note": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "reject_attribution_note_changed",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/same.c",
+        "start_line": 1,
+        "end_line": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/same.c",
+        "repo_relative_path": "src/same.c",
+        "start_line": 1,
+        "end_line": 2,
+        "max_lines": 200,
+        "max_output_bytes": 262144,
+        "timeout_ms": 5000,
+        "lines": [
+          {
+            "line_number": 1,
+            "commit": "1111111111111111111111111111111111111111",
+            "source_path": "src/same.c",
+            "original_line": 1
+          },
+          {
+            "line_number": 2,
+            "commit": "2222222222222222222222222222222222222222",
+            "source_path": "src/old name.c",
+            "original_line": 10
+          }
+        ],
+        "output_bytes": 200,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "moves_copies_followed": false,
+        "attribution_note": "changed",
+        "incomplete_reasons": []
+      }
+    }
+  ]
+}

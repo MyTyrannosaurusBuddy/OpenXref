@@ -79,9 +79,9 @@ class FixtureAndOracleTest(unittest.TestCase):
         self.assertEqual(self.files_a, M.build_fixture_files("A", self.marker))
         self.assertNotEqual(self.files_a, self.files_b)
 
-    def test_required_tool_inventory_is_twenty_five_with_mount_file_diff(self) -> None:
-        self.assertEqual(len(M.REQUIRED_TOOLS), 25)
-        self.assertEqual(len(set(M.REQUIRED_TOOLS)), 25)
+    def test_required_tool_inventory_is_twenty_six_with_mount_file_blame(self) -> None:
+        self.assertEqual(len(M.REQUIRED_TOOLS), 26)
+        self.assertEqual(len(set(M.REQUIRED_TOOLS)), 26)
         self.assertIn("openxref_file_history_pages", M.REQUIRED_TOOLS)
         self.assertIn("openxref_directory_history_pages", M.REQUIRED_TOOLS)
         self.assertIn("openxref_search_ast", M.REQUIRED_TOOLS)
@@ -92,6 +92,7 @@ class FixtureAndOracleTest(unittest.TestCase):
         self.assertIn("openxref_symbol_details", M.REQUIRED_TOOLS)
         self.assertIn("openxref_relationship_neighborhood", M.REQUIRED_TOOLS)
         self.assertIn("openxref_mount_file_diff", M.REQUIRED_TOOLS)
+        self.assertIn("openxref_mount_file_blame", M.REQUIRED_TOOLS)
         self.assertEqual(M.HISTORY_PAGES_PATH, M.HISTORY_PAGES_DIR + "/file.txt")
         self.assertIn("+%[1]", M.HISTORY_PAGES_DIR)
         self.assertIn(b"return value + 4;", self.files_a["src/target.c"])
@@ -543,8 +544,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 25)
-        self.assertEqual(len(report["checks"]), 106)
+        self.assertEqual(report["tools"]["count"], 26)
+        self.assertEqual(len(report["checks"]), 108)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
@@ -557,6 +558,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["tools"]["symbol_details_idempotent_hint"], True)
         self.assertIs(report["tools"]["relationship_neighborhood_idempotent_hint"], True)
         self.assertIs(report["tools"]["mount_file_diff_idempotent_hint"], True)
+        self.assertIs(report["tools"]["mount_file_blame_idempotent_hint"], True)
         self.assertEqual(report["tools"]["non_idempotent_tool_count"], 2)
         self.assertNotRegex(result.stdout, r"(?i)(?:fhp1|dhp1)(?::|%3a)")
         checks = {c["name"]: c for c in report["checks"]}
@@ -665,6 +667,8 @@ class RealBinarySmokeTest(unittest.TestCase):
             "relationship_neighborhood_local_validation_and_typed_errors",
             "mount_file_diff",
             "mount_file_diff_local_validation_and_typed_errors",
+            "mount_file_blame",
+            "mount_file_blame_local_validation_and_typed_errors",
         ):
             self.assertIn(required, checks)
             self.assertTrue(checks[required]["ok"])
@@ -886,6 +890,58 @@ class RealBinarySmokeTest(unittest.TestCase):
         )
         self.assertEqual(
             checks["mount_file_diff_local_validation_and_typed_errors"]["retryable"], False
+        )
+        self.assertEqual(checks["mount_file_blame"]["steps"], 8)
+        self.assertEqual(checks["mount_file_blame"]["closed_fields"], 19)
+        self.assertIs(checks["mount_file_blame"]["raw_git_blame_porcelain_oracle"], True)
+        self.assertIs(checks["mount_file_blame"]["unicode_space_plus_percent_path_encoded_once"], True)
+        self.assertIs(checks["mount_file_blame"]["crlf_no_final_lf_raw_blob_verified"], True)
+        self.assertIs(checks["mount_file_blame"]["rename_source_path_verbatim"], True)
+        self.assertIs(checks["mount_file_blame"]["fixed_output_cap_partial"], True)
+        self.assertIs(checks["mount_file_blame"]["shallow_incomplete_not_complete"], True)
+        self.assertIs(checks["mount_file_blame"]["same_name_adjacent_mounts_distinct"], True)
+        self.assertIs(checks["mount_file_blame"]["dirty_live_isolated"], True)
+        self.assertIs(checks["mount_file_blame"]["exactly_one_get_each_call"], True)
+        self.assertEqual(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["local_http_requests"], 0
+        )
+        self.assertEqual(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["local_case_count"], 31
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["wrong_padded_old_pin_409"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["past_eof_400"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["uncaptured_404"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["not_found_404"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["missing_object_409"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["root_not_borrowed_409"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["disabled_typed_error"],
+            True,
+        )
+        self.assertIs(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["hint_mentions_repin"],
+            True,
+        )
+        self.assertEqual(
+            checks["mount_file_blame_local_validation_and_typed_errors"]["retryable"], False
         )
         self.assertEqual(checks["symbols_prefix_forwarded_literal_400"]["case_count"], 3)
         self.assertIs(checks["symbols_prefix_wrong_pin_409"]["pin_priority_with_invalid_prefix_and_limit"], True)
