@@ -443,6 +443,16 @@ fn fixture() -> Fixture {
         RENAMED_NEW_PATH,
         "int old_name(void) { return 0; }\n",
     );
+    // Keep the mode-only change clean on both platforms: Unix tracks the
+    // executable worktree bit, while Windows needs update-index to record it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_path = mount_one.join(MODE_ONLY_PATH);
+        let mut permissions = fs::metadata(&mode_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&mode_path, permissions).unwrap();
+    }
     git(&mount_one, &["add", "-A"]);
     git(&mount_one, &["update-index", "--chmod=+x", MODE_ONLY_PATH]);
     let date = "1700000301 +0000";
@@ -452,6 +462,11 @@ fn fixture() -> Fixture {
         &[("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)],
     );
     let commit_one_b = git(&mount_one, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(&mount_one, &["status", "--porcelain"]),
+        "",
+        "mount-one generation B worktree must stay clean on every platform"
+    );
 
     write(
         &mount_two,
