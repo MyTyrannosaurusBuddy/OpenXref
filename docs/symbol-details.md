@@ -411,3 +411,16 @@ source budget/错误/本地零请求及 mock 畸形负控由
 `crates/xref-cli/tests/mcp_symbol_details_serve.rs` 覆盖；`tools/verify_mcp_sdk_interop.py`
 同步 23-tool inventory、schema/annotations 与真实 SDK workflow，历史 22-tool
 报告继续按 #253 档位验证。
+
+## Web sibling（#291，固定快照选中符号的有界 details 面板）
+
+Web 在既有 Symbol prefix/substring/qualified 候选结果行提供显式可键盘访问的
+`Details` 操作与 `.symbol-details-panel` 面板，仅用户主动选择时向当前固定
+pin + 确切 symbol_id 发一次 `GET /api/v1/symbols/details`；按 capabilities
+endpoints 判断不可用，非安全整数/未知/409/typed 错误 fail closed；原样展示
+#286 nullable metadata、symbol/raw per-location role/origin/confidence、
+UTF-8 byte column 标签、三态与四种 partial reason/有界 returned/accessed/
+work/options，并绑定请求生命周期避免迟到响应覆盖。仅 Web 读取/展示与文档
+测试，不改 API/索引/授权/MCP/graph。详见 `docs/web-symbol-details.md`；
+hermetic `web/tests/web-symbol-details.spec.ts` 与真实 Git/SCIP 两 origins
+`web/tests/web-symbol-details-real.e2e.ts` 覆盖。

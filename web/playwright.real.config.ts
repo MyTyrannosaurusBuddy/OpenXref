@@ -32,6 +32,7 @@ export default defineConfig({
     '**/web-mount-search-real.e2e.ts',
     '**/web-mount-history-real.e2e.ts',
     '**/web-mount-blame-real.e2e.ts',
+    '**/web-symbol-details-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },

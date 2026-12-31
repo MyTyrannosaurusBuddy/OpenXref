@@ -185,6 +185,79 @@ interface SymbolLocationContext {
   line: number
   path: string
 }
+/** One bounded #286 location row from GET /api/v1/symbols/details. All fields
+ * are rendered as stored facts; CRLF/Unicode line/col remain 1-based UTF-8
+ * byte columns (never UTF-16). */
+interface SymbolDetailsLocation {
+  location_id: number
+  file_id: number
+  path: string
+  role: string
+  origin: string
+  confidence: string
+  start_byte: number
+  end_byte: number
+  line: number
+  col: number
+  end_line: number
+  end_col: number
+}
+type SymbolDetailsPartialReason =
+  | 'location_limit'
+  | 'output_byte_budget'
+  | 'source_read_budget'
+  | 'invalid_location_rows'
+interface SymbolDetailsPartial {
+  reason: SymbolDetailsPartialReason
+  location_rows_accessed: number
+  invalid_location_rows_skipped: number
+  locations_returned: number
+  has_more_location_rows: boolean
+}
+interface SymbolDetailsWork {
+  algorithm: string
+  symbol_rows_accessed: number
+  location_rows_accessed: number
+  candidate_rows_read: number
+  invalid_location_rows_skipped: number
+  locations_returned: number
+  has_more_location_rows: boolean
+  line_indexes_built: number
+  line_index_bytes_scanned: number
+  sqlite_vm_steps: number
+  output_bytes: number
+}
+type SymbolDetailsLocationsStatus =
+  | 'located'
+  | 'no_stored_locations'
+  | 'no_readable_location'
+/** Closed 24-field #286 successful details payload. */
+interface SymbolDetailsResponse {
+  snapshot_id: string
+  symbol_id: number
+  scheme: string
+  key: string
+  raw_symbol: string | null
+  lang: string
+  name: string
+  kind: string
+  container: string | null
+  signature: string | null
+  params: string | null
+  scope: string | null
+  origin: string
+  confidence: string
+  is_local: boolean
+  internal_linkage: boolean
+  locations: SymbolDetailsLocation[]
+  locations_status: SymbolDetailsLocationsStatus
+  partial: SymbolDetailsPartial | null
+  work: SymbolDetailsWork
+  output_bytes: number
+  location_limit: number
+  max_output_bytes: number
+  max_source_read_bytes: number
+}
 interface FileResponse {
   snapshot_id: string
   path: string
@@ -1445,6 +1518,9 @@ let symbolNamePrefixCapability = false
 let symbolNameSubstringCapability = false
 let symbolNameQualifiedCapability = false
 let symbolLocationCapability = false
+/** #286 selected-symbol details is advertised only in capabilities.endpoints
+ * (no feature key); absent/unknown capabilities never guess support. */
+let symbolDetailsCapability = false
 /** #143 exact_path refs filtering is opt-in and never emulated locally. */
 let refsExactPathCapability = false
 function symbolNamePrefixModeAvailable(): boolean {
@@ -1468,6 +1544,24 @@ let activeSymbolLocationRequest: {
   symbolId: number
   row: HTMLButtonElement
   loading: HTMLElement | null
+} | null = null
+/** Independent #291 symbol-details request/panel ownership. Opening/closing the
+ * details panel never changes the #105 location selection flow. */
+let symbolDetailsRequestSeq = 0
+let activeSymbolDetailsRequest: {
+  seq: number
+  snapshotId: string
+  symbolId: number
+  button: HTMLButtonElement
+  row: HTMLButtonElement
+  panel: HTMLElement
+} | null = null
+let currentSymbolDetailsPanel: {
+  panel: HTMLElement
+  button: HTMLButtonElement
+  snapshotId: string
+  symbolId: number
+  state: 'loading' | 'loaded' | 'error' | 'unavailable'
 } | null = null
 interface SymbolPrefixCandidateView {
   response: SymbolNamePrefixResponse
@@ -1727,6 +1821,7 @@ async function loadDirectoryPaginationCapability() {
   symbolNameSubstringCapability = false
   symbolNameQualifiedCapability = false
   symbolLocationCapability = false
+  symbolDetailsCapability = false
   refsExactPathCapability = false
   fileBlameCapability = null
   fileDiffCapability = null
@@ -1774,6 +1869,9 @@ async function loadDirectoryPaginationCapability() {
     symbolNameQualifiedCapability =
       caps.features?.symbol_name_qualified_top_k === true
     symbolLocationCapability = caps.features?.symbol_location_by_id === true
+    symbolDetailsCapability =
+      Array.isArray(caps.endpoints) &&
+      caps.endpoints.includes('/api/v1/symbols/details')
     refsExactPathCapability = caps.features?.refs_exact_path === true
     fileBlameCapability = caps.features?.file_blame === true
     fileDiffCapability = caps.features?.file_diff === true
@@ -1810,6 +1908,7 @@ async function loadDirectoryPaginationCapability() {
       symbolNameSubstringCapability = false
       symbolNameQualifiedCapability = false
       symbolLocationCapability = false
+      symbolDetailsCapability = false
       refsExactPathCapability = false
       fileBlameCapability = false
       fileDiffCapability = false
@@ -1837,6 +1936,7 @@ async function loadDirectoryPaginationCapability() {
     symbolNameSubstringCapability = false
     symbolNameQualifiedCapability = false
     symbolLocationCapability = false
+    symbolDetailsCapability = false
     refsExactPathCapability = false
     fileDiffCapability = false
     fileDiffPair = null
@@ -4323,7 +4423,7 @@ function renderSymbolPrefixSuggestions(res: SymbolNamePrefixResponse) {
     row.dataset.container = entry.container ?? ''
     row.setAttribute(
       'aria-label',
-      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
+      symbolCandidateLocateLabel(entry, res),
     )
     row.append(
       el('span', 'ln', entry.kind),
@@ -5212,6 +5312,1198 @@ function renderBasenamePrefixResults(res: FileBasenamePrefixResponse) {
   }
 }
 
+const SYMBOL_DETAILS_DEFAULT_LOCATION_LIMIT = 20
+const SYMBOL_DETAILS_DEFAULT_MAX_OUTPUT_BYTES = 262144
+const SYMBOL_DETAILS_DEFAULT_MAX_SOURCE_READ_BYTES = 8388608
+
+function symbolDetailsIsRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function symbolDetailsClosedKeys(
+  value: Record<string, unknown>,
+  keys: readonly string[],
+  label: string,
+) {
+  const actual = Object.keys(value)
+  if (
+    actual.length !== keys.length ||
+    keys.some((key) => !Object.prototype.hasOwnProperty.call(value, key))
+  ) {
+    throw new ApiError(
+      `symbol details ${label} does not have the closed required field set`,
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+}
+
+function symbolDetailsString(
+  value: Record<string, unknown>,
+  key: string,
+  label: string,
+): string {
+  const field = value[key]
+  if (typeof field !== 'string') {
+    throw new ApiError(
+      `symbol details ${label}.${key} is not a string`,
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  return field
+}
+
+function symbolDetailsNullableString(
+  value: Record<string, unknown>,
+  key: string,
+  label: string,
+): string | null {
+  const field = value[key]
+  if (field !== null && typeof field !== 'string') {
+    throw new ApiError(
+      `symbol details ${label}.${key} is neither string nor null`,
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  return field
+}
+
+function symbolDetailsBoolean(
+  value: Record<string, unknown>,
+  key: string,
+  label: string,
+): boolean {
+  const field = value[key]
+  if (typeof field !== 'boolean') {
+    throw new ApiError(
+      `symbol details ${label}.${key} is not a boolean`,
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  return field
+}
+
+function symbolDetailsSafeInteger(
+  value: unknown,
+  label: string,
+  min: number,
+  max: number,
+): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new ApiError(
+      `symbol details ${label} is not an exactly representable integer in range`,
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  return value
+}
+
+function symbolDetailsU32(value: unknown, label: string, min = 0): number {
+  return symbolDetailsSafeInteger(value, label, min, 4294967295)
+}
+
+function validateSymbolDetailsResponse(
+  raw: unknown,
+  expectedPin: string,
+  expectedSymbolId: number,
+): SymbolDetailsResponse {
+  if (!symbolDetailsIsRecord(raw)) {
+    throw new ApiError(
+      'symbol details response is not a JSON object',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  symbolDetailsClosedKeys(
+    raw,
+    [
+      'snapshot_id',
+      'symbol_id',
+      'scheme',
+      'key',
+      'raw_symbol',
+      'lang',
+      'name',
+      'kind',
+      'container',
+      'signature',
+      'params',
+      'scope',
+      'origin',
+      'confidence',
+      'is_local',
+      'internal_linkage',
+      'locations',
+      'locations_status',
+      'partial',
+      'work',
+      'output_bytes',
+      'location_limit',
+      'max_output_bytes',
+      'max_source_read_bytes',
+    ],
+    'response',
+  )
+  const snapshotId = symbolDetailsString(raw, 'snapshot_id', 'response')
+  if (snapshotId !== expectedPin) {
+    throw new SnapshotError('index snapshot changed; reload required')
+  }
+  const symbolId = symbolDetailsSafeInteger(
+    raw.symbol_id,
+    'response.symbol_id',
+    1,
+    Number.MAX_SAFE_INTEGER,
+  )
+  if (symbolId !== expectedSymbolId) {
+    throw new ApiError(
+      'symbol details response symbol_id does not match the selected candidate',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const scheme = symbolDetailsString(raw, 'scheme', 'response')
+  const key = symbolDetailsString(raw, 'key', 'response')
+  const rawSymbol = symbolDetailsNullableString(raw, 'raw_symbol', 'response')
+  const lang = symbolDetailsString(raw, 'lang', 'response')
+  const name = symbolDetailsString(raw, 'name', 'response')
+  const kind = symbolDetailsString(raw, 'kind', 'response')
+  const container = symbolDetailsNullableString(raw, 'container', 'response')
+  const signature = symbolDetailsNullableString(raw, 'signature', 'response')
+  const params = symbolDetailsNullableString(raw, 'params', 'response')
+  const scope = symbolDetailsNullableString(raw, 'scope', 'response')
+  const origin = symbolDetailsString(raw, 'origin', 'response')
+  const confidence = symbolDetailsString(raw, 'confidence', 'response')
+  const isLocal = symbolDetailsBoolean(raw, 'is_local', 'response')
+  const internalLinkage = symbolDetailsBoolean(
+    raw,
+    'internal_linkage',
+    'response',
+  )
+  const locationLimit = symbolDetailsSafeInteger(
+    raw.location_limit,
+    'response.location_limit',
+    1,
+    100,
+  )
+  if (locationLimit !== SYMBOL_DETAILS_DEFAULT_LOCATION_LIMIT) {
+    throw new ApiError(
+      'symbol details response echoed an unexpected location_limit',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const maxOutputBytes = symbolDetailsSafeInteger(
+    raw.max_output_bytes,
+    'response.max_output_bytes',
+    1,
+    262144,
+  )
+  if (maxOutputBytes !== SYMBOL_DETAILS_DEFAULT_MAX_OUTPUT_BYTES) {
+    throw new ApiError(
+      'symbol details response echoed an unexpected max_output_bytes',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const maxSourceReadBytes = symbolDetailsSafeInteger(
+    raw.max_source_read_bytes,
+    'response.max_source_read_bytes',
+    1,
+    67108864,
+  )
+  if (maxSourceReadBytes !== SYMBOL_DETAILS_DEFAULT_MAX_SOURCE_READ_BYTES) {
+    throw new ApiError(
+      'symbol details response echoed an unexpected max_source_read_bytes',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const outputBytes = symbolDetailsSafeInteger(
+    raw.output_bytes,
+    'response.output_bytes',
+    0,
+    262144,
+  )
+  if (outputBytes > maxOutputBytes) {
+    throw new ApiError(
+      'symbol details output_bytes exceeds max_output_bytes',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  if (!Array.isArray(raw.locations)) {
+    throw new ApiError(
+      'symbol details response.locations is not an array',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  if (raw.locations.length > locationLimit) {
+    throw new ApiError(
+      'symbol details response.locations exceeds location_limit',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const locations: SymbolDetailsLocation[] = []
+  let previousLocationId: number | null = null
+  for (let index = 0; index < raw.locations.length; index += 1) {
+    const item = raw.locations[index]
+    const label = `locations[${index}]`
+    if (!symbolDetailsIsRecord(item)) {
+      throw new ApiError(
+        `symbol details ${label} is not an object`,
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    symbolDetailsClosedKeys(
+      item,
+      [
+        'location_id',
+        'file_id',
+        'path',
+        'role',
+        'origin',
+        'confidence',
+        'start_byte',
+        'end_byte',
+        'line',
+        'col',
+        'end_line',
+        'end_col',
+      ],
+      label,
+    )
+    const locationId = symbolDetailsSafeInteger(
+      item.location_id,
+      `${label}.location_id`,
+      Number.MIN_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER,
+    )
+    if (previousLocationId !== null && locationId <= previousLocationId) {
+      throw new ApiError(
+        `symbol details ${label}.location_id is not strictly ascending`,
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    previousLocationId = locationId
+    const fileId = symbolDetailsSafeInteger(
+      item.file_id,
+      `${label}.file_id`,
+      Number.MIN_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER,
+    )
+    const locationPath = symbolDetailsString(item, 'path', label)
+    const role = symbolDetailsString(item, 'role', label)
+    const locationOrigin = symbolDetailsString(item, 'origin', label)
+    const locationConfidence = symbolDetailsString(item, 'confidence', label)
+    if (locationPath.length === 0 || role.length === 0) {
+      throw new ApiError(
+        `symbol details ${label}.path/role is empty`,
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    const startByte = symbolDetailsU32(item.start_byte, `${label}.start_byte`)
+    const endByte = symbolDetailsU32(item.end_byte, `${label}.end_byte`)
+    if (startByte >= endByte) {
+      throw new ApiError(
+        `symbol details ${label} start_byte is not less than end_byte`,
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    const line = symbolDetailsU32(item.line, `${label}.line`, 1)
+    const col = symbolDetailsU32(item.col, `${label}.col`, 1)
+    const endLine = symbolDetailsU32(item.end_line, `${label}.end_line`, 1)
+    const endCol = symbolDetailsU32(item.end_col, `${label}.end_col`, 1)
+    if (endLine < line || (endLine === line && endCol <= col)) {
+      throw new ApiError(
+        `symbol details ${label} has inconsistent line/col ordering`,
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    locations.push({
+      location_id: locationId,
+      file_id: fileId,
+      path: locationPath,
+      role,
+      origin: locationOrigin,
+      confidence: locationConfidence,
+      start_byte: startByte,
+      end_byte: endByte,
+      line,
+      col,
+      end_line: endLine,
+      end_col: endCol,
+    })
+  }
+  const locationsStatus = symbolDetailsString(raw, 'locations_status', 'response')
+  if (
+    locationsStatus !== 'located' &&
+    locationsStatus !== 'no_stored_locations' &&
+    locationsStatus !== 'no_readable_location'
+  ) {
+    throw new ApiError(
+      'symbol details response.locations_status is not a supported value',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  if (
+    (locationsStatus === 'located' && locations.length === 0) ||
+    (locationsStatus !== 'located' && locations.length > 0)
+  ) {
+    throw new ApiError(
+      'symbol details response.locations_status conflicts with locations length',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  if (!symbolDetailsIsRecord(raw.work)) {
+    throw new ApiError(
+      'symbol details response.work is not an object',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  symbolDetailsClosedKeys(
+    raw.work,
+    [
+      'algorithm',
+      'symbol_rows_accessed',
+      'location_rows_accessed',
+      'candidate_rows_read',
+      'invalid_location_rows_skipped',
+      'locations_returned',
+      'has_more_location_rows',
+      'line_indexes_built',
+      'line_index_bytes_scanned',
+      'sqlite_vm_steps',
+      'output_bytes',
+    ],
+    'work',
+  )
+  const algorithm = symbolDetailsString(raw.work, 'algorithm', 'work')
+  if (algorithm !== 'sqlite_symbol_details_locations_index') {
+    throw new ApiError(
+      'symbol details response.work.algorithm is unsupported',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const symbolRowsAccessed = symbolDetailsSafeInteger(
+    raw.work.symbol_rows_accessed,
+    'work.symbol_rows_accessed',
+    0,
+    1,
+  )
+  if (symbolRowsAccessed !== 1) {
+    throw new ApiError(
+      'symbol details response.work.symbol_rows_accessed is not 1',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const locationRowsAccessed = symbolDetailsSafeInteger(
+    raw.work.location_rows_accessed,
+    'work.location_rows_accessed',
+    0,
+    100,
+  )
+  if (locationRowsAccessed > locationLimit) {
+    throw new ApiError(
+      'symbol details response.work.location_rows_accessed exceeds location_limit',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const candidateRowsRead = symbolDetailsSafeInteger(
+    raw.work.candidate_rows_read,
+    'work.candidate_rows_read',
+    0,
+    101,
+  )
+  const invalidRowsSkipped = symbolDetailsSafeInteger(
+    raw.work.invalid_location_rows_skipped,
+    'work.invalid_location_rows_skipped',
+    0,
+    100,
+  )
+  if (invalidRowsSkipped > locationRowsAccessed) {
+    throw new ApiError(
+      'symbol details response.work.invalid_location_rows_skipped exceeds accessed',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const locationsReturned = symbolDetailsSafeInteger(
+    raw.work.locations_returned,
+    'work.locations_returned',
+    0,
+    100,
+  )
+  if (locationsReturned !== locations.length) {
+    throw new ApiError(
+      'symbol details response.work.locations_returned does not equal locations length',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const hasMore = symbolDetailsBoolean(
+    raw.work,
+    'has_more_location_rows',
+    'work',
+  )
+  if (candidateRowsRead !== locationRowsAccessed + (hasMore ? 1 : 0)) {
+    throw new ApiError(
+      'symbol details response.work.candidate_rows_read conflicts with accessed/has_more',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const lineIndexesBuilt = symbolDetailsSafeInteger(
+    raw.work.line_indexes_built,
+    'work.line_indexes_built',
+    0,
+    100,
+  )
+  const lineIndexBytesScanned = symbolDetailsSafeInteger(
+    raw.work.line_index_bytes_scanned,
+    'work.line_index_bytes_scanned',
+    0,
+    67108864,
+  )
+  if (lineIndexBytesScanned > maxSourceReadBytes) {
+    throw new ApiError(
+      'symbol details response.work.line_index_bytes_scanned exceeds max_source_read_bytes',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const sqliteVmSteps = symbolDetailsSafeInteger(
+    raw.work.sqlite_vm_steps,
+    'work.sqlite_vm_steps',
+    0,
+    Number.MAX_SAFE_INTEGER,
+  )
+  const workOutputBytes = symbolDetailsSafeInteger(
+    raw.work.output_bytes,
+    'work.output_bytes',
+    0,
+    262144,
+  )
+  if (workOutputBytes !== outputBytes) {
+    throw new ApiError(
+      'symbol details response.work.output_bytes does not equal top-level output_bytes',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  let partial: SymbolDetailsPartial | null = null
+  if (raw.partial !== null) {
+    if (!symbolDetailsIsRecord(raw.partial)) {
+      throw new ApiError(
+        'symbol details response.partial is neither object nor null',
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    symbolDetailsClosedKeys(
+      raw.partial,
+      [
+        'reason',
+        'location_rows_accessed',
+        'invalid_location_rows_skipped',
+        'locations_returned',
+        'has_more_location_rows',
+      ],
+      'partial',
+    )
+    const reason = symbolDetailsString(raw.partial, 'reason', 'partial')
+    if (
+      reason !== 'location_limit' &&
+      reason !== 'output_byte_budget' &&
+      reason !== 'source_read_budget' &&
+      reason !== 'invalid_location_rows'
+    ) {
+      throw new ApiError(
+        'symbol details response.partial.reason is not a supported value',
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    const partialAccessed = symbolDetailsSafeInteger(
+      raw.partial.location_rows_accessed,
+      'partial.location_rows_accessed',
+      0,
+      100,
+    )
+    const partialInvalid = symbolDetailsSafeInteger(
+      raw.partial.invalid_location_rows_skipped,
+      'partial.invalid_location_rows_skipped',
+      0,
+      100,
+    )
+    const partialReturned = symbolDetailsSafeInteger(
+      raw.partial.locations_returned,
+      'partial.locations_returned',
+      0,
+      100,
+    )
+    const partialHasMore = symbolDetailsBoolean(
+      raw.partial,
+      'has_more_location_rows',
+      'partial',
+    )
+    if (
+      partialAccessed !== locationRowsAccessed ||
+      partialInvalid !== invalidRowsSkipped ||
+      partialReturned !== locationsReturned ||
+      partialHasMore !== hasMore
+    ) {
+      throw new ApiError(
+        'symbol details response.partial counters disagree with work',
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    if (reason === 'location_limit') {
+      if (!partialHasMore || partialAccessed !== locationLimit) {
+        throw new ApiError(
+          'symbol details location_limit partial conflicts with access/has_more',
+          502,
+          'symbol_details_response_mismatch',
+        )
+      }
+    } else if (reason === 'output_byte_budget' || reason === 'source_read_budget') {
+      if (partialHasMore) {
+        throw new ApiError(
+          'symbol details early-budget partial must have has_more=false',
+          502,
+          'symbol_details_response_mismatch',
+        )
+      }
+    } else if (reason === 'invalid_location_rows' && partialInvalid === 0) {
+      throw new ApiError(
+        'symbol details invalid_location_rows partial skipped zero rows',
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    partial = {
+      reason,
+      location_rows_accessed: partialAccessed,
+      invalid_location_rows_skipped: partialInvalid,
+      locations_returned: partialReturned,
+      has_more_location_rows: partialHasMore,
+    }
+  } else if (invalidRowsSkipped !== 0 || hasMore) {
+    throw new ApiError(
+      'symbol details response.partial is null despite skipped/more rows',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  if (locationsStatus === 'no_stored_locations') {
+    if (
+      locationRowsAccessed !== 0 ||
+      invalidRowsSkipped !== 0 ||
+      locationsReturned !== 0 ||
+      partial !== null ||
+      lineIndexesBuilt !== 0 ||
+      lineIndexBytesScanned !== 0
+    ) {
+      throw new ApiError(
+        'symbol details no_stored_locations counters conflict with empty access',
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+  }
+  if (locationsStatus === 'no_readable_location' && locationRowsAccessed <= 0) {
+    throw new ApiError(
+      'symbol details no_readable_location requires accessed location rows',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  return {
+    snapshot_id: snapshotId,
+    symbol_id: symbolId,
+    scheme,
+    key,
+    raw_symbol: rawSymbol,
+    lang,
+    name,
+    kind,
+    container,
+    signature,
+    params,
+    scope,
+    origin,
+    confidence,
+    is_local: isLocal,
+    internal_linkage: internalLinkage,
+    locations,
+    locations_status: locationsStatus,
+    partial,
+    work: {
+      algorithm,
+      symbol_rows_accessed: symbolRowsAccessed,
+      location_rows_accessed: locationRowsAccessed,
+      candidate_rows_read: candidateRowsRead,
+      invalid_location_rows_skipped: invalidRowsSkipped,
+      locations_returned: locationsReturned,
+      has_more_location_rows: hasMore,
+      line_indexes_built: lineIndexesBuilt,
+      line_index_bytes_scanned: lineIndexBytesScanned,
+      sqlite_vm_steps: sqliteVmSteps,
+      output_bytes: workOutputBytes,
+    },
+    output_bytes: outputBytes,
+    location_limit: locationLimit,
+    max_output_bytes: maxOutputBytes,
+    max_source_read_bytes: maxSourceReadBytes,
+  }
+}
+
+function symbolDetailsField(
+  container: HTMLElement,
+  className: string,
+  label: string,
+  value: string | number | boolean | null,
+): HTMLElement {
+  const row = el('div', `symbol-details-field ${className}`)
+  row.dataset.field = className
+  const dt = el('dt', 'symbol-details-label', label)
+  const dd = el('dd', 'symbol-details-value')
+  if (value === null) {
+    dd.textContent = 'null'
+    dd.classList.add('symbol-details-null')
+    dd.dataset.null = 'true'
+  } else {
+    dd.textContent = String(value)
+  }
+  row.append(dt, dd)
+  container.appendChild(row)
+  return row
+}
+
+function renderSymbolDetailsSuccess(
+  panel: HTMLElement,
+  body: HTMLElement,
+  details: SymbolDetailsResponse,
+) {
+  panel.dataset.state = details.locations_status
+  panel.dataset.locationsStatus = details.locations_status
+  panel.dataset.partialReason = details.partial?.reason ?? ''
+  panel.dataset.partial = details.partial === null ? 'false' : 'true'
+  panel.dataset.outputBytes = String(details.output_bytes)
+  const content = document.createDocumentFragment()
+  const summary = el(
+    'div',
+    'symbol-details-summary',
+    `Selected symbol ${details.name} · symbol ${details.symbol_id} · snapshot ${details.snapshot_id}`,
+  )
+  content.appendChild(summary)
+  const status = el('section', 'symbol-details-status')
+  status.dataset.locationsStatus = details.locations_status
+  status.appendChild(
+    el(
+      'div',
+      'symbol-details-status-heading',
+      `locations_status: ${details.locations_status}`,
+    ),
+  )
+  status.appendChild(
+    el(
+      'div',
+      'symbol-details-status-detail',
+      details.locations_status === 'located'
+        ? 'At least one validated location was returned. Returned locations are bounded and are not a complete definitions/declarations claim.'
+        : details.locations_status === 'no_stored_locations'
+          ? 'The known symbol handle has no stored locations in this snapshot. Returned locations are empty; this is distinct from an unknown-symbol 404.'
+          : 'Candidate location rows were accessed, but none were readable as a valid location. Returned locations are empty; this is distinct from no_stored_locations and from an unknown-symbol 404.',
+    ),
+  )
+  content.appendChild(status)
+
+  const metadata = el('dl', 'symbol-details-metadata')
+  symbolDetailsField(metadata, 'symbol-details-snapshot-id', 'snapshot_id', details.snapshot_id)
+  symbolDetailsField(metadata, 'symbol-details-symbol-id', 'symbol_id', details.symbol_id)
+  symbolDetailsField(metadata, 'symbol-details-scheme', 'scheme', details.scheme)
+  symbolDetailsField(metadata, 'symbol-details-key', 'key', details.key)
+  symbolDetailsField(metadata, 'symbol-details-raw-symbol', 'raw_symbol (nullable)', details.raw_symbol)
+  symbolDetailsField(metadata, 'symbol-details-lang', 'lang', details.lang)
+  symbolDetailsField(metadata, 'symbol-details-name', 'name', details.name)
+  symbolDetailsField(metadata, 'symbol-details-kind', 'kind', details.kind)
+  symbolDetailsField(metadata, 'symbol-details-container', 'container (nullable)', details.container)
+  symbolDetailsField(metadata, 'symbol-details-signature', 'signature (nullable)', details.signature)
+  symbolDetailsField(metadata, 'symbol-details-params', 'params (nullable)', details.params)
+  symbolDetailsField(metadata, 'symbol-details-scope', 'scope (nullable)', details.scope)
+  symbolDetailsField(metadata, 'symbol-details-symbol-origin', 'origin (symbol row)', details.origin)
+  symbolDetailsField(metadata, 'symbol-details-symbol-confidence', 'confidence (symbol row)', details.confidence)
+  symbolDetailsField(metadata, 'symbol-details-is-local', 'is_local', details.is_local)
+  symbolDetailsField(metadata, 'symbol-details-internal-linkage', 'internal_linkage', details.internal_linkage)
+  content.appendChild(metadata)
+
+  const locationsSection = el('section', 'symbol-details-locations')
+  locationsSection.appendChild(el('div', 'symbol-details-locations-heading', 'Locations'))
+  locationsSection.appendChild(
+    el(
+      'p',
+      'symbol-details-coordinate-note',
+      'Each location row is rendered separately in raw location_id order; same-coordinate rows with different role/origin/confidence are not merged. line/col are 1-based line and 1-based UTF-8 byte column values (not UTF-16); start_byte/end_byte are stored 0-based UTF-8 half-open byte offsets shown only as facts, with no inferred UTF-16 selection.',
+    ),
+  )
+  if (details.locations.length === 0) {
+    locationsSection.appendChild(
+      el(
+        'div',
+        'symbol-details-locations-empty',
+        `Returned locations: 0 (${details.locations_status}).`,
+      ),
+    )
+  } else {
+    const list = el('ol', 'symbol-details-location-list')
+    details.locations.forEach((location, index) => {
+      const item = el('li', 'symbol-details-location')
+      item.dataset.locationId = String(location.location_id)
+      item.dataset.role = location.role
+      item.dataset.origin = location.origin
+      item.dataset.confidence = location.confidence
+      item.appendChild(
+        el(
+          'div',
+          'symbol-details-location-heading',
+          `Location ${index + 1} of ${details.locations.length} returned (location_id ${location.location_id})`,
+        ),
+      )
+      const dl = el('dl', 'symbol-details-location-fields')
+      symbolDetailsField(dl, 'symbol-details-location-id', 'location_id', location.location_id)
+      symbolDetailsField(dl, 'symbol-details-file-id', 'file_id', location.file_id)
+      symbolDetailsField(dl, 'symbol-details-location-path', 'path', location.path)
+      symbolDetailsField(dl, 'symbol-details-location-role', 'role (raw location role)', location.role)
+      symbolDetailsField(dl, 'symbol-details-location-origin', 'origin (raw location origin)', location.origin)
+      symbolDetailsField(dl, 'symbol-details-location-confidence', 'confidence (raw location confidence)', location.confidence)
+      symbolDetailsField(dl, 'symbol-details-start-byte', 'start_byte (0-based UTF-8 byte offset, half-open)', location.start_byte)
+      symbolDetailsField(dl, 'symbol-details-end-byte', 'end_byte (0-based UTF-8 byte offset, half-open)', location.end_byte)
+      symbolDetailsField(dl, 'symbol-details-line', 'line (1-based)', location.line)
+      symbolDetailsField(dl, 'symbol-details-col', 'col (1-based UTF-8 byte column, not UTF-16)', location.col)
+      symbolDetailsField(dl, 'symbol-details-end-line', 'end_line (1-based)', location.end_line)
+      symbolDetailsField(dl, 'symbol-details-end-col', 'end_col (1-based UTF-8 byte column, not UTF-16)', location.end_col)
+      item.appendChild(dl)
+      list.appendChild(item)
+    })
+    locationsSection.appendChild(list)
+  }
+  content.appendChild(locationsSection)
+
+  const partialSection = el('section', 'symbol-details-partial')
+  partialSection.dataset.partialReason = details.partial?.reason ?? 'none'
+  partialSection.appendChild(
+    el(
+      'div',
+      'symbol-details-bounded',
+      `Bounded returned: ${details.locations.length} location(s); location_limit ${details.location_limit}. No exact total is supplied; this response is not a complete definitions/declarations claim and has no automatic pagination.`,
+    ),
+  )
+  if (details.partial === null) {
+    partialSection.appendChild(
+      el(
+        'div',
+        'symbol-details-partial-none',
+        'partial: null (no partial reason within the inspected bounded window)',
+      ),
+    )
+  } else {
+    partialSection.appendChild(
+      el(
+        'div',
+        'symbol-details-partial-heading',
+        `partial.reason: ${details.partial.reason}`,
+      ),
+    )
+    const partialFields = el('dl', 'symbol-details-partial-fields')
+    symbolDetailsField(partialFields, 'symbol-details-partial-location-rows-accessed', 'partial.location_rows_accessed', details.partial.location_rows_accessed)
+    symbolDetailsField(partialFields, 'symbol-details-partial-invalid-location-rows-skipped', 'partial.invalid_location_rows_skipped', details.partial.invalid_location_rows_skipped)
+    symbolDetailsField(partialFields, 'symbol-details-partial-locations-returned', 'partial.locations_returned', details.partial.locations_returned)
+    symbolDetailsField(partialFields, 'symbol-details-partial-has-more-location-rows', 'partial.has_more_location_rows', details.partial.has_more_location_rows)
+    partialSection.appendChild(partialFields)
+    const explanation =
+      details.partial.reason === 'location_limit'
+        ? 'location_limit: bounded at location_limit with at least one more raw location row observed; the tail total is unknown.'
+        : details.partial.reason === 'output_byte_budget'
+          ? 'output_byte_budget: the next whole valid location would exceed max_output_bytes and was omitted whole, never truncated.'
+          : details.partial.reason === 'source_read_budget'
+            ? 'source_read_budget: the next pinned file line-start index would exceed max_source_read_bytes; the list is partial and bounded.'
+            : 'invalid_location_rows: the inspected window completed with invalid/unreadable location rows skipped; returned rows are incomplete.'
+    partialSection.appendChild(el('div', 'symbol-details-partial-explanation', explanation))
+  }
+  content.appendChild(partialSection)
+
+  const workSection = el('section', 'symbol-details-work')
+  workSection.appendChild(el('div', 'symbol-details-work-heading', 'work (measured bounded counters)'))
+  const workDl = el('dl', 'symbol-details-work-fields')
+  symbolDetailsField(workDl, 'symbol-details-work-algorithm', 'work.algorithm', details.work.algorithm)
+  symbolDetailsField(workDl, 'symbol-details-work-symbol-rows-accessed', 'work.symbol_rows_accessed', details.work.symbol_rows_accessed)
+  symbolDetailsField(workDl, 'symbol-details-work-location-rows-accessed', 'work.location_rows_accessed (accessed)', details.work.location_rows_accessed)
+  symbolDetailsField(workDl, 'symbol-details-work-candidate-rows-read', 'work.candidate_rows_read', details.work.candidate_rows_read)
+  symbolDetailsField(workDl, 'symbol-details-work-invalid-location-rows-skipped', 'work.invalid_location_rows_skipped', details.work.invalid_location_rows_skipped)
+  symbolDetailsField(workDl, 'symbol-details-work-locations-returned', 'work.locations_returned', details.work.locations_returned)
+  symbolDetailsField(workDl, 'symbol-details-work-has-more-location-rows', 'work.has_more_location_rows', details.work.has_more_location_rows)
+  symbolDetailsField(workDl, 'symbol-details-work-line-indexes-built', 'work.line_indexes_built', details.work.line_indexes_built)
+  symbolDetailsField(workDl, 'symbol-details-work-line-index-bytes-scanned', 'work.line_index_bytes_scanned', details.work.line_index_bytes_scanned)
+  symbolDetailsField(workDl, 'symbol-details-work-sqlite-vm-steps', 'work.sqlite_vm_steps', details.work.sqlite_vm_steps)
+  symbolDetailsField(workDl, 'symbol-details-output-bytes', 'output_bytes (compact core JSON UTF-8 bytes; not HTTP body bytes)', details.output_bytes)
+  workSection.appendChild(workDl)
+  content.appendChild(workSection)
+
+  const optionsSection = el('section', 'symbol-details-options')
+  optionsSection.appendChild(el('div', 'symbol-details-options-heading', 'Effective bounded options'))
+  const optionsDl = el('dl', 'symbol-details-options-fields')
+  symbolDetailsField(optionsDl, 'symbol-details-location-limit', 'location_limit', details.location_limit)
+  symbolDetailsField(optionsDl, 'symbol-details-max-output-bytes', 'max_output_bytes', details.max_output_bytes)
+  symbolDetailsField(optionsDl, 'symbol-details-max-source-read-bytes', 'max_source_read_bytes', details.max_source_read_bytes)
+  optionsSection.appendChild(optionsDl)
+  content.appendChild(optionsSection)
+
+  body.replaceChildren(content)
+}
+
+function renderSymbolDetailsError(
+  panel: HTMLElement,
+  body: HTMLElement,
+  error: unknown,
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
+  panelState: 'error' | 'unavailable' = 'error',
+) {
+  panel.dataset.state = panelState
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const box = el(
+    'div',
+    `symbol-details-error ${panelState === 'unavailable' ? 'symbol-details-unavailable' : ''}`,
+  )
+  box.setAttribute('role', 'alert')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  box.dataset.snapshotId = res.snapshot_id
+  box.dataset.symbolId = String(entry.symbol_id)
+  if (panelState === 'unavailable') {
+    box.textContent =
+      'Symbol details are unavailable on this server: capabilities.endpoints does not advertise GET /api/v1/symbols/details. No request was sent, no capability was guessed, and no fallback symbol or current-snapshot lookup was performed.'
+  } else if (status === 409) {
+    box.classList.add('symbol-details-snapshot-mismatch')
+    box.textContent =
+      `Snapshot mismatch (409 ${code}): ${message}. ` +
+      `No fallback to the current snapshot was performed (requested pin ${res.snapshot_id}). The candidate list is preserved.`
+  } else if (status === 404 && code === 'not_found') {
+    box.classList.add('symbol-details-not-found')
+    box.textContent =
+      `Symbol not found (404 ${code}): ${message}. ` +
+      `The handle is unknown in snapshot ${res.snapshot_id}; the candidate list is preserved and no name or current-snapshot fallback was performed.`
+  } else if (code === 'invalid_symbol_id') {
+    box.classList.add('symbol-details-invalid-symbol-id')
+    box.textContent =
+      `Symbol details unavailable (400 ${code}): ${message}. ` +
+      'No request was sent and no rounded or synthetic handle was rendered.'
+  } else if (code === 'symbol_details_response_mismatch') {
+    box.classList.add('symbol-details-response-mismatch')
+    box.textContent =
+      `Symbol details response rejected (502 ${code}): ${message}. ` +
+      'Nothing was rendered as success; no fallback to another symbol or snapshot was performed.'
+  } else {
+    box.classList.add('symbol-details-typed-error')
+    box.textContent =
+      `Symbol details failed (${status || 'network'} ${code}): ${message}. ` +
+      (status === 503
+        ? 'The server is temporarily busy; this is not an unknown-symbol or empty-location result.'
+        : 'Typed backend failure; the candidate list is preserved and no fallback was performed.')
+  }
+  body.replaceChildren(box)
+}
+
+function invalidateSymbolDetailsPanel() {
+  symbolDetailsRequestSeq += 1
+  activeSymbolDetailsRequest = null
+  const state = currentSymbolDetailsPanel
+  currentSymbolDetailsPanel = null
+  if (!state) return
+  if (state.button.isConnected) {
+    state.button.removeAttribute('aria-busy')
+    state.button.setAttribute('aria-expanded', 'false')
+    state.button.removeAttribute('aria-controls')
+  }
+  state.panel.remove()
+}
+
+function closeSymbolDetailsPanel(panel?: HTMLElement) {
+  const state = currentSymbolDetailsPanel
+  if (!state) return
+  if (panel && state.panel !== panel) return
+  const restoreFocus = state.panel.contains(document.activeElement)
+  const trigger = state.button
+  invalidateSymbolDetailsPanel()
+  if (restoreFocus && trigger.isConnected) trigger.focus()
+}
+
+function createSymbolDetailsPanel(
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
+  button: HTMLButtonElement,
+): { panel: HTMLElement; body: HTMLElement; close: HTMLButtonElement } {
+  const panel = el('section', 'symbol-details-panel')
+  panel.id = 'symbol-details-panel'
+  panel.tabIndex = -1
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', `Symbol details for ${entry.name}`)
+  panel.dataset.snapshotId = res.snapshot_id
+  panel.dataset.symbolId = String(entry.symbol_id)
+  panel.dataset.state = 'loading'
+  const header = el('div', 'symbol-details-header')
+  header.appendChild(
+    el('strong', 'symbol-details-title', `Symbol details: ${entry.name}`),
+  )
+  const close = el('button', 'symbol-details-close', 'Close details')
+  close.type = 'button'
+  close.setAttribute('aria-label', `Close symbol details for ${entry.name}`)
+  header.appendChild(close)
+  const body = el('div', 'symbol-details-body')
+  panel.append(header, body)
+  resultsEl.appendChild(panel)
+  button.setAttribute('aria-expanded', 'true')
+  button.setAttribute('aria-controls', panel.id)
+  currentSymbolDetailsPanel = {
+    panel,
+    button,
+    snapshotId: res.snapshot_id,
+    symbolId: entry.symbol_id,
+    state: 'loading',
+  }
+  close.onclick = () => closeSymbolDetailsPanel(panel)
+  close.focus({ preventScroll: true })
+  return { panel, body, close }
+}
+
+function symbolCandidateLocateLabel(
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
+): string {
+  if (!Number.isSafeInteger(entry.symbol_id) || entry.symbol_id <= 0) {
+    return `Candidate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}) in snapshot ${res.snapshot_id}: symbol id is not an exactly representable positive safe integer; locating and details are unavailable without rounding`
+  }
+  return `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`
+}
+
+function createSymbolDetailsButton(
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
+  row: HTMLButtonElement,
+  current: () => boolean,
+  gridRow: number,
+): HTMLButtonElement {
+  const button = el('button', 'symbol-details-open', 'Details')
+  button.type = 'button'
+  button.dataset.symbolId = String(entry.symbol_id)
+  button.dataset.snapshotId = res.snapshot_id
+  button.dataset.name = entry.name
+  button.dataset.resultBatch = String(resultBatch)
+  button.style.gridRow = String(gridRow)
+  button.style.gridColumn = '2'
+  button.setAttribute('aria-expanded', 'false')
+  const exactHandle =
+    Number.isSafeInteger(entry.symbol_id) && entry.symbol_id > 0
+  if (!exactHandle) {
+    button.dataset.unrepresentable = 'true'
+    button.setAttribute(
+      'aria-label',
+      `Details unavailable for ${entry.name} in snapshot ${res.snapshot_id}: symbol id is not an exactly representable positive safe integer`,
+    )
+  } else {
+    button.setAttribute(
+      'aria-label',
+      `Show symbol details for ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
+    )
+  }
+  button.onclick = () => {
+    void openSymbolDetails(entry, res, row, button, current)
+  }
+  return button
+}
+
+async function openSymbolDetails(
+  entry: SymbolCandidateIdentity,
+  res: SymbolCandidateResponse,
+  row: HTMLButtonElement,
+  button: HTMLButtonElement,
+  current: () => boolean,
+) {
+  const pin = res.snapshot_id
+  const symbolId = entry.symbol_id
+  if (
+    !current() ||
+    !button.isConnected ||
+    !resultsEl.contains(button) ||
+    resultsEl.hidden ||
+    button.dataset.resultBatch !== String(resultBatch) ||
+    !isCurrentResultRow(row) ||
+    row.dataset.resultBatch !== String(resultBatch)
+  ) {
+    return
+  }
+  const pending = activeSymbolDetailsRequest
+  if (
+    pending &&
+    pending.seq === symbolDetailsRequestSeq &&
+    pending.snapshotId === pin &&
+    pending.symbolId === symbolId &&
+    pending.button === button &&
+    pending.row === row
+  ) {
+    return
+  }
+  const existing = currentSymbolDetailsPanel
+  if (
+    existing &&
+    existing.panel.isConnected &&
+    existing.panel.parentElement === resultsEl &&
+    existing.button === button &&
+    existing.snapshotId === pin &&
+    existing.symbolId === symbolId &&
+    (existing.state === 'loading' || existing.state === 'loaded')
+  ) {
+    existing.panel.querySelector<HTMLButtonElement>('.symbol-details-close')?.focus({ preventScroll: true })
+    return
+  }
+  invalidateSymbolDetailsPanel()
+  const { panel, body } = createSymbolDetailsPanel(entry, res, button)
+  if (!Number.isSafeInteger(symbolId) || symbolId <= 0) {
+    const error = new ApiError(
+      'candidate symbol id is not a positive safe integer and cannot be requested without rounding',
+      400,
+      'invalid_symbol_id',
+    )
+    renderSymbolDetailsError(panel, body, error, entry, res)
+    currentSymbolDetailsPanel = { panel, button, snapshotId: pin, symbolId, state: 'error' }
+    return
+  }
+  if (!symbolDetailsCapability) {
+    renderSymbolDetailsError(
+      panel,
+      body,
+      new ApiError('capability unavailable', 0, 'symbol_details_unavailable'),
+      entry,
+      res,
+      'unavailable',
+    )
+    currentSymbolDetailsPanel = { panel, button, snapshotId: pin, symbolId, state: 'unavailable' }
+    return
+  }
+  if (
+    !snapshotId ||
+    snapshotId !== pin ||
+    !viewPinnedSnapshotMatchesLoaded() ||
+    effectiveViewPinnedSnapshot() !== pin ||
+    snapshotErrorShown
+  ) {
+    const error = new SnapshotError(
+      'fixed snapshot is unavailable or does not match the selected candidate',
+    )
+    renderSymbolDetailsError(panel, body, error, entry, res)
+    currentSymbolDetailsPanel = { panel, button, snapshotId: pin, symbolId, state: 'error' }
+    return
+  }
+  const loading = el(
+    'div',
+    'symbol-details-loading loading',
+    `Loading details for ${entry.name} (symbol ${symbolId}) in snapshot ${pin}…`,
+  )
+  loading.setAttribute('role', 'status')
+  loading.dataset.snapshotId = pin
+  loading.dataset.symbolId = String(symbolId)
+  body.replaceChildren(loading)
+  const req = {
+    seq: ++symbolDetailsRequestSeq,
+    snapshotId: pin,
+    symbolId,
+    button,
+    row,
+    panel,
+  }
+  activeSymbolDetailsRequest = req
+  button.setAttribute('aria-busy', 'true')
+  const isCurrent = () =>
+    req.seq === symbolDetailsRequestSeq &&
+    activeSymbolDetailsRequest === req &&
+    currentSymbolDetailsPanel?.panel === panel &&
+    panel.isConnected &&
+    panel.parentElement === resultsEl &&
+    !resultsEl.hidden &&
+    button.isConnected &&
+    resultsEl.contains(button) &&
+    !snapshotErrorShown &&
+    current()
+  try {
+    const raw = await api<unknown>(
+      `/api/v1/symbols/details?snapshot_id=${qs(pin)}&symbol_id=${String(symbolId)}`,
+      { expectedSnapshot: pin },
+    )
+    if (!isCurrent()) return
+    const details = validateSymbolDetailsResponse(raw, pin, symbolId)
+    if (
+      details.name !== entry.name ||
+      details.scheme !== entry.scheme ||
+      details.kind !== entry.kind ||
+      details.lang !== entry.lang ||
+      details.container !== entry.container
+    ) {
+      throw new ApiError(
+        'symbol details metadata identity does not match the selected candidate',
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
+    if (!isCurrent()) return
+    renderSymbolDetailsSuccess(panel, body, details)
+    currentSymbolDetailsPanel = { panel, button, snapshotId: pin, symbolId, state: 'loaded' }
+  } catch (e) {
+    if (!isCurrent()) return
+    renderSymbolDetailsError(panel, body, e, entry, res)
+    currentSymbolDetailsPanel = { panel, button, snapshotId: pin, symbolId, state: 'error' }
+  } finally {
+    if (activeSymbolDetailsRequest === req) {
+      activeSymbolDetailsRequest = null
+      if (button.isConnected) button.removeAttribute('aria-busy')
+    }
+  }
+}
+
 function clearSymbolLocationMessagesIn(container: HTMLElement) {
   for (const node of Array.from(
     container.querySelectorAll('.symbol-location-message'),
@@ -5318,6 +6610,7 @@ function invalidateSymbolPrefixLocation() {
   cancelPendingSymbolPrefixFirstPage()
   cancelPendingSymbolSubstringFirstPage()
   invalidateSymbolQualifiedSearch()
+  invalidateSymbolDetailsPanel()
   symbolLocationRequestSeq += 1
   activeSymbolPrefixCandidates = null
   activeSymbolSubstringCandidates = null
@@ -5342,31 +6635,59 @@ function renderSymbolPrefixResults(res: SymbolNamePrefixResponse) {
       `${res.truncated ? ` · truncated at ${res.limit}` : ''} · ${res.snapshot_id}`,
     false,
   )
-  for (const entry of res.entries) {
-    const row = el('button', 'hit symbol-prefix-hit')
-    row.type = 'button'
-    row.dataset.symbolId = String(entry.symbol_id)
-    row.dataset.snapshotId = res.snapshot_id
-    row.dataset.name = entry.name
-    row.dataset.scheme = entry.scheme
-    row.dataset.kind = entry.kind
-    row.dataset.lang = entry.lang
-    row.dataset.container = entry.container ?? ''
-    row.append(
-      el('span', 'ln', entry.kind),
-      el(
-        'span',
-        'tx',
-        `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
-      ),
-    )
-    registerResultRow(
-      row,
-      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
-      (intent) =>
-        selectSymbolPrefixCandidate(entry, res, row, intent),
-    )
-    resultsEl.appendChild(row)
+  const source = activeSymbolPrefixCandidates
+  const current = () =>
+    activeSymbolPrefixCandidates === source &&
+    source !== null &&
+    source.response === res &&
+    source.searchSeq === searchRequestSeq &&
+    source.epoch === viewEpoch &&
+    source.detail === detailEpoch &&
+    source.snapshotId === res.snapshot_id &&
+    searchMode === 'symbol-prefix' &&
+    searchQuery === res.prefix &&
+    snapshotId === res.snapshot_id &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    !resultsEl.hidden &&
+    !snapshotErrorShown
+  if (res.entries.length > 0) {
+    const grid = el('div', 'symbol-candidate-grid')
+    const rows: HTMLButtonElement[] = []
+    res.entries.forEach((entry, index) => {
+      const row = el('button', 'hit symbol-prefix-hit')
+      row.type = 'button'
+      row.style.gridRow = String(index + 1)
+      row.style.gridColumn = '1'
+      row.dataset.symbolId = String(entry.symbol_id)
+      row.dataset.snapshotId = res.snapshot_id
+      row.dataset.name = entry.name
+      row.dataset.scheme = entry.scheme
+      row.dataset.kind = entry.kind
+      row.dataset.lang = entry.lang
+      row.dataset.container = entry.container ?? ''
+      row.append(
+        el('span', 'ln', entry.kind),
+        el(
+          'span',
+          'tx',
+          `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
+        ),
+      )
+      registerResultRow(
+        row,
+        symbolCandidateLocateLabel(entry, res),
+        (intent) =>
+          selectSymbolPrefixCandidate(entry, res, row, intent),
+      )
+      rows.push(row)
+      grid.appendChild(row)
+    })
+    res.entries.forEach((entry, index) => {
+      grid.appendChild(
+        createSymbolDetailsButton(entry, res, rows[index], current, index + 1),
+      )
+    })
+    resultsEl.appendChild(grid)
   }
   if (res.truncated) {
     const notice = el(
@@ -5407,31 +6728,59 @@ function renderSymbolSubstringResults(res: SymbolNameSubstringResponse) {
     `Symbol substring · ${res.entries.length} symbols${outcomeSuffix} · ${res.snapshot_id}`,
     false,
   )
-  for (const entry of res.entries) {
-    const row = el('button', 'hit symbol-substring-hit')
-    row.type = 'button'
-    row.dataset.symbolId = String(entry.symbol_id)
-    row.dataset.snapshotId = res.snapshot_id
-    row.dataset.name = entry.name
-    row.dataset.scheme = entry.scheme
-    row.dataset.kind = entry.kind
-    row.dataset.lang = entry.lang
-    row.dataset.container = entry.container ?? ''
-    row.append(
-      el('span', 'ln', entry.kind),
-      el(
-        'span',
-        'tx',
-        `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
-      ),
-    )
-    registerResultRow(
-      row,
-      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
-      (intent) =>
-        selectSymbolSubstringCandidate(entry, res, row, intent),
-    )
-    resultsEl.appendChild(row)
+  const source = activeSymbolSubstringCandidates
+  const current = () =>
+    activeSymbolSubstringCandidates === source &&
+    source !== null &&
+    source.response === res &&
+    source.searchSeq === searchRequestSeq &&
+    source.epoch === viewEpoch &&
+    source.detail === detailEpoch &&
+    source.snapshotId === res.snapshot_id &&
+    searchMode === 'symbol-substring' &&
+    searchQuery === res.substring &&
+    snapshotId === res.snapshot_id &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    !resultsEl.hidden &&
+    !snapshotErrorShown
+  if (res.entries.length > 0) {
+    const grid = el('div', 'symbol-candidate-grid')
+    const rows: HTMLButtonElement[] = []
+    res.entries.forEach((entry, index) => {
+      const row = el('button', 'hit symbol-substring-hit')
+      row.type = 'button'
+      row.style.gridRow = String(index + 1)
+      row.style.gridColumn = '1'
+      row.dataset.symbolId = String(entry.symbol_id)
+      row.dataset.snapshotId = res.snapshot_id
+      row.dataset.name = entry.name
+      row.dataset.scheme = entry.scheme
+      row.dataset.kind = entry.kind
+      row.dataset.lang = entry.lang
+      row.dataset.container = entry.container ?? ''
+      row.append(
+        el('span', 'ln', entry.kind),
+        el(
+          'span',
+          'tx',
+          `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
+        ),
+      )
+      registerResultRow(
+        row,
+        symbolCandidateLocateLabel(entry, res),
+        (intent) =>
+          selectSymbolSubstringCandidate(entry, res, row, intent),
+      )
+      rows.push(row)
+      grid.appendChild(row)
+    })
+    res.entries.forEach((entry, index) => {
+      grid.appendChild(
+        createSymbolDetailsButton(entry, res, rows[index], current, index + 1),
+      )
+    })
+    resultsEl.appendChild(grid)
   }
   if (res.outcome === 'truncated') {
     const notice = el(
@@ -5485,30 +6834,59 @@ function renderSymbolQualifiedResults(res: SymbolNameQualifiedResponse) {
     `Qualified symbol · ${res.entries.length} symbols${outcomeSuffix} · ${res.snapshot_id}`,
     false,
   )
-  for (const entry of res.entries) {
-    const row = el('button', 'hit symbol-qualified-hit')
-    row.type = 'button'
-    row.dataset.symbolId = String(entry.symbol_id)
-    row.dataset.snapshotId = res.snapshot_id
-    row.dataset.name = entry.name
-    row.dataset.scheme = entry.scheme
-    row.dataset.kind = entry.kind
-    row.dataset.lang = entry.lang
-    row.dataset.container = entry.container ?? ''
-    row.append(
-      el('span', 'ln', entry.kind),
-      el(
-        'span',
-        'tx',
-        `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
-      ),
-    )
-    registerResultRow(
-      row,
-      `Locate ${entry.name} (${entry.kind}, lang ${entry.lang || 'none'}, ${entry.scheme}, container ${entry.container ?? 'none'}, symbol ${entry.symbol_id}) in snapshot ${res.snapshot_id}`,
-      (intent) => selectSymbolQualifiedCandidate(entry, res, row, intent),
-    )
-    resultsEl.appendChild(row)
+  const source = activeSymbolQualifiedCandidates
+  const current = () =>
+    activeSymbolQualifiedCandidates === source &&
+    source !== null &&
+    source.response === res &&
+    source.token === symbolQualifiedRequestSeq &&
+    source.snapshotId === res.snapshot_id &&
+    source.container === res.container &&
+    source.name === res.name &&
+    searchMode === 'symbol-qualified' &&
+    searchQuery === res.name &&
+    searchContainer === res.container &&
+    snapshotId === res.snapshot_id &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    !resultsEl.hidden &&
+    !snapshotErrorShown
+  if (res.entries.length > 0) {
+    const grid = el('div', 'symbol-candidate-grid')
+    const rows: HTMLButtonElement[] = []
+    res.entries.forEach((entry, index) => {
+      const row = el('button', 'hit symbol-qualified-hit')
+      row.type = 'button'
+      row.style.gridRow = String(index + 1)
+      row.style.gridColumn = '1'
+      row.dataset.symbolId = String(entry.symbol_id)
+      row.dataset.snapshotId = res.snapshot_id
+      row.dataset.name = entry.name
+      row.dataset.scheme = entry.scheme
+      row.dataset.kind = entry.kind
+      row.dataset.lang = entry.lang
+      row.dataset.container = entry.container ?? ''
+      row.append(
+        el('span', 'ln', entry.kind),
+        el(
+          'span',
+          'tx',
+          `${entry.name} · lang ${entry.lang || '—'} · ${entry.scheme} · container ${entry.container ?? '—'}`,
+        ),
+      )
+      registerResultRow(
+        row,
+        symbolCandidateLocateLabel(entry, res),
+        (intent) => selectSymbolQualifiedCandidate(entry, res, row, intent),
+      )
+      rows.push(row)
+      grid.appendChild(row)
+    })
+    res.entries.forEach((entry, index) => {
+      grid.appendChild(
+        createSymbolDetailsButton(entry, res, rows[index], current, index + 1),
+      )
+    })
+    resultsEl.appendChild(grid)
   }
   if (res.outcome === 'truncated') {
     const notice = el(

@@ -5696,6 +5696,31 @@ origin filter、cursor/session/自动续页、跨代 fallback、retained/activat
 CLI/Web/MCP/context；partial 结果不代表完整定义/声明集合；真实 oracle 只
 覆盖公开临时夹具与合成注入边界。
 
+## 8.5.2 Web 固定快照选中符号 details 面板（#291）
+
+纯 Web 只读消费 `GET /api/v1/symbols/details`，不改本文件任何 API/索引/授权/
+MCP/graph 契约。在现有 Symbol prefix/substring/qualified 已绑定固定快照的
+候选结果行旁提供显式可键盘访问的 `Details` 操作与 `.symbol-details-panel`；
+保持既有 `.hit` 打开位置/选定义、Tab/Arrow/Home/End/Escape 快速导航、历史与
+raw role 文件上下文。仅主动选择候选才向候选响应的固定 pin + 确切 safe
+positive `symbol_id` 发一次 GET（query 仅 `snapshot_id`/`symbol_id`）；不按
+名称重查、不隐式 CURRENT、不自动续页/请求所有候选；非安全整数不发送舍入
+请求也不渲染成真实 handle。Capability 仅来自 `capabilities.endpoints` 包含
+`/api/v1/symbols/details`，缺失显示明确不可用且零请求、不猜支持。200 闭集
+24 字段响应先本地严格校验 pin/id/必要结构/身份再显示；按 #286 原始 nullable
+metadata、symbol origin/confidence、per-location 原始 role/origin/confidence
+分别展示（同坐标不同 role/origin 不合并），区分 `located`/
+`no_stored_locations`/`no_readable_location`、404 未知、409 pin mismatch、
+typed 后端失败与结构不符；显示 bounded returned/partial 四类 reason/已访问
+work/options 且无确切总数时不冒充完整；`line/col` 明确为 1-based UTF-8 byte
+column（非 UTF-16），`start_byte/end_byte` 只展示事实。面板/请求绑定候选与
+固定上下文，重复 pending 不重发，关闭/换候选/切搜索或版本/Back/Forward/
+刷新后迟到结果或错误不能覆盖新面板。测试由 `web/tests/web-symbol-details.spec.ts`
+hermetic 与 `web/tests/web-symbol-details-real.e2e.ts`（真实临时 Git A/B +
+严格导入两个 SCIP origins + L1 + >20 locations 有界 partial，直连 #286 JSON
+逐字段对拍、固定 pin 一次 GET、旧代/dirty live 隔离、原导航回归）覆盖；详见
+`docs/web-symbol-details.md`。
+
 ## 8.6 Web 显式「Symbol name prefix」模式与选中定位（#106）
 
 纯 Web 路径（`web/src/main.ts` / `index.html` / `style.css`），复用 #103
