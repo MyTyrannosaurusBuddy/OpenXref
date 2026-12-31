@@ -1502,6 +1502,16 @@ pub struct ServerOptions {
     /// typed before Git and no root is ever derived from --root/CURRENT/HEAD/
     /// cwd/manifest revisions or request parameters.
     pub mount_blame_roots: Vec<AuthorizedMountRoot>,
+    /// Explicit old fixed snapshot generation for the loopback-only opt-in
+    /// `GET /api/v1/file/mount-diff` route (#294). Must be paired with an
+    /// explicit non-empty `snapshot` serving generation and non-empty
+    /// `mount_diff_roots`; there is no implicit CURRENT/old fallback.
+    pub mount_diff_old_snapshot: Option<String>,
+    /// Independent operator-authorized mount→local Git root list for the
+    /// loopback-only opt-in `GET /api/v1/file/mount-diff` route (#294). Empty
+    /// leaves the route unregistered; separate from history/blame root lists
+    /// (same mount must be explicitly authorized in each list).
+    pub mount_diff_roots: Vec<AuthorizedMountRoot>,
     /// Exact origins allowed for cross-origin requests. Empty = CORS off.
     pub cors_origins: Vec<String>,
 }
@@ -2371,6 +2381,17 @@ pub fn validate_mount_blame_roots(authorized: &[AuthorizedMountRoot]) -> Result<
     validate_authorized_mount_roots(authorized, "mount-blame")
 }
 
+/// Validate an explicit operator-authorized mount→local Git root mapping for
+/// the independent loopback-only opt-in `GET /api/v1/file/mount-diff` route
+/// (#294/#292). Uses the same structural normalized-mount/platform-absolute
+/// rules as #266/#285 with mount-diff-specific duplicate diagnostics; the
+/// mapping is independent from history/blame root lists and canonical root
+/// equality still fails closed in #290 at request time with typed HTTP 409
+/// before any Git child.
+pub fn validate_mount_diff_roots(authorized: &[AuthorizedMountRoot]) -> Result<(), String> {
+    validate_authorized_mount_roots(authorized, "mount-diff")
+}
+
 #[cfg(test)]
 mod mount_history_config_tests {
     use super::validate_mount_history_roots;
@@ -2517,11 +2538,52 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
             );
         }
     }
+    let mount_diff_requested =
+        !opts.mount_diff_roots.is_empty() || opts.mount_diff_old_snapshot.is_some();
+    let mount_diff_enabled = !opts.mount_diff_roots.is_empty();
+    if mount_diff_requested {
+        if opts
+            .snapshot
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            anyhow::bail!(
+                "--mount-diff-old-snapshot/--mount-diff-root require an explicit non-empty --snapshot <new-generation>; implicit CURRENT is not allowed for mount file diff"
+            );
+        }
+        if opts
+            .mount_diff_old_snapshot
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            anyhow::bail!(
+                "--mount-diff-root requires an explicit non-empty --mount-diff-old-snapshot <old-generation>"
+            );
+        }
+        if !mount_diff_enabled {
+            anyhow::bail!(
+                "--mount-diff-old-snapshot requires at least one --mount-diff-root MOUNT=ABSOLUTE_LOCAL_ROOT mapping"
+            );
+        }
+        if let Err(reason) = validate_mount_diff_roots(&opts.mount_diff_roots) {
+            anyhow::bail!("invalid --mount-diff-root configuration: {reason}");
+        }
+        if !addr.ip().is_loopback() {
+            anyhow::bail!(
+                "--mount-diff-root enables the loopback-only mount file diff endpoint and requires a loopback --bind address; got {addr}"
+            );
+        }
+    }
     // Clamp before the pool opens any connection: a huge worker setting must
     // not create thousands of SQLite connections at startup.
     let workers = opts.workers.clamp(1, MAX_WORKERS);
-    let diff_enabled = opts.file_diff_old_snapshot.is_some();
-    // When the fixed diff pair is enabled, both serving (new) and old retained
+    let file_diff_enabled = opts.file_diff_old_snapshot.is_some();
+    let diff_enabled = file_diff_enabled || mount_diff_enabled;
+    // When a fixed diff pair is enabled, both serving (new) and old retained
     // snapshots must hold reader leases for their actual loaded generations
     // (fail-closed if a lease cannot be acquired). Diff-disabled serving keeps
     // the existing startup semantics: CURRENT via open() (no lease), explicit
@@ -2561,9 +2623,36 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         ),
         None => None,
     };
+    let mount_diff_old_pool = if mount_diff_enabled {
+        let old_snapshot = opts.mount_diff_old_snapshot.as_deref().unwrap();
+        if old_snapshot == pool.snapshot_id() {
+            // Same actual loaded generation/Arc: reuse the serving pool so
+            // #292's Arc::ptr_eq identity uses the same-reader path (A=A
+            // capacity-1 remains usable across requests) instead of a second
+            // checkout; distinct captures/generations stay independent.
+            Some(std::sync::Arc::clone(&pool))
+        } else {
+            Some(
+                SearcherPool::open_generation_with_required_lease(
+                    &opts.index_dir,
+                    old_snapshot,
+                    1,
+                )
+                .with_context(|| {
+                    format!(
+                        "open mount file diff old generation '{old_snapshot}' with required reader lease"
+                    )
+                })?,
+            )
+        }
+    } else {
+        None
+    };
     let workers = effective_workers(workers, pool.workers());
     let mount_file_history = mount_history_enabled.then(|| opts.mount_history_roots.clone());
     let mount_file_blame = mount_blame_enabled.then(|| opts.mount_blame_roots.clone());
+    let mount_file_diff =
+        mount_diff_old_pool.map(|old_pool| (old_pool, opts.mount_diff_roots.clone()));
     let app = router_with_workers_settings_with_mount_history(
         pool,
         opts.static_dir.clone(),
@@ -2582,7 +2671,7 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         opts.tree_descendants,
         mount_file_history,
         mount_file_blame,
-        None,
+        mount_file_diff,
     );
     let rt = tokio::runtime::Runtime::new()?;
     let h2c_search_cancel = opts.h2c_search_cancel;

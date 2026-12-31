@@ -109,6 +109,41 @@ pub fn router_with_workers_and_mount_file_diff(
   （admission 队列超时，retryable=true + Retry-After）。所有身份/provenance/
   授权/hash preflight 拒绝均发生在任何 Git 子进程之前（零 Git）。
 
+## CLI `xref serve` 显式配置（#294）
+
+独立本地 loopback-only operator 配置入口（默认 `xref serve` 不启用、不 advertise）：
+
+```text
+xref serve -i <index> --bind 127.0.0.1 --snapshot <NEW_GENERATION> \
+  --mount-diff-old-snapshot <OLD_GENERATION> \
+  --mount-diff-root mount-one=<ABSOLUTE_LOCAL_ROOT> [--mount-diff-root ...]
+```
+
+- 必须同时给出显式 `--snapshot <NEW_GENERATION>`（serving 端，拒绝缺失/空/纯空白，
+  不允许隐式 CURRENT）、`--mount-diff-old-snapshot <OLD_GENERATION>`（old 端，
+  非空，拒绝未知 generation）与至少一个 repeatable
+  `--mount-diff-root MOUNT=ABSOLUTE_LOCAL_ROOT`；缺少任一伙伴参数在 index load/
+  bind 前 typed 非零退出并指明对应 flag。
+- `--mount-diff-root` 使用与 history/blame 相同的结构校验（首 `=` 分割、规范化
+  workspace-relative mount key、当前平台绝对 root、拒绝空/重复/相对/畸形 key），
+  但诊断只提 `--mount-diff-root`；它是一套**独立**授权列表，不从
+  `--mount-history-root`/`--mount-blame-root` 借用（同一 mount 必须显式出现在
+  各自列表）。
+- 非 loopback `--bind`（含 `0.0.0.0`/`::`/非 loopback IP）在 index load/bind 前
+  拒绝。两端 pool 均用 `open_generation_with_required_lease` fail-closed
+  （old 端容量 1；new 端 workers 容量）；若 old 与实际加载的 new 是同一 generation
+  ID，则复用同一 serving pool Arc（#292 构造器按 `Arc::ptr_eq` 走同 pool A=A 路径，
+  不二次 checkout，连续请求可用）。不同 generation 保持独立 pool/capture。
+- 复用共享 `router_with_workers_settings_with_mount_history` 装配，因此现有
+  `--root`、单仓 `--file-diff-old-snapshot`、`--mount-history-root`、
+  `--mount-blame-root`、paged history、symbol/tree opt-in、h2c、static/CORS 等旗标
+  语义保持且可与 mount-diff 共存；不静默丢弃任何已启用能力。capabilities 只增加
+  `features.mount_file_diff=true`、`/api/v1/file/mount-diff` 与闭集
+  `mount_file_diff_pair{old_snapshot_id,new_snapshot_id}`，绝不包含 roots、mappings、
+  commits 或 host 路径。
+- `--mount-diff-*` 只配置/装配进程，不新增 diff evaluator；请求/响应仍直接委托
+  #292 route / #290 库 / 26 字段 schema 与 raw Git oracle。
+
 ## Capabilities
 
 默认 capabilities 仍为 35 endpoints / 33 features / 76 limits，不宣称本路由；显式注册时增加 endpoint/feature/pair 后为 36/34/76。
@@ -132,6 +167,13 @@ pub fn router_with_workers_and_mount_file_diff(
   404 uncaptured/not_found、provenance/authorization/alternate root、missing
   blob typed `history_object_missing`、`GIT_TRACE` 零 Git 身份拒绝与正例只读
   命令、双端 pool available connections 释放。
+- `crates/xref-cli/tests/mount_diff_serve.rs` + `crates/xref-server/tests/mount_diff_serve_config.rs`：
+  真实 `xref serve` 子进程/TCP + 两同名相邻 mounts A/B/C、Unicode/CRLF/no-final-LF、
+  mode-only/missing-blob/same-blob/partial、A=A 连续请求、错/交换 pin、无旗标默认
+  404/不 advertise、缺失伙伴旗标/未知 generation/非 loopback/relative/duplicate/
+  malformed mapping 在 index load/bind 前失败、`GIT_TRACE` 授权前置零 Git、
+  组合 opt-in 独立授权不借用、26 字段与 #292 库/raw Git oracle 对拍及
+  CURRENT/index/repo 指纹不变。
 - `tools/test_api_v1_schema.py`：`MountFileDiffSchemaContractTest` 覆盖
   schema/OpenAPI/语义 checker 正负控与 capabilities 独立耦合；现有
   `check_file_diff_data_semantics` 改为参数化预算并被投影复用，旧 #81/#240/#283

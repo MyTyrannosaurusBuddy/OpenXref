@@ -195,6 +195,14 @@ enum Cmd {
         /// given) is new. Missing/incompatible old generations fail startup.
         #[arg(long = "file-diff-old-snapshot")]
         file_diff_old_snapshot: Option<String>,
+        /// Explicitly enable the loopback-only multi-mount fixed-pair diff
+        /// route GET /api/v1/file/mount-diff with this retained old generation;
+        /// requires explicit --snapshot <new-generation> (no implicit CURRENT)
+        /// and repeatable --mount-diff-root mappings. Both ends open with
+        /// required reader leases; omitting the flag leaves the route
+        /// unregistered.
+        #[arg(long = "mount-diff-old-snapshot", value_name = "OLD_GENERATION")]
+        mount_diff_old_snapshot: Option<String>,
         /// Explicitly enable the loopback-only paged history route
         /// GET /api/v1/file/history/pages; requires a loopback --bind address.
         #[arg(long = "file-history-pages")]
@@ -238,6 +246,17 @@ enum Cmd {
         /// route unregistered; requires a loopback --bind address.
         #[arg(long = "mount-blame-root", value_name = "MOUNT=ABSOLUTE_LOCAL_ROOT")]
         mount_blame_root: Vec<String>,
+        /// Explicitly enable the independent loopback-only multi-mount fixed-
+        /// pair same-path diff route GET /api/v1/file/mount-diff; repeatable
+        /// mapping MOUNT=ABSOLUTE_LOCAL_ROOT (split at the first '='), where
+        /// MOUNT is a normalized workspace-relative mount key (never a project
+        /// name) and the local Git root is absolute for this platform. This
+        /// root list is independent from --mount-history-root and
+        /// --mount-blame-root (same mount must be explicitly authorized in
+        /// each list). Requires --mount-diff-old-snapshot and explicit
+        /// --snapshot; omitting the flag leaves the route unregistered.
+        #[arg(long = "mount-diff-root", value_name = "MOUNT=ABSOLUTE_LOCAL_ROOT")]
+        mount_diff_root: Vec<String>,
         /// Directory with the built web UI (index.html).
         #[arg(long)]
         static_dir: Option<PathBuf>,
@@ -730,6 +749,7 @@ fn main() -> Result<()> {
             bind,
             snapshot,
             file_diff_old_snapshot,
+            mount_diff_old_snapshot,
             file_history_pages,
             directory_history_pages,
             symbol_name_substring,
@@ -738,6 +758,7 @@ fn main() -> Result<()> {
             h2c_search_cancel,
             mount_history_root,
             mount_blame_root,
+            mount_diff_root,
             static_dir,
             cors_origin,
         } => {
@@ -747,6 +768,7 @@ fn main() -> Result<()> {
             // mappings fail startup with the flag-specific diagnostic.
             let mount_history_roots = parse_mount_history_roots(&mount_history_root)?;
             let mount_blame_roots = parse_mount_blame_roots(&mount_blame_root)?;
+            let mount_diff_roots = parse_mount_diff_roots(&mount_diff_root)?;
             // Pass only the explicit operator --root here. Never pre-read the
             // generation manifest in the CLI: serve() loads the snapshot from
             // one CURRENT read and the server falls back to that same loaded
@@ -771,6 +793,8 @@ fn main() -> Result<()> {
                 h2c_search_cancel,
                 mount_history_roots,
                 mount_blame_roots,
+                mount_diff_old_snapshot,
+                mount_diff_roots,
                 cors_origins: cors_origin,
             })?;
         }
@@ -822,6 +846,21 @@ fn parse_mount_blame_roots(
     )
 }
 
+/// Parse repeatable `--mount-diff-root MOUNT=ABSOLUTE_LOCAL_ROOT` operator
+/// mappings for the independent #294/#292 mount-diff route. Uses the same
+/// first-`=`/verbatim-root and normalized-mount/platform-absolute rules as
+/// history/blame but validates/accepts its own root list and reports
+/// mount-diff-specific flag diagnostics.
+fn parse_mount_diff_roots(
+    specs: &[String],
+) -> Result<Vec<xref_index::history::AuthorizedMountRoot>> {
+    parse_authorized_mount_roots(
+        specs,
+        "--mount-diff-root",
+        xref_server::validate_mount_diff_roots,
+    )
+}
+
 fn parse_authorized_mount_roots(
     specs: &[String],
     flag: &str,
@@ -852,7 +891,8 @@ fn parse_authorized_mount_roots(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_mount_blame_roots, parse_mount_history_roots, ref_confidence_suffix, refs_symbol_id,
+        parse_mount_blame_roots, parse_mount_diff_roots, parse_mount_history_roots,
+        ref_confidence_suffix, refs_symbol_id,
     };
     use xref_index::store::{XrefResult, XrefTarget};
 
@@ -1240,5 +1280,96 @@ mod tests {
                 && !blame_error.contains("--mount-history-root"),
             "{blame_error}"
         );
+    }
+
+    #[test]
+    fn mount_diff_roots_parse_and_report_mount_diff_flag_only() {
+        assert!(parse_mount_diff_roots(&[]).unwrap().is_empty());
+        let root = platform_abs_root("diff");
+        let spec = format!("mount-one={root}");
+        let parsed = parse_mount_diff_roots(&[spec]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].mount, "mount-one");
+        let parsed_str = parsed[0].repo_root.to_string_lossy();
+        assert!(parsed_str.contains("空格"), "{parsed_str}");
+        assert!(parsed_str.ends_with("a=b"), "{parsed_str}");
+
+        for spec in [
+            "mount-one".to_string(),
+            format!("={root}"),
+            "mount-one=".to_string(),
+            "mount-one=relative/path".to_string(),
+        ] {
+            let error = parse_mount_diff_roots(&[spec]).unwrap_err().to_string();
+            assert!(
+                error.contains("--mount-diff-root"),
+                "diagnostic must name --mount-diff-root: {error}"
+            );
+            assert!(
+                !error.contains("mount-history") && !error.contains("mount-blame"),
+                "diagnostic must not mention other mount flags: {error}"
+            );
+        }
+        for key in [
+            "/abs/mount",
+            "mount-one/",
+            "mount/../one",
+            "mount\\one",
+            "mount:one",
+        ] {
+            let error = parse_mount_diff_roots(&[format!("{key}={root}")])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("--mount-diff-root") && error.contains("mount key"),
+                "{key:?}: {error}"
+            );
+        }
+        let valid = format!("mount-one={root}");
+        let error = parse_mount_diff_roots(&[valid.clone(), valid])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--mount-diff-root") && error.contains("duplicate"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mount_diff_roots_are_independent_from_history_and_blame() {
+        let root = platform_abs_root("independent-diff");
+        let history = parse_mount_history_roots(&[format!("mount-one={root}")]).unwrap();
+        let blame = parse_mount_blame_roots(&[format!("mount-two={root}")]).unwrap();
+        let diff = parse_mount_diff_roots(&[format!("mount-three={root}")]).unwrap();
+        assert_eq!(history[0].mount, "mount-one");
+        assert_eq!(blame[0].mount, "mount-two");
+        assert_eq!(diff[0].mount, "mount-three");
+        for (parser, own, others) in [
+            (
+                parse_mount_history_roots
+                    as fn(
+                        &[String],
+                    )
+                        -> anyhow::Result<Vec<xref_index::history::AuthorizedMountRoot>>,
+                "--mount-history-root",
+                ["--mount-blame-root", "--mount-diff-root"],
+            ),
+            (
+                parse_mount_blame_roots,
+                "--mount-blame-root",
+                ["--mount-history-root", "--mount-diff-root"],
+            ),
+            (
+                parse_mount_diff_roots,
+                "--mount-diff-root",
+                ["--mount-history-root", "--mount-blame-root"],
+            ),
+        ] {
+            let error = parser(&["bad".to_string()]).unwrap_err().to_string();
+            assert!(error.contains(own), "{own}: {error}");
+            for other in others {
+                assert!(!error.contains(other), "{own} leaked {other}: {error}");
+            }
+        }
     }
 }

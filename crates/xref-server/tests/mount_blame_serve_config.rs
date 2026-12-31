@@ -36,6 +36,8 @@ fn base_options(index: PathBuf, bind: &str) -> ServerOptions {
         h2c_search_cancel: false,
         mount_history_roots: Vec::new(),
         mount_blame_roots: Vec::new(),
+        mount_diff_old_snapshot: None,
+        mount_diff_roots: Vec::new(),
         cors_origins: Vec::new(),
     }
 }
