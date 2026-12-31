@@ -1378,3 +1378,35 @@ fn cli_serve_mount_diff_help_documents_flags() {
     assert!(stdout.contains("MOUNT=ABSOLUTE_LOCAL_ROOT"));
     assert!(stdout.contains("--snapshot"));
 }
+
+#[test]
+fn cli_serve_mount_diff_rejects_single_repo_file_diff_combination_before_index() {
+    let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_index = tmp
+        .path()
+        .join("missing-index")
+        .to_string_lossy()
+        .into_owned();
+    let root = tmp.path().to_path_buf().to_string_lossy().into_owned();
+    let args = vec![
+        "serve".to_string(),
+        "-i".to_string(),
+        missing_index,
+        "--snapshot".to_string(),
+        "gen-new".to_string(),
+        "--root".to_string(),
+        root.clone(),
+        "--file-diff-old-snapshot".to_string(),
+        "gen-old".to_string(),
+        "--mount-diff-old-snapshot".to_string(),
+        "gen-old".to_string(),
+        "--mount-diff-root".to_string(),
+        format!("{MOUNT_ONE}={root}"),
+        "--bind".to_string(),
+        "127.0.0.1".to_string(),
+    ];
+    let stderr = wait_cli_failure(binary, &args, &["--file-diff-old-snapshot", "--mount-diff"]);
+    assert!(!stderr.contains("is the index built"), "{stderr}");
+}

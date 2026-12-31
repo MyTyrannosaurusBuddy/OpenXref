@@ -135,9 +135,11 @@ xref serve -i <index> --bind 127.0.0.1 --snapshot <NEW_GENERATION> \
   ID，则复用同一 serving pool Arc（#292 构造器按 `Arc::ptr_eq` 走同 pool A=A 路径，
   不二次 checkout，连续请求可用）。不同 generation 保持独立 pool/capture。
 - 复用共享 `router_with_workers_settings_with_mount_history` 装配，因此现有
-  `--root`、单仓 `--file-diff-old-snapshot`、`--mount-history-root`、
-  `--mount-blame-root`、paged history、symbol/tree opt-in、h2c、static/CORS 等旗标
-  语义保持且可与 mount-diff 共存；不静默丢弃任何已启用能力。capabilities 只增加
+  `--root`、`--mount-history-root`、`--mount-blame-root`、paged history、
+  symbol/tree opt-in、h2c、static/CORS 等旗标语义保持且可与 mount-diff 共存；
+  `--file-diff-old-snapshot`（单仓固定 file diff）与本切片 mount-diff 不支持在同一
+  `serve` 组合，启动前在 index load/bind/Git 之前非零拒绝并同时指明两个 flag；
+  不静默丢弃任何已启用能力。capabilities 只增加
   `features.mount_file_diff=true`、`/api/v1/file/mount-diff` 与闭集
   `mount_file_diff_pair{old_snapshot_id,new_snapshot_id}`，绝不包含 roots、mappings、
   commits 或 host 路径。
@@ -172,7 +174,8 @@ xref serve -i <index> --bind 127.0.0.1 --snapshot <NEW_GENERATION> \
   mode-only/missing-blob/same-blob/partial、A=A 连续请求、错/交换 pin、无旗标默认
   404/不 advertise、缺失伙伴旗标/未知 generation/非 loopback/relative/duplicate/
   malformed mapping 在 index load/bind 前失败、`GIT_TRACE` 授权前置零 Git、
-  组合 opt-in 独立授权不借用、26 字段与 #292 库/raw Git oracle 对拍及
+  组合 opt-in 独立授权不借用、`--root`+单仓 `--file-diff-old-snapshot`+
+  `--mount-diff-*` 组合在 index load 前拒绝、26 字段与 #292 库/raw Git oracle 对拍及
   CURRENT/index/repo 指纹不变。
 - `tools/test_api_v1_schema.py`：`MountFileDiffSchemaContractTest` 覆盖
   schema/OpenAPI/语义 checker 正负控与 capabilities 独立耦合；现有

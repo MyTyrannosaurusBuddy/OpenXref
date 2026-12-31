@@ -3426,8 +3426,9 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   显式 opt-in；要求显式新代（无隐式 CURRENT）、非空旧代和至少一个独立映射，
   缺少伙伴/非法/重复/相对 mapping/非 loopback/未知 generation 在 index load/bind
   前非零拒绝；三套 history/blame/diff 授权列表互不借用，existing `--root`、
-  单仓 `--file-diff-old-snapshot` 等旗标保持语义并可共存；A=A 复用实际同一
-  serving pool Arc，不同代独立 required reader lease。
+  mount-history/blame、paged/symbol/tree/h2c/static/CORS 等旗标保持语义并可共存；
+  单仓 `--file-diff-old-snapshot` 与 mount-diff 不支持同进程组合，启动前非零拒绝
+  并指明两个 flag；A=A 复用实际同一 serving pool Arc，不同代独立 required reader lease。
 - **capabilities**：默认仍 35 endpoints / 33 features / 76 limits；仅注册时增加
   `/api/v1/file/mount-diff`、`features.mount_file_diff=true`（36/34/76）与闭集
   `mount_file_diff_pair{old_snapshot_id,new_snapshot_id}`（new 必须等于顶层

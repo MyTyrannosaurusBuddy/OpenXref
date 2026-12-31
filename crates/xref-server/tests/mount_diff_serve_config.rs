@@ -86,6 +86,21 @@ fn programmatic_serve_mount_diff_roots_validate_and_require_loopback_before_inde
     opts.snapshot = Some("   ".to_string());
     check(opts, &["--snapshot", "CURRENT"]);
 
+    // Single-repo fixed file-diff combination is unsupported and rejected
+    // before index loading/bind (diagnostic names both diff flags).
+    let mut combo = base_options(missing_index.clone(), "127.0.0.1");
+    combo.mount_diff_roots = valid.clone();
+    combo.mount_diff_old_snapshot = Some("gen-old".to_string());
+    combo.snapshot = Some("gen-new".to_string());
+    combo.file_diff_old_snapshot = Some("gen-old".to_string());
+    combo.root = Some(abs_root("single-root"));
+    let error = xref_server::serve(&combo).unwrap_err().to_string();
+    assert!(
+        error.contains("--file-diff-old-snapshot") && error.contains("--mount-diff"),
+        "{error}"
+    );
+    assert!(!error.contains("is the index built"), "{error}");
+
     // Invalid programmatic mapping is rejected before index loading (same
     // structural rules as #261/#266/#285, mount-diff-specific diagnostics).
     for (roots, needle) in [

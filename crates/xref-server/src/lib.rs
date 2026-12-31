@@ -2542,6 +2542,11 @@ pub fn serve(opts: &ServerOptions) -> Result<()> {
         !opts.mount_diff_roots.is_empty() || opts.mount_diff_old_snapshot.is_some();
     let mount_diff_enabled = !opts.mount_diff_roots.is_empty();
     if mount_diff_requested {
+        if opts.file_diff_old_snapshot.is_some() {
+            anyhow::bail!(
+                "--mount-diff-old-snapshot/--mount-diff-root cannot be combined with --file-diff-old-snapshot (single-repo fixed file diff) in one serve; choose one fixed diff configuration"
+            );
+        }
         if opts
             .snapshot
             .as_deref()
