@@ -1100,7 +1100,7 @@ fn mcp_context_exact_refs_cursor_real_stdio_proxy_git_scip_pages_errors_and_budg
 
     let listed = client_b.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
     let context_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_context")

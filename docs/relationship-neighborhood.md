@@ -265,6 +265,8 @@ import/index 路径），因此 Linux/macOS CI 可直接运行；macOS 上
 - 库层 #282 本身不改 HTTP/Web/MCP/context/retained/default route/CLI/API/
   schema/`INDEX_FORMAT`（仍为 22）；独立默认只读 HTTP 适配见
   `docs/relationship-neighborhood-http.md`（#293），不改变本文库层语义与边界；
+  MCP 薄适配 `openxref_relationship_neighborhood`（#296）见该文档 MCP sibling 与
+  `docs/api-v1.md`；
   不扩授权、不新建图数据库、不新增 inference，
   不改 #278/#279/#280/#281 行为。
 - 高扇出测试是公开合成数据上的实际 SQLite rows/VM step 证据，不是生产

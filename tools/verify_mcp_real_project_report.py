@@ -307,11 +307,38 @@ TWENTY_ONE_TOOL_BASELINE_COMMITS = {
 }
 # Known #253 22-tool clean commits/reports (adds openxref_files_basename;
 # openxref_symbol_details did not exist yet). Preserve old 22-tool archives
-# without accepting a 22-tool report as the current 23-tool inventory.
+# without accepting a 22-tool report as the current 24-tool inventory.
 TWENTY_TWO_TOOL_BASELINE_COMMITS = {
     "e3ce794b5dd6a5fa4a382a66cdd78b0d37368989",
     "8f05066ea69067bf1a7a626403518044aa2bf82f",
     "c6c61f8115fc0ef929befb61535ac10bf2f16064",
+}
+# Known #289/#293/#294/#295 clean commits with the exact twenty-three-tool
+# inventory (adds openxref_symbol_details only;
+# openxref_relationship_neighborhood did not exist yet). Preserve archived
+# 23-tool reports without accepting them as the current 24-tool inventory.
+TWENTY_THREE_TOOL_BASELINE_COMMITS = {
+    "02b1e7893be5b47616236156083645170d1dadc9",
+    "1e691639fe379b780b882d5d4f8d4ce53e4bd0e8",
+    "2a3b66fa22325e27d03de83a4fb150124ebe2d37",
+    "30a11209fe60b2f93448473ec50feb1355315ceb",
+    "3bf199649fbcfa8b32e50db5dbe639afd02bd863",
+    "4492f64e423d557f11b305ce22a782da1b3ed0a3",
+    "57fb823ee599d9393074108dc0fa2072caa3fe97",
+    "65376d69cb8fbf43a16989373a0f136f2771845e",
+    "6c7385b3b97755e5f7e01c1f997cb397d2ac886c",
+    "71a088e14d2105a7a14376c9ffe462fccb61c1c8",
+    "7c35f1fd951ae2be1551920ab54c1edc5e29d77e",
+    "7d7b434cc7850e21815fea36f562582d832c5def",
+    "8d57ac8870f6de9b09abd1dd1a8da92df77597c7",
+    "afeba313f10182171d084047dc91f853ad7bf1c2",
+    "bd3cd128b6aa5b3a301d053582733642ae92408b",
+    "c6da53b1242d58a391e2a9c8d8b10cfc836204b2",
+    "c7b2c8ead771ed4d0a0eea0dd6d305075cd2b0e0",
+    "c9ccb2b826ccf620c361268f0342f8413224ebd5",
+    "e3101614cf073feb070b425b65d960b01af02a5b",
+    "e37e4135c5d5ac659ab46adcb86b9e52aa6426c9",
+    "efa39793f8918a82bf2503b3dcbb54eccd5f1550",
 }
 HISTORICAL_TOOL_NAMES = sorted(TOOL_NAMES)
 ELEVEN_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
@@ -326,7 +353,10 @@ NINETEEN_TOOL_NAMES = sorted(set(EIGHTEEN_TOOL_NAMES) | {"openxref_include"})
 TWENTY_TOOL_NAMES = sorted(set(NINETEEN_TOOL_NAMES) | {"openxref_file_symbols"})
 TWENTY_ONE_TOOL_NAMES = sorted(set(TWENTY_TOOL_NAMES) | {"openxref_symbols_substring"})
 TWENTY_TWO_TOOL_NAMES = sorted(set(TWENTY_ONE_TOOL_NAMES) | {"openxref_files_basename"})
-CURRENT_TOOL_NAMES = sorted(set(TWENTY_TWO_TOOL_NAMES) | {"openxref_symbol_details"})
+TWENTY_THREE_TOOL_NAMES = sorted(set(TWENTY_TWO_TOOL_NAMES) | {"openxref_symbol_details"})
+CURRENT_TOOL_NAMES = sorted(
+    set(TWENTY_THREE_TOOL_NAMES) | {"openxref_relationship_neighborhood"}
+)
 EXPECTED_TOOL_NAMES = CURRENT_TOOL_NAMES
 
 
@@ -1009,8 +1039,10 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     # c68ce93) expose twenty-one (adds openxref_symbols_substring only);
     # the known #253 22-tool clean commits expose twenty-two
     # (adds openxref_files_basename only; no openxref_symbol_details);
-    # every other current clean binary exposes twenty-three
-    # (adds openxref_symbol_details).
+    # the known #289/#293/#294/#295 23-tool clean commits expose twenty-three
+    # (adds openxref_symbol_details only; no openxref_relationship_neighborhood);
+    # every other current clean binary exposes twenty-four
+    # (adds openxref_relationship_neighborhood).
     early_binary = require_dict(report.get("binary"), "binary_invalid", "report.binary")
     early_build = require_dict(early_binary.get("build_info"), "binary_invalid", "binary.build_info")
     binary_build_commit = early_build.get("commit")
@@ -1052,6 +1084,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         expected_inventory = TWENTY_ONE_TOOL_NAMES
     elif binary_build_commit in TWENTY_TWO_TOOL_BASELINE_COMMITS:
         expected_inventory = TWENTY_TWO_TOOL_NAMES
+    elif binary_build_commit in TWENTY_THREE_TOOL_BASELINE_COMMITS:
+        expected_inventory = TWENTY_THREE_TOOL_NAMES
     else:
         expected_inventory = CURRENT_TOOL_NAMES
     expected_inventory_count = len(expected_inventory)
@@ -1069,7 +1103,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         20: "historical twenty (#249 baseline)",
         21: "historical twenty-one (#251 baseline)",
         22: "historical twenty-two (#253 baseline)",
-        23: "current twenty-three (#289)",
+        23: "historical twenty-three (#289 baseline)",
+        24: "current twenty-four (#296)",
     }[expected_inventory_count]
     setup = require_dict(sdk.get("session_setup"), "sdk_mismatch", "sdk.session_setup")
     inventories: dict[str, list[str]] = {}

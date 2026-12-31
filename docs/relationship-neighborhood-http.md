@@ -114,3 +114,36 @@ feature（最多 38/36/76）；不暴露 roots/mappings/路径。
 - `tools/test_api_v1_schema.py`：`RelationshipNeighborhoodSchemaContractTest`
   覆盖 closed schema 正负控、语义 helper 双侧界/正例自检、OpenAPI 与
   capabilities 契约。
+
+## MCP sibling（#296，`openxref_relationship_neighborhood`）
+
+`xref mcp` 新增第 24 个只读本地工具 `openxref_relationship_neighborhood`，薄映射
+本文默认 `GET /api/v1/symbols/relationship-neighborhood`；不改变 HTTP/库/索引、
+旧 23 工具、context、CLI/Web/retained router。严格闭集 schema：required 显式 raw
+非空 `snapshot_id`（缺失/真正空串/错类型本地 typed 400 零请求；非空 raw pin 含
+空白/LF/CR 一次编码原样转发不 trim/不二次编码，错 pin 由后端 409
+`snapshot_mismatch`）、required 严格正 signed i64 JSON integer `symbol_id`
+（1..=9223372036854775807；float/exponent/string/bool/null/array/object/<=0/超 i64
+本地 400 零请求，>2^53 十进制 exact 不经浮点/舍入）、required 原始非空 `origin`
+（不 trim/大小写/Unicode 归一化，一次编码；未知非空 origin 由后端返回完整
+root-only 200）、required `direction`（`incoming`|`outgoing`，区分大小写）；
+optional strict integer `depth` 1..=2 default 1、`max_nodes` 1..=64 default 64、
+`max_edges` 1..=100 default 100、`max_output_bytes` 1..=262144 default 262144
+（省略不发送沿用 HTTP 默认，绝不 clamp；越界/非整数本地 400 零请求）。
+`additionalProperties=false`；每次结构合法调用恰一次 GET，每个值一次 percent/form
+编码；无 capability preflight、隐式 pin 填充、自动 re-pin/retry/fallback/自动分页、
+额外 backend 请求或二次 BFS/计算。200 响应完整闭集 13 字段直接作为
+`structuredContent` 与 `response`（无 wrapper，text JSON 相等），不裁剪或伪造；
+Rust validator fail-closed 镜像 `check_relationship_neighborhood_data_semantics`
+的闭集/节点 discovery order 与父边证据/边 12 字段/两端节点存在/origin 纯度/方向
+深度/精确 compact core `output_bytes`/partial/work 计数与双侧界/耦合；200 错
+`snapshot_id` 本地 typed 409 `snapshot_mismatch` + re-pin hint；其余后端 typed
+400/404/409/503/500 原样透传并带 `_meta.http_status`/retryability，partial 绝不当
+完整。真实临时 Git+SCIP 两 origins/两固定快照、stdio→记录 loopback TCP 实际 GET
+与 HTTP 逐字段对拍（incoming/outgoing、depth1/2、节点/边/byte K/K+1、root-only
+67B exact cap 与 66B cap-1、unknown origin work/partial、unknown handle、raw
+padded/whitespace/LF/CR pin 409、相邻 `2^53` vs `2^53+1` exact IDs、Unicode/`+`/
+`%2B` origin 编码、old-format typed error/503、本地 malformed 零请求、mock 畸形
+响应 fail-closed）在 `crates/xref-cli/tests/mcp_relationship_neighborhood_serve.rs`；
+官方 SDK 1.27.0 真实调用/直连 HTTP 对拍及历史 23/24-tool 库存档位在
+`tools/verify_mcp_sdk_interop.py` / `tools/verify_mcp_real_project_report.py`。

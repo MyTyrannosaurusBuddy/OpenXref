@@ -1066,7 +1066,7 @@ fn assert_file_symbols_inventory(init: &Value, listed: &Value) {
         );
     }
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23, "exactly twenty-three read-only tools");
+    assert_eq!(tools.len(), 24, "exactly twenty-four read-only tools");
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -1074,6 +1074,7 @@ fn assert_file_symbols_inventory(init: &Value, listed: &Value) {
     for expected in [
         "openxref_workspace",
         "openxref_symbol_details",
+        "openxref_relationship_neighborhood",
         "openxref_file",
         "openxref_xref",
         "openxref_refs",
