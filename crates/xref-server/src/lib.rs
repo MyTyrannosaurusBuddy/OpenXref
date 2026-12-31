@@ -50,6 +50,12 @@ use xref_index::history::{
     DEFAULT_MAX_OUTPUT_BYTES, DIFF_CONTEXT_LINES, MAX_COMMITS_SCANNED, MAX_DIFF_MAX_LINES,
     MAX_DIFF_MAX_OUTPUT_BYTES, MAX_DIFF_TIMEOUT_MS, MAX_HISTORY_LIMIT, MAX_OUTPUT_BYTES,
 };
+use xref_index::relationship_neighborhood::{
+    RelationshipNeighborhood, RelationshipNeighborhoodError, RelationshipNeighborhoodOptions,
+    DEFAULT_RELATIONSHIP_NEIGHBORHOOD_DEPTH, MAX_RELATIONSHIP_NEIGHBORHOOD_DEPTH,
+    MAX_RELATIONSHIP_NEIGHBORHOOD_EDGES, MAX_RELATIONSHIP_NEIGHBORHOOD_NODES,
+    MAX_RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES,
+};
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, validate_full_text_query, AstPlannerBudget,
     BasenamePrefixQueryError, DirectoryDescendantQueryError, FileLiteralOutcome,
@@ -125,6 +131,10 @@ pub const FILE_FIND_ENDPOINT: &str = "/api/v1/file/find";
 /// Read-only fixed-snapshot selected-symbol metadata and bounded multi-location
 /// details route (#286), a thin adapter over the #284 library query.
 pub const SYMBOL_DETAILS_ENDPOINT: &str = "/api/v1/symbols/details";
+/// Default read-only fixed-snapshot single-origin bounded raw SCIP
+/// relationship neighborhood route (#293), a thin adapter over the #282
+/// library BFS query. It is a bounded raw evidence read, not a full call graph.
+pub const RELATIONSHIP_NEIGHBORHOOD_ENDPOINT: &str = "/api/v1/symbols/relationship-neighborhood";
 /// Independent explicit-opt-in fixed-snapshot single-authorized-mount file
 /// history route (#262). Not registered by the default router or default CLI
 /// `serve()` (no `--mount-history-root` mapping); an embedder must explicitly
@@ -1775,7 +1785,7 @@ pub fn router_with_workers_and_tree_descendants(
 /// `static_dir` the default router returns 404 for this unregistered path; with
 /// a configured `static_dir` the existing SPA static fallback serves
 /// `index.html` HTML, never mount-history JSON. Default capabilities remain
-/// unchanged (34 endpoints / 32 features / 71 limits); only when this route is
+/// unchanged (35 endpoints / 33 features / 76 limits); only when this route is
 /// explicitly registered does `GET /api/v1/capabilities` add
 /// `features.mount_file_history=true` and the `/api/v1/file/mount-history`
 /// endpoint (never roots/mappings/limits), and `GET /api/v1/file/history`
@@ -1833,7 +1843,7 @@ pub fn router_with_workers_and_mount_file_history(
 /// `--mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT` (#285) with its own roots.
 /// Without `static_dir` an unregistered path returns 404;
 /// with `static_dir` the existing SPA fallback serves HTML, never mount-blame
-/// JSON. Default capabilities remain 34 endpoints / 32 features / 71 limits;
+/// JSON. Default capabilities remain 35 endpoints / 33 features / 76 limits;
 /// only when this route is actually registered does `GET /api/v1/capabilities`
 /// add `features.mount_file_blame=true` and
 /// `/api/v1/file/mount-blame` (independent of `mount_file_history` and never
@@ -2195,6 +2205,10 @@ fn router_with_workers_settings_with_mount_history(
         .route(
             SYMBOL_DETAILS_ENDPOINT,
             get(v1_symbols_details).head(v1_symbols_details_head_not_allowed),
+        )
+        .route(
+            RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+            get(v1_relationship_neighborhood).head(v1_relationship_neighborhood_head_not_allowed),
         )
         .route(
             SYMBOL_NAME_SUBSTRING_ENDPOINT,
@@ -9468,6 +9482,293 @@ async fn v1_symbols_details(
     run(&st, move |s| v1_symbols_details_in(s, p)).await
 }
 
+#[derive(Deserialize)]
+struct V1RelationshipNeighborhood {
+    snapshot_id: Option<String>,
+    symbol_id: Option<String>,
+    origin: Option<String>,
+    direction: Option<String>,
+    depth: Option<String>,
+    max_nodes: Option<String>,
+    max_edges: Option<String>,
+    max_output_bytes: Option<String>,
+}
+
+/// Strict query whitelist and once-only form/percent decoding validation for
+/// the default read-only `GET /api/v1/symbols/relationship-neighborhood`
+/// (#293): only the four required identity/selector fields and four explicit
+/// bounded options are accepted. Unknown/duplicate/malformed keys or values
+/// are typed 400 before admission work; the generic extractor's single form
+/// decode remains authoritative and is never written back or decoded twice.
+fn validate_relationship_neighborhood_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(
+            key.as_str(),
+            "snapshot_id"
+                | "symbol_id"
+                | "origin"
+                | "direction"
+                | "depth"
+                | "max_nodes"
+                | "max_edges"
+                | "max_output_bytes"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by {RELATIONSHIP_NEIGHBORHOOD_ENDPOINT}; only snapshot_id, symbol_id, origin, direction, depth, max_nodes, max_edges and max_output_bytes are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by {RELATIONSHIP_NEIGHBORHOOD_ENDPOINT}"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal bounded-option parser for the relationship neighborhood
+/// route: omitted uses the library default, ASCII digits only, parsed without
+/// clamping; empty/zero/sign/fraction/whitespace/overflow/out-of-range are
+/// typed 400.
+fn parse_relationship_neighborhood_budget(
+    raw: Option<&str>,
+    name: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid {name} {raw:?}: expected an integer between 1 and {max}; values are not clamped"
+        )));
+    }
+    let value: u64 = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid {name} {raw:?}: expected an integer between 1 and {max}; values are not clamped"
+        ))
+    })?;
+    if value == 0 || value > max as u64 {
+        return Err(ApiError::bad_request(format!(
+            "{name} {value} must be between 1 and {max}; values are not clamped"
+        )));
+    }
+    usize::try_from(value).map_err(|_| {
+        ApiError::bad_request(format!("{name} {value} exceeds the platform integer range"))
+    })
+}
+
+fn parse_relationship_neighborhood_direction(
+    raw: Option<&str>,
+) -> Result<RelationshipDirection, ApiError> {
+    match raw.unwrap_or("") {
+        "incoming" => Ok(RelationshipDirection::Incoming),
+        "outgoing" => Ok(RelationshipDirection::Outgoing),
+        _ => Err(ApiError::bad_request(
+            "direction must be incoming or outgoing".to_string(),
+        )),
+    }
+}
+
+/// Split #282 typed library errors into the stable sanitized HTTP envelope:
+/// pin mismatch 409 snapshot_mismatch, unknown handle 404 not_found, invalid
+/// origin/options and root-projection-too-small budgets typed 400, missing
+/// format-22 origin index 409 relationship_origin_index_missing with rebuild
+/// guidance, and storage errors sanitized 500 internal (never SQL/paths).
+fn relationship_neighborhood_api_error(error: RelationshipNeighborhoodError) -> ApiError {
+    match error {
+        RelationshipNeighborhoodError::SnapshotMismatch { .. } => ApiError::conflict(
+            "snapshot pin does not match the loaded fixed snapshot".to_string(),
+        ),
+        RelationshipNeighborhoodError::UnknownSymbol { symbol_id, .. } => {
+            ApiError::not_found(format!(
+                "symbol {symbol_id} does not exist in this snapshot"
+            ))
+        }
+        RelationshipNeighborhoodError::InvalidOrigin { message } => {
+            ApiError::bad_request(format!("invalid origin: {message}"))
+        }
+        RelationshipNeighborhoodError::InvalidDepth { depth, max } => {
+            ApiError::bad_request(format!(
+                "relationship neighborhood depth {depth} must be between 1 and {max}"
+            ))
+        }
+        RelationshipNeighborhoodError::InvalidMaxNodes { value, max } => {
+            ApiError::bad_request(format!(
+                "relationship neighborhood max_nodes {value} must be between 1 and {max}"
+            ))
+        }
+        RelationshipNeighborhoodError::InvalidMaxEdges { value, max } => {
+            ApiError::bad_request(format!(
+                "relationship neighborhood max_edges {value} must be between 1 and {max}"
+            ))
+        }
+        RelationshipNeighborhoodError::InvalidMaxOutputBytes { value, max } => {
+            ApiError::bad_request(format!(
+                "relationship neighborhood max_output_bytes {value} must be between 1 and {max}"
+            ))
+        }
+        RelationshipNeighborhoodError::OutputByteBudgetTooSmall {
+            required_bytes,
+            limit,
+        } => ApiError::bad_request(format!(
+            "max_output_bytes {limit} is smaller than the required root projection {required_bytes} bytes"
+        )),
+        RelationshipNeighborhoodError::MissingOriginIndex { index } => {
+            ApiError::relationship_origin_index_missing(index)
+        }
+        RelationshipNeighborhoodError::Storage { .. } => ApiError::internal(
+            "relationship neighborhood query failed".to_string(),
+        ),
+    }
+}
+
+/// Thin JSON wrapper over the complete #282 `RelationshipNeighborhood`
+/// public projection. Nodes preserve discovery order/minimum depth, edges are
+/// unmodified raw RelationshipEdge evidence (both endpoints guaranteed in
+/// `nodes`), and output_bytes measures only the canonical compact core
+/// projection `{root_symbol_id,nodes,edges}` (never echo/partial/work/HTTP
+/// bytes). This is a bounded raw neighborhood, never a complete call graph.
+fn relationship_neighborhood_json(result: &RelationshipNeighborhood) -> Value {
+    let partial = result.partial.as_ref().map(|partial| {
+        json!({
+            "reason": partial.reason.as_str(),
+            "expanded_nodes": partial.expanded_nodes,
+            "unexpanded_nodes": partial.unexpanded_nodes,
+        })
+    });
+    json!({
+        "snapshot_id": &result.snapshot_id,
+        "root_symbol_id": result.root_symbol_id,
+        "origin": &result.origin,
+        "direction": result.direction.as_str(),
+        "depth": result.depth,
+        "max_nodes": result.max_nodes,
+        "max_edges": result.max_edges,
+        "max_output_bytes": result.max_output_bytes,
+        "nodes": result.nodes.iter().map(|node| json!({
+            "symbol_id": node.symbol_id,
+            "depth": node.depth,
+        })).collect::<Vec<_>>(),
+        "edges": result.edges.iter().map(relationship_edge_json).collect::<Vec<_>>(),
+        "output_bytes": result.output_bytes,
+        "partial": partial,
+        "work": {
+            "algorithm": result.work.algorithm,
+            "expanded_nodes": result.work.expanded_nodes,
+            "unexpanded_nodes": result.work.unexpanded_nodes,
+            "adjacency_queries": result.work.adjacency_queries,
+            "candidate_rows_read": result.work.candidate_rows_read,
+            "candidate_rows_evaluated": result.work.candidate_rows_evaluated,
+            "sqlite_vm_steps": result.work.sqlite_vm_steps,
+        },
+    })
+}
+
+/// Read-only default fixed-snapshot single-origin bounded raw SCIP
+/// relationship neighborhood (#293), a thin adapter over the #282
+/// `Searcher::relationship_neighborhood` BFS library query. Exact snapshot pin
+/// is checked first (409 before any other parameter validation), symbol_id is
+/// strict positive decimal i64, origin is explicit non-empty NUL-free raw text,
+/// and depth/node/edge/output-byte budgets are strict library ranges never
+/// clamped. Every successful call (including partial and unknown-origin/zero-
+/// edge root-only results) is HTTP 200 with the complete library projection.
+fn v1_relationship_neighborhood_in(
+    searcher: &Searcher,
+    p: V1RelationshipNeighborhood,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
+    if snapshot_id.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "snapshot_id is required for {RELATIONSHIP_NEIGHBORHOOD_ENDPOINT} and must be non-empty"
+        )));
+    }
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let symbol_id = parse_symbols_positive_symbol_id(
+        p.symbol_id.as_deref(),
+        RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+    )?;
+    let origin = p.origin.as_deref().unwrap_or("");
+    if origin.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "origin is required for {RELATIONSHIP_NEIGHBORHOOD_ENDPOINT} and must be non-empty"
+        )));
+    }
+    if origin.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid origin: origin must not contain NUL".to_string(),
+        ));
+    }
+    let direction = parse_relationship_neighborhood_direction(p.direction.as_deref())?;
+    let options = RelationshipNeighborhoodOptions {
+        depth: parse_relationship_neighborhood_budget(
+            p.depth.as_deref(),
+            "depth",
+            DEFAULT_RELATIONSHIP_NEIGHBORHOOD_DEPTH,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_DEPTH,
+        )?,
+        max_nodes: parse_relationship_neighborhood_budget(
+            p.max_nodes.as_deref(),
+            "max_nodes",
+            MAX_RELATIONSHIP_NEIGHBORHOOD_NODES,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_NODES,
+        )?,
+        max_edges: parse_relationship_neighborhood_budget(
+            p.max_edges.as_deref(),
+            "max_edges",
+            MAX_RELATIONSHIP_NEIGHBORHOOD_EDGES,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_EDGES,
+        )?,
+        max_output_bytes: parse_relationship_neighborhood_budget(
+            p.max_output_bytes.as_deref(),
+            "max_output_bytes",
+            MAX_RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES,
+        )?,
+    };
+    let result = searcher
+        .relationship_neighborhood(snapshot_id, symbol_id, origin, direction, options)
+        .map_err(relationship_neighborhood_api_error)?;
+    Ok(Json(relationship_neighborhood_json(&result)))
+}
+
+async fn v1_relationship_neighborhood(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1RelationshipNeighborhood>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    validate_relationship_neighborhood_query_parameters(raw.as_deref())?;
+    run(&st, move |s| v1_relationship_neighborhood_in(s, p)).await
+}
+
+async fn v1_relationship_neighborhood_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
 /// `HEAD /api/v1/file/find` is explicitly rejected with `405` and
 /// `Allow: GET`, with zero query extraction, read work or side effects.
 async fn v1_file_find_head_not_allowed() -> Response {
@@ -10776,6 +11077,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             SYMBOL_DETAILS_ENDPOINT,
+            RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
             SYMBOL_NAME_SUBSTRING_ENDPOINT,
             SYMBOL_NAME_QUALIFIED_ENDPOINT,
             "/api/v1/files",
@@ -10801,6 +11103,11 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "refs_limit_max": 1_000,
             "relationship_limit_default": xref_index::store::DEFAULT_RELATIONSHIP_LIMIT,
             "relationship_limit_max": xref_index::store::MAX_RELATIONSHIP_LIMIT,
+            "relationship_neighborhood_depth_default": DEFAULT_RELATIONSHIP_NEIGHBORHOOD_DEPTH,
+            "relationship_neighborhood_depth_max": MAX_RELATIONSHIP_NEIGHBORHOOD_DEPTH,
+            "relationship_neighborhood_nodes_max": MAX_RELATIONSHIP_NEIGHBORHOOD_NODES,
+            "relationship_neighborhood_edges_max": MAX_RELATIONSHIP_NEIGHBORHOOD_EDGES,
+            "relationship_neighborhood_output_bytes_max": MAX_RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES,
             "history_limit_default": DEFAULT_HISTORY_LIMIT,
             "history_limit_max": MAX_HISTORY_LIMIT,
             "history_commit_scan_default": DEFAULT_MAX_COMMITS_SCANNED,
@@ -10876,6 +11183,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "file_basename_prefix_top_k": true,
             "references": true,
             "relationships": true,
+            "relationship_neighborhood": true,
             "include_resolution": true,
             "workspace_catalog": true,
             "snapshot_catalog": true,
@@ -10951,7 +11259,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
         // #279 minimal discovery for the explicit opt-in route: advertise the
         // feature flag and endpoint only when the route is actually registered.
         // Default/retained/no-opt-in capabilities stay byte-shape compatible
-        // (34 endpoints / 32 features); never expose roots or authorization
+        // (35 endpoints / 33 features); never expose roots or authorization
         // mappings and never add limits or detail objects.
         if let Some(features) = caps.get_mut("features").and_then(Value::as_object_mut) {
             features.insert("mount_file_history".to_string(), json!(true));
@@ -15228,6 +15536,192 @@ mod tests {
         assert_eq!(st.admission_stats().executing_now, 0);
         assert_eq!(st.admission_stats().in_flight_now, 0);
         assert_eq!(st.admission_stats().queue_entries_total, 3);
+    }
+
+    #[tokio::test]
+    async fn relationship_neighborhood_uses_shared_admission_queue_timeout_and_recovers() {
+        use tower::ServiceExt;
+        use xref_index::pipeline::{build_index, IndexOptions};
+        use xref_index::search::SearcherPool;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.c"), "int x() { return 0; }\n").unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let pool_handle = std::sync::Arc::clone(&pool);
+        let snapshot = pool.snapshot_id().to_string();
+        let st = AppState::with_timeout(pool, 1, Duration::from_millis(30));
+        let app = Router::new()
+            .route(
+                RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+                get(v1_relationship_neighborhood)
+                    .head(v1_relationship_neighborhood_head_not_allowed),
+            )
+            .with_state(Arc::clone(&st));
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = tokio::spawn({
+            let st = Arc::clone(&st);
+            async move {
+                run(&st, move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        entered_rx.await.expect("holder entered worker");
+
+        let uri = format!(
+            "{RELATIONSHIP_NEIGHBORHOOD_ENDPOINT}?snapshot_id={snapshot}&symbol_id=1&origin=l1&direction=outgoing"
+        );
+        let (status, body) = router_response(&app, &uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "busy");
+        assert_eq!(body["retryable"], true);
+        assert_eq!(st.admission_stats().queue_timeouts_total, 1);
+        assert_eq!(st.admission_stats().executions_started_total, 1);
+        assert_eq!(st.admission_stats().queue_entries_total, 2);
+
+        // Invalid strict-query and explicit HEAD are rejected before admission
+        // even while the sole worker is occupied.
+        let (status, body) = router_response(&app, &format!("{uri}&limit=1")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "bad_request");
+        assert_eq!(st.admission_stats().queue_entries_total, 2);
+        let head_response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(&uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(head_response.headers().get(header::ALLOW).unwrap(), "GET");
+        let head_bytes = axum::body::to_bytes(head_response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(head_bytes.is_empty());
+        assert_eq!(st.admission_stats().queue_entries_total, 2);
+        assert_eq!(st.admission_stats().queue_timeouts_total, 1);
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        assert_eq!(pool_handle.available_connections(), 1);
+        let (status, body) = router_response(&app, &uri).await;
+        assert!(
+            matches!(status, StatusCode::OK | StatusCode::NOT_FOUND),
+            "{status}: {body}"
+        );
+        assert_eq!(pool_handle.available_connections(), 1);
+        assert_eq!(st.admission_stats().waiting_now, 0);
+        assert_eq!(st.admission_stats().executing_now, 0);
+        assert_eq!(st.admission_stats().in_flight_now, 0);
+        assert_eq!(st.admission_stats().queue_entries_total, 3);
+    }
+
+    #[test]
+    fn relationship_neighborhood_error_mapping_is_typed_and_redacted() {
+        let cases = vec![
+            (
+                RelationshipNeighborhoodError::SnapshotMismatch {
+                    requested: "secret-requested-pin".to_string(),
+                    loaded: "secret-loaded-pin".to_string(),
+                },
+                409,
+                "snapshot_mismatch",
+            ),
+            (
+                RelationshipNeighborhoodError::UnknownSymbol {
+                    snapshot_id: "secret-pin".to_string(),
+                    symbol_id: 42,
+                },
+                404,
+                "not_found",
+            ),
+            (
+                RelationshipNeighborhoodError::InvalidOrigin {
+                    message: "origin must be a non-empty explicit string",
+                },
+                400,
+                "bad_request",
+            ),
+            (
+                RelationshipNeighborhoodError::InvalidDepth { depth: 0, max: 2 },
+                400,
+                "bad_request",
+            ),
+            (
+                RelationshipNeighborhoodError::InvalidMaxNodes { value: 65, max: 64 },
+                400,
+                "bad_request",
+            ),
+            (
+                RelationshipNeighborhoodError::InvalidMaxEdges {
+                    value: 101,
+                    max: 100,
+                },
+                400,
+                "bad_request",
+            ),
+            (
+                RelationshipNeighborhoodError::InvalidMaxOutputBytes {
+                    value: 0,
+                    max: 262144,
+                },
+                400,
+                "bad_request",
+            ),
+            (
+                RelationshipNeighborhoodError::OutputByteBudgetTooSmall {
+                    required_bytes: 70,
+                    limit: 1,
+                },
+                400,
+                "bad_request",
+            ),
+        ];
+        for (error, expected_status, expected_code) in cases {
+            let api = relationship_neighborhood_api_error(error);
+            assert_eq!(api.status.as_u16(), expected_status, "{expected_code}");
+            assert_eq!(api.code, expected_code);
+            for forbidden in [
+                "secret-requested-pin",
+                "secret-loaded-pin",
+                "secret-pin",
+                "C:\\Users\\alice",
+            ] {
+                assert!(!api.message.contains(forbidden), "{}", api.message);
+            }
+            assert!(!(api.status == StatusCode::SERVICE_UNAVAILABLE));
+        }
+        let missing = relationship_neighborhood_api_error(
+            RelationshipNeighborhoodError::MissingOriginIndex {
+                index: "idx_relationships_source_origin",
+            },
+        );
+        assert_eq!(missing.status, StatusCode::CONFLICT);
+        assert_eq!(missing.code, "relationship_origin_index_missing");
+        assert!(missing.message.contains("idx_relationships_source_origin"));
+        assert!(missing.message.contains("build a fresh index"));
+        assert!(missing.message.contains("re-import SCIP"));
+
+        let storage = relationship_neighborhood_api_error(RelationshipNeighborhoodError::Storage {
+            message: "SELECT * FROM symbols -- C:\\Users\\alice\\secret index.sqlite".to_string(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.code, "internal");
+        assert_eq!(storage.message, "relationship neighborhood query failed");
+        for forbidden in ["SELECT", "alice", "secret", "index.sqlite"] {
+            assert!(!storage.message.contains(forbidden), "{}", storage.message);
+        }
     }
 
     #[tokio::test]

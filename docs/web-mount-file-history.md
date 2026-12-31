@@ -9,14 +9,14 @@
 ## Capability discovery（仅显式路由注册时）
 
 - 默认 router、retained HTTP、无 `--mount-history-root` 的 CLI `serve()`、
-  Web/MCP 不宣称 mount history：默认 `/api/v1/capabilities` 保持 34 endpoint /
-  32 feature / 71 limit，无 `mount_file_history` 字段或端点。
+  Web/MCP 不宣称 mount history：默认 `/api/v1/capabilities` 保持 35 endpoint /
+  33 feature / 76 limit，无 `mount_file_history` 字段或端点。
 - 只有显式注册 `GET /api/v1/file/mount-history`（嵌入方 opt-in 构造或 CLI
   `--mount-history-root MOUNT=ABSOLUTE_LOCAL_ROOT` 非空映射）时，capabilities
   才新增：
   - `features.mount_file_history: true`
-  - `endpoints[]` 末尾的 `/api/v1/file/mount-history`（35 endpoints / 33
-    features；71 limits 不变）
+  - `endpoints[]` 末尾的 `/api/v1/file/mount-history`（36 endpoints / 34
+    features；76 limits 不变）
 - `docs/api/schemas/capabilities-response.schema.json` 与
   `tools/test_api_v1_schema.py` 强制 feature/endpoint 成对；绝不在 capabilities
   暴露本地绝对 root、authorization mapping、repo/project name 列表或 Git

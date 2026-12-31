@@ -1110,7 +1110,7 @@ fn assert_capabilities(
         expected_features,
         "{caps}"
     );
-    assert_eq!(caps["limits"].as_object().unwrap().len(), 71);
+    assert_eq!(caps["limits"].as_object().unwrap().len(), 76);
     assert_eq!(
         caps["features"]["mount_file_history"] == json!(true),
         expect_history,
@@ -1406,7 +1406,7 @@ fn cli_serve_mount_blame_four_modes_real_tcp_oracle_trace_and_readonly() {
         &history_uri(&fx.gen_b, &format!("{MOUNT_ONE}/{SAME_PATH}")),
     );
     assert_eq!(status, 404, "{body}");
-    let default_caps = assert_capabilities(port_default, 34, 32, false, false, &forbidden);
+    let default_caps = assert_capabilities(port_default, 35, 33, false, false, &forbidden);
 
     let port_default_static = free_port();
     let (_default_static, port_default_static) = start_server(
@@ -1452,7 +1452,7 @@ fn cli_serve_mount_blame_four_modes_real_tcp_oracle_trace_and_readonly() {
     let port_history_a = free_port();
     let (_history_a, port_history_a) =
         start_server(binary, &history_only_args, port_history_a, None);
-    assert_capabilities(port_history_a, 35, 33, true, false, &forbidden);
+    assert_capabilities(port_history_a, 36, 34, true, false, &forbidden);
     let (status, _headers, body) = get_json(
         port_history_a,
         &history_uri(&fx.gen_a, &format!("{MOUNT_ONE}/{SAME_PATH}")),
@@ -1478,7 +1478,7 @@ fn cli_serve_mount_blame_four_modes_real_tcp_oracle_trace_and_readonly() {
     }
     let port_blame_a = free_port();
     let (_blame_a, port_blame_a) = start_server(binary, &blame_a_args, port_blame_a, None);
-    assert_capabilities(port_blame_a, 35, 33, false, true, &forbidden);
+    assert_capabilities(port_blame_a, 36, 34, false, true, &forbidden);
     let (status, _headers, body) = get_json(
         port_blame_a,
         &history_uri(&fx.gen_a, &format!("{MOUNT_ONE}/{SAME_PATH}")),
@@ -1506,7 +1506,7 @@ fn cli_serve_mount_blame_four_modes_real_tcp_oracle_trace_and_readonly() {
     let port_blame_b = free_port();
     let (_blame_b, port_blame_b) =
         start_server(binary, &blame_b_args, port_blame_b, Some(&trace_main));
-    let caps_b = assert_capabilities(port_blame_b, 35, 33, false, true, &forbidden);
+    let caps_b = assert_capabilities(port_blame_b, 36, 34, false, true, &forbidden);
     assert_eq!(caps_b["features"]["file_history_pages"], true);
     assert_eq!(caps_b["features"]["directory_history_pages"], true);
     assert_eq!(caps_b["features"]["symbol_name_substring_top_k"], true);
@@ -1703,7 +1703,7 @@ fn cli_serve_mount_blame_four_modes_real_tcp_oracle_trace_and_readonly() {
     }
     let port_both = free_port();
     let (_both_server, port_both) = start_server(binary, &both_args, port_both, None);
-    let both_caps = assert_capabilities(port_both, 36, 34, true, true, &forbidden);
+    let both_caps = assert_capabilities(port_both, 37, 35, true, true, &forbidden);
     assert_eq!(both_caps["limits"], default_caps["limits"]);
     let (status, _headers, body) = get_json(
         port_both,

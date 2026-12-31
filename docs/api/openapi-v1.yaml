@@ -95,10 +95,18 @@ info:
     route with its shared symbol-details-response.schema.json fixed-snapshot
     selected-symbol metadata plus bounded multi-location contract, a thin
     adapter over #284 Searcher::symbol_details; it adds only that endpoint to
-    default capabilities (34 endpoints / 32 features / 71 limits; optional
-    mount routes extend to 36 endpoints / 34 features) and does not change
-    #104/#105 /api/v1/symbols/location or any other route/CLI/Web/MCP/context/
-    retained behavior. #273 documents only
+    default capabilities and does not change #104/#105
+    /api/v1/symbols/location or any other route/CLI/Web/MCP/context/retained
+    behavior. #293 documents only the default read-only GET
+    /api/v1/symbols/relationship-neighborhood route with its shared
+    relationship-neighborhood-response.schema.json fixed-snapshot single-origin
+    depth-1..=2 bounded raw SCIP relationship neighborhood contract, a thin
+    adapter over #282 Searcher::relationship_neighborhood (not a complete call
+    graph); it adds the endpoint, features.relationship_neighborhood=true and
+    five relationship_neighborhood_* limits to default capabilities (now 35
+    endpoints / 33 features / 76 limits; optional mount routes extend up to 38
+    endpoints / 36 features) and does not change #63 /api/v1/relationships,
+    retained routers, CLI/Web/MCP/context or any other route. #273 documents only
     the explicit optional `mount` query selector on the already-existing
     GET /api/v1/search route (reusing the #272 fixed-snapshot mount-owned
     evaluator in the shared HTTP search core; unchanged closed
@@ -3215,8 +3223,8 @@ paths:
         503 busy uses the standard envelope. Route is GET-only with explicit
         HEAD 405 + Allow: GET + empty body and zero query extraction/database
         work; other methods 405. Capabilities advertise only the
-        /api/v1/symbols/details endpoint (default 34/32/71; no new feature key,
-        limits unchanged); default retained/new-generation behavior is not
+        /api/v1/symbols/details endpoint (current default 35/33/76; #286 added
+        only this endpoint with no new feature/limits); default retained/new-generation behavior is not
         extended.
       parameters:
         - name: snapshot_id
@@ -3351,6 +3359,215 @@ paths:
     head:
       operationId: getSymbolsDetailsHead
       summary: Explicit HEAD rejection for GET-only symbol details route
+      description: >-
+        Explicit HEAD handler returns 405 Method Not Allowed, Allow: GET and an
+        empty body with zero query extraction, database work or side effects;
+        other non-GET methods are also 405.
+      responses:
+        "405":
+          description: HEAD is explicitly not allowed; Allow GET and empty body.
+          headers:
+            Allow:
+              schema:
+                const: GET
+  /api/v1/symbols/relationship-neighborhood:
+    get:
+      operationId: getRelationshipNeighborhood
+      summary: Bounded fixed-snapshot single-origin raw SCIP relationship neighborhood
+      description: >-
+        Default read-only fixed-snapshot route (#293), a thin adapter over the
+        #282 Searcher::relationship_neighborhood bounded BFS library query.
+        It returns only stored raw SCIP relationship evidence for one explicit
+        non-empty origin and one fixed direction (incoming or outgoing), up to
+        depth 2 (default 1), with node/edge/compact-core output-byte budgets
+        default/hard caps 64/100/262144 and allowed ranges depth 1..=2,
+        max_nodes 1..=64, max_edges 1..=100, max_output_bytes 1..=262144; every
+        value is validated strictly and never clamped. This is a bounded raw
+        neighborhood, NOT a complete call graph: no transitive/inferred
+        callers/callees, no cross-origin merging, no endpoint locations/spans/
+        line-col, no L1 inferred calls, no cursor/session/automatic pagination
+        and no CURRENT/other-generation fallback. Query parameters are only
+        snapshot_id, symbol_id, origin, direction plus those four bounded
+        options decoded once; unknown/duplicate/malformed keys or values,
+        missing/empty values, invalid direction, empty/NUL origin, non-positive
+        or malformed symbol_id and out-of-range options are 400 bad_request.
+        Missing/empty snapshot_id is 400; a non-empty wrong/padded/old pin is
+        409 snapshot_mismatch before symbol_id/origin/direction/options
+        validation and never trimmed. Unknown symbol handle is 404 not_found;
+        a snapshot lacking the required outgoing/incoming composite origin
+        index is 409 relationship_origin_index_missing with fresh-index and
+        re-import recovery guidance instead of an empty success or slow scan;
+        max_output_bytes below the required root-only projection is typed 400
+        bad_request (never a truncated payload); storage failures are sanitized
+        500 internal without SQL, local paths or library error text; 503 busy
+        uses the standard retryable envelope. Successful HTTP 200 responses use
+        the closed 13-field relationship-neighborhood-response.schema.json:
+        snapshot_id, root_symbol_id, origin, direction, depth/max_nodes/
+        max_edges/max_output_bytes echoes, nodes (unique discovery order,
+        minimum discovery depth, root first at depth 0), edges (unmodified raw
+        RelationshipEdge rows in deterministic BFS expansion order; unique
+        relationship_id, all origin==response origin, both endpoints in nodes),
+        exact compact-core output_bytes of {root_symbol_id,nodes,edges} only,
+        nullable partial (reason node_budget|edge_budget|output_byte_budget
+        with expanded/unexpanded counts) and work (algorithm
+        sqlite_symbol_relationships_origin_index_bfs plus expanded/unexpanded
+        nodes, adjacency queries, candidate rows read/evaluated and SQLite VM
+        steps). Unknown origin or a known handle with no matching origin edges
+        returns a complete 200 root-only result (expanded_nodes=1, one
+        adjacency query), never a partial or absent result. Route is GET-only
+        with explicit HEAD 405 + Allow: GET + empty body and zero query/DB
+        work; retained routers do not mount it.
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: true
+          description: >-
+            Required explicit loaded snapshot pin decoded once. Missing/empty
+            is 400 bad_request; any non-empty raw pin is compared byte-literally
+            without trimming and wrong/old/padded/whitespace/CURRENT pins are
+            409 snapshot_mismatch before symbol_id/origin/direction/options.
+          schema:
+            type: string
+            minLength: 1
+        - name: symbol_id
+          in: query
+          required: true
+          description: >-
+            Required strict ASCII decimal positive i64 symbol handle
+            (1..=9223372036854775807) without floating-point or rounding;
+            missing/empty/zero/sign/fraction/hex/whitespace/overflow are 400,
+            an unknown handle is 404 not_found.
+          schema:
+            type: string
+            minLength: 1
+            pattern: "^[0-9]+$"
+        - name: origin
+          in: query
+          required: true
+          description: >-
+            Required explicit non-empty raw origin string decoded once and
+            echoed verbatim; no trim/normalization/mixing with another origin;
+            NUL is 400. An unknown non-empty origin is a 200 complete root-only
+            result, not an error.
+          schema:
+            type: string
+            minLength: 1
+        - name: direction
+          in: query
+          required: true
+          description: >-
+            Required fixed traversal direction incoming or outgoing (case
+            sensitive); any other value or missing is 400 with a fixed
+            non-echoing message. Incoming preserves each edge's true stored
+            source -> target orientation.
+          schema:
+            type: string
+            enum: [incoming, outgoing]
+        - name: depth
+          in: query
+          required: false
+          description: >-
+            Optional strict positive ASCII decimal BFS depth, default 1,
+            accepted 1..=2 (hard max 2), never clamped; 0/sign/fraction/
+            whitespace/overflow/>2 are 400. Max depth is only the query scope,
+            not a complete-graph claim.
+          schema:
+            type: string
+            pattern: "^[0-9]+$"
+        - name: max_nodes
+          in: query
+          required: false
+          description: >-
+            Optional strict positive ASCII decimal node budget including root,
+            default/hard cap 64, accepted 1..=64, never clamped.
+          schema:
+            type: string
+            pattern: "^[0-9]+$"
+        - name: max_edges
+          in: query
+          required: false
+          description: >-
+            Optional strict positive ASCII decimal raw edge budget,
+            default/hard cap 100, accepted 1..=100, never clamped.
+          schema:
+            type: string
+            pattern: "^[0-9]+$"
+        - name: max_output_bytes
+          in: query
+          required: false
+          description: >-
+            Optional strict positive ASCII decimal compact core projection
+            byte budget, default/hard cap 262144 (256 KiB), accepted
+            1..=262144, never clamped. Values below the required root-only
+            projection return typed 400 bad_request, never a truncated payload.
+          schema:
+            type: string
+            pattern: "^[0-9]+$"
+      responses:
+        "200":
+          description: >-
+            Closed 13-field bounded raw relationship neighborhood response
+            modeled by relationship-neighborhood-response.schema.json; partial
+            is null for completed scope or a closed reason/count object, and
+            never claims a complete call graph.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/relationship-neighborhood-response.schema.json"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: >-
+            Typed 404 not_found (retryable=false) for an unknown positive
+            symbol_id handle; never an empty success.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: not_found
+                      retryable:
+                        const: false
+        "409":
+          description: >-
+            Typed 409 (retryable=false): snapshot_mismatch for wrong/padded
+            loaded pin, or relationship_origin_index_missing when the snapshot
+            lacks the required outgoing/incoming composite origin index (with
+            fresh-index and original-origin re-import recovery guidance; never
+            an empty success or silent slow scan).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - snapshot_mismatch
+                          - relationship_origin_index_missing
+                      retryable:
+                        const: false
+        "500":
+          description: >-
+            Sanitized typed 500 internal (retryable=false): no SQL, local
+            paths, accounts, machine configuration or raw library error text.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: internal
+                      retryable:
+                        const: false
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    head:
+      operationId: getRelationshipNeighborhoodHead
+      summary: Explicit HEAD rejection for GET-only relationship neighborhood route
       description: >-
         Explicit HEAD handler returns 405 Method Not Allowed, Allow: GET and an
         empty body with zero query extraction, database work or side effects;
@@ -4075,21 +4292,27 @@ paths:
         const 22 (current INDEX_FORMAT) and matches workspace.runtime_build and
         stats.build. Successful 200 shape is the closed
         capabilities-response.schema.json: api_version, snapshot_id,
-        index_format, build (3 fields), endpoints[34 unique default entries
+        index_format, build (3 fields), endpoints[35 unique default entries
         including the default read-only GET /api/v1/symbols/details route
-        added by #286, 35 when exactly one of the independent explicit opt-in
-        GET /api/v1/file/mount-history or GET /api/v1/file/mount-blame routes
-        is registered, or 36 when both are registered], limits[71],
-        features[32 default keys plus optional independent
-        features.mount_file_history=true and/or features.mount_file_blame=true
-        iff their own route is registered], symbol_name_substring,
+        (#286) and default read-only GET /api/v1/symbols/relationship-neighborhood
+        route (#293), 36 when exactly one of the independent explicit opt-in
+        GET /api/v1/file/mount-history, GET /api/v1/file/mount-blame or
+        GET /api/v1/file/mount-diff routes is registered, 37 when two are
+        registered, or 38 when all three are registered], limits[76],
+        features[33 default keys including relationship_neighborhood=true plus
+        optional independent features.mount_file_history=true,
+        features.mount_file_blame=true and/or features.mount_file_diff=true iff
+        their own route is registered], symbol_name_substring,
         file_literal_find, refs_exact_path, symbol_name_qualified,
-        tree_descendant, languages[18], and optional file_diff_pair present iff
-        features.file_diff is true (the independent semantic checker also
-        enforces pair.new_snapshot_id == snapshot_id). Default/retained/no-opt-in
-        capability payloads remain byte-shape compatible (34 endpoints, 32
-        features, 71 limits; mount_file_history, mount_file_blame and their
-        endpoints absent; features keys unchanged by #286). Explicit mount-history route registration (embedder
+        tree_descendant, languages[18], optional file_diff_pair present iff
+        features.file_diff is true, and optional mount_file_diff_pair present
+        iff features.mount_file_diff is true (the independent semantic checker
+        also enforces pair.new_snapshot_id == snapshot_id). Default/retained/
+        no-opt-in capability payloads remain byte-shape compatible (35
+        endpoints, 33 features, 76 limits; mount_file_history, mount_file_blame,
+        mount_file_diff and their endpoints absent; #293 adds the fixed
+        relationship_neighborhood feature/endpoint and five
+        relationship_neighborhood_* limits). Explicit mount-history route registration (embedder
         opt-in constructor or CLI --mount-history-root) adds only
         features.mount_file_history=true and the /api/v1/file/mount-history
         endpoint entry; mount-history-only registration does not advertise
@@ -4099,7 +4322,7 @@ paths:
         endpoint entry and does not advertise mount_file_history; both routes
         use independent caller-authorized root lists (same mount needs explicit
         authorization in both). Each feature/endpoint pair is coupled by schema
-        and independent semantic checker, limits stay 71 in every case, and no
+        and independent semantic checker, limits stay 76 in every case, and no
         absolute host root, authorization mapping, mount-blame root list or
         repository object storage metadata is exposed.
         features and detail enabled flags reflect compiled defaults or explicit
@@ -4719,8 +4942,7 @@ paths:
         fixed snapshot identity are captured at construction/startup and never
         read CURRENT/live HEAD/cwd/manifest-root fallback or derive roots from
         --root/request parameters. Default capabilities and the #70 GET
-        /api/v1/file/history route/shape remain unchanged (34 endpoints / 32
-        features / 71 limits with no mount_file_history claim). Only when this
+        /api/v1/file/history route/shape remain unchanged (35 endpoints / 33 features / 76 limits with no mount_file_history claim). Only when this
         explicit opt-in route is actually registered does GET /api/v1/capabilities
         add features.mount_file_history=true and the
         /api/v1/file/mount-history endpoint entry (no limits/detail additions

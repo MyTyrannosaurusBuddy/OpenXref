@@ -268,8 +268,8 @@ Searcher pin 调用、`SymbolDetails` 完整字段序列化与 typed error 映�
   原文）；admission 队列超时仍 `503 busy`（retryable=true + Retry-After）。
 - **HEAD/capabilities/范围**：显式 HEAD 405 `Allow: GET` 空 body 零 query
   提取/DB 工作/副作用，其他非 GET 405。capabilities 仅增加
-  `/api/v1/symbols/details` endpoint（默认 34/32/71；可选 mount 路由同时
-  启用最多 36/34/71），不新增 feature/limit，不暴露 roots/mappings。不扩展
+  `/api/v1/symbols/details` endpoint（#286 仅新增 endpoint 无新 feature/limit；
+  当前默认 35/33/76，可选 mount 路由同时启用最多 38/36/76），不暴露 roots/mappings。不扩展
   retained/activation、不自动切换代、不读工作树/CURRENT，无 CLI/Web/MCP/
   context、导入、索引格式/schema migration、graph/call 推断或部署变更。
 - **测试与验证**：新增 `crates/xref-server/tests/symbol_details.rs`（真实

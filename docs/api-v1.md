@@ -3129,12 +3129,12 @@ mapping 与 root mismatch；`409 snapshot_revision_unavailable`、
 
 **默认回归与发现（#279）**：默认 `GET /api/v1/file/history` 15 字段 shape、
 status/pin/query/预算行为不变；默认/retained/无 opt-in 的
-`/api/v1/capabilities` 仍为 34 个既有点、32 feature 与 71 limit，不含
+`/api/v1/capabilities` 仍为 35 个既有点、33 feature 与 76 limit，不含
 `/api/v1/file/mount-history` 端点或 `mount_file_history` feature（不假装可用）。
 当且仅当显式 opt-in 路由实际注册时（嵌入方 opt-in 构造或 CLI
 `--mount-history-root` 非空映射），capabilities 仅新增
 `features.mount_file_history=true` 与 `endpoints[]` 中的
-`/api/v1/file/mount-history`（35 端点 / 33 feature，71 limit 不变，不新增
+`/api/v1/file/mount-history`（36 端点 / 34 feature，76 limit 不变，不新增
 detail 对象/limit），两者由 schema 与独立 validator 强制成对；绝不暴露配置的
 绝对 root、授权 mapping 或 repo object storage，默认 CLI serve 仍不启用本
 路由。独立的 `mount_file_blame`（#283/#285）仅在其自身 embedding 构造器或
@@ -3176,8 +3176,8 @@ unknown provenance 等全部负控在必要条件校验失败时**零 Git 子进
 同名两 mount 正控成功且 trace 恰有两次 `rev-list`、无 status/checkout/fetch/
 remote helper/live HEAD 查询。`crates/xref-cli/tests/mount_history_serve.rs`
 （#266）真实 `xref serve` process + public temp Git + 真实 TCP：无 mapping 默认
-404/static HTML fallback、默认 capabilities 34/32/71 不变、显式 mapping 时
-capabilities 仅新增 feature/endpoint（35/33，limit 71 不变且无 root 泄漏）、既有 single-root
+404/static HTML fallback、默认 capabilities 35/33/76 不变、显式 mapping 时
+capabilities 仅新增 feature/endpoint（36/34，limit 76 不变且无 root 泄漏）、既有 single-root
 #70 与 `--file-history-pages --directory-history-pages` 组合；重复/空/非法
 mapping、相对 root、缺 `=`、非 loopback 在 pool 前启动失败（有界退出），
 合法平台 Windows drive/UNC 与 POSIX 绝对根、含空格/Unicode/`=` 的 root 与
@@ -3262,10 +3262,10 @@ authorized_mount_history_roots, authorized_mount_blame_roots)`。构造函数/CL
 fallback（200 HTML，绝非 mount-blame JSON）。Capabilities 仅在真实注册本
 路由时新增 `features.mount_file_blame=true` 与
 `endpoints[]` 中的 `/api/v1/file/mount-blame`；默认/retained/无 opt-in 保持
-34 endpoints / 32 features / 71 limits，仅 history opt-in 只增加
-`mount_file_history` 与该端点（34→35），本路由单独启用同理但 feature/端点为
-`mount_file_blame`/mount-blame（34→35），两者同时显式启用为 36 endpoints /
-34 features / 71 limits；每个 feature/endpoint 对由 schema/validator 独立
+35 endpoints / 33 features / 76 limits，仅 history opt-in 只增加
+`mount_file_history` 与该端点（35→36 endpoints / 33→34 features），本路由单独启用
+同理但 feature/端点为 `mount_file_blame`/mount-blame（35→36/33→34），两者同时
+显式启用为 37 endpoints / 35 features / 76 limits；每个 feature/endpoint 对由 schema/validator 独立
 双向耦合，绝不暴露 root、授权 mapping、project 列表、object storage、host
 path 或 Git stderr。capabilities 的 `limits` 不新增 blame/mount-blame 限制
 （既有 `blame_max_lines=200`、`blame_max_output_bytes=262144`、
@@ -3421,8 +3421,8 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   `mount_file_authorization_unavailable`；500 `history_git_unsupported`/
   sanitized `internal`；503 `busy`。所有错误消息脱敏，绝不回显 root/映射/
   Git stderr/账号/机器配置；身份/provenance/授权/hash preflight 拒绝零 Git。
-- **capabilities**：默认仍 34 endpoints / 32 features / 71 limits；仅注册时增加
-  `/api/v1/file/mount-diff`、`features.mount_file_diff=true` 与闭集
+- **capabilities**：默认仍 35 endpoints / 33 features / 76 limits；仅注册时增加
+  `/api/v1/file/mount-diff`、`features.mount_file_diff=true`（36/34/76）与闭集
   `mount_file_diff_pair{old_snapshot_id,new_snapshot_id}`（new 必须等于顶层
   `snapshot_id`，A=A 允许），不暴露 roots/mappings/limits。与现有
   `file_diff_pair`/mount-history/mount-blame 独立。
@@ -3435,6 +3435,79 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   `MountFileDiffSchemaContractTest`。详见 `docs/mount-file-diff-http.md`。
   明确限制：仅显式 embedder HTTP opt-in fixed pair；无 CLI/Web/MCP、retained
   自动路由、hot switch、跨 mount/全仓 diff、分页/cursor 或公开部署扩大。
+
+## 4.11 `GET /api/v1/symbols/relationship-neighborhood`（#293，默认固定快照单 origin 有界双跳原始 SCIP 关系邻域）
+
+独立默认只读 HTTP 薄适配，调用 #282
+`Searcher::relationship_neighborhood`（`crates/xref-index/src/relationship_neighborhood.rs`）；
+不改变 #63 单跳 `GET /api/v1/relationships`、retained router、CLI/Web/MCP/context、
+索引格式或任何其他路由，不提供推断调用图、跨 origin 合并或自动分页。它只返回
+一个显式非空 origin、一个固定方向（incoming/outgoing）的已存储原始
+`symbol_relationships` 证据，最多两跳（默认 1），由 depth/node/edge/compact
+输出字节预算显式限定；这是 **bounded raw neighborhood，不是完整调用图**。
+
+- **请求**：严格 query 白名单，只接受必填 `snapshot_id`、`symbol_id`、`origin`、
+  `direction` 与可选 `depth`（default 1，1..=2）、`max_nodes`（default/max 64，
+  1..=64，含 root）、`max_edges`（default/max 100，1..=100）、`max_output_bytes`
+  （default/max 262144，1..=262144）。一次 form/percent decode；未知/重复/
+  畸形/非法 UTF-8 key 或 value typed 400；缺/空 `snapshot_id` 400，非空 raw pin
+  逐字节比较不 trim，错/padded/旧/`CURRENT` pin 409 `snapshot_mismatch` 优先于
+  symbol_id/origin/direction/options 校验。`symbol_id` 复用 #286 的严格正 ASCII
+  十进制 i64 解析（不经浮点/舍入，缺失/空/0/负号/小数/hex/空白/溢出 400）。
+  `origin` 必填非空、原样透传不 trim/不归一化、NUL 400；未知非空 origin 是合法
+  完整 root-only 200，不是错误。`direction` 只接受 `incoming`/`outgoing`（区分
+  大小写，其他值 400 且固定不回声消息）。options 严格十进制、不 clamp，
+  空/符号/小数/空白/溢出/0/超硬上限均 400；`max_output_bytes` 小于 root-only
+  最小投影时 typed 400（不返回超预算或截断 payload）。
+- **200**：闭集 13 字段 `docs/api/schemas/relationship-neighborhood-response.schema.json`：
+  `snapshot_id`、`root_symbol_id`、`origin`、`direction`、`depth`、`max_nodes`、
+  `max_edges`、`max_output_bytes`、`nodes`（每项闭集 `symbol_id`/`depth`，
+  discovery order、root depth 0、最小发现深度、唯一 symbol_id）、`edges`
+  （每项闭集 12 字段，复用 #282 `RelationshipEdge` 原始投影：`relationship_id`、
+  `origin`、原始 `source_symbol`/`target_symbol`、`source_symbol_id`/
+  `target_symbol_id`、`source_file_id`、可空 `source_file`、四个原始 flags；
+  BFS 展开顺序/节点内 `relationship_id` 升序、唯一 id、`origin` 必须等于
+  请求 origin、平行 evidence/自环/回边保留、每个 edge 两端都必须在返回
+  `nodes` 中；incoming 保留真实 source→target 方向不倒写）、`output_bytes`
+  （精确等于 `{root_symbol_id,nodes,edges}` canonical compact UTF-8 JSON 字节数，
+  不含回显/partial/work/HTTP 字节）、可空 `partial`（闭集 `reason`
+  `node_budget`/`edge_budget`/`output_byte_budget` + `expanded_nodes`/
+  `unexpanded_nodes`）、`work`（闭集 7 字段：固定
+  `algorithm=sqlite_symbol_relationships_origin_index_bfs`、`expanded_nodes`、
+  `unexpanded_nodes`、`adjacency_queries`、`candidate_rows_read`、
+  `candidate_rows_evaluated`、`sqlite_vm_steps`）。不返回 endpoint 位置/span/
+  line-col、L1 推断调用、跨 origin 边、全树/跨 mount 图、cursor/session/自动
+  续页或换代。`partial=null` 表示请求 depth 范围内已搜索完成；partial 只含完整
+  前缀且不冒充完整；unknown origin 与已知 handle 零匹配边返回完整 root-only
+  200（`expanded_nodes=1`、`adjacency_queries=1`）。独立
+  `check_relationship_neighborhood_data_semantics` 校验闭集/节点最小发现深度与
+  父边证据/边两端在节点集/origin 纯洁性/方向深度约束/精确 compact bytes/双侧
+  work 界（`expanded_nodes>=1`、`adjacency_queries==expanded_nodes`、
+  `expanded+unexpanded==in-scope 非叶节点数`、`rows_evaluated<=rows_read<=
+  expanded_nodes*(max_edges+1)`、`rows_evaluated>=len(edges)`、complete 时
+  `unexpanded=0` 且 `rows_read==rows_evaluated`、`sqlite_vm_steps>=expanded_nodes`、
+  partial 与 work 展开计数一致、node_budget 时 `len(nodes)==max_nodes`）。
+- **错误**：400 `bad_request`；404 `not_found`（未知 symbol_id）；409
+  `snapshot_mismatch` 或 `relationship_origin_index_missing`（旧 format-22 缺
+  Outgoing `idx_relationships_source_origin` / Incoming
+  `idx_relationships_target_origin` 时 fail-closed，保留 fresh index + 原 origin
+  重导指引，不静默慢扫描或空成功）；500 sanitized `internal`；503 `busy`。
+  所有错误消息脱敏，不含 SQL、本机路径、账号、机器配置或原始库错误；HEAD 显式
+  405 `Allow: GET` 空 body，零 query 提取/DB 工作，其他非 GET 方法 405。
+- **capabilities**：默认增加该 endpoint、`features.relationship_neighborhood=true`
+  与 5 个编译期 limits（`relationship_neighborhood_depth_default=1`、
+  `depth_max=2`、`nodes_max=64`、`edges_max=100`、
+  `output_bytes_max=262144`）；默认 capabilities 为 35 endpoints / 33 features /
+  76 limits，可选 mount 路由各自独立增加 endpoint+feature（最多 38/36/76）。
+- **测试**：`crates/xref-server/tests/relationship_neighborhood.rs`（真实临时 Git
+  + SCIP importer 两 origins A/B、Unicode/空格/+/%2B、外部 placeholder、long raw、
+  diamond/cycle/self-loop/parallel flags、incoming/outgoing、depth1 与 #63
+  `relationships_one_hop` 对拍、depth2 与独立 raw SQLite/BFS oracle 对拍、真实
+  loopback TCP 与库 JSON/精确 bytes/work 对拍、K/K+1 节点/边/bytes partial、
+  未知 origin/handle、错/padded pin、旧 format-22 缺索引 typed 409、重复/畸形/
+  HEAD/typed 503/连接回收等负控）与 `tools/test_api_v1_schema.py` 的
+  `RelationshipNeighborhoodSchemaContractTest`。详见
+  `docs/relationship-neighborhood-http.md`。
 
 ## 5. `GET /api/v1/xref/spans`
 
@@ -5731,8 +5804,8 @@ admission/worker 语义。
 + 空 body，零 query 解析/DB 查询/副作用；其他非 GET 方法 405。
 `/api/v1/capabilities` 仅新增 `endpoints[]` 中的
 `/api/v1/symbols/details`，不新增 feature key/limit，也不改已有项语义；
-默认 34 endpoints / 32 features / 71 limits（#283/#285 可选 mount 路由同时
-启用时最多 36/34/71），绝不暴露 roots/mappings/路径。范围仅 HTTP/default
+默认 35 endpoints / 33 features / 76 limits（#283/#285 可选 mount 路由同时
+启用时最多 37/35/76；再加 optional mount-diff 为 38/36/76），绝不暴露 roots/mappings/路径。范围仅 HTTP/default
 只读与契约/测试；无 CLI/Web/MCP/context、retained 扩张、导入、index format/
 schema migration、graph/call 推断或部署/授权扩大。
 

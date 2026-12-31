@@ -17,7 +17,7 @@ use xref_server::{DirectoryHistoryPagesOptions, FileHistoryPagesOptions};
 
 const TARGET: &str = "src/a.c";
 
-const EXPECTED_ENDPOINTS: [&str; 34] = [
+const EXPECTED_ENDPOINTS: [&str; 35] = [
     "/api/v1/capabilities",
     "/api/v1/health",
     "/api/v1/stats",
@@ -42,6 +42,7 @@ const EXPECTED_ENDPOINTS: [&str; 34] = [
     "/api/v1/symbols/name-prefix",
     "/api/v1/symbols/location",
     "/api/v1/symbols/details",
+    "/api/v1/symbols/relationship-neighborhood",
     "/api/v1/symbols/name-substring",
     "/api/v1/symbols/name-qualified",
     "/api/v1/files",
@@ -406,6 +407,8 @@ async fn capabilities_default_fixed_generation_tcp_contract_build_query_head_and
     assert_eq!(caps["features"]["symbol_name_qualified_top_k"], false);
     assert_eq!(caps["features"]["tree_descendant_top_k"], false);
     assert_eq!(caps["features"]["cors"], false);
+    assert_eq!(caps["features"]["relationships"], true);
+    assert_eq!(caps["features"]["relationship_neighborhood"], true);
     assert_eq!(caps["symbol_name_substring"]["enabled"], false);
     assert_eq!(caps["symbol_name_qualified"]["enabled"], false);
     assert_eq!(caps["tree_descendant"]["enabled"], false);
@@ -444,6 +447,14 @@ async fn capabilities_default_fixed_generation_tcp_contract_build_query_head_and
     assert_eq!(caps["limits"]["refs_limit_max"], 1000);
     assert_eq!(caps["limits"]["relationship_limit_default"], 20);
     assert_eq!(caps["limits"]["relationship_limit_max"], 100);
+    assert_eq!(caps["limits"]["relationship_neighborhood_depth_default"], 1);
+    assert_eq!(caps["limits"]["relationship_neighborhood_depth_max"], 2);
+    assert_eq!(caps["limits"]["relationship_neighborhood_nodes_max"], 64);
+    assert_eq!(caps["limits"]["relationship_neighborhood_edges_max"], 100);
+    assert_eq!(
+        caps["limits"]["relationship_neighborhood_output_bytes_max"],
+        262144
+    );
     assert_eq!(caps["limits"]["history_limit_default"], 20);
     assert_eq!(caps["limits"]["history_limit_max"], 100);
     assert_eq!(caps["limits"]["blame_max_lines"], 200);

@@ -1264,12 +1264,12 @@ async fn symbol_details_http_real_git_scip_two_origins_ab_oracle_and_tcp() {
     let (status, caps) = get_json(port_b, "/api/v1/capabilities").await;
     assert_eq!(status, 200, "{caps}");
     let endpoints = caps["endpoints"].as_array().unwrap();
-    assert_eq!(endpoints.len(), 34);
+    assert_eq!(endpoints.len(), 35);
     assert!(endpoints.iter().any(|e| e == ROUTE));
     assert!(endpoints.iter().any(|e| e == "/api/v1/symbols/location"));
-    assert_eq!(caps["features"].as_object().unwrap().len(), 32);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 33);
     assert_eq!(caps["features"]["symbol_location_by_id"], true);
-    assert_eq!(caps["limits"].as_object().unwrap().len(), 71);
+    assert_eq!(caps["limits"].as_object().unwrap().len(), 76);
     // Old #105 location route result unchanged and independently useful.
     let (status, loc) = get_json(
         port_b,

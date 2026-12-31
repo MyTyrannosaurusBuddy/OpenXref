@@ -1,5 +1,7 @@
 # 固定快照单 origin 有界原始 SCIP 关系邻域（#282）
 
+独立默认只读 HTTP 适配见 `docs/relationship-neighborhood-http.md`（#293）。
+
 本切片只新增库层只读查询：从一个已加载的固定快照 `Searcher` 出发，按一个
 显式非空 `origin` 和固定方向（`Incoming` / `Outgoing`），对已保存的原始
 `symbol_relationships` 证据做确定性、最多两跳的有界 BFS。它**不是推断调用
@@ -260,8 +262,10 @@ import/index 路径），因此 Linux/macOS CI 可直接运行；macOS 上
 - 只返回存储的原始 `symbol_relationships` 证据和一个 origin 的有界邻接
   范围；max depth 只是本次查询范围，不是完整图；不提供跨 origin 合并、
   自动续页、图算法、路径加权或排序优化。
-- 不改 HTTP/Web/MCP/context/retained/default route/CLI/API/schema/
-  `INDEX_FORMAT`（仍为 22）；不扩授权、不新建图数据库、不新增 inference，
+- 库层 #282 本身不改 HTTP/Web/MCP/context/retained/default route/CLI/API/
+  schema/`INDEX_FORMAT`（仍为 22）；独立默认只读 HTTP 适配见
+  `docs/relationship-neighborhood-http.md`（#293），不改变本文库层语义与边界；
+  不扩授权、不新建图数据库、不新增 inference，
   不改 #278/#279/#280/#281 行为。
 - 高扇出测试是公开合成数据上的实际 SQLite rows/VM step 证据，不是生产
   延迟基准；真实 producer 范围仍以既有 SCIP importer 持久化行为为准。

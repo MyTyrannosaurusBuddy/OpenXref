@@ -93,6 +93,7 @@ SCHEMAS = {
     "symbol_name_qualified": load_schema("symbol-name-qualified-response.schema.json"),
     "symbol_location": load_schema("symbol-location-response.schema.json"),
     "symbol_details": load_schema("symbol-details-response.schema.json"),
+    "relationship_neighborhood": load_schema("relationship-neighborhood-response.schema.json"),
     "file_basename": load_schema("file-basename-response.schema.json"),
     "file_basename_prefix": load_schema("file-basename-prefix-response.schema.json"),
     "file_diff": load_schema("file-diff-response.schema.json"),
@@ -1573,6 +1574,7 @@ class ApiSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -2948,6 +2950,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -14245,6 +14248,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -16543,6 +16547,7 @@ fn main() {
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -17425,6 +17430,7 @@ class ContextBatchContractTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -17591,7 +17597,7 @@ class ContextBatchContractTest(unittest.TestCase):
 
 
 CAPABILITIES_INDEX_FORMAT = 22
-CAPABILITIES_ENDPOINTS = ['/api/v1/capabilities', '/api/v1/health', '/api/v1/stats', '/api/v1/search', '/api/v1/search/ast', '/api/v1/file', '/api/v1/file/find', '/api/v1/file/history', '/api/v1/directory/history', '/api/v1/file/history/pages', '/api/v1/directory/history/pages', '/api/v1/file/blame', '/api/v1/file/diff', '/api/v1/file/symbols', '/api/v1/tree', '/api/v1/tree/descendants', '/api/v1/include', '/api/v1/xref', '/api/v1/xref/spans', '/api/v1/context', '/api/v1/symbols', '/api/v1/symbols/name-prefix', '/api/v1/symbols/location', '/api/v1/symbols/details', '/api/v1/symbols/name-substring', '/api/v1/symbols/name-qualified', '/api/v1/files', '/api/v1/files/prefix', '/api/v1/files/basename', '/api/v1/files/basename-prefix', '/api/v1/refs', '/api/v1/relationships', '/api/v1/workspace', '/api/v1/snapshots']
+CAPABILITIES_ENDPOINTS = ['/api/v1/capabilities', '/api/v1/health', '/api/v1/stats', '/api/v1/search', '/api/v1/search/ast', '/api/v1/file', '/api/v1/file/find', '/api/v1/file/history', '/api/v1/directory/history', '/api/v1/file/history/pages', '/api/v1/directory/history/pages', '/api/v1/file/blame', '/api/v1/file/diff', '/api/v1/file/symbols', '/api/v1/tree', '/api/v1/tree/descendants', '/api/v1/include', '/api/v1/xref', '/api/v1/xref/spans', '/api/v1/context', '/api/v1/symbols', '/api/v1/symbols/name-prefix', '/api/v1/symbols/location', '/api/v1/symbols/details', '/api/v1/symbols/relationship-neighborhood', '/api/v1/symbols/name-substring', '/api/v1/symbols/name-qualified', '/api/v1/files', '/api/v1/files/prefix', '/api/v1/files/basename', '/api/v1/files/basename-prefix', '/api/v1/refs', '/api/v1/relationships', '/api/v1/workspace', '/api/v1/snapshots']
 CAPABILITIES_MOUNT_HISTORY_ENDPOINT = '/api/v1/file/mount-history'
 CAPABILITIES_MOUNT_BLAME_ENDPOINT = '/api/v1/file/mount-blame'
 CAPABILITIES_MOUNT_DIFF_ENDPOINT = '/api/v1/file/mount-diff'
@@ -17605,11 +17611,11 @@ CAPABILITIES_ALL_ENDPOINTS = CAPABILITIES_ENDPOINTS + [
     CAPABILITIES_MOUNT_BLAME_ENDPOINT,
     CAPABILITIES_MOUNT_DIFF_ENDPOINT,
 ]
-CAPABILITIES_FIXED_FEATURE_KEYS = ['context_batch', 'context_relationships', 'definition_search', 'directory_history', 'file_basename_prefix_top_k', 'file_basename_top_k', 'file_blame', 'file_history', 'file_literal_find', 'file_outline', 'file_path_prefix_cursor', 'file_path_search', 'full_text', 'include_resolution', 'query_ast_text_path', 'references', 'refs_exact_path', 'refs_keyset_cursor', 'relationships', 'snapshot_catalog', 'symbol_location_by_id', 'symbol_name_prefix_top_k', 'symbol_search', 'tree_direct_children_pagination', 'workspace_catalog']
+CAPABILITIES_FIXED_FEATURE_KEYS = ['context_batch', 'context_relationships', 'definition_search', 'directory_history', 'file_basename_prefix_top_k', 'file_basename_top_k', 'file_blame', 'file_history', 'file_literal_find', 'file_outline', 'file_path_prefix_cursor', 'file_path_search', 'full_text', 'include_resolution', 'query_ast_text_path', 'references', 'refs_exact_path', 'refs_keyset_cursor', 'relationships', 'relationship_neighborhood', 'snapshot_catalog', 'symbol_location_by_id', 'symbol_name_prefix_top_k', 'symbol_search', 'tree_direct_children_pagination', 'workspace_catalog']
 CAPABILITIES_DYNAMIC_FEATURE_KEYS = ['cors', 'directory_history_pages', 'file_diff', 'file_history_pages', 'symbol_name_qualified_top_k', 'symbol_name_substring_top_k', 'tree_descendant_top_k']
 CAPABILITIES_OPTIONAL_FEATURE_KEYS = ['mount_file_history', 'mount_file_blame', 'mount_file_diff']
-CAPABILITIES_DEFAULT_LIMITS = {'basename_limit_default': 20, 'basename_limit_max': 100, 'basename_prefix_limit_default': 20, 'basename_prefix_limit_max': 100, 'blame_max_lines': 200, 'blame_max_output_bytes': 262144, 'blame_timeout_ms': 5000, 'context_batch_deadline_ms': 5000, 'context_body_read_timeout_ms': 5000, 'context_items_max': 16, 'context_request_bytes_max': 262144, 'context_response_bytes_max': 2097152, 'context_work_file_bytes_max': 8388608, 'diff_context_lines': 3, 'diff_max_lines': 2000, 'diff_max_output_bytes': 262144, 'diff_timeout_ms': 5000, 'directory_history_commit_scan_default': 256, 'directory_history_commit_scan_max': 4096, 'directory_history_output_bytes_default': 262144, 'directory_history_output_bytes_max': 1048576, 'directory_history_pages_commit_scan_limit': 256, 'directory_history_pages_idle_timeout_ms': 300000, 'directory_history_pages_max_active_sessions': 32, 'directory_history_pages_max_lifetime_ms': 1800000, 'directory_history_pages_output_bytes_limit': 262144, 'directory_history_pages_page_size_default': 20, 'directory_history_pages_page_size_max': 100, 'file_find_limit_default': 20, 'file_find_limit_max': 200, 'file_find_needle_max_bytes': 4096, 'file_find_path_max_bytes': 4096, 'file_find_scan_budget_bytes': 8388608, 'file_lines_max': 5000, 'file_symbols_max': 2000, 'files_limit_max': 500, 'history_commit_scan_default': 256, 'history_commit_scan_max': 4096, 'history_limit_default': 20, 'history_limit_max': 100, 'history_output_bytes_default': 262144, 'history_output_bytes_max': 1048576, 'history_pages_commit_scan_limit': 256, 'history_pages_idle_timeout_ms': 300000, 'history_pages_max_active_sessions': 32, 'history_pages_max_lifetime_ms': 1800000, 'history_pages_output_bytes_limit': 262144, 'history_pages_page_size_default': 20, 'history_pages_page_size_max': 100, 'offset_max': 10000, 'refs_limit_max': 1000, 'relationship_limit_default': 20, 'relationship_limit_max': 100, 'search_execution_deadline_ms': 5000, 'search_limit_max': 200, 'spans_max': 20000, 'symbol_name_prefix_limit_default': 20, 'symbol_name_prefix_limit_max': 100, 'symbol_name_qualified_limit_default': 20, 'symbol_name_qualified_limit_max': 100, 'symbol_name_qualified_max_bytes': 4096, 'symbol_name_qualified_scan_rows': 4096, 'symbol_name_substring_limit_default': 20, 'symbol_name_substring_limit_max': 100, 'symbol_name_substring_max_bytes': 4096, 'symbol_name_substring_scan_rows': 4096, 'symbols_limit_max': 500, 'tree_descendant_limit_default': 20, 'tree_descendant_limit_max': 100, 'tree_descendant_max_bytes': 4096, 'tree_page_size_max': 500}
-CAPABILITIES_FIXED_LIMIT_KEYS = ['basename_limit_default', 'basename_limit_max', 'basename_prefix_limit_default', 'basename_prefix_limit_max', 'blame_max_lines', 'blame_max_output_bytes', 'blame_timeout_ms', 'context_batch_deadline_ms', 'context_body_read_timeout_ms', 'context_items_max', 'context_request_bytes_max', 'context_response_bytes_max', 'context_work_file_bytes_max', 'diff_context_lines', 'diff_max_lines', 'diff_max_output_bytes', 'diff_timeout_ms', 'directory_history_commit_scan_default', 'directory_history_commit_scan_max', 'directory_history_output_bytes_default', 'directory_history_output_bytes_max', 'file_find_limit_default', 'file_find_limit_max', 'file_find_needle_max_bytes', 'file_find_path_max_bytes', 'file_find_scan_budget_bytes', 'file_lines_max', 'file_symbols_max', 'files_limit_max', 'history_commit_scan_default', 'history_commit_scan_max', 'history_limit_default', 'history_limit_max', 'history_output_bytes_default', 'history_output_bytes_max', 'offset_max', 'refs_limit_max', 'relationship_limit_default', 'relationship_limit_max', 'search_limit_max', 'spans_max', 'symbol_name_prefix_limit_default', 'symbol_name_prefix_limit_max', 'symbol_name_qualified_limit_default', 'symbol_name_qualified_limit_max', 'symbol_name_qualified_max_bytes', 'symbol_name_qualified_scan_rows', 'symbol_name_substring_limit_default', 'symbol_name_substring_limit_max', 'symbol_name_substring_max_bytes', 'symbol_name_substring_scan_rows', 'symbols_limit_max', 'tree_descendant_limit_default', 'tree_descendant_limit_max', 'tree_descendant_max_bytes', 'tree_page_size_max']
+CAPABILITIES_DEFAULT_LIMITS = {'basename_limit_default': 20, 'basename_limit_max': 100, 'basename_prefix_limit_default': 20, 'basename_prefix_limit_max': 100, 'blame_max_lines': 200, 'blame_max_output_bytes': 262144, 'blame_timeout_ms': 5000, 'context_batch_deadline_ms': 5000, 'context_body_read_timeout_ms': 5000, 'context_items_max': 16, 'context_request_bytes_max': 262144, 'context_response_bytes_max': 2097152, 'context_work_file_bytes_max': 8388608, 'diff_context_lines': 3, 'diff_max_lines': 2000, 'diff_max_output_bytes': 262144, 'diff_timeout_ms': 5000, 'directory_history_commit_scan_default': 256, 'directory_history_commit_scan_max': 4096, 'directory_history_output_bytes_default': 262144, 'directory_history_output_bytes_max': 1048576, 'directory_history_pages_commit_scan_limit': 256, 'directory_history_pages_idle_timeout_ms': 300000, 'directory_history_pages_max_active_sessions': 32, 'directory_history_pages_max_lifetime_ms': 1800000, 'directory_history_pages_output_bytes_limit': 262144, 'directory_history_pages_page_size_default': 20, 'directory_history_pages_page_size_max': 100, 'file_find_limit_default': 20, 'file_find_limit_max': 200, 'file_find_needle_max_bytes': 4096, 'file_find_path_max_bytes': 4096, 'file_find_scan_budget_bytes': 8388608, 'file_lines_max': 5000, 'file_symbols_max': 2000, 'files_limit_max': 500, 'history_commit_scan_default': 256, 'history_commit_scan_max': 4096, 'history_limit_default': 20, 'history_limit_max': 100, 'history_output_bytes_default': 262144, 'history_output_bytes_max': 1048576, 'history_pages_commit_scan_limit': 256, 'history_pages_idle_timeout_ms': 300000, 'history_pages_max_active_sessions': 32, 'history_pages_max_lifetime_ms': 1800000, 'history_pages_output_bytes_limit': 262144, 'history_pages_page_size_default': 20, 'history_pages_page_size_max': 100, 'offset_max': 10000, 'refs_limit_max': 1000, 'relationship_limit_default': 20, 'relationship_limit_max': 100, 'relationship_neighborhood_depth_default': 1, 'relationship_neighborhood_depth_max': 2, 'relationship_neighborhood_edges_max': 100, 'relationship_neighborhood_nodes_max': 64, 'relationship_neighborhood_output_bytes_max': 262144, 'search_execution_deadline_ms': 5000, 'search_limit_max': 200, 'spans_max': 20000, 'symbol_name_prefix_limit_default': 20, 'symbol_name_prefix_limit_max': 100, 'symbol_name_qualified_limit_default': 20, 'symbol_name_qualified_limit_max': 100, 'symbol_name_qualified_max_bytes': 4096, 'symbol_name_qualified_scan_rows': 4096, 'symbol_name_substring_limit_default': 20, 'symbol_name_substring_limit_max': 100, 'symbol_name_substring_max_bytes': 4096, 'symbol_name_substring_scan_rows': 4096, 'symbols_limit_max': 500, 'tree_descendant_limit_default': 20, 'tree_descendant_limit_max': 100, 'tree_descendant_max_bytes': 4096, 'tree_page_size_max': 500}
+CAPABILITIES_FIXED_LIMIT_KEYS = ['basename_limit_default', 'basename_limit_max', 'basename_prefix_limit_default', 'basename_prefix_limit_max', 'blame_max_lines', 'blame_max_output_bytes', 'blame_timeout_ms', 'context_batch_deadline_ms', 'context_body_read_timeout_ms', 'context_items_max', 'context_request_bytes_max', 'context_response_bytes_max', 'context_work_file_bytes_max', 'diff_context_lines', 'diff_max_lines', 'diff_max_output_bytes', 'diff_timeout_ms', 'directory_history_commit_scan_default', 'directory_history_commit_scan_max', 'directory_history_output_bytes_default', 'directory_history_output_bytes_max', 'file_find_limit_default', 'file_find_limit_max', 'file_find_needle_max_bytes', 'file_find_path_max_bytes', 'file_find_scan_budget_bytes', 'file_lines_max', 'file_symbols_max', 'files_limit_max', 'history_commit_scan_default', 'history_commit_scan_max', 'history_limit_default', 'history_limit_max', 'history_output_bytes_default', 'history_output_bytes_max', 'offset_max', 'refs_limit_max', 'relationship_limit_default', 'relationship_limit_max', 'relationship_neighborhood_depth_default', 'relationship_neighborhood_depth_max', 'relationship_neighborhood_edges_max', 'relationship_neighborhood_nodes_max', 'relationship_neighborhood_output_bytes_max', 'search_limit_max', 'spans_max', 'symbol_name_prefix_limit_default', 'symbol_name_prefix_limit_max', 'symbol_name_qualified_limit_default', 'symbol_name_qualified_limit_max', 'symbol_name_qualified_max_bytes', 'symbol_name_qualified_scan_rows', 'symbol_name_substring_limit_default', 'symbol_name_substring_limit_max', 'symbol_name_substring_max_bytes', 'symbol_name_substring_scan_rows', 'symbols_limit_max', 'tree_descendant_limit_default', 'tree_descendant_limit_max', 'tree_descendant_max_bytes', 'tree_page_size_max']
 CAPABILITIES_DYNAMIC_LIMIT_KEYS = ['directory_history_pages_commit_scan_limit', 'directory_history_pages_idle_timeout_ms', 'directory_history_pages_max_active_sessions', 'directory_history_pages_max_lifetime_ms', 'directory_history_pages_output_bytes_limit', 'directory_history_pages_page_size_default', 'directory_history_pages_page_size_max', 'history_pages_commit_scan_limit', 'history_pages_idle_timeout_ms', 'history_pages_max_active_sessions', 'history_pages_max_lifetime_ms', 'history_pages_output_bytes_limit', 'history_pages_page_size_default', 'history_pages_page_size_max', 'search_execution_deadline_ms']
 CAPABILITIES_DETAIL_STATIC = {
     'symbol_name_substring': {'covers_large_index_full_scan': False, 'limitation': 'Bounded single-cursor literal substring scan of at most 4096 symbol rows per query; outcome budget_exhausted is partial and does not prove a symbol is absent, and this is not a full-index substring search for large indexes.', 'loopback_only': True, 'scan_row_budget': 4096},
@@ -18087,18 +18093,18 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 "languages",
             },
         )
-        self.assertEqual(len(CAPABILITIES_ENDPOINTS), 34)
-        self.assertEqual(len(set(CAPABILITIES_ENDPOINTS)), 34)
-        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 37)
-        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 37)
+        self.assertEqual(len(CAPABILITIES_ENDPOINTS), 35)
+        self.assertEqual(len(set(CAPABILITIES_ENDPOINTS)), 35)
+        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 38)
+        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 38)
         self.assertEqual(
             schema["properties"]["endpoints"]["items"]["enum"],
             CAPABILITIES_ALL_ENDPOINTS,
         )
-        self.assertEqual(schema["properties"]["endpoints"]["minItems"], 34)
-        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 37)
-        self.assertEqual(len(CAPABILITIES_DEFAULT_LIMITS), 71)
-        self.assertEqual(len(CAPABILITIES_FIXED_LIMIT_KEYS), 56)
+        self.assertEqual(schema["properties"]["endpoints"]["minItems"], 35)
+        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 38)
+        self.assertEqual(len(CAPABILITIES_DEFAULT_LIMITS), 76)
+        self.assertEqual(len(CAPABILITIES_FIXED_LIMIT_KEYS), 61)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_LIMIT_KEYS), 15)
         self.assertEqual(
             set(schema["properties"]["limits"]["required"]),
@@ -18127,7 +18133,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             self.assertEqual(
                 set(optional_feature_schema), {"const", "description"}
             )
-        self.assertEqual(len(CAPABILITIES_FIXED_FEATURE_KEYS), 25)
+        self.assertEqual(len(CAPABILITIES_FIXED_FEATURE_KEYS), 26)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_FEATURE_KEYS), 7)
         self.assertEqual(len(CAPABILITIES_OPTIONAL_FEATURE_KEYS), 3)
         self.assertEqual(len(CAPABILITIES_LANGUAGES), 18)
@@ -18415,8 +18421,8 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
         )
         validate("capabilities", both_mounts_payload)
         check_capabilities_data_semantics(both_mounts_payload)
-        self.assertEqual(len(both_mounts_payload["endpoints"]), 36)
-        self.assertEqual(len(both_mounts_payload["features"]), 34)
+        self.assertEqual(len(both_mounts_payload["endpoints"]), 37)
+        self.assertEqual(len(both_mounts_payload["features"]), 35)
         rejected(
             "mount_file_history false",
             lambda c: c["features"].update({"mount_file_history": False}),
@@ -18443,7 +18449,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 lambda c: c["features"].pop("mount_file_history"),
             ),
             (
-                "mount-history missing default endpoint (34 endpoints)",
+                "mount-history missing default endpoint (35 endpoints)",
                 lambda c: c["endpoints"].pop(0),
             ),
         ):
@@ -18465,7 +18471,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 lambda c: c["features"].pop("mount_file_blame"),
             ),
             (
-                "mount-blame missing default endpoint (34 endpoints)",
+                "mount-blame missing default endpoint (35 endpoints)",
                 lambda c: c["endpoints"].pop(0),
             ),
             (
@@ -18603,6 +18609,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -18611,7 +18618,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/capabilities"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -18937,8 +18944,8 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             self._assert_index_unchanged()
 
     def test_optin_mount_history_capability_discovery_only_when_registered(self) -> None:
-        # Default/no opt-in stays byte-shape compatible: 34 endpoints, 32
-        # features, 71 limits and no mount_file_history claim.
+        # Default/no opt-in stays byte-shape compatible: 35 endpoints, 33
+        # features, 76 limits and no mount_file_history claim.
         with XrefServe(self.index, self.repo) as server:
             caps_default = self._capabilities(server)
             build_default, _stats, _workspace = self._build_parity(
@@ -18948,7 +18955,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 caps_default,
                 _expected_capabilities(self.gen_c, build_default),
             )
-            self.assertEqual(len(caps_default["endpoints"]), 34)
+            self.assertEqual(len(caps_default["endpoints"]), 35)
             self.assertNotIn("mount_file_history", caps_default["features"])
             self.assertNotIn("mount_file_blame", caps_default["features"])
             self.assertNotIn(
@@ -18976,11 +18983,11 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 ),
             )
             self.assertIs(caps["features"]["mount_file_history"], True)
-            self.assertEqual(len(caps["endpoints"]), 35)
+            self.assertEqual(len(caps["endpoints"]), 36)
             self.assertIn("/api/v1/file/mount-history", caps["endpoints"])
             self.assertNotIn("/api/v1/file/mount-blame", caps["endpoints"])
             self.assertNotIn("mount_file_blame", caps["features"])
-            self.assertEqual(len(caps["limits"]), 71)
+            self.assertEqual(len(caps["limits"]), 76)
             self.assertEqual(caps["limits"], caps_default["limits"])
             # History-only CLI opt-in is not blame opt-in: unregistered 404.
             status, _headers, _body = http_raw(
@@ -20687,6 +20694,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -20695,7 +20703,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/stats"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -21296,6 +21304,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -21304,7 +21313,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/health"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -22976,6 +22985,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -22984,7 +22994,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -24984,6 +24994,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -24992,7 +25003,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/files"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -27938,6 +27949,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -27946,7 +27958,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/tree"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -30070,6 +30082,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -30078,7 +30091,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/include"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -31463,6 +31476,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -31471,7 +31485,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/file/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -33395,6 +33409,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -33403,7 +33418,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/tree/descendants"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -35965,6 +35980,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -35973,7 +35989,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/file/blame"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -39836,6 +39852,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -39844,7 +39861,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"]["/api/v1/file/history"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -44276,6 +44293,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -44284,7 +44302,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -48183,6 +48201,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -48191,7 +48210,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -50783,6 +50802,7 @@ class SymbolNamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -50801,7 +50821,7 @@ class SymbolNamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -52624,6 +52644,538 @@ def check_symbol_details_data_semantics(
             f"symbol details line_indexes_built {built} > attributable file_ids {max_attributable_built} "
             f"(returned_files={distinct_returned_files}, invalid={invalid}, output_budget_stop={budget_stopped_new_file})"
         )
+
+
+RELATIONSHIP_NEIGHBORHOOD_FIELDS = frozenset(
+    {
+        "snapshot_id",
+        "root_symbol_id",
+        "origin",
+        "direction",
+        "depth",
+        "max_nodes",
+        "max_edges",
+        "max_output_bytes",
+        "nodes",
+        "edges",
+        "output_bytes",
+        "partial",
+        "work",
+    }
+)
+RELATIONSHIP_NEIGHBORHOOD_NODE_FIELDS = frozenset({"symbol_id", "depth"})
+RELATIONSHIP_NEIGHBORHOOD_EDGE_FIELDS = frozenset(
+    {
+        "relationship_id",
+        "origin",
+        "source_symbol",
+        "target_symbol",
+        "source_symbol_id",
+        "target_symbol_id",
+        "source_file_id",
+        "source_file",
+        "is_reference",
+        "is_implementation",
+        "is_type_definition",
+        "is_definition",
+    }
+)
+RELATIONSHIP_NEIGHBORHOOD_EDGE_ORDER = (
+    "relationship_id",
+    "origin",
+    "source_symbol",
+    "target_symbol",
+    "source_symbol_id",
+    "target_symbol_id",
+    "source_file_id",
+    "source_file",
+    "is_reference",
+    "is_implementation",
+    "is_type_definition",
+    "is_definition",
+)
+RELATIONSHIP_NEIGHBORHOOD_PARTIAL_FIELDS = frozenset(
+    {"reason", "expanded_nodes", "unexpanded_nodes"}
+)
+RELATIONSHIP_NEIGHBORHOOD_WORK_FIELDS = frozenset(
+    {
+        "algorithm",
+        "expanded_nodes",
+        "unexpanded_nodes",
+        "adjacency_queries",
+        "candidate_rows_read",
+        "candidate_rows_evaluated",
+        "sqlite_vm_steps",
+    }
+)
+RELATIONSHIP_NEIGHBORHOOD_REASONS = frozenset(
+    {"node_budget", "edge_budget", "output_byte_budget"}
+)
+RELATIONSHIP_NEIGHBORHOOD_ALGORITHM = "sqlite_symbol_relationships_origin_index_bfs"
+RELATIONSHIP_NEIGHBORHOOD_I64_MIN = -(2**63)
+RELATIONSHIP_NEIGHBORHOOD_I64_MAX = 2**63 - 1
+RELATIONSHIP_NEIGHBORHOOD_DEPTH_DEFAULT = 1
+RELATIONSHIP_NEIGHBORHOOD_DEPTH_MAX = 2
+RELATIONSHIP_NEIGHBORHOOD_NODES_MAX = 64
+RELATIONSHIP_NEIGHBORHOOD_EDGES_MAX = 100
+RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES_MAX = 262144
+RELATIONSHIP_NEIGHBORHOOD_UNSET = object()
+
+
+def _relationship_neighborhood_utf8(value: object, label: str) -> bytes:
+    if not isinstance(value, str):
+        raise AssertionError(f"relationship neighborhood {label} must be a string: {value!r}")
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise AssertionError(
+            f"relationship neighborhood {label} must be valid UTF-8: {value!r}"
+        ) from exc
+
+
+def _relationship_neighborhood_int(value: object, label: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AssertionError(
+            f"relationship neighborhood {label} must be an integer: {value!r}"
+        )
+    if not minimum <= value <= maximum:
+        raise AssertionError(
+            f"relationship neighborhood {label}={value} outside {minimum}..={maximum}"
+        )
+    return value
+
+
+def _relationship_neighborhood_edge_core(edge: dict) -> dict:
+    return {key: edge[key] for key in RELATIONSHIP_NEIGHBORHOOD_EDGE_ORDER}
+
+
+def relationship_neighborhood_core_projection(payload: dict) -> dict:
+    return {
+        "root_symbol_id": payload["root_symbol_id"],
+        "nodes": [
+            {"symbol_id": node["symbol_id"], "depth": node["depth"]}
+            for node in payload["nodes"]
+        ],
+        "edges": [
+            _relationship_neighborhood_edge_core(edge) for edge in payload["edges"]
+        ],
+    }
+
+
+def relationship_neighborhood_core_json_bytes(payload: dict) -> int:
+    return len(
+        json.dumps(
+            relationship_neighborhood_core_projection(payload),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    )
+
+
+def check_relationship_neighborhood_data_semantics(
+    payload: object,
+    *,
+    expected_snapshot_id: str | None = None,
+    requested_snapshot_id: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+    expected_root_symbol_id: int | None = None,
+    requested_symbol_id: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+    expected_origin: str | None = None,
+    requested_origin: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+    expected_direction: str | None = None,
+    requested_direction: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+    expected_depth: int | None = None,
+    expected_max_nodes: int | None = None,
+    expected_max_edges: int | None = None,
+    expected_max_output_bytes: int | None = None,
+    expected_nodes: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+    expected_edges: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+    expected_output_bytes: int | None = None,
+    expected_partial: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+    expected_work: object = RELATIONSHIP_NEIGHBORHOOD_UNSET,
+) -> None:
+    """Independent semantic checker for GET /api/v1/symbols/relationship-neighborhood (#293).
+
+    Enforces the closed 13-field shape and closed nested node/edge/partial/work
+    shapes, safe loaded snapshot pin/request echo, strict positive root i64,
+    non-empty NUL-free raw origin, direction, exact option ranges/defaults,
+    node discovery order/uniqueness/minimum depth with parent evidence, raw
+    edge identity/uniqueness/origin purity/endpoints-present/direction depth
+    constraints, exact recomputed compact UTF-8 core output_bytes, and both
+    upper and lower measured-work bounds: expanded_nodes >= 1, expanded <=
+    nodes, adjacency_queries == expanded_nodes, expanded+unexpanded == in-scope
+    non-leaf node count (unexpanded=0 when partial is null), rows_evaluated <=
+    rows_read <= expanded_nodes*(max_edges+1), rows_evaluated >= len(edges),
+    rows_read==rows_evaluated when partial is null, partial/work expanded and
+    unexpanded equality, sqlite_vm_steps >= expanded_nodes > 0, and
+    node_budget partial requiring nodes.len()==max_nodes. It also enforces
+    optional oracle/request context (expected/requested pin, symbol, origin,
+    direction, options, nodes, edges, bytes, partial, work) without
+    authenticating raw SQLite/Git provenance; real HTTP parity comes from the
+    independent raw SQLite/BFS oracle in RelationshipNeighborhoodContractHttpSchemaTest.
+    """
+    if not isinstance(payload, dict):
+        raise AssertionError("relationship neighborhood payload must be an object")
+    if set(payload) != RELATIONSHIP_NEIGHBORHOOD_FIELDS:
+        raise AssertionError(
+            "relationship neighborhood top-level fields mismatch: "
+            f"missing={sorted(RELATIONSHIP_NEIGHBORHOOD_FIELDS - set(payload))} "
+            f"extra={sorted(set(payload) - RELATIONSHIP_NEIGHBORHOOD_FIELDS)}"
+        )
+    snapshot_id = payload["snapshot_id"]
+    _relationship_neighborhood_utf8(snapshot_id, "snapshot_id")
+    if (
+        not snapshot_id
+        or snapshot_id in (".", "..")
+        or any(ch in snapshot_id for ch in ("/", "\\", ":", "\x00"))
+    ):
+        raise AssertionError(
+            f"relationship neighborhood snapshot_id must be a loadable safe component: {snapshot_id!r}"
+        )
+    if expected_snapshot_id is not None and snapshot_id != expected_snapshot_id:
+        raise AssertionError(
+            f"relationship neighborhood snapshot_id {snapshot_id!r} != expected {expected_snapshot_id!r}"
+        )
+    if requested_snapshot_id is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
+        _relationship_neighborhood_utf8(requested_snapshot_id, "requested snapshot_id")
+        if not requested_snapshot_id:
+            raise AssertionError("requested relationship neighborhood snapshot_id must be non-empty")
+        if snapshot_id != requested_snapshot_id:
+            raise AssertionError(
+                f"relationship neighborhood snapshot_id {snapshot_id!r} != raw requested pin {requested_snapshot_id!r}"
+            )
+    root_symbol_id = _relationship_neighborhood_int(
+        payload["root_symbol_id"], "root_symbol_id", 1, RELATIONSHIP_NEIGHBORHOOD_I64_MAX
+    )
+    if expected_root_symbol_id is not None and root_symbol_id != expected_root_symbol_id:
+        raise AssertionError(
+            f"relationship neighborhood root_symbol_id {root_symbol_id} != expected {expected_root_symbol_id}"
+        )
+    if requested_symbol_id is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
+        if not isinstance(requested_symbol_id, str) or not requested_symbol_id or not requested_symbol_id.isascii() or not requested_symbol_id.isdigit():
+            raise AssertionError(
+                f"requested relation neighborhood symbol_id must be positive ASCII decimal string: {requested_symbol_id!r}"
+            )
+        parsed = int(requested_symbol_id)
+        if parsed < 1 or parsed > RELATIONSHIP_NEIGHBORHOOD_I64_MAX or parsed != root_symbol_id:
+            raise AssertionError(
+                f"relationship neighborhood root_symbol_id {root_symbol_id} != requested {requested_symbol_id!r}"
+            )
+    origin = payload["origin"]
+    _relationship_neighborhood_utf8(origin, "origin")
+    if not origin or "\x00" in origin:
+        raise AssertionError(
+            f"relationship neighborhood origin must be non-empty NUL-free text: {origin!r}"
+        )
+    if expected_origin is not None and origin != expected_origin:
+        raise AssertionError(
+            f"relationship neighborhood origin {origin!r} != expected {expected_origin!r}"
+        )
+    if requested_origin is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
+        _relationship_neighborhood_utf8(requested_origin, "requested origin")
+        if not requested_origin or "\x00" in requested_origin:
+            raise AssertionError(f"requested origin invalid: {requested_origin!r}")
+        if origin != requested_origin:
+            raise AssertionError(
+                f"relationship neighborhood origin {origin!r} != requested {requested_origin!r}"
+            )
+    direction = payload["direction"]
+    if direction not in ("incoming", "outgoing"):
+        raise AssertionError(f"relationship neighborhood direction invalid: {direction!r}")
+    if expected_direction is not None and direction != expected_direction:
+        raise AssertionError(
+            f"relationship neighborhood direction {direction!r} != expected {expected_direction!r}"
+        )
+    if requested_direction is not RELATIONSHIP_NEIGHBORHOOD_UNSET and direction != requested_direction:
+        raise AssertionError(
+            f"relationship neighborhood direction {direction!r} != requested {requested_direction!r}"
+        )
+    depth = _relationship_neighborhood_int(
+        payload["depth"],
+        "depth",
+        RELATIONSHIP_NEIGHBORHOOD_DEPTH_DEFAULT,
+        RELATIONSHIP_NEIGHBORHOOD_DEPTH_MAX,
+    )
+    max_nodes = _relationship_neighborhood_int(
+        payload["max_nodes"], "max_nodes", 1, RELATIONSHIP_NEIGHBORHOOD_NODES_MAX
+    )
+    max_edges = _relationship_neighborhood_int(
+        payload["max_edges"], "max_edges", 1, RELATIONSHIP_NEIGHBORHOOD_EDGES_MAX
+    )
+    max_output_bytes = _relationship_neighborhood_int(
+        payload["max_output_bytes"],
+        "max_output_bytes",
+        1,
+        RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES_MAX,
+    )
+    for field, expected in (
+        ("depth", expected_depth),
+        ("max_nodes", expected_max_nodes),
+        ("max_edges", expected_max_edges),
+        ("max_output_bytes", expected_max_output_bytes),
+    ):
+        if expected is not None and payload[field] != expected:
+            raise AssertionError(
+                f"relationship neighborhood {field} {payload[field]} != expected {expected}"
+            )
+
+    nodes = payload["nodes"]
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= RELATIONSHIP_NEIGHBORHOOD_NODES_MAX:
+        raise AssertionError(f"relationship neighborhood nodes must be an array 1..=64: {nodes!r}")
+    if len(nodes) > max_nodes:
+        raise AssertionError(
+            f"relationship neighborhood nodes {len(nodes)} > max_nodes {max_nodes}"
+        )
+    node_depth: dict[int, int] = {}
+    ordered_node_ids: list[int] = []
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict) or set(node) != RELATIONSHIP_NEIGHBORHOOD_NODE_FIELDS:
+            raise AssertionError(
+                f"relationship neighborhood nodes[{index}] must be closed 2-field object: {node!r}"
+            )
+        node_id = _relationship_neighborhood_int(
+            node["symbol_id"],
+            f"nodes[{index}].symbol_id",
+            1,
+            RELATIONSHIP_NEIGHBORHOOD_I64_MAX,
+        )
+        node_d = _relationship_neighborhood_int(
+            node["depth"], f"nodes[{index}].depth", 0, depth
+        )
+        if node_id in node_depth:
+            raise AssertionError(f"relationship neighborhood duplicate node {node_id}")
+        node_depth[node_id] = node_d
+        ordered_node_ids.append(node_id)
+    if ordered_node_ids[0] != root_symbol_id or node_depth[root_symbol_id] != 0:
+        raise AssertionError(
+            f"relationship neighborhood root node must be first at depth 0: {nodes[:2]!r}"
+        )
+    if expected_nodes is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
+        if nodes != expected_nodes:
+            raise AssertionError(f"relationship neighborhood nodes mismatch: {nodes!r} != {expected_nodes!r}")
+
+    edges = payload["edges"]
+    if not isinstance(edges, list) or len(edges) > max_edges or len(edges) > RELATIONSHIP_NEIGHBORHOOD_EDGES_MAX:
+        raise AssertionError(
+            f"relationship neighborhood edges must be an array <= max_edges ({max_edges}): {edges!r}"
+        )
+    edge_ids: set[int] = set()
+    seen_parent: set[int] = set()
+    for index, edge in enumerate(edges):
+        if not isinstance(edge, dict) or set(edge) != RELATIONSHIP_NEIGHBORHOOD_EDGE_FIELDS:
+            raise AssertionError(
+                f"relationship neighborhood edges[{index}] must be closed 12-field object: {edge!r}"
+            )
+        relationship_id = _relationship_neighborhood_int(
+            edge["relationship_id"],
+            f"edges[{index}].relationship_id",
+            RELATIONSHIP_NEIGHBORHOOD_I64_MIN,
+            RELATIONSHIP_NEIGHBORHOOD_I64_MAX,
+        )
+        if relationship_id in edge_ids:
+            raise AssertionError(
+                f"relationship neighborhood duplicate relationship_id {relationship_id}"
+            )
+        edge_ids.add(relationship_id)
+        if edge["origin"] != origin:
+            raise AssertionError(
+                f"relationship neighborhood edge origin {edge['origin']!r} != response origin {origin!r}"
+            )
+        _relationship_neighborhood_utf8(edge["origin"], f"edges[{index}].origin")
+        _relationship_neighborhood_utf8(edge["source_symbol"], f"edges[{index}].source_symbol")
+        _relationship_neighborhood_utf8(edge["target_symbol"], f"edges[{index}].target_symbol")
+        source_id = _relationship_neighborhood_int(
+            edge["source_symbol_id"],
+            f"edges[{index}].source_symbol_id",
+            1,
+            RELATIONSHIP_NEIGHBORHOOD_I64_MAX,
+        )
+        target_id = _relationship_neighborhood_int(
+            edge["target_symbol_id"],
+            f"edges[{index}].target_symbol_id",
+            1,
+            RELATIONSHIP_NEIGHBORHOOD_I64_MAX,
+        )
+        if source_id not in node_depth or target_id not in node_depth:
+            raise AssertionError(
+                f"relationship neighborhood edge {relationship_id} endpoints {source_id}->{target_id} must both be present in nodes"
+            )
+        source_file_id = _relationship_neighborhood_int(
+            edge["source_file_id"],
+            f"edges[{index}].source_file_id",
+            RELATIONSHIP_NEIGHBORHOOD_I64_MIN,
+            RELATIONSHIP_NEIGHBORHOOD_I64_MAX,
+        )
+        _ = source_file_id
+        if edge["source_file"] is not None:
+            _relationship_neighborhood_utf8(edge["source_file"], f"edges[{index}].source_file")
+        for flag in ("is_reference", "is_implementation", "is_type_definition", "is_definition"):
+            if not isinstance(edge[flag], bool):
+                raise AssertionError(
+                    f"relationship neighborhood edges[{index}].{flag} must be boolean: {edge[flag]!r}"
+                )
+        if direction == "outgoing":
+            if node_depth[source_id] >= depth:
+                raise AssertionError(
+                    f"relationship neighborhood outgoing edge {relationship_id} source depth {node_depth[source_id]} not expanded (< depth {depth})"
+                )
+            if node_depth[target_id] > node_depth[source_id] + 1:
+                raise AssertionError(
+                    f"relationship neighborhood outgoing edge {relationship_id} target depth {node_depth[target_id]} > source depth {node_depth[source_id]}+1"
+                )
+            if node_depth[target_id] == node_depth[source_id] + 1:
+                seen_parent.add(target_id)
+        else:
+            if node_depth[target_id] >= depth:
+                raise AssertionError(
+                    f"relationship neighborhood incoming edge {relationship_id} target depth {node_depth[target_id]} not expanded (< depth {depth})"
+                )
+            if node_depth[source_id] > node_depth[target_id] + 1:
+                raise AssertionError(
+                    f"relationship neighborhood incoming edge {relationship_id} source depth {node_depth[source_id]} > target depth {node_depth[target_id]}+1"
+                )
+            if node_depth[source_id] == node_depth[target_id] + 1:
+                seen_parent.add(source_id)
+    for node_id in ordered_node_ids[1:]:
+        if node_depth[node_id] < 1:
+            raise AssertionError(
+                f"relationship neighborhood non-root node {node_id} must have depth >= 1"
+            )
+        if node_id not in seen_parent:
+            raise AssertionError(
+                f"relationship neighborhood node {node_id} at depth {node_depth[node_id]} lacks a returned discovery edge from depth {node_depth[node_id] - 1}"
+            )
+    if expected_edges is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
+        if edges != expected_edges:
+            raise AssertionError(f"relationship neighborhood edges mismatch: {edges!r} != {expected_edges!r}")
+
+    output_bytes = _relationship_neighborhood_int(
+        payload["output_bytes"], "output_bytes", 1, RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES_MAX
+    )
+    if output_bytes > max_output_bytes:
+        raise AssertionError(
+            f"relationship neighborhood output_bytes {output_bytes} > max_output_bytes {max_output_bytes}"
+        )
+    exact_bytes = relationship_neighborhood_core_json_bytes(payload)
+    if output_bytes != exact_bytes:
+        raise AssertionError(
+            f"relationship neighborhood output_bytes {output_bytes} != exact compact core bytes {exact_bytes}"
+        )
+    if expected_output_bytes is not None and output_bytes != expected_output_bytes:
+        raise AssertionError(
+            f"relationship neighborhood output_bytes {output_bytes} != expected {expected_output_bytes}"
+        )
+
+    partial = payload["partial"]
+    if expected_partial is not RELATIONSHIP_NEIGHBORHOOD_UNSET and partial != expected_partial:
+        raise AssertionError(
+            f"relationship neighborhood partial {partial!r} != expected {expected_partial!r}"
+        )
+    work = payload["work"]
+    if not isinstance(work, dict) or set(work) != RELATIONSHIP_NEIGHBORHOOD_WORK_FIELDS:
+        raise AssertionError(f"relationship neighborhood work must be closed 7-field object: {work!r}")
+    if work["algorithm"] != RELATIONSHIP_NEIGHBORHOOD_ALGORITHM:
+        raise AssertionError(
+            f"relationship neighborhood work.algorithm {work['algorithm']!r} != {RELATIONSHIP_NEIGHBORHOOD_ALGORITHM!r}"
+        )
+    expanded_nodes = _relationship_neighborhood_int(
+        work["expanded_nodes"], "work.expanded_nodes", 1, RELATIONSHIP_NEIGHBORHOOD_NODES_MAX
+    )
+    unexpanded_nodes = _relationship_neighborhood_int(
+        work["unexpanded_nodes"], "work.unexpanded_nodes", 0, RELATIONSHIP_NEIGHBORHOOD_NODES_MAX - 1
+    )
+    adjacency_queries = _relationship_neighborhood_int(
+        work["adjacency_queries"], "work.adjacency_queries", 1, RELATIONSHIP_NEIGHBORHOOD_NODES_MAX
+    )
+    rows_read = _relationship_neighborhood_int(
+        work["candidate_rows_read"], "work.candidate_rows_read", 0, 6464
+    )
+    rows_evaluated = _relationship_neighborhood_int(
+        work["candidate_rows_evaluated"], "work.candidate_rows_evaluated", 0, 6464
+    )
+    vm_steps = _relationship_neighborhood_int(
+        work["sqlite_vm_steps"],
+        "work.sqlite_vm_steps",
+        1,
+        2**64 - 1,
+    )
+    if expanded_nodes > len(nodes):
+        raise AssertionError(
+            f"relationship neighborhood work.expanded_nodes {expanded_nodes} > len(nodes) {len(nodes)}"
+        )
+    if adjacency_queries != expanded_nodes:
+        raise AssertionError(
+            f"relationship neighborhood work.adjacency_queries {adjacency_queries} != expanded_nodes {expanded_nodes}"
+        )
+    in_scope_nodes = sum(1 for node in nodes if node["depth"] < depth)
+    if expanded_nodes + unexpanded_nodes != in_scope_nodes:
+        raise AssertionError(
+            f"relationship neighborhood expanded {expanded_nodes} + unexpanded {unexpanded_nodes} != in-scope non-leaf nodes {in_scope_nodes}"
+        )
+    if expanded_nodes > in_scope_nodes:
+        raise AssertionError(
+            f"relationship neighborhood expanded_nodes {expanded_nodes} > in-scope non-leaf nodes {in_scope_nodes}"
+        )
+    if rows_evaluated > rows_read:
+        raise AssertionError(
+            f"relationship neighborhood work.candidate_rows_evaluated {rows_evaluated} > candidate_rows_read {rows_read}"
+        )
+    if rows_read > expanded_nodes * (max_edges + 1):
+        raise AssertionError(
+            f"relationship neighborhood work.candidate_rows_read {rows_read} > expanded_nodes*(max_edges+1) {expanded_nodes * (max_edges + 1)}"
+        )
+    if rows_evaluated < len(edges):
+        raise AssertionError(
+            f"relationship neighborhood work.candidate_rows_evaluated {rows_evaluated} < len(edges) {len(edges)}"
+        )
+    if vm_steps < expanded_nodes:
+        raise AssertionError(
+            f"relationship neighborhood work.sqlite_vm_steps {vm_steps} < expanded_nodes {expanded_nodes}"
+        )
+    if partial is None:
+        if unexpanded_nodes != 0:
+            raise AssertionError(
+                f"relationship neighborhood complete result requires unexpanded_nodes=0, got {unexpanded_nodes}"
+            )
+        if rows_read != rows_evaluated:
+            raise AssertionError(
+                f"relationship neighborhood complete result requires candidate_rows_read==evaluated ({rows_read} vs {rows_evaluated})"
+            )
+        if not edges and (rows_read != 0 or rows_evaluated != 0):
+            raise AssertionError(
+                f"relationship neighborhood complete zero-edge result requires zero candidate rows read/evaluated, got {rows_read}/{rows_evaluated}"
+            )
+    else:
+        if not isinstance(partial, dict) or set(partial) != RELATIONSHIP_NEIGHBORHOOD_PARTIAL_FIELDS:
+            raise AssertionError(f"relationship neighborhood partial must be closed 3-field object: {partial!r}")
+        reason = partial["reason"]
+        if reason not in RELATIONSHIP_NEIGHBORHOOD_REASONS:
+            raise AssertionError(f"relationship neighborhood partial.reason invalid: {reason!r}")
+        partial_expanded = _relationship_neighborhood_int(
+            partial["expanded_nodes"], "partial.expanded_nodes", 1, RELATIONSHIP_NEIGHBORHOOD_NODES_MAX
+        )
+        partial_unexpanded = _relationship_neighborhood_int(
+            partial["unexpanded_nodes"],
+            "partial.unexpanded_nodes",
+            0,
+            RELATIONSHIP_NEIGHBORHOOD_NODES_MAX - 1,
+        )
+        if partial_expanded != expanded_nodes or partial_unexpanded != unexpanded_nodes:
+            raise AssertionError(
+                f"relationship neighborhood partial/work expanded/unexpanded mismatch: {partial!r} vs expanded={expanded_nodes} unexpanded={unexpanded_nodes}"
+            )
+        if reason == "node_budget" and len(nodes) != max_nodes:
+            raise AssertionError(
+                f"relationship neighborhood node_budget partial requires len(nodes)==max_nodes ({len(nodes)} vs {max_nodes})"
+            )
+    if expected_work is not RELATIONSHIP_NEIGHBORHOOD_UNSET:
+        if not isinstance(expected_work, dict):
+            raise AssertionError(f"expected_work must be dict: {expected_work!r}")
+        for key, expected in expected_work.items():
+            if key not in work or work[key] != expected:
+                raise AssertionError(
+                    f"relationship neighborhood work.{key} {work.get(key)!r} != expected {expected!r}"
+                )
 
 
 @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
@@ -54640,6 +55192,7 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -54658,7 +55211,7 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -57779,6 +58332,7 @@ class FileBasenamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -57797,7 +58351,7 @@ class FileBasenamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -60735,6 +61289,7 @@ class SymbolLocationContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -60753,7 +61308,7 @@ class SymbolLocationContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsLocation")
@@ -62632,7 +63187,7 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
 
         # OpenAPI/error/capabilities contract and inventory counts.
         spec = openapi_spec()
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         self.assertIn(self.ROUTE, spec["paths"])
         path = spec["paths"][self.ROUTE]
         op = path["get"]
@@ -62689,10 +63244,10 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
         self.assertIn("symbol-details-response.schema.json", info)
         caps_schema = SCHEMAS["capabilities"]
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 37
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 38
         )
-        self.assertEqual(caps_schema["properties"]["endpoints"]["minItems"], 34)
-        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 37)
+        self.assertEqual(caps_schema["properties"]["endpoints"]["minItems"], 35)
+        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 38)
         self.assertIn(
             self.ROUTE, caps_schema["properties"]["endpoints"]["items"]["enum"]
         )
@@ -62873,10 +63428,10 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
             caps = json.loads(caps_body)
             validate("capabilities", caps)
             check_capabilities_data_semantics(caps)
-            self.assertEqual(len(caps["endpoints"]), 34)
+            self.assertEqual(len(caps["endpoints"]), 35)
             self.assertIn(self.ROUTE, caps["endpoints"])
-            self.assertEqual(len(caps["features"]), 32)
-            self.assertEqual(len(caps["limits"]), 71)
+            self.assertEqual(len(caps["features"]), 33)
+            self.assertEqual(len(caps["limits"]), 76)
             pin = query_encode(self.gen_b)
             status, _headers, loc_body = server_b.raw(
                 "GET",
@@ -63828,6 +64383,7 @@ class FilesPrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files",
@@ -63846,7 +64402,7 @@ class FilesPrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getFilesPrefix")
@@ -67470,6 +68026,7 @@ class SymbolNameSubstringContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files",
@@ -67488,7 +68045,7 @@ class SymbolNameSubstringContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsNameSubstring")
@@ -70130,6 +70687,7 @@ class SymbolNameQualifiedContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files",
@@ -70148,7 +70706,7 @@ class SymbolNameQualifiedContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -74078,6 +74636,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -74086,7 +74645,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -76680,6 +77239,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/symbols/name-prefix",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
+            "/api/v1/symbols/relationship-neighborhood",
             "/api/v1/symbols/name-substring",
             "/api/v1/symbols/name-qualified",
             "/api/v1/files/prefix",
@@ -76688,7 +77248,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 37)
+        self.assertEqual(len(spec["paths"]), 38)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -78546,9 +79106,9 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         default_payload = _expected_capabilities("gen-example", build)
         validate("capabilities", default_payload)
         check_capabilities_data_semantics(default_payload)
-        self.assertEqual(len(default_payload["endpoints"]), 34)
-        self.assertEqual(len(default_payload["features"]), 32)
-        self.assertEqual(len(default_payload["limits"]), 71)
+        self.assertEqual(len(default_payload["endpoints"]), 35)
+        self.assertEqual(len(default_payload["features"]), 33)
+        self.assertEqual(len(default_payload["limits"]), 76)
         self.assertNotIn(
             "/api/v1/file/mount-history", default_payload["endpoints"]
         )
@@ -78558,10 +79118,10 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         self.assertNotIn("mount_file_history", default_payload["features"])
         self.assertNotIn("mount_file_blame", default_payload["features"])
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 37
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 38
         )
         self.assertEqual(
-            caps_schema["properties"]["endpoints"]["maxItems"], 37
+            caps_schema["properties"]["endpoints"]["maxItems"], 38
         )
         for endpoint in (
             "/api/v1/file/mount-history",
@@ -78587,8 +79147,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", optin_payload)
         check_capabilities_data_semantics(optin_payload)
-        self.assertEqual(len(optin_payload["endpoints"]), 35)
-        self.assertEqual(len(optin_payload["features"]), 33)
+        self.assertEqual(len(optin_payload["endpoints"]), 36)
+        self.assertEqual(len(optin_payload["features"]), 34)
         self.assertNotIn("mount_file_blame", optin_payload["features"])
         self.assertNotIn(
             "/api/v1/file/mount-blame", optin_payload["endpoints"]
@@ -78598,8 +79158,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", blame_payload)
         check_capabilities_data_semantics(blame_payload)
-        self.assertEqual(len(blame_payload["endpoints"]), 35)
-        self.assertEqual(len(blame_payload["features"]), 33)
+        self.assertEqual(len(blame_payload["endpoints"]), 36)
+        self.assertEqual(len(blame_payload["features"]), 34)
         self.assertNotIn("mount_file_history", blame_payload["features"])
         self.assertNotIn(
             "/api/v1/file/mount-history", blame_payload["endpoints"]
@@ -78612,9 +79172,9 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", both_payload)
         check_capabilities_data_semantics(both_payload)
-        self.assertEqual(len(both_payload["endpoints"]), 36)
-        self.assertEqual(len(both_payload["features"]), 34)
-        self.assertEqual(len(both_payload["limits"]), 71)
+        self.assertEqual(len(both_payload["endpoints"]), 37)
+        self.assertEqual(len(both_payload["features"]), 35)
+        self.assertEqual(len(both_payload["limits"]), 76)
 
 
 class MountBlameSchemaContractTest(unittest.TestCase):
@@ -79011,13 +79571,13 @@ class MountBlameSchemaContractTest(unittest.TestCase):
     def test_mount_blame_capabilities_schema_independent_coupling(self) -> None:
         build = {"version": "0.1.0", "commit": "a" * 40, "dirty": "false"}
         for kwargs, endpoint_count, feature_count, expect_history, expect_blame in (
-            ({}, 34, 32, False, False),
-            ({"mount_file_history": True}, 35, 33, True, False),
-            ({"mount_file_blame": True}, 35, 33, False, True),
+            ({}, 35, 33, False, False),
+            ({"mount_file_history": True}, 36, 34, True, False),
+            ({"mount_file_blame": True}, 36, 34, False, True),
             (
                 {"mount_file_history": True, "mount_file_blame": True},
-                36,
-                34,
+                37,
+                35,
                 True,
                 True,
             ),
@@ -79033,7 +79593,7 @@ class MountBlameSchemaContractTest(unittest.TestCase):
             self.assertEqual(
                 "mount_file_blame" in payload["features"], expect_blame
             )
-            self.assertEqual(len(payload["limits"]), 71)
+            self.assertEqual(len(payload["limits"]), 76)
 
 
 @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
@@ -80180,9 +80740,9 @@ class MountFileDiffSchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", caps)
         check_capabilities_data_semantics(caps)
-        self.assertEqual(len(caps["endpoints"]), 35)
-        self.assertEqual(len(caps["features"]), 33)
-        self.assertEqual(len(caps["limits"]), 71)
+        self.assertEqual(len(caps["endpoints"]), 36)
+        self.assertEqual(len(caps["features"]), 34)
+        self.assertEqual(len(caps["limits"]), 76)
         self.assertEqual(caps["mount_file_diff_pair"], pair)
         self.assertIn("/api/v1/file/mount-diff", caps["endpoints"])
         self.assertIs(caps["features"]["mount_file_diff"], True)
@@ -80207,6 +80767,489 @@ class MountFileDiffSchemaContractTest(unittest.TestCase):
                 )
             with self.assertRaises(AssertionError, msg=f"capabilities checker accepted {label}"):
                 check_capabilities_data_semantics(bad)
+
+
+class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
+    """Schema/OpenAPI/docs/capabilities/semantic contract for default #293 GET /api/v1/symbols/relationship-neighborhood."""
+
+    ROUTE = "/api/v1/symbols/relationship-neighborhood"
+
+    @staticmethod
+    def _edge(
+        relationship_id: int,
+        source_symbol: str,
+        target_symbol: str,
+        source_symbol_id: int,
+        target_symbol_id: int,
+        *,
+        origin: str = "producer-a@1",
+        source_file_id: int = 5,
+        source_file: str | None = "src/graph.c",
+        is_reference: bool = True,
+        is_implementation: bool = False,
+        is_type_definition: bool = False,
+        is_definition: bool = False,
+    ) -> dict:
+        return {
+            "relationship_id": relationship_id,
+            "origin": origin,
+            "source_symbol": source_symbol,
+            "target_symbol": target_symbol,
+            "source_symbol_id": source_symbol_id,
+            "target_symbol_id": target_symbol_id,
+            "source_file_id": source_file_id,
+            "source_file": source_file,
+            "is_reference": is_reference,
+            "is_implementation": is_implementation,
+            "is_type_definition": is_type_definition,
+            "is_definition": is_definition,
+        }
+
+    @staticmethod
+    def _finalize(payload: dict) -> dict:
+        payload["output_bytes"] = relationship_neighborhood_core_json_bytes(payload)
+        return payload
+
+    def _sample(self) -> dict:
+        payload = {
+            "snapshot_id": "gen-1",
+            "root_symbol_id": 10,
+            "origin": "producer-a@1",
+            "direction": "outgoing",
+            "depth": 2,
+            "max_nodes": 64,
+            "max_edges": 100,
+            "max_output_bytes": 262144,
+            "nodes": [
+                {"symbol_id": 10, "depth": 0},
+                {"symbol_id": 11, "depth": 1},
+                {"symbol_id": 12, "depth": 1},
+                {"symbol_id": 13, "depth": 2},
+            ],
+            "edges": [
+                self._edge(1, "raw root", "raw 11", 10, 11, is_type_definition=True),
+                self._edge(2, "raw root", "raw 12", 10, 12, is_implementation=True),
+                self._edge(
+                    3,
+                    "raw 11",
+                    "raw 13",
+                    11,
+                    13,
+                    source_file="src/中文 空格 +a+%2B.c",
+                    is_definition=True,
+                ),
+            ],
+            "partial": None,
+            "work": {
+                "algorithm": RELATIONSHIP_NEIGHBORHOOD_ALGORITHM,
+                "expanded_nodes": 3,
+                "unexpanded_nodes": 0,
+                "adjacency_queries": 3,
+                "candidate_rows_read": 3,
+                "candidate_rows_evaluated": 3,
+                "sqlite_vm_steps": 120,
+            },
+        }
+        return self._finalize(payload)
+
+    def _incoming_sample(self) -> dict:
+        payload = {
+            "snapshot_id": "gen-1",
+            "root_symbol_id": 10,
+            "origin": "producer-a@1",
+            "direction": "incoming",
+            "depth": 2,
+            "max_nodes": 64,
+            "max_edges": 100,
+            "max_output_bytes": 262144,
+            "nodes": [
+                {"symbol_id": 10, "depth": 0},
+                {"symbol_id": 11, "depth": 1},
+                {"symbol_id": 12, "depth": 1},
+                {"symbol_id": 13, "depth": 2},
+            ],
+            "edges": [
+                self._edge(1, "raw 11", "raw root", 11, 10),
+                self._edge(2, "raw 12", "raw root", 12, 10),
+                self._edge(3, "raw 13", "raw 11", 13, 11),
+            ],
+            "partial": None,
+            "work": {
+                "algorithm": RELATIONSHIP_NEIGHBORHOOD_ALGORITHM,
+                "expanded_nodes": 3,
+                "unexpanded_nodes": 0,
+                "adjacency_queries": 3,
+                "candidate_rows_read": 3,
+                "candidate_rows_evaluated": 3,
+                "sqlite_vm_steps": 111,
+            },
+        }
+        return self._finalize(payload)
+
+    def _root_only_complete_sample(self) -> dict:
+        # Known positive: unknown origin / known handle with no matching edges
+        # returns a complete root-only 200 result with one adjacency query.
+        payload = {
+            "snapshot_id": "gen-1",
+            "root_symbol_id": 10,
+            "origin": "producer-unknown@9",
+            "direction": "outgoing",
+            "depth": 1,
+            "max_nodes": 64,
+            "max_edges": 100,
+            "max_output_bytes": 262144,
+            "nodes": [{"symbol_id": 10, "depth": 0}],
+            "edges": [],
+            "partial": None,
+            "work": {
+                "algorithm": RELATIONSHIP_NEIGHBORHOOD_ALGORITHM,
+                "expanded_nodes": 1,
+                "unexpanded_nodes": 0,
+                "adjacency_queries": 1,
+                "candidate_rows_read": 0,
+                "candidate_rows_evaluated": 0,
+                "sqlite_vm_steps": 36,
+            },
+        }
+        return self._finalize(payload)
+
+    def _partial_sample(self) -> dict:
+        payload = {
+            "snapshot_id": "gen-1",
+            "root_symbol_id": 10,
+            "origin": "producer-a@1",
+            "direction": "outgoing",
+            "depth": 1,
+            "max_nodes": 1,
+            "max_edges": 100,
+            "max_output_bytes": 262144,
+            "nodes": [{"symbol_id": 10, "depth": 0}],
+            "edges": [],
+            "partial": {
+                "reason": "node_budget",
+                "expanded_nodes": 1,
+                "unexpanded_nodes": 0,
+            },
+            "work": {
+                "algorithm": RELATIONSHIP_NEIGHBORHOOD_ALGORITHM,
+                "expanded_nodes": 1,
+                "unexpanded_nodes": 0,
+                "adjacency_queries": 1,
+                "candidate_rows_read": 1,
+                "candidate_rows_evaluated": 1,
+                "sqlite_vm_steps": 30,
+            },
+        }
+        return self._finalize(payload)
+
+    def test_relationship_neighborhood_schema_and_semantic_helper_controls(self) -> None:
+        validate = VALIDATORS["relationship_neighborhood"]
+        sample = self._sample()
+        validate.validate(sample)
+        check_relationship_neighborhood_data_semantics(
+            sample,
+            expected_snapshot_id="gen-1",
+            requested_snapshot_id="gen-1",
+            expected_root_symbol_id=10,
+            requested_symbol_id="10",
+            expected_origin="producer-a@1",
+            requested_origin="producer-a@1",
+            expected_direction="outgoing",
+            requested_direction="outgoing",
+            expected_depth=2,
+            expected_max_nodes=64,
+            expected_max_edges=100,
+            expected_max_output_bytes=262144,
+            expected_nodes=sample["nodes"],
+            expected_edges=sample["edges"],
+            expected_output_bytes=sample["output_bytes"],
+            expected_partial=None,
+            expected_work={
+                "algorithm": RELATIONSHIP_NEIGHBORHOOD_ALGORITHM,
+                "expanded_nodes": 3,
+                "unexpanded_nodes": 0,
+                "adjacency_queries": 3,
+                "candidate_rows_read": 3,
+                "candidate_rows_evaluated": 3,
+                "sqlite_vm_steps": 120,
+            },
+        )
+        for positive in (
+            self._incoming_sample(),
+            self._root_only_complete_sample(),
+            self._partial_sample(),
+        ):
+            validate.validate(positive)
+            check_relationship_neighborhood_data_semantics(positive)
+
+        negative_mutations = [
+            ("extra root field", lambda p: p.update({"root": "/tmp/x"}), True),
+            ("missing work", lambda p: p.pop("work"), True),
+            ("unsafe snapshot", lambda p: p.update({"snapshot_id": "../x"}), True),
+            ("zero root", lambda p: p.update({"root_symbol_id": 0}), True),
+            ("empty origin", lambda p: p.update({"origin": ""}), True),
+            ("NUL origin", lambda p: p.update({"origin": "a\x00b"}), False),
+            ("direction both", lambda p: p.update({"direction": "both"}), True),
+            ("depth zero", lambda p: p.update({"depth": 0}), True),
+            ("depth three", lambda p: p.update({"depth": 3}), True),
+            ("max_nodes zero", lambda p: p.update({"max_nodes": 0}), True),
+            ("max_nodes too high", lambda p: p.update({"max_nodes": 65}), True),
+            ("max_edges zero", lambda p: p.update({"max_edges": 0}), True),
+            ("max_edges too high", lambda p: p.update({"max_edges": 101}), True),
+            ("max_output_bytes zero", lambda p: p.update({"max_output_bytes": 0}), True),
+            ("max_output_bytes too high", lambda p: p.update({"max_output_bytes": 262145}), True),
+            ("output_bytes zero", lambda p: p.update({"output_bytes": 0}), True),
+            ("output_bytes wrong", lambda p: p.update({"output_bytes": p["output_bytes"] + 1}), False),
+            ("node extra field", lambda p: p["nodes"][1].update({"extra": 1}), True),
+            ("node depth too deep", lambda p: p["nodes"][3].update({"depth": 3}), True),
+            ("node duplicate", lambda p: p["nodes"][2].update({"symbol_id": 11}), False),
+            ("root depth one", lambda p: p["nodes"][0].update({"depth": 1}), False),
+            ("edge extra field", lambda p: p["edges"][0].update({"extra": 1}), True),
+            ("edge origin mismatch", lambda p: p["edges"][0].update({"origin": "producer-b@1"}), False),
+            ("edge missing endpoint", lambda p: p["edges"][2].update({"target_symbol_id": 999}), False),
+            ("edge null source_file_id", lambda p: p["edges"][0].update({"source_file_id": None}), True),
+            ("edge non-bool flag", lambda p: p["edges"][0].update({"is_reference": 1}), True),
+            ("duplicate relationship id", lambda p: p["edges"][1].update({"relationship_id": 1}), False),
+            ("missing parent edge", lambda p: p["edges"].pop(0), False),
+            ("algorithm wrong", lambda p: p["work"].update({"algorithm": "other"}), True),
+            ("expanded zero", lambda p: p["work"].update({"expanded_nodes": 0}), True),
+            ("expanded over in-scope", lambda p: p["work"].update({"expanded_nodes": 4}), False),
+            ("unexpanded complete", lambda p: p["work"].update({"unexpanded_nodes": 1}), False),
+            ("adjacency mismatch", lambda p: p["work"].update({"adjacency_queries": 2}), False),
+            ("rows read below evaluated", lambda p: p["work"].update({"candidate_rows_read": 2}), False),
+            ("rows read over coarse bound", lambda p: p["work"].update({"candidate_rows_read": 304, "candidate_rows_evaluated": 304}), False),
+            ("rows evaluated below edges", lambda p: p["work"].update({"candidate_rows_evaluated": 2}), False),
+            ("complete read not evaluated", lambda p: p["work"].update({"candidate_rows_read": 4}), False),
+            ("vm steps zero", lambda p: p["work"].update({"sqlite_vm_steps": 0}), True),
+            ("vm steps below expanded", lambda p: p["work"].update({"sqlite_vm_steps": 2}), False),
+            ("partial invalid reason", lambda p: p["partial"].update({"reason": "other"}), True),
+            ("partial expanded zero", lambda p: p["partial"].update({"expanded_nodes": 0}), True),
+            ("partial counts disagree", lambda p: p["partial"].update({"expanded_nodes": 2}), False),
+            ("node budget len mismatch", lambda p: p.update({"max_nodes": 2}), False),
+            ("complete zero-edge rows", lambda p: p["work"].update({"candidate_rows_read": 1, "candidate_rows_evaluated": 1}), False),
+        ]
+        partial_sample = self._partial_sample()
+        for label, mutate, schema_rejects in negative_mutations:
+            if label in (
+                "partial invalid reason",
+                "partial expanded zero",
+                "partial counts disagree",
+                "node budget len mismatch",
+            ):
+                bad = copy.deepcopy(partial_sample)
+            else:
+                bad = copy.deepcopy(sample)
+            mutate(bad)
+            if label not in (
+                "output_bytes zero",
+                "output_bytes wrong",
+            ):
+                self._finalize(bad)
+            schema_errors = list(validate.iter_errors(bad))
+            if schema_rejects:
+                self.assertTrue(schema_errors, f"schema accepted {label}")
+            with self.subTest(relationship_neighborhood_negative=label):
+                with self.assertRaises(AssertionError):
+                    check_relationship_neighborhood_data_semantics(bad)
+
+        for kwargs in (
+            {"expected_snapshot_id": "gen-2"},
+            {"requested_snapshot_id": "gen-2"},
+            {"requested_snapshot_id": ""},
+            {"expected_root_symbol_id": 11},
+            {"requested_symbol_id": "11"},
+            {"requested_symbol_id": "+10"},
+            {"expected_origin": "producer-b@1"},
+            {"requested_origin": "producer-b@1"},
+            {"expected_direction": "incoming"},
+            {"requested_direction": "incoming"},
+            {"expected_depth": 1},
+            {"expected_max_nodes": 63},
+            {"expected_max_edges": 99},
+            {"expected_max_output_bytes": 262143},
+            {"expected_nodes": sample["nodes"][:3]},
+            {"expected_edges": sample["edges"][:2]},
+            {"expected_output_bytes": sample["output_bytes"] + 1},
+            {"expected_partial": {"reason": "edge_budget", "expanded_nodes": 1, "unexpanded_nodes": 0}},
+            {"expected_work": {"expanded_nodes": 2}},
+        ):
+            with self.subTest(relationship_neighborhood_expected_mismatch=kwargs):
+                with self.assertRaises(AssertionError):
+                    check_relationship_neighborhood_data_semantics(sample, **kwargs)
+
+        # Known positive self-check: the semantic helper must accept a real
+        # root-only complete result and a valid partial, and reject impossible
+        # zero-work evidence (not merely check upper bounds).
+        check_relationship_neighborhood_data_semantics(self._root_only_complete_sample())
+        check_relationship_neighborhood_data_semantics(self._partial_sample())
+        for label, mutate in (
+            ("zero expanded and vm", lambda p: p["work"].update({"expanded_nodes": 0, "adjacency_queries": 0, "sqlite_vm_steps": 0})),
+            ("zero vm only", lambda p: p["work"].update({"sqlite_vm_steps": 0})),
+            ("node budget without full node window", lambda p: p.update({"max_nodes": 2})),
+        ):
+            bad = copy.deepcopy(self._root_only_complete_sample() if "node budget" not in label else self._partial_sample())
+            mutate(bad)
+            self._finalize(bad)
+            with self.assertRaises(AssertionError, msg=label):
+                check_relationship_neighborhood_data_semantics(bad)
+
+        schema_text = " ".join(SCHEMAS["relationship_neighborhood"]["description"].split())
+        for needle in (
+            "check_relationship_neighborhood_data_semantics",
+            "bounded raw SCIP relationship evidence neighborhood",
+            "NOT a complete call graph",
+            "never returns endpoint locations",
+            "output_bytes",
+        ):
+            self.assertIn(needle, schema_text)
+
+    def test_relationship_neighborhood_openapi_docs_and_capabilities_contract(self) -> None:
+        spec = openapi_spec()
+        self.assertEqual(len(spec["paths"]), 38)
+        self.assertIn(self.ROUTE, spec["paths"])
+        path = spec["paths"][self.ROUTE]
+        self.assertEqual(set(path), {"get", "head"})
+        op = path["get"]
+        self.assertEqual(op["operationId"], "getRelationshipNeighborhood")
+        self.assertEqual(
+            [p["name"] for p in op["parameters"]],
+            [
+                "snapshot_id",
+                "symbol_id",
+                "origin",
+                "direction",
+                "depth",
+                "max_nodes",
+                "max_edges",
+                "max_output_bytes",
+            ],
+        )
+        self.assertEqual(
+            [p.get("required", False) for p in op["parameters"]],
+            [True, True, True, True, False, False, False, False],
+        )
+        self.assertEqual(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/relationship-neighborhood-response.schema.json",
+        )
+        self.assertEqual(
+            set(op["responses"]),
+            {"200", "400", "404", "409", "500", "503"},
+        )
+        not_found = op["responses"]["404"]["content"]["application/json"]["schema"]["allOf"][1]["properties"]
+        self.assertEqual(not_found["code"]["const"], "not_found")
+        self.assertIs(not_found["retryable"]["const"], False)
+        conflict = op["responses"]["409"]["content"]["application/json"]["schema"]["allOf"][1]["properties"]
+        self.assertEqual(
+            set(conflict["code"]["enum"]),
+            {"snapshot_mismatch", "relationship_origin_index_missing"},
+        )
+        self.assertIs(conflict["retryable"]["const"], False)
+        internal = op["responses"]["500"]["content"]["application/json"]["schema"]["allOf"][1]["properties"]
+        self.assertEqual(internal["code"]["const"], "internal")
+        self.assertIs(internal["retryable"]["const"], False)
+        head = path["head"]
+        self.assertEqual(head["operationId"], "getRelationshipNeighborhoodHead")
+        self.assertEqual(
+            head["responses"]["405"]["headers"]["Allow"]["schema"]["const"], "GET"
+        )
+        self.assertNotIn("content", head["responses"]["405"])
+        desc = " ".join(op["description"].split())
+        for needle in (
+            "#293",
+            "#282",
+            "Searcher::relationship_neighborhood",
+            "NOT a complete call graph",
+            "relationship-neighborhood-response.schema.json",
+            "output_bytes",
+            "HEAD 405",
+        ):
+            self.assertIn(needle, desc)
+        info = " ".join(spec["info"]["description"].split())
+        self.assertIn("#293", info)
+        self.assertIn("relationship-neighborhood-response.schema.json", info)
+
+        caps_schema = SCHEMAS["capabilities"]
+        build = {"version": "0.1.0", "commit": "a" * 40, "dirty": "false"}
+        caps = _expected_capabilities("gen-x", build)
+        validate("capabilities", caps)
+        check_capabilities_data_semantics(caps)
+        self.assertEqual(len(caps["endpoints"]), 35)
+        self.assertEqual(len(caps["features"]), 33)
+        self.assertEqual(len(caps["limits"]), 76)
+        self.assertIn(self.ROUTE, caps["endpoints"])
+        self.assertIs(caps["features"]["relationship_neighborhood"], True)
+        self.assertEqual(
+            {
+                key: caps["limits"][key]
+                for key in (
+                    "relationship_neighborhood_depth_default",
+                    "relationship_neighborhood_depth_max",
+                    "relationship_neighborhood_nodes_max",
+                    "relationship_neighborhood_edges_max",
+                    "relationship_neighborhood_output_bytes_max",
+                )
+            },
+            {
+                "relationship_neighborhood_depth_default": 1,
+                "relationship_neighborhood_depth_max": 2,
+                "relationship_neighborhood_nodes_max": 64,
+                "relationship_neighborhood_edges_max": 100,
+                "relationship_neighborhood_output_bytes_max": 262144,
+            },
+        )
+        self.assertIn(
+            self.ROUTE,
+            caps_schema["properties"]["endpoints"]["items"]["enum"],
+        )
+        self.assertEqual(
+            caps_schema["properties"]["features"]["properties"][
+                "relationship_neighborhood"
+            ]["const"],
+            True,
+        )
+        self.assertIn(
+            "relationship_neighborhood",
+            caps_schema["properties"]["features"]["required"],
+        )
+        for key, value in (
+            ("relationship_neighborhood_depth_default", 1),
+            ("relationship_neighborhood_depth_max", 2),
+            ("relationship_neighborhood_nodes_max", 64),
+            ("relationship_neighborhood_edges_max", 100),
+            ("relationship_neighborhood_output_bytes_max", 262144),
+        ):
+            self.assertEqual(
+                caps_schema["properties"]["limits"]["properties"][key]["const"],
+                value,
+            )
+            self.assertIn(
+                key, caps_schema["properties"]["limits"]["required"], key
+            )
+        for label, mutate in (
+            ("missing feature", lambda c: c["features"].pop("relationship_neighborhood")),
+            ("feature false", lambda c: c["features"].update({"relationship_neighborhood": False})),
+            ("missing endpoint", lambda c: c["endpoints"].remove(self.ROUTE)),
+            ("missing limit", lambda c: c["limits"].pop("relationship_neighborhood_nodes_max")),
+            ("wrong limit", lambda c: c["limits"].update({"relationship_neighborhood_depth_max": 3})),
+        ):
+            bad = copy.deepcopy(caps)
+            mutate(bad)
+            with self.subTest(relationship_neighborhood_caps_negative=label):
+                self.assertTrue(
+                    list(VALIDATORS["capabilities"].iter_errors(bad)),
+                    f"capabilities schema accepted {label}",
+                )
+        docs_text = " ".join(
+            (ROOT / "docs" / "api-v1.md").read_text(encoding="utf-8").split()
+        )
+        for needle in (
+            "GET /api/v1/symbols/relationship-neighborhood",
+            "check_relationship_neighborhood_data_semantics",
+            "relationship-neighborhood-response.schema.json",
+            "#293",
+        ):
+            self.assertIn(needle, docs_text)
 
 
 if __name__ == "__main__":

@@ -43,8 +43,24 @@ a change to any response:
   location_limit/output_byte_budget/source_read_budget/invalid_location_rows
   and matching work counts, exact compact-core output_bytes not HTTP bytes,
   typed 404 not_found/500 symbol_details_output_byte_budget_too_small/
-  sanitized 500 internal, explicit HEAD 405 Allow GET, default capabilities
-  34/32/71 with only this endpoint added and no new feature/limit)
+  sanitized 500 internal, explicit HEAD 405 Allow GET; #286 added only this
+  endpoint with no new feature/limit (current default is 35/33/76 including
+  #293's default relationship neighborhood endpoint/feature/limits))
+- `GET /api/v1/symbols/relationship-neighborhood` →
+  `relationship-neighborhood-response.schema.json` (#293; closed thirteen-field
+  default read-only fixed-snapshot single-origin depth-1..=2 bounded raw SCIP
+  relationship neighborhood response, a thin adapter over #282
+  Searcher::relationship_neighborhood: snapshot/root/origin/direction/depth/
+  max_nodes/max_edges/max_output_bytes echoes, unique discovery-order nodes,
+  unmodified raw RelationshipEdge rows (both endpoints in nodes, origin purity),
+  exact compact-core output_bytes, nullable partial and closed work counters;
+  strict eight-parameter query whitelist with once form/percent decode, raw
+  byte-literal pin/409 priority, strict positive i64 symbol_id, non-empty
+  NUL-free origin, strict direction, no-clamp budgets 1..=2/1..=64/1..=100/
+  1..=262144, unknown handle 404, legacy format-22 missing origin index 409,
+  root-budget-too-small 400, sanitized 500 internal, explicit HEAD 405 Allow
+  GET; default route adds endpoint, features.relationship_neighborhood=true and
+  five relationship_neighborhood_* limits: default capabilities 35/33/76)
 - `GET /api/v1/file/mount-history` → `mount-history-response.schema.json`
   (#262/#266; closed eighteen-field explicit opt-in fixed-snapshot
   single-authorized-mount recent file history response: fixed snapshot_id/
@@ -58,10 +74,10 @@ a change to any response:
   root), explicit HEAD 405/Allow GET, strict five-parameter query whitelist with
   once form/percent decode, raw byte-literal pin/path, absolute-path-shaped
   project_name rejected typed 409, no local absolute root or workspace
-  provenance leak, default/retained/no-opt-in capabilities (34/32/71) and #70
+  provenance leak, default/retained/no-opt-in capabilities (35/33/76) and #70
   route unchanged; when the explicit opt-in route is registered capabilities
   add only features.mount_file_history=true and the
-  /api/v1/file/mount-history endpoint (35 endpoints/33 features, 71 limits
+  /api/v1/file/mount-history endpoint (36 endpoints/34 features, 76 limits
   unchanged, coupled by schema/validator, no roots/mappings/object storage);
   response entries reuse the closed seven-field FileHistoryEntry model)
 - `GET /api/v1/file/mount-blame` → `mount-blame-response.schema.json`
@@ -76,7 +92,7 @@ a change to any response:
   required four-parameter query whitelist with once form/percent decode, raw
   byte-literal pin/path, fixed 200/262144/5000 budgets, repo-relative
   porcelain source_path, no host root/provenance/Git stderr leak;
-  default/retained/no-opt-in capabilities stay 34/32/71 and only actual
+  default/retained/no-opt-in capabilities stay 35/33/76 and only actual
   mount-blame registration adds coupled features.mount_file_blame=true +
   endpoint independently from #279)
 - `GET /api/v1/file/mount-diff` → `mount-file-diff-response.schema.json`
@@ -98,8 +114,8 @@ a change to any response:
   roots/mappings/Git stderr/host paths; independent
   check_mount_file_diff_data_semantics projects shared diff fields into
   check_file_diff_data_semantics with effective budgets; default capabilities
-  stay 34/32/71 and registration adds only endpoint/feature/closed
-  mount_file_diff_pair, 35/33/71)
+  stay 35/33/76 and registration adds only endpoint/feature/closed
+  mount_file_diff_pair, 36/34/76)
 - `GET /api/v1/file/diff` → `file-diff-response.schema.json` (#223; closed
   twenty-field fixed-snapshot-pair single-file text diff response with closed
   six-field hunks and four-field lines, fixed context_lines=3/
@@ -156,8 +172,8 @@ a change to any response:
   workspace identity, repositories/selection, captured source revision and
   runtime_build provenance response)
 - `GET /api/v1/capabilities` → `capabilities-response.schema.json` (#193;
-  closed discovery/effective-limit response: fixed 34-endpoint inventory,
-  71 limit keys, 32 feature flags, detail objects, 18-language matrix and
+  closed discovery/effective-limit response: current fixed 35-endpoint
+  inventory, 76 limit keys, 33 feature flags, detail objects, 18-language matrix and
   optional `file_diff_pair` coupled to `features.file_diff`)
 - `GET /api/v1/stats` → `stats-response.schema.json` (#195; closed
   fixed-snapshot stats and semantic coverage response: loaded
@@ -2160,8 +2176,8 @@ production behavior besides fixing the reported effective search deadline).
   (current `INDEX_FORMAT`) and matches `workspace.runtime_build.index_format`
   and `stats.build.index_format`; a future format change must update this
   contract rather than silently widening the current-format schema.
-- **Fixed inventories**: `endpoints` is the default 34 unique `/api/v1/...`
-  strings (schema enum 37 values + 34..=37 items + uniqueItems), optionally
+- **Fixed inventories**: `endpoints` is the default 35 unique `/api/v1/...`
+  strings (schema enum 38 values + 35..=38 items + uniqueItems), optionally
   extended with `/api/v1/file/mount-history` iff the explicit opt-in
   mount-history route is registered, `/api/v1/file/mount-blame` iff the
   independent explicit embedding mount-blame route (#283) is registered and/or
@@ -2169,8 +2185,9 @@ production behavior besides fixing the reported effective search deadline).
   mount-diff route (#292) is registered (each optional endpoint present iff its
   own feature is present; each route is independent and never advertises
   another; all three routes can be registered together with independent
-  authorization roots); `limits` has 71
-  keys unchanged by mount-history/mount-blame/mount-diff opt-in: 56 compile-time fixed
+  authorization roots, plus default `/api/v1/symbols/relationship-neighborhood`
+  and fixed feature/limits added by #293); `limits` has 76
+  keys unchanged by mount-history/mount-blame/mount-diff opt-in: 61 compile-time fixed
   `const` integers and 15 dynamic runtime-effective limits with static
   production clamp bounds (`search_execution_deadline_ms` 0..=u64::MAX; for each of
   `history_pages_*` and `directory_history_pages_*`:
@@ -2179,16 +2196,16 @@ production behavior besides fixing the reported effective search deadline).
   `max_lifetime_ms` `>=1` up to u64::MAX without pinning defaults). The
   cross-field `page_size_default <= page_size_max` relation is not statically
   expressible in JSON Schema and is enforced by the independent semantic
-  checker on any payload. `features` has 32 default keys: 25 fixed `true`
-  consts and 7 dynamic booleans (`symbol_name_substring_top_k`,
+  checker on any payload. `features` has 33 default keys: 26 fixed `true`
+  consts (including `relationship_neighborhood=true`) and 7 dynamic booleans (`symbol_name_substring_top_k`,
   `symbol_name_qualified_top_k`, `tree_descendant_top_k`,
   `file_history_pages`, `directory_history_pages`, `file_diff`, `cors`), plus
   optional independent `mount_file_history=true`, `mount_file_blame=true`
   and/or `mount_file_diff=true` present iff their own explicit route is
   registered; schema `allOf` and the independent semantic checker enforce exact
   per-route coupling between each feature and its optional endpoint (default/
-  retained/no-opt-in payloads stay 34/32/71 and contain none; one route gives
-  35/33; two give 36/34; all three give 37/35). Optional `mount_file_diff_pair`
+  retained/no-opt-in payloads stay 35/33/76 and contain none; one optional
+  route gives 36/34; two give 37/35; all three give 38/36). Optional `mount_file_diff_pair`
   is present iff `features.mount_file_diff` is true and contains only the
   closed two-field `{old_snapshot_id,new_snapshot_id}` (new must equal
   top-level `snapshot_id`, A=A allowed; never roots/mappings). `languages` is exactly 18 closed rows (id/name/
@@ -2893,8 +2910,8 @@ and are never labeled complete definitions/declarations; no cursor/session/
 auto-pagination, origin selection, name lookup, live worktree read, CURRENT/
 other-generation fallback, retained/activation behavior, CLI/Web/MCP/context
 or index format/schema migration is added. Capabilities add only
-`endpoints[]` `/api/v1/symbols/details` (default 34 endpoints / 32 features /
-71 limits; optional mount routes extend up to 36/34/71), with old feature/
+`endpoints[]` `/api/v1/symbols/details` (current default 35 endpoints / 33
+features / 76 limits; optional mount routes extend up to 38/36/76), with old feature/
 limit/route semantics unchanged. Real Git+SCIP two-origin A/B/dirty-C/raw
 oracle/TCP/HEAD/budget/invalid-row/metadata-error/schema-negative evidence
 lives in `crates/xref-server/tests/symbol_details.rs`,
@@ -2917,11 +2934,11 @@ normalized workspace-relative mount key, platform-absolute local root,
 non-empty explicit list only, loopback `--bind` required before pool/router
 startup). It is absent from the default router, default CLI `serve()` without
 that flag, retained HTTP, Web/MCP and default capabilities (default payload
-remains 34/32/71 with no mount_file_history claim; `capabilities-response.schema.json`
+remains 35/33/76 with no mount_file_history claim; `capabilities-response.schema.json`
 documents optional coupled `features.mount_file_history=true` +
 `/api/v1/file/mount-history` in `endpoints` only when the explicit route is
-registered, 35 endpoints/33 features when only mount-history is enabled and
-36/34 if #283 mount-blame is also explicitly registered; 71 limits unchanged,
+registered, 36 endpoints/34 features when only mount-history is enabled and
+37/35 if #283 mount-blame is also explicitly registered; 76 limits unchanged,
 never exposing configured absolute paths, authorization mappings or object
 storage). CLI enablement
 reuses the shared `router_with_workers_settings_with_mount_history` so existing
@@ -3004,10 +3021,10 @@ options/flags (root, diff pair, paged histories, symbol/tree opt-ins, H2C,
 CORS, static) and default HTTP/1 remain preserved. Unregistered default routes
 return 404 without `static_dir`, or the existing SPA `index.html` HTML
 fallback with a configured `static_dir`. Capabilities
-(34/32/71 default) add only `features.mount_file_blame=true` plus
+(35/33/76 default) add only `features.mount_file_blame=true` plus
 `/api/v1/file/mount-blame` when this route is actually registered; the
 optional feature/endpoint pair is bidirectionally coupled by schema/validator,
-independent from `mount_file_history`, limits remain 71, and no roots,
+independent from `mount_file_history`, limits remain 76, and no roots,
 mappings, project lists, object storage or host paths are exposed.
 
 The HTTP route uses a strict four-parameter required whitelist
@@ -3115,7 +3132,59 @@ identity/provenance/authorization/captured-hash preflight failures happen
 before any Git subprocess. `MountFileDiffSchemaContractTest` validates the
 schema/OpenAPI/codes and the independent coupled capabilities claim
 (`features.mount_file_diff=true`, endpoint and closed two-pin
-`mount_file_diff_pair`; default 34/32/71 unchanged). Scope is HTTP opt-in
+`mount_file_diff_pair`; default 35/33/76 unchanged). Scope is HTTP opt-in
 fixed-pair fixed-snapshot single-authorized-mount same-path text diff only:
 no CLI/Web/MCP entry, auto generation selection/hot switch, cross-mount or
 full-tree diff, pagination/cursor or authorization expansion.
+
+
+## Default fixed-snapshot single-origin bounded raw SCIP relationship neighborhood contract (#293)
+
+`relationship-neighborhood-response.schema.json` documents the default
+read-only `GET /api/v1/symbols/relationship-neighborhood` 200 response (#293),
+a thin HTTP adapter over #282 `Searcher::relationship_neighborhood` and not a
+change to #63 `GET /api/v1/relationships` or any retained/CLI/Web/MCP/context
+surface. OpenAPI path set grows from 37 to 38 with GET plus explicit HEAD 405
+`Allow: GET` empty body. It is a bounded raw SCIP relationship evidence
+neighborhood for one explicit non-empty origin and fixed incoming|outgoing
+direction, depth 1..=2 (default 1) and node/edge/compact-core byte budgets
+default/hard caps 64/100/262144; it is NOT a complete call graph and never
+infers transitive callers/callees, merges origins, fabricates spans/locations
+or adds cursor/session/pagination/generation selection.
+
+Strict query whitelist: required `snapshot_id`, `symbol_id`, `origin`,
+`direction` plus optional `depth`, `max_nodes`, `max_edges`,
+`max_output_bytes`, decoded once with form/percent decoding. Unknown/duplicate/
+malformed keys or values, empty/missing fields, invalid direction, empty/NUL
+origin, malformed/non-positive symbol_id and out-of-range options are 400
+without clamping; missing/empty snapshot_id is 400 and any non-empty wrong/
+padded/old pin is 409 `snapshot_mismatch` before other validation and without
+trimming. Unknown handle is 404 `not_found`; a legacy format-22 snapshot
+missing the outgoing/incoming composite origin index is 409
+`relationship_origin_index_missing` with fresh-index/original-origin re-import
+recovery; `max_output_bytes` below the required root-only projection is 400
+`bad_request` (never truncated); storage failures are sanitized 500 `internal`;
+503 `busy` uses the standard retryable envelope. All error messages omit SQL,
+paths, accounts and machine configuration.
+
+The closed 13-field response (`snapshot_id`, `root_symbol_id`, `origin`,
+`direction`, four option echoes, `nodes`, `edges`, `output_bytes`, `partial`,
+`work`) enforces unique discovery-order nodes with minimum depth/parent-edge
+evidence, raw 12-field RelationshipEdge rows with unique relationship_id,
+origin purity and both endpoints in nodes, exact compact UTF-8 core bytes of
+`{root_symbol_id,nodes,edges}`, closed 3-field partial and 7-field work
+(algorithm `sqlite_symbol_relationships_origin_index_bfs`). The independent
+`check_relationship_neighborhood_data_semantics` helper checks closed shapes,
+lower and upper measured-work bounds (`expanded_nodes>=1`, `expanded_nodes <=
+nodes.len()`, `adjacency_queries==expanded_nodes`, `expanded+unexpanded ==
+in-scope non-leaf nodes`, `rows_evaluated<=rows_read<=expanded*(max_edges+1)`,
+`rows_evaluated>=len(edges)`, complete `unexpanded=0` and
+`rows_read==rows_evaluated`, `sqlite_vm_steps>=expanded_nodes`, partial/work
+count equality, node_budget requiring nodes.len()==max_nodes) plus optional
+expected/requested oracle context; real raw SQLite/BFS parity lives in
+`crates/xref-server/tests/relationship_neighborhood.rs`.
+`RelationshipNeighborhoodSchemaContractTest` validates schema/OpenAPI/codes,
+capabilities defaults 35/33/76 and that removing the relationship neighborhood
+feature/endpoint or changing its five limits is rejected. Scope is default
+read-only HTTP only: no retained/CLI/Web/MCP/context changes, full call graph,
+cross-origin merge, cursor or authorization expansion.

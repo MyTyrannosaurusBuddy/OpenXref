@@ -1161,7 +1161,7 @@ fn assert_capabilities(
         caps["features"].as_object().unwrap().len(),
         expected_features
     );
-    assert_eq!(caps["limits"].as_object().unwrap().len(), 71);
+    assert_eq!(caps["limits"].as_object().unwrap().len(), 76);
     assert_eq!(&caps["limits"], default_limits);
     assert_eq!(
         caps["features"]["mount_file_history"] == json!(true),
@@ -1218,14 +1218,14 @@ async fn mount_blame_http_matches_library_git_oracle_capabilities_and_readonly()
     .await;
     let (status, _, default_caps) = get_json(default_server.port, "/api/v1/capabilities");
     assert_eq!(status, 200);
-    assert_eq!(default_caps["endpoints"].as_array().unwrap().len(), 34);
-    assert_eq!(default_caps["features"].as_object().unwrap().len(), 32);
-    assert_eq!(default_caps["limits"].as_object().unwrap().len(), 71);
+    assert_eq!(default_caps["endpoints"].as_array().unwrap().len(), 35);
+    assert_eq!(default_caps["features"].as_object().unwrap().len(), 33);
+    assert_eq!(default_caps["limits"].as_object().unwrap().len(), 76);
     let default_limits = default_caps["limits"].clone();
     assert_capabilities(
         default_server.port,
-        34,
-        32,
+        35,
+        33,
         false,
         false,
         &default_limits,
@@ -1267,8 +1267,8 @@ async fn mount_blame_http_matches_library_git_oracle_capabilities_and_readonly()
         TestServer::start(fx.blame_router(Some(&fx.gen_a), auth.clone(), None)).await;
     assert_capabilities(
         blame_server.port,
-        35,
-        33,
+        36,
+        34,
         false,
         true,
         &default_limits,
@@ -1285,8 +1285,8 @@ async fn mount_blame_http_matches_library_git_oracle_capabilities_and_readonly()
     let history_only = TestServer::start(fx.history_router(Some(&fx.gen_a), auth.clone())).await;
     assert_capabilities(
         history_only.port,
-        35,
-        33,
+        36,
+        34,
         true,
         false,
         &default_limits,
@@ -1991,11 +1991,11 @@ async fn mount_blame_http_strict_query_errors_capabilities_and_independent_optin
     .await;
     let (status, _, combined_caps) = get_json(combined.port, "/api/v1/capabilities");
     assert_eq!(status, 200);
-    assert_eq!(combined_caps["endpoints"].as_array().unwrap().len(), 36);
-    assert_eq!(combined_caps["features"].as_object().unwrap().len(), 34);
+    assert_eq!(combined_caps["endpoints"].as_array().unwrap().len(), 37);
+    assert_eq!(combined_caps["features"].as_object().unwrap().len(), 35);
     assert_eq!(combined_caps["features"]["mount_file_history"], true);
     assert_eq!(combined_caps["features"]["mount_file_blame"], true);
-    assert_eq!(combined_caps["limits"].as_object().unwrap().len(), 71);
+    assert_eq!(combined_caps["limits"].as_object().unwrap().len(), 76);
     assert_no_path_or_stderr_leak(&combined_caps, &forbidden);
     let (status, _, history_ok) = get_json(
         combined.port,

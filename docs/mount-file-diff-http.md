@@ -111,7 +111,7 @@ pub fn router_with_workers_and_mount_file_diff(
 
 ## Capabilities
 
-默认 capabilities 仍为 34 endpoints / 32 features / 71 limits，不宣称本路由。
+默认 capabilities 仍为 35 endpoints / 33 features / 76 limits，不宣称本路由；显式注册时增加 endpoint/feature/pair 后为 36/34/76。
 仅当显式构造注册时增加：`endpoints` 中 `/api/v1/file/mount-diff`、
 `features.mount_file_diff=true`、闭集 `mount_file_diff_pair:
 {old_snapshot_id,new_snapshot_id}`（最多两个公开 snapshot ID；A=A 允许；new 必须
