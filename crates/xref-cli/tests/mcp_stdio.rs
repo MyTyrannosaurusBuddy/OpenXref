@@ -1698,7 +1698,7 @@ fn mcp_cli_rejects_non_loopback_or_path_backend_urls() {
         "http://example.com:7890",
         "https://127.0.0.1:7890",
         "http://127.0.0.1:7890/api",
-        "http://10.0.0.1:7890",
+        "http://192.0.2.1:7890",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_xref"))
             .args(["mcp", "--backend", bad])
