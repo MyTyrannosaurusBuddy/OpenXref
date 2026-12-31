@@ -351,10 +351,19 @@ TWENTY_FOUR_TOOL_BASELINE_COMMITS = {
 # Known #297/#298 clean commits with the exact twenty-five-tool inventory
 # (adds openxref_mount_file_diff only; openxref_mount_file_blame did not
 # exist yet). Preserve archived 25-tool reports without accepting them as the
-# current 26-tool inventory.
+# current 27-tool inventory.
 TWENTY_FIVE_TOOL_BASELINE_COMMITS = {
     "b609effe012010c78f7108b9f504b02aa07bb22e",
     "34fa1652a9cdfdf84cbd4156ee203bf57b5ba4fb",
+}
+# Known #299/#300 clean commits with the exact twenty-six-tool inventory
+# (adds openxref_mount_file_blame only; openxref_mount_file_history did not
+# exist yet; #300 did not touch mcp.rs and shares the same blob). Preserve
+# archived 26-tool reports without accepting them as the current 27-tool
+# inventory.
+TWENTY_SIX_TOOL_BASELINE_COMMITS = {
+    "1a8b94cb9ed2e6c30225198280dee36df1ba4670",
+    "63cf5f077356dc2273b801e57952c4d93cf1858d",
 }
 HISTORICAL_TOOL_NAMES = sorted(TOOL_NAMES)
 ELEVEN_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
@@ -376,8 +385,11 @@ TWENTY_FOUR_TOOL_NAMES = sorted(
 TWENTY_FIVE_TOOL_NAMES = sorted(
     set(TWENTY_FOUR_TOOL_NAMES) | {"openxref_mount_file_diff"}
 )
-CURRENT_TOOL_NAMES = sorted(
+TWENTY_SIX_TOOL_NAMES = sorted(
     set(TWENTY_FIVE_TOOL_NAMES) | {"openxref_mount_file_blame"}
+)
+CURRENT_TOOL_NAMES = sorted(
+    set(TWENTY_SIX_TOOL_NAMES) | {"openxref_mount_file_history"}
 )
 EXPECTED_TOOL_NAMES = CURRENT_TOOL_NAMES
 
@@ -1067,8 +1079,10 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     # (adds openxref_relationship_neighborhood only; no openxref_mount_file_diff);
     # the known #297/#298 clean commits expose twenty-five
     # (adds openxref_mount_file_diff only; no openxref_mount_file_blame);
-    # every other current clean binary exposes twenty-six
-    # (adds openxref_mount_file_blame).
+    # the known #299/#300 clean commits expose twenty-six
+    # (adds openxref_mount_file_blame only; no openxref_mount_file_history);
+    # every other current clean binary exposes twenty-seven
+    # (adds openxref_mount_file_history).
     early_binary = require_dict(report.get("binary"), "binary_invalid", "report.binary")
     early_build = require_dict(early_binary.get("build_info"), "binary_invalid", "binary.build_info")
     binary_build_commit = early_build.get("commit")
@@ -1116,6 +1130,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         expected_inventory = TWENTY_FOUR_TOOL_NAMES
     elif binary_build_commit in TWENTY_FIVE_TOOL_BASELINE_COMMITS:
         expected_inventory = TWENTY_FIVE_TOOL_NAMES
+    elif binary_build_commit in TWENTY_SIX_TOOL_BASELINE_COMMITS:
+        expected_inventory = TWENTY_SIX_TOOL_NAMES
     else:
         expected_inventory = CURRENT_TOOL_NAMES
     expected_inventory_count = len(expected_inventory)
@@ -1136,7 +1152,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         23: "historical twenty-three (#289 baseline)",
         24: "historical twenty-four (#296 baseline)",
         25: "historical twenty-five (#297/#298 baseline)",
-        26: "current twenty-six (#299)",
+        26: "historical twenty-six (#299 baseline)",
+        27: "current twenty-seven (#301)",
     }[expected_inventory_count]
     setup = require_dict(sdk.get("session_setup"), "sdk_mismatch", "sdk.session_setup")
     inventories: dict[str, list[str]] = {}

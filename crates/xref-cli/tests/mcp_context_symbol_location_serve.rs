@@ -1232,7 +1232,7 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
     // item branches including the sixth symbol_location branch.
     let listed = client_b.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 26);
+    assert_eq!(tools.len(), 27);
     let context_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_context")

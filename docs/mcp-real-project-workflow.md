@@ -324,14 +324,14 @@ python tools/test_bench_mcp_real_project.py -v
   `openxref_file_history_pages`、`openxref_directory_history_pages`、
   `openxref_include` 与 `openxref_workspace` 等不支持工具。
 - 历史 #160/#161 归档与冻结任务/取样保持十工具记录；当前执行器工具发现已更新
-  为二十六工具（保留 `openxref_file_find`、`openxref_file_blame`、
+  为二十七工具（保留 `openxref_file_find`、`openxref_file_blame`、
   `openxref_file_history`、`openxref_file_diff`、`openxref_directory_history`、
   `openxref_file_history_pages`、`openxref_directory_history_pages`、
   `openxref_search_ast`、`openxref_include`、`openxref_file_symbols`、
   `openxref_symbols_substring`、`openxref_files_basename`、#289 新增只读
   `openxref_symbol_details`、#296 新增只读 `openxref_relationship_neighborhood`、
-  #298 新增只读 `openxref_mount_file_diff` 与 #299 新增只读
-  `openxref_mount_file_blame`）。
+  #298 新增只读 `openxref_mount_file_diff`、#299 新增只读
+  `openxref_mount_file_blame` 与 #301 新增只读 `openxref_mount_file_history`）。
   验证器强制同一固定 binary 的 A/B 两个 session 使用完全相同的 exact
   inventory，并按 binary build commit 绑定：
   `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史十工具，#163 基线
@@ -366,10 +366,11 @@ python tools/test_bench_mcp_real_project.py -v
   `71a088e14d2105a7a14376c9ffe462fccb61c1c8`，完整集合在 verifier）保持历史
   23 档；#296 精确历史 24 工具提交 `d95eb82...`/`5b73ce6...` 保持历史 24 档；
   #297/#298 精确历史 25 工具提交 `34fa165...`/`b609eff...` 保持历史 25 档；
-  其它当前 clean binary 必须为当前二十六工具（含 `openxref_symbol_details`、
+  #299/#300 精确历史 26 工具提交 `1a8b94c...`/`63cf5f0...` 保持历史 26 档；
+  其它当前 clean binary 必须为当前二十七工具（含 `openxref_symbol_details`、
   `openxref_relationship_neighborhood`、`openxref_mount_file_diff`、
-  `openxref_mount_file_blame` 及既有全部 23 工具）；A/B 混合、旧档冒充、降档或
-  替换均拒绝，历史归档原样通过。
+  `openxref_mount_file_blame`、`openxref_mount_file_history` 及既有全部 23
+  工具）；A/B 混合、旧档冒充、降档或替换均拒绝，历史归档原样通过。
   未在本机重新生成当前 clean 真实工程报告，也未重写任何历史归档；上述档位
   约束通过 verifier 合成报告与负控测试验证，不声称 Android17/AOSP 生产行为。
 - `effective_data_bytes` 是 JSON 字节数而非 token 数，报告不做 token 估算；

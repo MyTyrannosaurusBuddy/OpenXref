@@ -1025,7 +1025,7 @@ fn mcp_symbol_details_real_git_scip_http_parity_options_and_errors() {
     }
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 26);
+    assert_eq!(tools.len(), 27);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_symbol_details")

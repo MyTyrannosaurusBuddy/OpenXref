@@ -3025,7 +3025,9 @@ or by the #266 local CLI/`serve()` explicit opt-in
 normalized workspace-relative mount key, platform-absolute local root,
 non-empty explicit list only, loopback `--bind` required before pool/router
 startup). It is absent from the default router, default CLI `serve()` without
-that flag, retained HTTP, Web/MCP and default capabilities (default payload
+that flag, retained HTTP, Web UI and default capabilities; #301 adds only the
+explicit read-only MCP thin adapter `openxref_mount_file_history` over this same
+opt-in route (default payload
 remains 35/33/76 with no mount_file_history claim; `capabilities-response.schema.json`
 documents optional coupled `features.mount_file_history=true` +
 `/api/v1/file/mount-history` in `endpoints` only when the explicit route is
@@ -3064,7 +3066,13 @@ provenance), object missing (409 history_object_missing), repository
 unavailable/unsupported (409 history_repository_unavailable/
 history_repository_unsupported), Git version/internal sanitized 500, and
 defensive 409 mount_file_history_unavailable; errors never become empty 200
-success. `MountHistorySchemaContractTest` in `tools/test_api_v1_schema.py`
+success. The #301 MCP sibling `openxref_mount_file_history` is a closed
+pass-through 18-field/7-field-entry validator over the same route with local
+typed 400 zero-GET validation, exactly one GET per valid call, shared parity
+fixture `tools/fixtures/mount-file-history-validator-parity.json` (10 positive/
+66 negative) consumed by Rust and Python, raw fixed Git history oracle tests and
+official SDK 1.27.0 coverage; it does not alter HTTP/CLI/Web/context/index
+behavior or the 26 previously existing MCP tools. `MountHistorySchemaContractTest` in `tools/test_api_v1_schema.py`
 validates the closed schema/OpenAPI path/codes and default capabilities
 schema, and its mount-specific `check_mount_history_data_semantics` checker
 validates closed 18-field identity (`workspace_path == mount + "/" +

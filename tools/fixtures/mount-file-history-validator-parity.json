@@ -1,0 +1,3591 @@
+{
+  "schema": "openxref-mount-file-history-validator-parity-v1",
+  "cases": [
+    {
+      "name": "complete_two_entries_merge_parents_unicode_and_i64_times",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222",
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -9223372036854775808,
+            "committer_time": 9223372036854775807,
+            "subject": "merge fictional 中文 subject"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [],
+            "author_name": "",
+            "author_email": "",
+            "author_time": 0,
+            "committer_time": -1,
+            "subject": ""
+          }
+        ],
+        "commits_scanned": 3,
+        "output_bytes": 496,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "complete_empty_history_zero_output_bytes",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [],
+        "commits_scanned": 1,
+        "output_bytes": 0,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "shallow_only_incomplete_with_entry",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": false,
+        "shallow": true,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "limit_reached_full_page_with_more_scanned_commits",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 2,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 3,
+        "output_bytes": 456,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "limit_and_output_cap_partial_ordered_reasons",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 3,
+        "max_output_bytes": 300
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 3,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 300,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 5,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "limit_reached",
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "commit_scan_limit_reached_at_exact_budget",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "max_commits_scanned": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 2,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "commit_scan_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "output_cap_reached_with_empty_entries_zero_bytes",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 2,
+        "max_output_bytes": 10
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 2,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 10,
+        "entries": [],
+        "commits_scanned": 1,
+        "output_bytes": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "output_cap_reached_nonempty_partial_prefix",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 2,
+        "max_output_bytes": 500
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 2,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 500,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "scan_and_shallow_reasons_in_production_order",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "max_commits_scanned": 1
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 1,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 1,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": true,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "commit_scan_limit_reached",
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "explicit_option_echo_64hex_oid_and_boundaries",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 5,
+        "max_commits_scanned": 4096,
+        "max_output_bytes": 1048576
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 5,
+        "max_commits_scanned": 4096,
+        "max_output_bytes": 1048576,
+        "entries": [
+          {
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "parents": [
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": 9223372036854775807,
+            "committer_time": -9223372036854775808,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 5,
+        "output_bytes": 345,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "missing_top_level_field",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "extra_top_level_field",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [],
+        "extra": 1
+      }
+    },
+    {
+      "name": "renamed_top_level_field_path_instead_of_repo_relative_path",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [],
+        "path": "src/中文 空格+a+%2B.c"
+      }
+    },
+    {
+      "name": "empty_snapshot_id",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "mount_contains_colon",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount:one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "mount_absolute",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "/abs",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "mount_traversal",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one/../x",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "project_name_posix_absolute",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "/absolute/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "project_name_windows_drive",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "C:drive",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "project_name_unc",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "\\server\\share",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "project_name_empty",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "project_name_control",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "bad\u0001name",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "recorded_commit_uppercase",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "recorded_commit_short",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "workspace_path_mismatch_requested_path",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/other.c",
+        "repo_relative_path": "src/other.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "workspace_path_not_mount_plus_repo_path",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/other/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "repo_relative_path_traversal",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/../escape.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "repo_relative_path_empty",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "limit_zero_out_of_range",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 0,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "limit_above_max",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 101,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "limit_echo_mismatch",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 21,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "limit_boolean",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": true,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "max_commits_scanned_above_max",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 4097,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "max_commits_scanned_echo_mismatch",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 255,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "max_output_bytes_above_max",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 1048577,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "max_output_bytes_echo_mismatch",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262143,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "commits_scanned_zero",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 0,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "commits_scanned_exceeds_max_commits_scanned",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 257,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "output_bytes_exceeds_cap",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 262145,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "nonempty_entries_zero_output_bytes",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 0,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "empty_entries_nonzero_output_bytes",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [],
+        "commits_scanned": 1,
+        "output_bytes": 5,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "output_bytes_off_by_one",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 539,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "duplicate_entry_commit_identity_even_with_recomputed_bytes",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 456,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entries_count_exceeds_commits_scanned",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "3333333333333333333333333333333333333333",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 684,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entries_count_exceeds_limit",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "3333333333333333333333333333333333333333",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 684,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_commit_uppercase",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_invalid_parent_oid",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222",
+              "not-an-oid"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 553,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_parents_not_array",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": "not-an-array",
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_missing_field_subject",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_extra_field",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文",
+            "extra": "x"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_author_name_wrong_type",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": 7,
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_author_email_null",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": null,
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_author_time_float",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": 1.5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_committer_time_string",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": "1700000000",
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_author_time_above_i64",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": 9223372036854775808,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_committer_time_below_i64",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": -9223372036854775809,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entries_not_array",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": "not-an-array",
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "entry_not_object",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          "not-an-object",
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "renames_followed_true",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": true,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "rename_boundary_note_changed",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "changed note",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "complete_false_without_reasons",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": false,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "truncated_true_without_reasons",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "shallow_true_without_reason",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": true,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "shallow_false_with_shallow_reason",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "unknown_incomplete_reason",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "unknown_reason"
+        ]
+      }
+    },
+    {
+      "name": "duplicate_incomplete_reason",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": false,
+        "shallow": true,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "shallow_repository",
+          "shallow_repository"
+        ]
+      }
+    },
+    {
+      "name": "incomplete_reasons_wrong_order",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 2,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": true,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "shallow_repository",
+          "commit_scan_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "limit_reached_below_limit_plus_one",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [],
+        "commits_scanned": 1,
+        "output_bytes": 0,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "limit_reached_full_page_entries_mismatch",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 3,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "limit_and_scan_reasons_mutually_exclusive",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 3,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "limit_reached",
+          "commit_scan_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "scan_reason_commits_scanned_not_equal_max",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "max_commits_scanned": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 2,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 1,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "commit_scan_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "output_reason_entries_not_strictly_below_min_limit_scanned",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 2,
+        "max_output_bytes": 500
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 2,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 500,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 456,
+        "complete": false,
+        "truncated": true,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "output_byte_limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "complete_false_with_empty_reasons",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "truncated_false_with_limit_reason",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c",
+        "limit": 1
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 1,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 228,
+        "complete": false,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": [
+          "limit_reached"
+        ]
+      }
+    },
+    {
+      "name": "entries_null",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": null,
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": []
+      }
+    },
+    {
+      "name": "incomplete_reasons_null",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "path": "mount-one/src/中文 空格+a+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "mount-one",
+        "project_name": "shared/project",
+        "recorded_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "mount-one/src/中文 空格+a+%2B.c",
+        "repo_relative_path": "src/中文 空格+a+%2B.c",
+        "limit": 20,
+        "max_commits_scanned": 256,
+        "max_output_bytes": 262144,
+        "entries": [
+          {
+            "commit": "1111111111111111111111111111111111111111",
+            "parents": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          },
+          {
+            "commit": "2222222222222222222222222222222222222222",
+            "parents": [
+              "3333333333333333333333333333333333333333"
+            ],
+            "author_name": "Fictional Author",
+            "author_email": "fictional.author@example.test",
+            "author_time": -5,
+            "committer_time": 1700000000,
+            "subject": "fictional subject 中文"
+          }
+        ],
+        "commits_scanned": 2,
+        "output_bytes": 540,
+        "complete": true,
+        "truncated": false,
+        "shallow": false,
+        "renames_followed": false,
+        "rename_boundary_note": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+        "incomplete_reasons": null
+      }
+    }
+  ]
+}

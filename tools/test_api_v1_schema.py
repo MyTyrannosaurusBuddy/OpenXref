@@ -80876,6 +80876,53 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         self.assertIn("AuthorizedMountRoot", description)
         self.assertIn("mount-history-response.schema.json", description)
 
+    def test_mount_history_shared_validator_parity_fixture(self) -> None:
+        fixture_path = (
+            Path(__file__).resolve().parent
+            / "fixtures"
+            / "mount-file-history-validator-parity.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            fixture["schema"],
+            "openxref-mount-file-history-validator-parity-v1",
+        )
+        cases = fixture["cases"]
+        self.assertEqual(len(cases), 76)
+        seen_names: set[str] = set()
+        accepted = 0
+        rejected = 0
+        for case in cases:
+            name = case["name"]
+            self.assertNotIn(name, seen_names)
+            seen_names.add(name)
+            payload = case["payload"]
+            args = case["args"]
+            kwargs = {
+                "expected_snapshot_id": args["snapshot_id"],
+                "expected_workspace_path": args["path"],
+                "expected_limit": args.get("limit", FILE_HISTORY_LIMIT_DEFAULT),
+                "expected_max_commits_scanned": args.get(
+                    "max_commits_scanned", FILE_HISTORY_COMMIT_SCAN_DEFAULT
+                ),
+                "expected_max_output_bytes": args.get(
+                    "max_output_bytes", FILE_HISTORY_OUTPUT_BYTES_DEFAULT
+                ),
+            }
+            with self.subTest(case=name):
+                if case["accept"]:
+                    accepted += 1
+                    validate("mount_history", payload)
+                    check_mount_history_data_semantics(payload, **kwargs)
+                else:
+                    rejected += 1
+                    with self.assertRaises(AssertionError):
+                        check_mount_history_data_semantics(payload, **kwargs)
+        self.assertEqual((accepted, rejected), (10, 66))
+        fixture_text = fixture_path.read_text(encoding="utf-8")
+        for fictional in ("Fictional Author", "fictional.author@example.test"):
+            self.assertIn(fictional, fixture_text)
+
     def test_default_capabilities_schema_remains_unchanged(self) -> None:
         caps_schema = SCHEMAS["capabilities"]
         build = {

@@ -3155,6 +3155,30 @@ dirty/reason/files 与嵌套 source_revision/capture 一致）通过后发请求
 日期有效时 ISO、否则诚实显示原始 Unix seconds，不因超出 JS Date 范围误报
 provenance 未确认。
 
+**MCP sibling（#301，`openxref_mount_file_history`）**：`xref mcp` 新增第 27 个
+只读本地工具，薄映射本路由；不改变 HTTP/库/索引/授权、旧 26 工具、context、
+CLI/Web/retained router，不做分页/自动热切/部署/单仓 history fallback。严格闭集
+schema：required 显式 raw 非空 `snapshot_id`、literal normalized workspace
+`path`（`mount/repo-relative`；非空、<=4096 UTF-8 bytes、无控制/NUL/反斜杠/
+绝对/穿越/`.`/`..`/空段）与 optional strict JSON integers `limit` 1..=100
+default 20、`max_commits_scanned` 1..=4096 default 256、`max_output_bytes`
+1..=1048576 default 262144（沿用上文 #262 明示范围/默认，不新增额外预算参数，
+省略不发送、绝不 clamp）；`additionalProperties=false`；本地结构/硬边界不合法
+typed 400 零 backend 请求，非空白 padded/wrong/CR/LF pin 与 path 原样一次编码
+转发，合法调用恰一 GET，无 preflight/retry/fallback/分页/额外 Git 查询。200
+响应对拍闭集 18 字段与 entry 7 字段并直接作为 `structuredContent`/`response`
+（无 wrapper，text JSON 相等），Rust validator 按字段名双向闭集与上文全部可确定
+身份/预算/entry/bytes/reasons/flags 语义 fail-closed 校验；partial/shallow/
+空结果不压成 complete 空成功、不伪造条目；200 错 pin typed 409
+`snapshot_mismatch` + re-pin hint，畸形内部矛盾 typed internal，后端 typed
+400/404/409/500/503 原样透传带 `_meta.http_status`/retryability。Rust 与 Python
+`check_mount_history_data_semantics` 共用
+`tools/fixtures/mount-file-history-validator-parity.json`（10 正控/66 负控）；
+真实临时多仓 Git/CLI serve/TCP/stdio/raw fixed Git history oracle 与受控 mock
+分别在 `crates/xref-cli/tests/mcp_mount_file_history_serve.rs`；官方 SDK 1.27.0
+真实调用/直连 HTTP/raw oracle 及相邻负控同步于 `tools/verify_mcp_sdk_interop.py`；
+历史 report verifier 保留 #299/#300 的 26-tool 档位，当前 27-tool clean binary。
+
 **测试**：`crates/xref-server/tests/file_mount_history.rs` 6 项真实临时
 多仓 Git + 真实 TCP：两个同名项目相同 repo-relative path（含 Unicode/space/
 `+`/literal `%2B`）、不同 commit 与同 OID 不同 checkout 两组、`a`/`a2`
@@ -7660,15 +7684,15 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   回退 `2024-11-05`；不支持的方法返回 JSON-RPC `-32601`，解析失败 `-32700`，
   非法 request `-32600`，未知工具/非法 params `-32602`。不实现 resources/prompts/
   远程 transport。
-- 仅暴露二十六个工具（`tools/list` 只返回这二十六个；均标注 `readOnlyHint=true`、
-  `destructiveHint=false`、`openWorldHint=false`；其余二十四个无状态只读工具
+- 仅暴露二十七个工具（`tools/list` 只返回这二十七个；均标注 `readOnlyHint=true`、
+  `destructiveHint=false`、`openWorldHint=false`；其余二十五个无状态只读工具
   标注 `idempotentHint=true`，仅两个单次消费显式分页工具
   `openxref_file_history_pages` 与 `openxref_directory_history_pages` 标注
   `idempotentHint=false`——续页 token 单次消费，丢失 continuation 响应不可盲目
   重试，重放会得到 typed 409 `file_history_page_conflict`/
   `directory_history_page_conflict`（终态 410 `file_history_page_unavailable`/
   `directory_history_page_unavailable`），必须用显式 pinned `snapshot_id`
-  重新发起首屏请求；其余 24 个工具行为不变）：
+  重新发起首屏请求；其余 25 个工具行为不变）：
   - `openxref_workspace`（#135）：唯一允许显式不带 pin 的发现工具，必填
     `mode`（JSON Schema `enum=["discover","pinned"]`，缺省/未知/非字符串本地
     typed 400），可选 `snapshot_id` 仅用于 `pinned`。`discover` 禁止传
@@ -7985,9 +8009,11 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     00fce2e、b6c4160、39ea334、c68ce93），并保留 #253 22-tool 历史档位
     （e3ce794/8f05066/c6c61f8）；#296 精确 24-tool 历史档位保留（`d95eb82`/
     `5b73ce6`）；#297/#298 精确 25-tool 历史档位保留（`34fa165`/`b609eff`）；
-    当前 clean binary 为二十六工具（含 `openxref_symbol_details`、
+    #299/#300 精确 26-tool 历史档位保留（`1a8b94c`/`63cf5f0`）；当前 clean
+    binary 为二十七工具（含 `openxref_symbol_details`、
     `openxref_relationship_neighborhood`、`openxref_mount_file_diff`、
-    `openxref_mount_file_blame`），未知/混合/重复/负控仍拒绝。
+    `openxref_mount_file_blame`、`openxref_mount_file_history`），未知/混合/
+    重复/负控仍拒绝。
   - `openxref_files_basename`（#253）：第 22 个只读本地 MCP 工具，薄映射既有
     `GET /api/v1/files/basename`（#229/#87），不修改生产 HTTP/SQL/索引、旧 21
     工具或 context、默认 serve/Web/retained/remote transport，不做自动分页/
@@ -8106,7 +8132,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     真实调用/直连 HTTP 对拍与本地 400 零请求/错 pin 409/相邻 >2^53 ID/schema 校验
     同步于 `tools/verify_mcp_sdk_interop.py`；历史 report verifier 保留 23-tool
     档位并将 #296 的两个 clean 提交固定为 24-tool 历史档位、#297/#298 的两个
-    clean 提交固定为 25-tool 历史档位（#299 起当前为 26-tool）。
+    clean 提交固定为 25-tool 历史档位，并保留 #299/#300 的 26-tool 历史档位
+    （#301 起当前为 27-tool）。
   - `openxref_mount_file_diff`（#298）：第 25 个只读本地 MCP 工具，薄映射既有
     `GET /api/v1/file/mount-diff`（#292/#290/#294），不改变 HTTP/库/索引/授权、
     旧 24 工具、context、CLI/Web/retained router，不做跨 mount/全仓 diff、自动选代、
@@ -8145,7 +8172,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     （8 正控/24 负控）做 parity 断言；官方 SDK 1.27.0 独立多仓 mount server
     真实调用/直连 HTTP 对拍与本地 400 零请求/错/交换/padded pin 409/uncaptured/
     mode-only 校验同步于 `tools/verify_mcp_sdk_interop.py`；历史 report verifier
-    保留 #297/#298 的 25-tool 历史档位并只对当前 26-tool clean binary 接受新工具集合。
+    保留 #297/#298 的 25-tool 历史档位；#301 保留 #299/#300 的 26-tool 历史档位并
+    只对当前 27-tool clean binary 接受新工具集合。
   - `openxref_mount_file_blame`（#299）：第 26 个只读本地 MCP 工具，薄映射既有
     `GET /api/v1/file/mount-blame`（#283/#285/#281），不改变 HTTP/库/索引/授权、
     旧 25 工具、context、CLI/Web/retained router，不做跨 mount/全仓归属、自动
@@ -8195,7 +8223,53 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     raw oracle 对拍、本地 400 零请求、错/padded/旧 pin 409、past-EOF 400、
     uncaptured/not_found/missing object/root-not-borrowed/disabled typed error 校验
     同步于 `tools/verify_mcp_sdk_interop.py`；历史 report verifier 保留
-    #297/#298 的 25-tool 档位并只对当前 26-tool clean binary 接受新工具集合。
+    #299/#300 的 26-tool 历史档位并只对当前 27-tool clean binary 接受新工具集合。
+  - `openxref_mount_file_history`（#301）：第 27 个只读本地 MCP 工具，薄映射既有
+    `GET /api/v1/file/mount-history`（#262/#266），不改变 HTTP/库/索引/授权、旧 26
+    工具、context、CLI/Web/retained router，不做跨 mount/全仓历史、分页、自动
+    热切/部署或单仓 history fallback。严格闭集 schema：required 显式 raw 非空
+    `snapshot_id` 与 literal normalized workspace `path`（`mount/repo-relative`；
+    非空 <=4096 UTF-8 bytes、无控制/NUL/反斜杠/绝对/穿越/`.`/`..`/空段；Unicode/
+    空格/`+`/`%`/colon 字面保留），optional strict JSON integers `limit` 1..=100
+    default 20、`max_commits_scanned` 1..=4096 default 256 与 `max_output_bytes`
+    1..=1048576 default 262144（采用 #262 现有显式范围/默认，绝不 clamp，无额外
+    预算选项；省略即不发送沿用 HTTP 默认）。缺/空/纯空白/错类型 pin、非法 path、
+    null/float/string/bool/array/object/负数/0/越界及未知字段（root/repo/mount/
+    project/commit/revision/cursor/Git args/snapshot 等）本地 typed 400 零 backend
+    请求；非空白 padded/wrong/CR/LF/CURRENT pin 原样一次编码转发，由后端返回
+    typed 409 `snapshot_mismatch`；`additionalProperties=false`；每次结构合法调用
+    恰一次 GET，无 capability preflight、隐式补 pin/自动 re-pin/retry/fallback/
+    分页/额外 Git 查询或 live tree/HEAD/CURRENT 读取。200 响应对拍 #262 闭集 18
+    字段与 entry 7 字段（`commit/parents/author_name/author_email/author_time/
+    committer_time/subject`）并直接作为 `structuredContent` 与 `response`（无
+    wrapper，text JSON 相等）；fail-closed 校验字段名双向闭集（非仅计数）、
+    mount 无冒号/project_name 无绝对路径形态/控制字符、recorded_commit lowercase
+    40/64 hex、workspace_path == mount + '/' + repo_relative_path 且回显请求
+    path、effective limit/scan/output 回显、entry 字段闭集/commit 与 parents OID/
+    唯一 entry commit/opaque 字符串元数据/signed i64 时间戳、bounded entries
+    数量与 `commits_scanned`/scan 矛盾、精确 serde_json compact entry-sum
+    `output_bytes`（非空/空输出一致）与 cap、固定 `renames_followed=false` 与
+    rename_boundary_note、固定顺序唯一 `incomplete_reasons` 与 complete/
+    truncated/shallow 及 limit/scan/output 计数/预算耦合；缺失/部分/shallow/空
+    历史绝不压成 complete 空成功或伪造 entries，未捕获/缺对象/dirty/legacy/旧
+    pin/错 pin/未启用不当作成功；200 错 snapshot_id 返回 typed 409
+    `snapshot_mismatch` + re-pin hint，畸形/局部矛盾返回 typed internal，后端
+    typed 400/404/409/500/503 原样透传并带 `_meta.http_status`/retryability，
+    不泄露 roots/授权映射/Git stderr/主机路径。真实临时多仓 Git A/B+C/dirty、
+    两同名相邻 mount、shallow/missing/same-OID mounts、`--mount-history-root`
+    独立授权不借用、`xref serve`→loopback TCP→stdio MCP 与直连 HTTP 完整 JSON
+    及独立 raw fixed Git history oracle 对拍（merge parent、rename boundary、
+    Unicode/空格/`+`/`%`/NFC/NFD、K/K+1/scan/output 精确预算、shallow/empty/
+    bounded partial、错/旧/padded pin、未捕获/not_found/缺对象/授权/provenance/
+    legacy/未启用、本地 malformed 零 GET、恰一 GET、只读指纹、虚构作者/邮箱与
+    脱敏断言）在 `crates/xref-cli/tests/mcp_mount_file_history_serve.rs`；Rust
+    validator 与 Python `check_mount_history_data_semantics` 共用
+    `tools/fixtures/mount-file-history-validator-parity.json`（10 正控/66 负控）
+    做 parity 断言；官方 SDK 1.27.0 真实多仓 mount-history server 调用/直连 HTTP/
+    raw oracle 对拍与本地 400 零请求/错/padded/旧 pin 409/未捕获/缺对象/同 OID
+    不借用/legacy/dirty/未启用校验同步于 `tools/verify_mcp_sdk_interop.py`；
+    历史 report verifier 保留 #299/#300 的 26-tool 历史档位并只对当前 27-tool
+    clean binary 接受新工具集合。
   - `openxref_context`（#132；#264 薄适配 search；#269 薄适配 exact_path refs
     v2 cursor；#274 薄适配第六分支 symbol_location）：唯一显式只读 context
     batch 工具，必填非空 `snapshot_id` 与 `items`（JSON Schema
@@ -8524,10 +8598,11 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     关闭/communicate 顺序修正，mcp/proxy/server/workdir 各自兜底；仅 cleanup
     确认后输出成功且 exit 0，清理失败输出 typed failure、exit 非零且仍清除
     临时目录；正负回归 `tools/test_verify_mcp_file_find_linux_fair.py`）。
-    工具发现当前为二十六（#253 已新增只读 `openxref_files_basename`，#289 起新增
+    工具发现当前为二十七（#253 已新增只读 `openxref_files_basename`，#289 起新增
     只读 `openxref_symbol_details`，#296 起新增只读 `openxref_relationship_neighborhood`，
     #298 起新增只读 `openxref_mount_file_diff`，#299 起新增只读
-    `openxref_mount_file_blame`，既有二十五工具全部保留）；
+    `openxref_mount_file_blame`，#301 起新增只读 `openxref_mount_file_history`，
+    既有二十六工具全部保留）；
     #160/#161 冻结任务/取样/历史归档保持十工具记录不改写，verifier 强制同一
     fixed binary 的 A/B session 使用同一 exact inventory 并绑定 build commit
     （已知历史基线 `8dfdec5...`=十工具、`73e9e06...`=十一工具、
@@ -8554,9 +8629,11 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     改写为 24）、#296 精确 clean 提交 `d95eb82...`/`5b73ce6...`=二十四工具
     （历史二十四档位保留，不把旧 24-tool 报告改写为 25）、#297/#298 精确 clean
     提交 `34fa165...`/`b609eff...`=二十五工具（历史二十五档位保留，不把旧
-    25-tool 报告改写为 26）、其它当前 clean binary=二十六工具（#298 起新增只读
-    `openxref_mount_file_diff`，#299 起新增只读 `openxref_mount_file_blame`，
-    既有二十五工具全部保留）；A/B
+    25-tool 报告改写为 26）、#299/#300 精确 clean 提交 `1a8b94c...`/`63cf5f0...`
+    =二十六工具（历史二十六档位保留，不把旧 26-tool 报告改写为 27）、其它当前
+    clean binary=二十七工具（#298 起新增只读 `openxref_mount_file_diff`，#299
+    起新增只读 `openxref_mount_file_blame`，#301 起新增只读
+    `openxref_mount_file_history`，既有二十六工具全部保留）；A/B
     混合、旧基线改十一/十二/十三/十四/十五/十六/十七/十八/十九/二十、
     `73e9e06` 改十二/十三/十四/十五/十六/十七/十、`2ebdf92` 改十一/
     十三/十四/十五/十六/十七/十九/十、十三档改十四/十五/十六/十七/十九/
@@ -8989,7 +9066,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   `xref mcp` 子进程经 pipes 完成 stdio 会话，逐字段对比对应 v1 JSON、证明
   stdout 每行均为 JSON-RPC 响应（含错误/畸形输入时无日志污染）、覆盖 UTF-16、
   no-hit、404、缺 pin、旧 pin 在后端换 generation 后的 409 + re-pin 提示、
-  discovery 当前二十六个工具（workspace/file/xref/refs/relationships/context/search/search_ast/symbols_qualified/symbols_location/symbols_prefix/symbols_substring/files_basename/symbol_details/relationship_neighborhood/mount_file_diff/mount_file_blame/file_find/file_blame/file_history/file_diff/directory_history/file_history_pages/directory_history_pages/include/file_symbols；#160/#161 冻结任务/取样/历史归档仍保留十工具记录，#178/#245/#247/#249/#251/#253 及 #289/#293/#294/#295/#296/#298 历史档位保留）
+  discovery 当前二十七个工具（workspace/file/xref/refs/relationships/context/search/search_ast/symbols_qualified/symbols_location/symbols_prefix/symbols_substring/files_basename/symbol_details/relationship_neighborhood/mount_file_diff/mount_file_blame/mount_file_history/file_find/file_blame/file_history/file_diff/directory_history/file_history_pages/directory_history_pages/include/file_symbols；#160/#161 冻结任务/取样/历史归档仍保留十工具记录，#178/#245/#247/#249/#251/#253 及 #289/#293/#294/#295/#296/#298/#299 历史档位保留）
   和非 loopback backend 启动拒绝。relationships 额外覆盖真实 Git A/B + 两 origin
   SCIP 单跳
   fixture 的 MCP/同 pin HTTP 逐字段对拍（incoming/outgoing、raw spelling、四个

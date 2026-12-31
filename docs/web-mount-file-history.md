@@ -161,3 +161,21 @@
   非目标 history 请求、无单仓 fallback）。默认/普通单仓真实回归继续由既有
   `file-history-real.e2e.ts`、`file-history-pages-real.e2e.ts`、
   `file-history-version-real.e2e.ts` 与 `web-mount-search-real.e2e.ts` 覆盖。
+
+## MCP sibling（#301，`openxref_mount_file_history`）
+
+`xref mcp` 新增第 27 个只读本地工具 `openxref_mount_file_history`，薄映射本文
+消费的 `GET /api/v1/file/mount-history`；不改变 Web/HTTP/CLI/库/索引/授权或旧
+26 工具，不做分页/热切/fallback。严格闭集 schema required raw 非空
+`snapshot_id` + literal normalized workspace `path`，optional strict integers
+`limit` 1..=100 default 20 / `max_commits_scanned` 1..=4096 default 256 /
+`max_output_bytes` 1..=1048576 default 262144（沿用 #262 现有范围/默认，不新增
+预算参数，绝不 clamp）；本地结构/边界非法 typed 400 零请求，合法恰一 GET
+编码一次。200 响应保留 #262 闭集 18 字段与 7 字段 entries（无 wrapper，text
+JSON 相等），Rust validator 校验字段名双向闭集、唯一 entry commit、精确
+serde_json compact `output_bytes`、rename note 与 reason/flag/预算耦合；Rust 与
+Python `check_mount_history_data_semantics` 共用
+`tools/fixtures/mount-file-history-validator-parity.json`（10 正控/66 负控）。
+真实临时多仓 Git/CLI serve/TCP/stdio/raw Git history oracle 与受控 mock 在
+`crates/xref-cli/tests/mcp_mount_file_history_serve.rs`；官方 SDK 1.27.0 与
+历史 report verifier 26-tool 档位同步更新。

@@ -1598,7 +1598,7 @@ fn mcp_mount_file_blame_real_multi_mount_http_parity_range_unicode_and_errors() 
     }
     let tools = client.request("tools/list", json!({}))["result"]["tools"].clone();
     let tool_list = tools.as_array().unwrap();
-    assert_eq!(tool_list.len(), 26);
+    assert_eq!(tool_list.len(), 27);
     let tool = tool_list
         .iter()
         .find(|tool| tool["name"] == "openxref_mount_file_blame")

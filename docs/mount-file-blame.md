@@ -218,7 +218,7 @@ missing mounts、A/B+C/dirty、`--mount-blame-root` 独立授权不借用、Unic
 断言；官方 SDK 1.27.0 独立多仓 mount-blame server 真实调用/直连 HTTP/raw oracle
 对拍与本地 400 零请求/错/padded/旧 pin 409/past-EOF 400/uncaptured/not_found/
 missing object/root-not-borrowed/disabled typed error 校验同步于
-`tools/verify_mcp_sdk_interop.py`；历史 report verifier 保留 #297/#298 的
-25-tool 历史档位并只对当前 26-tool clean binary 接受新工具集合。真实 Git 测试与
+`tools/verify_mcp_sdk_interop.py`；历史 report verifier 保留 #297/#298 的 25-tool
+与 #299/#300 的 26-tool 历史档位并只对当前 27-tool clean binary 接受新工具集合。真实 Git 测试与
 受控 mock 明确分开：真实 fixture 覆盖上述 Git/HTTP/TCP/stdio 行为，mock 仅覆盖
 真实路由难以稳定触发的畸形 200 shape/本地 400/typed 500/503 等。
