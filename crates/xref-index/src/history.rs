@@ -6,8 +6,10 @@
 //! - file history (`recent_file_history*` and the in-process paged
 //!   `open_file_history_session*`), fixed-snapshot first-parent directory
 //!   history (`directory_first_parent_history*`), default-semantics pinned
-//!   line blame (`pinned_file_blame*`), and bounded same-repository pinned
-//!   single-file text diff (`pinned_file_diff*`); no diff viewer, cross-repo
+//!   line blame (`pinned_file_blame*`), bounded same-repository pinned
+//!   single-file text diff (`pinned_file_diff*`), and multi-repository
+//!   single-authorized-mount same-path text diff
+//!   (`pinned_mount_file_diff_for_snapshots`, #290); no diff viewer, cross-mount
 //!   history, HTTP/UI pagination cursor, HTTP diff route, or automatic history
 //!   index;
 //! - both start at the recorded clean snapshot commit, never at live HEAD,
@@ -83,6 +85,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::search::Searcher;
+use crate::store::FileMeta;
 
 pub const DEFAULT_HISTORY_LIMIT: usize = 20;
 pub const MAX_HISTORY_LIMIT: usize = 100;
@@ -510,6 +513,99 @@ pub enum MountFileBlameError {
     MountRootMismatch { mount: String, reason: String },
     #[error("failed to read fixed snapshot file metadata: {reason}")]
     SnapshotStore { reason: String },
+}
+
+/// One fixed-pair, single-authorized-mount same-path text diff result (#290).
+/// Both snapshots must be already-opened immutable loaded generations with
+/// explicit exact pins; both ends must resolve the same captured clean Git
+/// mount/project/canonical authorized checkout and the same captured literal
+/// workspace/repo-relative path. `old_recorded_commit`/`new_recorded_commit`
+/// and `diff` (untouched #80 bounded evaluator result) preserve the fixed
+/// old/new commit, path, blob and hunk/line semantics; no live HEAD/worktree,
+/// CURRENT, alternate root, fetch/checkout or cross-mount comparison is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountFileDiff {
+    pub old_snapshot: WorkspaceHistorySnapshotIdentity,
+    pub new_snapshot: WorkspaceHistorySnapshotIdentity,
+    pub mount: String,
+    pub project_name: String,
+    pub old_recorded_commit: String,
+    pub new_recorded_commit: String,
+    pub workspace_path: String,
+    pub repo_relative_path: String,
+    pub diff: FileDiff,
+}
+
+/// Typed errors for fixed-pair single-authorized-mount same-path text diff
+/// (#290). #80 [`DiffError`] variants (unsupported add/delete/rename/move,
+/// binary/non-UTF-8, input limit, missing/shallow objects, budgets, malformed
+/// output, sanitized history errors) remain transparently nested under
+/// [`Self::Diff`]; identity/provenance/authorization/cross-end mismatch
+/// failures occur before any Git child process is spawned.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MountFileDiffError {
+    #[error(transparent)]
+    History(#[from] HistoryError),
+    #[error(transparent)]
+    Diff(#[from] DiffError),
+    #[error("{side} snapshot pin {requested:?} does not match loaded snapshot {loaded:?}")]
+    SnapshotMismatch {
+        side: &'static str,
+        requested: String,
+        loaded: String,
+    },
+    #[error("snapshot has no usable multi-repository workspace provenance: {reason}")]
+    WorkspaceRepositoriesUnavailable { reason: String },
+    #[error("invalid multi-repository workspace provenance: {reason}")]
+    InvalidWorkspaceRepositories { reason: String },
+    #[error("invalid caller-authorized mount mapping: {reason}")]
+    InvalidMountAuthorization { reason: String },
+    #[error("workspace path {path:?} does not belong to any captured mount")]
+    MountNotFound { path: String },
+    #[error("workspace path {path:?} is ambiguous across captured mounts {mounts:?}")]
+    AmbiguousMount { path: String, mounts: Vec<String> },
+    #[error("workspace path {path:?} was not captured in this fixed snapshot")]
+    UncapturedFile { path: String },
+    #[error(
+        "captured mount {mount:?} is not a clean verified git revision: kind={kind}, status={status}: {reason}"
+    )]
+    MountProvenanceUnavailable {
+        mount: String,
+        kind: String,
+        status: String,
+        reason: String,
+    },
+    #[error("captured mount {mount:?} has no caller-authorized local Git root")]
+    MountNotAuthorized { mount: String },
+    #[error(
+        "authorized root for mount {mount:?} does not match the captured mount root: {reason}"
+    )]
+    MountRootMismatch { mount: String, reason: String },
+    #[error("failed to read fixed snapshot file metadata: {reason}")]
+    SnapshotStore { reason: String },
+    #[error("old/new snapshots resolve to different captured mounts: old={old_mount:?}, new={new_mount:?}")]
+    MountMismatch {
+        old_mount: String,
+        new_mount: String,
+    },
+    #[error(
+        "old/new snapshots resolve to different captured project identities: old={old_project:?}, new={new_project:?}"
+    )]
+    ProjectMismatch {
+        old_project: String,
+        new_project: String,
+    },
+    #[error("old/new authorized mount roots do not identify the same checkout: {reason}")]
+    RepositoryRootMismatch { reason: String },
+    #[error(
+        "captured snapshot bytes at {side} commit {commit} path {path:?} do not match the pinned Git blob: {reason}"
+    )]
+    CapturedBlobMismatch {
+        side: &'static str,
+        commit: String,
+        path: String,
+        reason: String,
+    },
 }
 
 /// One fixed-snapshot first-parent directory-history result. Entries reuse
@@ -3552,6 +3648,7 @@ struct PreparedMountFileQuery {
     workspace_path: String,
     repo_relative_path: String,
     repo_root: PathBuf,
+    captured_meta: FileMeta,
 }
 
 fn prepare_mount_file_for_snapshot(
@@ -3652,6 +3749,7 @@ fn prepare_mount_file_for_snapshot(
         workspace_path: workspace_path.to_string(),
         repo_relative_path,
         repo_root,
+        captured_meta,
     })
 }
 
@@ -5105,14 +5203,14 @@ struct TextBlobInfo {
     missing_trailing_newline: bool,
 }
 
-fn validate_text_blob(
+fn read_git_blob_bytes(
     repo_root: &Path,
     commit: &str,
     path: &str,
     side: &'static str,
     blob_oid: &str,
     timeout_ms: u64,
-) -> Result<TextBlobInfo, DiffError> {
+) -> Result<Vec<u8>, DiffError> {
     let output = run_git_bounded(
         repo_root,
         "cat-file blob",
@@ -5148,7 +5246,19 @@ fn validate_text_blob(
             },
         }));
     }
-    if output.stdout.contains(&0) {
+    Ok(output.stdout)
+}
+
+fn validate_text_blob(
+    repo_root: &Path,
+    commit: &str,
+    path: &str,
+    side: &'static str,
+    blob_oid: &str,
+    timeout_ms: u64,
+) -> Result<TextBlobInfo, DiffError> {
+    let bytes = read_git_blob_bytes(repo_root, commit, path, side, blob_oid, timeout_ms)?;
+    if bytes.contains(&0) {
         return Err(DiffError::NonTextBlob {
             commit: commit.to_string(),
             path: path.to_string(),
@@ -5156,7 +5266,7 @@ fn validate_text_blob(
             reason: "blob contains NUL bytes (binary)",
         });
     }
-    if std::str::from_utf8(&output.stdout).is_err() {
+    if std::str::from_utf8(&bytes).is_err() {
         return Err(DiffError::NonTextBlob {
             commit: commit.to_string(),
             path: path.to_string(),
@@ -5164,9 +5274,9 @@ fn validate_text_blob(
             reason: "blob is not valid UTF-8",
         });
     }
-    let missing_trailing_newline = !output.stdout.is_empty() && !output.stdout.ends_with(b"\n");
-    let newline_count = output.stdout.iter().filter(|byte| **byte == b'\n').count();
-    let total_lines = if output.stdout.is_empty() {
+    let missing_trailing_newline = !bytes.is_empty() && !bytes.ends_with(b"\n");
+    let newline_count = bytes.iter().filter(|byte| **byte == b'\n').count();
+    let total_lines = if bytes.is_empty() {
         0
     } else {
         newline_count + usize::from(missing_trailing_newline)
@@ -5828,6 +5938,221 @@ pub fn pinned_file_diff_for_snapshots(
     ))?;
     verify_snapshot_repository_identity(repo_root, old_manifest, new_manifest)?;
     pinned_file_diff(repo_root, &old_commit, &new_commit, path, options)
+}
+
+fn map_mount_history_error_to_diff(
+    error: MountFileHistoryError,
+    side: &'static str,
+) -> MountFileDiffError {
+    match error {
+        MountFileHistoryError::History(error) => MountFileDiffError::History(error),
+        MountFileHistoryError::SnapshotMismatch { requested, loaded } => {
+            MountFileDiffError::SnapshotMismatch {
+                side,
+                requested,
+                loaded,
+            }
+        }
+        MountFileHistoryError::WorkspaceRepositoriesUnavailable { reason } => {
+            MountFileDiffError::WorkspaceRepositoriesUnavailable { reason }
+        }
+        MountFileHistoryError::InvalidWorkspaceRepositories { reason } => {
+            MountFileDiffError::InvalidWorkspaceRepositories { reason }
+        }
+        MountFileHistoryError::InvalidMountAuthorization { reason } => {
+            MountFileDiffError::InvalidMountAuthorization { reason }
+        }
+        MountFileHistoryError::MountNotFound { path } => MountFileDiffError::MountNotFound { path },
+        MountFileHistoryError::AmbiguousMount { path, mounts } => {
+            MountFileDiffError::AmbiguousMount { path, mounts }
+        }
+        MountFileHistoryError::UncapturedFile { path } => {
+            MountFileDiffError::UncapturedFile { path }
+        }
+        MountFileHistoryError::MountProvenanceUnavailable {
+            mount,
+            kind,
+            status,
+            reason,
+        } => MountFileDiffError::MountProvenanceUnavailable {
+            mount,
+            kind,
+            status,
+            reason,
+        },
+        MountFileHistoryError::MountNotAuthorized { mount } => {
+            MountFileDiffError::MountNotAuthorized { mount }
+        }
+        MountFileHistoryError::MountRootMismatch { mount, reason } => {
+            MountFileDiffError::MountRootMismatch { mount, reason }
+        }
+        MountFileHistoryError::SnapshotStore { reason } => {
+            MountFileDiffError::SnapshotStore { reason }
+        }
+    }
+}
+
+fn captured_mount_file_bytes(
+    snapshot: &Searcher,
+    prepared: &PreparedMountFileQuery,
+    side: &'static str,
+) -> Result<Vec<u8>, MountFileDiffError> {
+    let meta = &prepared.captured_meta;
+    if meta.size as usize > MAX_DIFF_BLOB_INPUT_BYTES {
+        return Err(MountFileDiffError::Diff(DiffError::InputBlobTooLarge {
+            commit: prepared.recorded_commit.clone(),
+            path: prepared.repo_relative_path.clone(),
+            side,
+            max_bytes: MAX_DIFF_BLOB_INPUT_BYTES,
+        }));
+    }
+    let bytes =
+        snapshot
+            .read_file_meta(meta)
+            .map_err(|error| MountFileDiffError::SnapshotStore {
+                reason: error.to_string(),
+            })?;
+    if bytes.len() as u64 != meta.size || blake3::hash(&bytes).to_hex().as_str() != meta.hash {
+        return Err(MountFileDiffError::CapturedBlobMismatch {
+            side,
+            commit: prepared.recorded_commit.clone(),
+            path: prepared.repo_relative_path.clone(),
+            reason: "captured snapshot file bytes do not match recorded hash/size".to_string(),
+        });
+    }
+    Ok(bytes)
+}
+
+fn verify_captured_matches_git_blob(
+    repo_root: &Path,
+    commit: &str,
+    path: &str,
+    side: &'static str,
+    blob_oid: &str,
+    captured: &[u8],
+    timeout_ms: u64,
+) -> Result<(), MountFileDiffError> {
+    let git_bytes = read_git_blob_bytes(repo_root, commit, path, side, blob_oid, timeout_ms)?;
+    if git_bytes != captured {
+        return Err(MountFileDiffError::CapturedBlobMismatch {
+            side,
+            commit: commit.to_string(),
+            path: path.to_string(),
+            reason: "captured snapshot bytes differ from the pinned Git blob".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Bounded read-only same-path text diff between two already-loaded immutable
+/// multi-repository snapshots on the same explicitly authorized Git mount
+/// (#290).
+///
+/// Both snapshots must match their explicit exact pins; the literal
+/// normalized `workspace_path` must belong to exactly one captured mount in
+/// each fixed `workspace_repositories` provenance, both ends must resolve the
+/// same clean verified Git mount/project identity and the same canonical
+/// caller-authorized checkout root, and both must have captured immutable file
+/// metadata/bytes matching the recorded hash/size. Every identity/provenance/
+/// authorization/cross-end check completes before any Git child process is
+/// spawned; failures are typed and fail-closed. The actual diff delegates to
+/// [`pinned_file_diff`] on the recorded clean old/new commit OIDs and literal
+/// mount-relative path, preserving #80 read-only configuration checks,
+/// unsupported add/delete/rename/move, binary/non-UTF-8, missing/shallow
+/// object, fixed flags, hunk/line mapping and budget/partial semantics. The
+/// captured bytes of both ends are additionally compared byte-for-byte with
+/// the pinned Git blobs. The result never reads live HEAD/CURRENT/worktree,
+/// never fetches/checkouts, never changes index/source/objects and never
+/// compares cross-mount or single-repo snapshots.
+pub fn pinned_mount_file_diff_for_snapshots(
+    old_snapshot: &Searcher,
+    old_snapshot_id: &str,
+    new_snapshot: &Searcher,
+    new_snapshot_id: &str,
+    workspace_path: &str,
+    authorized_mount_roots: &[AuthorizedMountRoot],
+    options: FileDiffOptions,
+) -> Result<MountFileDiff, MountFileDiffError> {
+    options.validate()?;
+    let old = prepare_mount_file_for_snapshot(
+        old_snapshot,
+        old_snapshot_id,
+        workspace_path,
+        authorized_mount_roots,
+    )
+    .map_err(|error| map_mount_history_error_to_diff(error, "old"))?;
+    let new = prepare_mount_file_for_snapshot(
+        new_snapshot,
+        new_snapshot_id,
+        workspace_path,
+        authorized_mount_roots,
+    )
+    .map_err(|error| map_mount_history_error_to_diff(error, "new"))?;
+    if old.mount != new.mount {
+        return Err(MountFileDiffError::MountMismatch {
+            old_mount: old.mount,
+            new_mount: new.mount,
+        });
+    }
+    if old.project_name != new.project_name {
+        return Err(MountFileDiffError::ProjectMismatch {
+            old_project: old.project_name,
+            new_project: new.project_name,
+        });
+    }
+    if old.repo_relative_path != new.repo_relative_path {
+        return Err(MountFileDiffError::RepositoryRootMismatch {
+            reason: "old/new snapshots resolved different mount-relative paths for the same workspace path"
+                .to_string(),
+        });
+    }
+    if old.repo_root != new.repo_root {
+        return Err(MountFileDiffError::RepositoryRootMismatch {
+            reason: format!(
+                "old authorized mount root {} differs from new authorized mount root {}",
+                old.repo_root.display(),
+                new.repo_root.display()
+            ),
+        });
+    }
+    let old_captured = captured_mount_file_bytes(old_snapshot, &old, "old")?;
+    let new_captured = captured_mount_file_bytes(new_snapshot, &new, "new")?;
+    let diff = pinned_file_diff(
+        &old.repo_root,
+        &old.recorded_commit,
+        &new.recorded_commit,
+        &old.repo_relative_path,
+        options,
+    )?;
+    verify_captured_matches_git_blob(
+        &old.repo_root,
+        &diff.old_commit,
+        &old.repo_relative_path,
+        "old",
+        &diff.old_blob,
+        &old_captured,
+        options.timeout_ms,
+    )?;
+    verify_captured_matches_git_blob(
+        &old.repo_root,
+        &diff.new_commit,
+        &old.repo_relative_path,
+        "new",
+        &diff.new_blob,
+        &new_captured,
+        options.timeout_ms,
+    )?;
+    Ok(MountFileDiff {
+        old_snapshot: old.snapshot_identity,
+        new_snapshot: new.snapshot_identity,
+        mount: old.mount,
+        project_name: old.project_name,
+        old_recorded_commit: old.recorded_commit,
+        new_recorded_commit: new.recorded_commit,
+        workspace_path: old.workspace_path,
+        repo_relative_path: old.repo_relative_path,
+        diff,
+    })
 }
 
 #[cfg(test)]
