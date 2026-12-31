@@ -1474,6 +1474,177 @@ header {
   font-style: italic;
 }
 
+/* #295 opt-in fixed multi-mount pair file diff panel. */
+.mount-diff-open {
+  margin-left: 10px;
+}
+
+.mount-diff-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mount-diff-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mount-diff-mount,
+.mount-diff-project,
+.mount-diff-workspace-path,
+.mount-diff-repo-relative-path,
+.mount-diff-recorded-commit,
+.mount-diff-note,
+.mount-diff-complete {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-workspace-path,
+.mount-diff-repo-relative-path {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.mount-diff-partial {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-partial-reasons,
+.mount-diff-partial-cap,
+.mount-diff-partial-shallow,
+.mount-diff-partial-other {
+  margin-top: 3px;
+  color: inherit;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-error-box {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-not-configured,
+.mount-diff-provenance-unavailable {
+  color: #9a6700;
+  background: #fff8c5;
+  border-color: #d4a72c;
+}
+
+.mount-diff-typed-error,
+.mount-diff-html-fallback,
+.mount-diff-snapshot-mismatch,
+.mount-diff-busy {
+  color: var(--error);
+  background: #ffebe9;
+  border-color: #ff8182;
+}
+
+.mount-diff-same-blob {
+  color: #116329;
+  background: #dafbe1;
+  border: 1px solid #4ac26b;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-empty,
+.mount-diff-empty-partial {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-empty-partial {
+  color: #9a6700;
+}
+
+.mount-diff-hunks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mount-diff-hunk {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.mount-diff-hunk-header {
+  color: var(--accent);
+  background: var(--panel-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-lines {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mount-diff-line {
+  display: grid;
+  grid-template-columns: 3.2em 3.2em 1.2em minmax(0, 1fr);
+  gap: 4px;
+  padding: 1px 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mount-diff-line-old,
+.mount-diff-line-new {
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+}
+
+.mount-diff-line-marker {
+  color: var(--muted);
+  user-select: none;
+}
+
+.mount-diff-line-deletion {
+  background: #ffebe9;
+  color: #cf222e;
+}
+
+.mount-diff-line-addition {
+  background: #dafbe1;
+  color: #116329;
+}
+
+.mount-diff-line-no-newline {
+  color: var(--muted);
+  font-style: italic;
+}
+
 .snapshot-unavailable {
   max-width: 720px;
   margin: 24px auto;

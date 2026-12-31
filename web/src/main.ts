@@ -746,6 +746,8 @@ interface CapabilitiesResponse {
     mount_file_history?: boolean
     /** #287 independent explicit opt-in fixed-snapshot mount file blame route. */
     mount_file_blame?: boolean
+    /** #295 independent explicit opt-in fixed-snapshot multi-mount file diff route. */
+    mount_file_diff?: boolean
     directory_history?: boolean
     directory_history_pages?: boolean
     /** #129 stored SCIP single-hop relationship browsing capability. */
@@ -768,6 +770,10 @@ interface CapabilitiesResponse {
     file_literal_find?: boolean
   }
   file_diff_pair?: {
+    old_snapshot_id?: unknown
+    new_snapshot_id?: unknown
+  }
+  mount_file_diff_pair?: {
     old_snapshot_id?: unknown
     new_snapshot_id?: unknown
   }
@@ -1713,6 +1719,30 @@ let fileDiffPanel: {
 } | null = null
 let fileDiffCapability: boolean | null = null
 let fileDiffPair: { oldSnapshotId: string; newSnapshotId: string } | null = null
+/** #295 independent explicit fixed-pair mount diff panel ownership and
+ * capability. It never reuses single-repo file_diff_pair or mount history/blame
+ * authorization and only exists when feature + endpoint + closed pair all
+ * agree with the current loaded snapshot. */
+let mountDiffToken = 0
+let mountFileDiffCapability = false
+let mountFileDiffCapabilityIssue: string | null = 'capabilities_unavailable'
+let mountFileDiffPair: { oldSnapshotId: string; newSnapshotId: string } | null = null
+interface MountDiffPanelState {
+  token: number
+  path: string
+  snapshot: string
+  oldPin: string
+  newPin: string
+  epoch: number
+  detail: number
+  panel: HTMLElement
+  mount: string
+  projectName: string
+  recordedCommit: string
+  workspacePath: string
+  repoRelativePath: string
+}
+let mountDiffPanel: MountDiffPanelState | null = null
 /** #156 whole-file literal find in the open file view. Independent of
  * viewEpoch/detailEpoch/xref panels: Find requests never navigate, modify URL
  * or history, clear source, or steal focus. */
@@ -1800,6 +1830,60 @@ function parseFileDiffPair(caps: CapabilitiesResponse): {
   }
 }
 
+function parseMountFileDiffCapability(caps: CapabilitiesResponse): {
+  pair: { oldSnapshotId: string; newSnapshotId: string } | null
+  issue: string | null
+} {
+  if (caps.features?.mount_file_diff !== true) {
+    return {
+      pair: null,
+      issue: 'features.mount_file_diff_not_advertised',
+    }
+  }
+  if (
+    !Array.isArray(caps.endpoints) ||
+    !caps.endpoints.includes('/api/v1/file/mount-diff')
+  ) {
+    return { pair: null, issue: 'endpoints_missing_mount_diff' }
+  }
+  const pair = caps.mount_file_diff_pair
+  if (
+    !pair ||
+    typeof pair !== 'object' ||
+    Array.isArray(pair) ||
+    !hasExactKeys(pair as Record<string, unknown>, [
+      'old_snapshot_id',
+      'new_snapshot_id',
+    ])
+  ) {
+    return { pair: null, issue: 'mount_file_diff_pair_invalid' }
+  }
+  const oldId = pair.old_snapshot_id
+  const newId = pair.new_snapshot_id
+  if (
+    typeof oldId !== 'string' ||
+    typeof newId !== 'string' ||
+    !oldId ||
+    !newId ||
+    oldId.trim() !== oldId ||
+    newId.trim() !== newId ||
+    /[\r\n]/.test(oldId) ||
+    /[\r\n]/.test(newId)
+  ) {
+    return { pair: null, issue: 'mount_file_diff_pair_invalid' }
+  }
+  if (typeof caps.snapshot_id !== 'string' || !caps.snapshot_id) {
+    return { pair: null, issue: 'mount_file_diff_pair_snapshot_unverified' }
+  }
+  if (newId !== caps.snapshot_id) {
+    return { pair: null, issue: 'mount_file_diff_pair_snapshot_mismatch' }
+  }
+  return {
+    pair: { oldSnapshotId: oldId, newSnapshotId: newId },
+    issue: null,
+  }
+}
+
 async function loadDirectoryPaginationCapability() {
   directoryPaginationMode = 'unknown'
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
@@ -1810,6 +1894,9 @@ async function loadDirectoryPaginationCapability() {
   mountFileHistoryCapabilityIssue = 'capabilities_unavailable'
   mountFileBlameCapability = false
   mountFileBlameCapabilityIssue = 'capabilities_unavailable'
+  mountFileDiffCapability = false
+  mountFileDiffCapabilityIssue = 'capabilities_unavailable'
+  mountFileDiffPair = null
   directoryHistoryCapability = false
   directoryHistoryPagesCapability = false
   treeDescendantCapability = false
@@ -1852,6 +1939,10 @@ async function loadDirectoryPaginationCapability() {
       : !mountBlameFeature
         ? 'features.mount_file_blame_not_advertised'
         : 'endpoints_missing_mount_blame'
+    const mountDiff = parseMountFileDiffCapability(caps)
+    mountFileDiffCapability = mountDiff.pair !== null
+    mountFileDiffCapabilityIssue = mountDiff.issue
+    mountFileDiffPair = mountDiff.pair
     directoryHistoryCapability = caps.features?.directory_history === true
     directoryHistoryPagesCapability =
       caps.features?.directory_history_pages === true
@@ -1897,6 +1988,9 @@ async function loadDirectoryPaginationCapability() {
       mountFileHistoryCapabilityIssue = 'capabilities_unavailable'
       mountFileBlameCapability = false
       mountFileBlameCapabilityIssue = 'capabilities_unavailable'
+      mountFileDiffCapability = false
+      mountFileDiffCapabilityIssue = 'capabilities_unavailable'
+      mountFileDiffPair = null
       directoryHistoryCapability = false
       directoryHistoryPagesCapability = false
       treeDescendantCapability = false
@@ -1925,6 +2019,9 @@ async function loadDirectoryPaginationCapability() {
     mountFileHistoryCapabilityIssue = 'capabilities_unavailable'
     mountFileBlameCapability = false
     mountFileBlameCapabilityIssue = 'capabilities_unavailable'
+    mountFileDiffCapability = false
+    mountFileDiffCapabilityIssue = 'capabilities_unavailable'
+    mountFileDiffPair = null
     directoryHistoryCapability = false
     directoryHistoryPagesCapability = false
     treeDescendantCapability = false
@@ -8285,6 +8382,14 @@ function renderSymbolLocationContext(ctx: SymbolLocationContext | null) {
   symbolLocationContextEl.hidden = editorEl.hidden
 }
 
+function mountDiffEntryAvailable(path: string): boolean {
+  const pair = mountFileDiffPair
+  if (mountFileDiffCapability !== true || !pair) return false
+  if (!path || !path.includes('/') || mountBlameLiteralPathIssue(path) !== null) return false
+  if (!snapshotId || currentFilePin !== snapshotId) return false
+  return snapshotId === pair.newSnapshotId && currentFilePin === pair.newSnapshotId
+}
+
 function renderFilebar(path: string, start: number, end: number, total: number) {
   filebarEl.replaceChildren()
   const parts = path.split('/').filter(Boolean)
@@ -8337,6 +8442,15 @@ function renderFilebar(path: string, start: number, end: number, total: number) 
   mountBlame.setAttribute('aria-label', `Show mount file blame for ${path}`)
   mountBlame.onclick = () => void openMountFileBlame()
   filebarEl.appendChild(mountBlame)
+  if (mountDiffEntryAvailable(path)) {
+    const mountDiff = el('button', 'file-link mount-diff-open', 'Mount diff')
+    mountDiff.type = 'button'
+    mountDiff.title =
+      'Show the fixed-pair single-authorized mount file diff for this workspace path'
+    mountDiff.setAttribute('aria-label', `Show mount file diff for ${path}`)
+    mountDiff.onclick = () => void openMountFileDiff()
+    filebarEl.appendChild(mountDiff)
+  }
   const blame = el('button', 'file-link file-blame-open', 'File blame')
   blame.type = 'button'
   blame.title = 'Show line attribution for the loaded lines at the pinned snapshot'
@@ -8540,6 +8654,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
   dismissFileBlamePanel()
   dismissFileDiffPanel()
   dismissMountFileBlamePanel()
+  dismissMountFileDiffPanel()
   invalidateRelationshipsPanel()
   invalidateRefPreviewPanel()
   // Include resolution is a detail intent: a later symbol click, include
@@ -8552,7 +8667,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
       `/api/v1/include?path=${qs(currentPath)}&line=${line0}&target=${qs(target)}&quoted=${quoted ? 'true' : 'false'}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel || fileDiffPanel || mountBlamePanel) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel || fileDiffPanel || mountBlamePanel || mountDiffPanel) return
     if (res.status === 'resolved' && !res.truncated && res.targets.length === 1) {
       await openFile(res.targets[0].path)
       return
@@ -8586,7 +8701,7 @@ async function openInclude(target: string, line0: number, quoted: boolean) {
     }
     xrefEl.appendChild(head)
   } catch (e) {
-    if (epoch === viewEpoch && detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel && !fileDiffPanel && !mountBlamePanel) {
+    if (epoch === viewEpoch && detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel && !fileDiffPanel && !mountBlamePanel && !mountDiffPanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return
@@ -9875,6 +9990,8 @@ function clearXref() {
   fileBlamePanel = null
   mountBlameToken += 1
   mountBlamePanel = null
+  mountDiffToken += 1
+  mountDiffPanel = null
   fileDiffToken += 1
   fileDiffPanel = null
   directoryHistoryToken += 1
@@ -9910,6 +10027,14 @@ function dismissMountFileBlamePanel() {
   if (!mountBlamePanel) return
   mountBlameToken += 1
   mountBlamePanel = null
+}
+
+/** A symbol/include/history/blame/diff action supersedes an open mount-diff
+ * panel without touching the file view or incrementing viewEpoch/detailEpoch. */
+function dismissMountFileDiffPanel() {
+  if (!mountDiffPanel) return
+  mountDiffToken += 1
+  mountDiffPanel = null
 }
 
 /** A symbol/include/history/blame action supersedes an open diff panel
@@ -13724,6 +13849,7 @@ async function openMountFileHistory() {
   dismissFileBlamePanel()
   dismissFileDiffPanel()
   dismissMountFileBlamePanel()
+  dismissMountFileDiffPanel()
   cancelFileHistoryVersionVerification()
   const token = ++fileHistoryToken
   fileHistoryPageToken += 1
@@ -15107,6 +15233,7 @@ async function openMountFileBlame() {
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
   dismissFileDiffPanel()
+  dismissMountFileDiffPanel()
   cancelFileHistoryVersionVerification()
   const token = ++mountBlameToken
   const loadedStart = currentStartLine + 1
@@ -15346,6 +15473,7 @@ async function openFileHistory() {
   dismissFileBlamePanel()
   dismissFileDiffPanel()
   dismissMountFileBlamePanel()
+  dismissMountFileDiffPanel()
   cancelFileHistoryVersionVerification()
   const token = ++fileHistoryToken
   fileHistoryPageToken += 1
@@ -15658,6 +15786,7 @@ async function openFileBlame() {
   dismissFileHistoryPanel()
   dismissFileDiffPanel()
   dismissMountFileBlamePanel()
+  dismissMountFileDiffPanel()
   invalidateRelationshipsPanel()
   invalidateRefPreviewPanel()
   const path = currentPath
@@ -16050,10 +16179,1439 @@ function renderFileDiff(panel: HTMLElement, res: FileDiffResponse) {
   panel.appendChild(body)
 }
 
+
+// ---------------------------------------------------------------------------
+// #295 fixed multi-mount pair file diff panel
+// ---------------------------------------------------------------------------
+
+const MOUNT_DIFF_FIELDS = [
+  'old_snapshot_id',
+  'new_snapshot_id',
+  'mount',
+  'project_name',
+  'old_recorded_commit',
+  'new_recorded_commit',
+  'workspace_path',
+  'repo_relative_path',
+  'path',
+  'old_commit',
+  'new_commit',
+  'old_blob',
+  'new_blob',
+  'same_blob',
+  'context_lines',
+  'max_output_bytes',
+  'max_lines',
+  'timeout_ms',
+  'hunks',
+  'output_bytes',
+  'line_count',
+  'complete',
+  'truncated',
+  'shallow',
+  'diff_note',
+  'incomplete_reasons',
+] as const
+const MOUNT_DIFF_HUNK_FIELDS = [
+  'old_start',
+  'old_lines',
+  'new_start',
+  'new_lines',
+  'header',
+  'lines',
+] as const
+const MOUNT_DIFF_LINE_FIELDS = [
+  'kind',
+  'old_line',
+  'new_line',
+  'text',
+] as const
+const MOUNT_DIFF_CONTEXT_LINES = 3
+const MOUNT_DIFF_DEFAULT_OUTPUT_BYTES = 262144
+const MOUNT_DIFF_DEFAULT_MAX_LINES = 2000
+const MOUNT_DIFF_DEFAULT_TIMEOUT_MS = 5000
+const MOUNT_DIFF_MAX_LINE_NUMBER = 4 * 1024 * 1024
+const MOUNT_DIFF_NO_NEWLINE_TEXT = 'No newline at end of file'
+const MOUNT_DIFF_NOTE =
+  'bounded same-repository same-path text diff for two clean pinned commits; ' +
+  'fixed 3-line context, myers algorithm, external diff and textconv disabled; ' +
+  'only same-mode regular UTF-8 non-NUL blobs; no ' +
+  'renames/moves/copies/additions/deletions/mode changes; same blob yields no ' +
+  'hunks; shallow is explicit incomplete'
+const MOUNT_DIFF_REASONS = [
+  'output_byte_limit_reached',
+  'line_limit_reached',
+  'timeout_reached',
+  'shallow_repository',
+] as const
+type MountDiffLineKind = 'context' | 'deletion' | 'addition' | 'no_newline'
+interface MountDiffLine {
+  kind: MountDiffLineKind
+  old_line: number | null
+  new_line: number | null
+  text: string
+}
+interface MountDiffHunk {
+  old_start: number
+  old_lines: number
+  new_start: number
+  new_lines: number
+  header: string
+  lines: MountDiffLine[]
+}
+interface MountDiffResponse {
+  old_snapshot_id: string
+  new_snapshot_id: string
+  mount: string
+  project_name: string
+  old_recorded_commit: string
+  new_recorded_commit: string
+  workspace_path: string
+  repo_relative_path: string
+  path: string
+  old_commit: string
+  new_commit: string
+  old_blob: string
+  new_blob: string
+  same_blob: boolean
+  context_lines: number
+  max_output_bytes: number
+  max_lines: number
+  timeout_ms: number
+  hunks: MountDiffHunk[]
+  output_bytes: number
+  line_count: number
+  complete: boolean
+  truncated: boolean
+  shallow: boolean
+  diff_note: string
+  incomplete_reasons: string[]
+}
+interface MountDiffExpected {
+  snapshot: string
+  oldSnapshotId: string
+  newSnapshotId: string
+  mount: string
+  projectName: string
+  recordedCommit: string
+  workspacePath: string
+  repoRelativePath: string
+}
+
+class MountDiffValidationError extends Error {
+  detailCode: string
+  constructor(detailCode: string, message: string) {
+    super(message)
+    this.name = 'MountDiffValidationError'
+    this.detailCode = detailCode
+  }
+}
+
+function mountDiffFail(detailCode: string, message: string): never {
+  throw new MountDiffValidationError(detailCode, message)
+}
+
+function mountDiffUtf8Length(value: string): number {
+  return new TextEncoder().encode(value).length
+}
+
+function mountDiffIsControlText(value: string): boolean {
+  return /[\u0000-\u001f\u007f-\u009f]/.test(value)
+}
+
+function mountDiffCheckRelativePath(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value) {
+    mountDiffFail('malformed_success', `${label} must be a non-empty string`)
+  }
+  if (mountDiffUtf8Length(value) > 4096) {
+    mountDiffFail('malformed_success', `${label} exceeds 4096 UTF-8 bytes`)
+  }
+  if (value.includes('\0') || mountDiffIsControlText(value)) {
+    mountDiffFail('malformed_success', `${label} contains control characters`)
+  }
+  if (value.includes('\\')) {
+    mountDiffFail('malformed_success', `${label} contains backslash`)
+  }
+  if (value.startsWith('/') || value.endsWith('/')) {
+    mountDiffFail('malformed_success', `${label} is absolute or has trailing slash`)
+  }
+  if (
+    value
+      .split('/')
+      .some((part) => part.length === 0 || part === '.' || part === '..')
+  ) {
+    mountDiffFail('malformed_success', `${label} is not normalized`)
+  }
+  return value
+}
+
+function mountDiffCheckMount(value: unknown): string {
+  if (typeof value !== 'string' || !value) {
+    mountDiffFail('malformed_success', 'mount must be a non-empty string')
+  }
+  const issue = canonicalMountPathError(value)
+  if (issue) mountDiffFail('malformed_success', `mount is invalid: ${issue}`)
+  return value
+}
+
+function mountDiffCheckProjectName(value: unknown): string {
+  if (typeof value !== 'string' || !value) {
+    mountDiffFail('malformed_success', 'project_name must be a non-empty string')
+  }
+  if (mountDiffUtf8Length(value) > 4096) {
+    mountDiffFail('malformed_success', 'project_name exceeds 4096 UTF-8 bytes')
+  }
+  if (value.includes('\0') || value.includes('\\') || mountDiffIsControlText(value)) {
+    mountDiffFail('malformed_success', 'project_name contains forbidden path/control bytes')
+  }
+  if (
+    value.startsWith('/') ||
+    /^[A-Za-z]:/.test(value) ||
+    value === '.' ||
+    value === '..'
+  ) {
+    mountDiffFail('malformed_success', 'project_name has absolute-path shape')
+  }
+  return value
+}
+
+function mountDiffRequireU64(value: unknown, label: string, minimum = 0): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < minimum ||
+    value < 0
+  ) {
+    mountDiffFail('malformed_success', `${label} must be a bounded non-negative integer`)
+  }
+  return value
+}
+
+function mountDiffRequireNullableLine(value: unknown, label: string): number | null {
+  if (value === null) return null
+  const line = mountDiffRequireU64(value, label, 1)
+  if (line > MOUNT_DIFF_MAX_LINE_NUMBER) {
+    mountDiffFail('lines_invalid', `${label} exceeds the 4 MiB input line bound`)
+  }
+  return line
+}
+
+function mountDiffParseHunkHeader(header: unknown): [number, number, number, number, string] {
+  if (typeof header !== 'string') {
+    mountDiffFail('hunks_invalid', 'hunk header must be a string')
+  }
+  if (header.includes('\n')) {
+    mountDiffFail('hunks_invalid', 'hunk header must not contain LF')
+  }
+  const match = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(.*)$/.exec(header)
+  if (!match) {
+    mountDiffFail('hunks_invalid', `invalid file diff hunk header: ${header}`)
+  }
+  const parseNum = (raw: string | undefined, label: string, fallback?: number): number => {
+    if (raw === undefined && fallback !== undefined) return fallback
+    const digits = raw ?? ''
+    if (!/^[0-9]+$/.test(digits)) {
+      mountDiffFail('hunks_invalid', `invalid hunk header ${label}`)
+    }
+    const parsed = Number(digits)
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      mountDiffFail('hunks_invalid', `hunk header ${label} exceeds integer range`)
+    }
+    return parsed
+  }
+  const oldStart = parseNum(match[1], 'old_start')
+  const oldLines = parseNum(match[2], 'old_lines', 1)
+  const newStart = parseNum(match[3], 'new_start')
+  const newLines = parseNum(match[4], 'new_lines', 1)
+  if ((oldLines > 0 && oldStart === 0) || (newLines > 0 && newStart === 0)) {
+    mountDiffFail('hunks_invalid', 'hunk header uses start 0 with positive count')
+  }
+  return [oldStart, oldLines, newStart, newLines, match[5]]
+}
+
+function validateMountFileDiffResponse(
+  raw: unknown,
+  expected: MountDiffExpected,
+): MountDiffResponse {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    mountDiffFail('malformed_success', 'mount-diff response is not an object')
+  }
+  const obj = raw as Record<string, unknown>
+  if (!hasExactKeys(obj, MOUNT_DIFF_FIELDS)) {
+    mountDiffFail('malformed_success', 'mount-diff response fields do not match the closed 26-field contract')
+  }
+  const oldSnapshotId = obj.old_snapshot_id
+  const newSnapshotId = obj.new_snapshot_id
+  for (const [name, value] of [
+    ['old_snapshot_id', oldSnapshotId],
+    ['new_snapshot_id', newSnapshotId],
+  ] as const) {
+    if (
+      typeof value !== 'string' ||
+      !value ||
+      value.includes('\r') ||
+      value.includes('\n')
+    ) {
+      mountDiffFail('malformed_success', `${name} must be a non-empty string without CR/LF`)
+    }
+  }
+  if (expected.newSnapshotId !== expected.snapshot) {
+    mountDiffFail('provenance_invalid', 'requested pair new snapshot does not match the loaded snapshot')
+  }
+  if (oldSnapshotId !== expected.oldSnapshotId || newSnapshotId !== expected.newSnapshotId) {
+    mountDiffFail('snapshot_id_mismatch', 'mount-diff response snapshot pair does not match the configured pair')
+  }
+  const mount = mountDiffCheckMount(obj.mount)
+  if (mount !== expected.mount) {
+    mountDiffFail('mount_mismatch', 'mount-diff response mount does not match the verified owner')
+  }
+  const projectName = mountDiffCheckProjectName(obj.project_name)
+  if (projectName !== expected.projectName) {
+    mountDiffFail('project_name_mismatch', 'mount-diff response project_name does not match the verified catalog')
+  }
+  const oldRecordedCommit = obj.old_recorded_commit
+  const newRecordedCommit = obj.new_recorded_commit
+  if (
+    !isFullLowercaseGitOid(oldRecordedCommit) ||
+    !isFullLowercaseGitOid(newRecordedCommit)
+  ) {
+    mountDiffFail('recorded_commit_mismatch', 'mount-diff recorded commits must be lowercase full 40/64-hex OIDs')
+  }
+  if (newRecordedCommit !== expected.recordedCommit) {
+    mountDiffFail('recorded_commit_mismatch', 'mount-diff new_recorded_commit does not match the verified clean catalog commit')
+  }
+  if (oldSnapshotId === newSnapshotId && oldRecordedCommit !== newRecordedCommit) {
+    mountDiffFail('recorded_commit_mismatch', 'A=A mount-diff requires equal old/new recorded commits')
+  }
+  const workspacePath = mountDiffCheckRelativePath(obj.workspace_path, 'workspace_path')
+  const repoRelativePath = mountDiffCheckRelativePath(obj.repo_relative_path, 'repo_relative_path')
+  const path = mountDiffCheckRelativePath(obj.path, 'path')
+  if (repoRelativePath !== expected.repoRelativePath) {
+    mountDiffFail('repo_relative_path_mismatch', 'mount-diff repo_relative_path does not match the verified path suffix')
+  }
+  if (path !== repoRelativePath) {
+    mountDiffFail('path_mismatch', 'mount-diff path must equal repo_relative_path')
+  }
+  if (workspacePath !== `${mount}/${repoRelativePath}`) {
+    mountDiffFail('workspace_path_mismatch', 'mount-diff workspace_path must equal mount + "/" + repo_relative_path')
+  }
+  if (workspacePath !== expected.workspacePath) {
+    mountDiffFail('workspace_path_mismatch', 'mount-diff workspace_path does not match the requested literal path')
+  }
+  const oldCommit = obj.old_commit
+  const newCommit = obj.new_commit
+  const oldBlob = obj.old_blob
+  const newBlob = obj.new_blob
+  for (const [name, value] of [
+    ['old_commit', oldCommit],
+    ['new_commit', newCommit],
+    ['old_blob', oldBlob],
+    ['new_blob', newBlob],
+  ] as const) {
+    if (!isFullLowercaseGitOid(value)) {
+      mountDiffFail('commit_mismatch', `mount-diff ${name} must be a lowercase full 40/64-hex OID`)
+    }
+  }
+  if (oldCommit !== oldRecordedCommit || newCommit !== newRecordedCommit) {
+    mountDiffFail('commit_mismatch', 'mount-diff diff commits must equal the recorded commits')
+  }
+  const oldBlobStr = oldBlob as string
+  const newBlobStr = newBlob as string
+  if (oldSnapshotId === newSnapshotId && oldCommit !== newCommit) {
+    mountDiffFail('commit_mismatch', 'A=A mount-diff requires equal old_commit/new_commit')
+  }
+  if (oldCommit === newCommit && oldBlobStr !== newBlobStr) {
+    mountDiffFail('blob_mismatch', 'equal commits require equal old_blob/new_blob for the same path')
+  }
+  const derivedSameBlob = oldBlobStr === newBlobStr
+  if (typeof obj.same_blob !== 'boolean' || obj.same_blob !== derivedSameBlob) {
+    mountDiffFail('same_blob_invalid', 'mount-diff same_blob must equal (old_blob == new_blob)')
+  }
+  for (const field of [
+    'context_lines',
+    'max_output_bytes',
+    'max_lines',
+    'timeout_ms',
+  ] as const) {
+    if (typeof obj[field] !== 'number' || !Number.isSafeInteger(obj[field])) {
+      mountDiffFail('budget_invalid', `mount-diff ${field} must be an integer`)
+    }
+  }
+  if (obj.context_lines !== MOUNT_DIFF_CONTEXT_LINES) {
+    mountDiffFail('budget_invalid', `mount-diff context_lines must be ${MOUNT_DIFF_CONTEXT_LINES}`)
+  }
+  if (obj.max_output_bytes !== MOUNT_DIFF_DEFAULT_OUTPUT_BYTES) {
+    mountDiffFail('budget_invalid', 'mount-diff max_output_bytes must echo the fixed request default')
+  }
+  if (obj.max_lines !== MOUNT_DIFF_DEFAULT_MAX_LINES) {
+    mountDiffFail('budget_invalid', 'mount-diff max_lines must echo the fixed request default')
+  }
+  if (obj.timeout_ms !== MOUNT_DIFF_DEFAULT_TIMEOUT_MS) {
+    mountDiffFail('budget_invalid', 'mount-diff timeout_ms must echo the fixed request default')
+  }
+  if (obj.diff_note !== MOUNT_DIFF_NOTE) {
+    mountDiffFail('diff_note_invalid', 'mount-diff diff_note does not match the fixed production note')
+  }
+  if (!Array.isArray(obj.hunks)) {
+    mountDiffFail('hunks_invalid', 'mount-diff hunks must be an array')
+  }
+  const hunksRaw = obj.hunks
+  if (hunksRaw.length > MOUNT_DIFF_DEFAULT_MAX_LINES) {
+    mountDiffFail('hunks_invalid', 'mount-diff hunks exceed max_lines')
+  }
+  const parsedHunks: MountDiffHunk[] = []
+  let lineCountSum = 0
+  let returnedMinRawBytes = 0
+  let oldEofLine: number | null = null
+  let newEofLine: number | null = null
+  let previousHunk: [number, number, number, number] | null = null
+  for (let hunkIndex = 0; hunkIndex < hunksRaw.length; hunkIndex += 1) {
+    const rawHunk = hunksRaw[hunkIndex]
+    if (!rawHunk || typeof rawHunk !== 'object' || Array.isArray(rawHunk)) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] must be an object`)
+    }
+    const hunk = rawHunk as Record<string, unknown>
+    if (!hasExactKeys(hunk, MOUNT_DIFF_HUNK_FIELDS)) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] fields do not match the closed six-field contract`)
+    }
+    const oldStart = mountDiffRequireU64(hunk.old_start, `hunks[${hunkIndex}].old_start`)
+    const oldLines = mountDiffRequireU64(hunk.old_lines, `hunks[${hunkIndex}].old_lines`)
+    const newStart = mountDiffRequireU64(hunk.new_start, `hunks[${hunkIndex}].new_start`)
+    const newLines = mountDiffRequireU64(hunk.new_lines, `hunks[${hunkIndex}].new_lines`)
+    const parsed = mountDiffParseHunkHeader(hunk.header)
+    if (
+      parsed[0] !== oldStart ||
+      parsed[1] !== oldLines ||
+      parsed[2] !== newStart ||
+      parsed[3] !== newLines
+    ) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}].header numeric ranges do not match hunk fields`)
+    }
+    if (
+      oldLines > MOUNT_DIFF_DEFAULT_MAX_LINES ||
+      newLines > MOUNT_DIFF_DEFAULT_MAX_LINES
+    ) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] header counts exceed max_lines`)
+    }
+    if (
+      oldStart > MOUNT_DIFF_MAX_LINE_NUMBER ||
+      newStart > MOUNT_DIFF_MAX_LINE_NUMBER
+    ) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] start exceeds 4 MiB input line bound`)
+    }
+    if (
+      oldLines > 0 &&
+      oldStart + oldLines - 1 > MOUNT_DIFF_MAX_LINE_NUMBER
+    ) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] old range exceeds 4 MiB input line bound`)
+    }
+    if (
+      newLines > 0 &&
+      newStart + newLines - 1 > MOUNT_DIFF_MAX_LINE_NUMBER
+    ) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] new range exceeds 4 MiB input line bound`)
+    }
+    const oldOffset = oldStart - (oldLines > 0 ? 1 : 0)
+    const newOffset = newStart - (newLines > 0 ? 1 : 0)
+    if (previousHunk === null) {
+      if (oldOffset !== newOffset) {
+        mountDiffFail('hunks_invalid', 'first hunk old/new offsets differ')
+      }
+    } else {
+      const [prevOldStart, prevOldLines, prevNewStart, prevNewLines] = previousHunk
+      const prevOldOffset = prevOldStart - (prevOldLines > 0 ? 1 : 0)
+      const prevNewOffset = prevNewStart - (prevNewLines > 0 ? 1 : 0)
+      const oldGap = oldOffset - (prevOldOffset + prevOldLines)
+      const newGap = newOffset - (prevNewOffset + prevNewLines)
+      if (oldGap < 0 || newGap < 0 || oldGap !== newGap) {
+        mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] changed unchanged-gap lengths differ`)
+      }
+    }
+    if (oldEofLine !== null && (oldLines !== 0 || oldStart !== oldEofLine)) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] old side after EOF marker must anchor at EOF line`)
+    }
+    if (newEofLine !== null && (newLines !== 0 || newStart !== newEofLine)) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] new side after EOF marker must anchor at EOF line`)
+    }
+    previousHunk = [oldStart, oldLines, newStart, newLines]
+    returnedMinRawBytes += mountDiffUtf8Length(String(hunk.header)) + 1
+    if (!Array.isArray(hunk.lines)) {
+      mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines must be an array`)
+    }
+    const linesRaw = hunk.lines
+    if (linesRaw.length === 0) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}].lines must not be empty`)
+    }
+    if (linesRaw.length > MOUNT_DIFF_DEFAULT_MAX_LINES) {
+      mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines exceed max_lines`)
+    }
+    let oldCursor: number = oldLines > 0 ? oldStart : 0
+    let newCursor: number = newLines > 0 ? newStart : 0
+    let oldSeen = 0
+    let newSeen = 0
+    let lastKind: MountDiffLineKind | null = null
+    let lastCanMarkOld = false
+    let lastCanMarkNew = false
+    let lastOldLine: number | null = null
+    let lastNewLine: number | null = null
+    let hasChange = false
+    const parsedLines: MountDiffLine[] = []
+    for (let lineIndex = 0; lineIndex < linesRaw.length; lineIndex += 1) {
+      const rawLine = linesRaw[lineIndex]
+      if (!rawLine || typeof rawLine !== 'object' || Array.isArray(rawLine)) {
+        mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] must be an object`)
+      }
+      const line = rawLine as Record<string, unknown>
+      if (!hasExactKeys(line, MOUNT_DIFF_LINE_FIELDS)) {
+        mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] fields mismatch`)
+      }
+      const kind = line.kind
+      if (
+        kind !== 'context' &&
+        kind !== 'deletion' &&
+        kind !== 'addition' &&
+        kind !== 'no_newline'
+      ) {
+        mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}].kind is invalid`)
+      }
+      const oldLine = mountDiffRequireNullableLine(
+        line.old_line,
+        `hunks[${hunkIndex}].lines[${lineIndex}].old_line`,
+      )
+      const newLine = mountDiffRequireNullableLine(
+        line.new_line,
+        `hunks[${hunkIndex}].lines[${lineIndex}].new_line`,
+      )
+      if (typeof line.text !== 'string') {
+        mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}].text must be a string`)
+      }
+      const text = line.text
+      if (text.includes('\n') || text.includes('\0')) {
+        mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}].text contains LF/NUL`)
+      }
+      if (kind === 'context') {
+        if (oldEofLine !== null || newEofLine !== null) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] context consumes a side marked EOF`)
+        }
+        if (oldLine === null || newLine === null) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] context requires both line numbers`)
+        }
+        if (oldSeen >= oldLines || newSeen >= newLines) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] exceeds hunk counts`)
+        }
+        if (oldLine !== oldCursor || newLine !== newCursor) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] context coordinates mismatch`)
+        }
+        oldSeen += 1
+        newSeen += 1
+        oldCursor += 1
+        newCursor += 1
+        lastKind = 'context'
+        lastOldLine = oldLine
+        lastNewLine = newLine
+        lastCanMarkOld = oldSeen === oldLines
+        lastCanMarkNew = newSeen === newLines
+      } else if (kind === 'deletion') {
+        if (oldEofLine !== null) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] deletion consumes old side marked EOF`)
+        }
+        hasChange = true
+        if (oldLine === null || newLine !== null) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] deletion requires old_line and new_line=null`)
+        }
+        if (oldSeen >= oldLines) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] deletion exceeds old_lines`)
+        }
+        if (oldLine !== oldCursor) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] deletion old line mismatch`)
+        }
+        oldSeen += 1
+        oldCursor += 1
+        lastKind = 'deletion'
+        lastOldLine = oldLine
+        lastCanMarkOld = oldSeen === oldLines
+        lastCanMarkNew = false
+      } else if (kind === 'addition') {
+        if (newEofLine !== null) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] addition consumes new side marked EOF`)
+        }
+        hasChange = true
+        if (oldLine !== null || newLine === null) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] addition requires old_line=null and new_line`)
+        }
+        if (newSeen >= newLines) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] addition exceeds new_lines`)
+        }
+        if (newLine !== newCursor) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] addition new line mismatch`)
+        }
+        newSeen += 1
+        newCursor += 1
+        lastKind = 'addition'
+        lastNewLine = newLine
+        lastCanMarkOld = false
+        lastCanMarkNew = newSeen === newLines
+      } else {
+        if (oldLine !== null || newLine !== null) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] no_newline requires null line numbers`)
+        }
+        if (text !== MOUNT_DIFF_NO_NEWLINE_TEXT) {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] no_newline text mismatch`)
+        }
+        if (
+          lastKind !== null &&
+          (lastKind === 'context' ||
+            lastKind === 'deletion' ||
+            lastKind === 'addition') &&
+          (lastCanMarkOld || lastCanMarkNew)
+        ) {
+          if (lastKind === 'context' && !(lastCanMarkOld && lastCanMarkNew)) {
+            mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] no_newline after context requires both EOF sides`)
+          }
+        } else {
+          mountDiffFail('lines_invalid', `hunks[${hunkIndex}].lines[${lineIndex}] no_newline must immediately follow an EOF-reaching content line`)
+        }
+        if (lastKind === 'context') {
+          oldEofLine = lastOldLine
+          newEofLine = lastNewLine
+        } else if (lastKind === 'deletion') {
+          oldEofLine = lastOldLine
+        } else {
+          newEofLine = lastNewLine
+        }
+        lastKind = 'no_newline'
+        lastCanMarkOld = false
+        lastCanMarkNew = false
+      }
+      returnedMinRawBytes += mountDiffUtf8Length(text) + (kind === 'no_newline' ? 3 : 2)
+      parsedLines.push({ kind, old_line: oldLine, new_line: newLine, text })
+    }
+    if (!hasChange) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] contains no deletion/addition`)
+    }
+    if (oldSeen !== oldLines || newSeen !== newLines) {
+      mountDiffFail('hunks_invalid', `hunks[${hunkIndex}] consumed lines do not match header counts`)
+    }
+    lineCountSum += parsedLines.length
+    parsedHunks.push({
+      old_start: oldStart,
+      old_lines: oldLines,
+      new_start: newStart,
+      new_lines: newLines,
+      header: String(hunk.header),
+      lines: parsedLines,
+    })
+  }
+  const outputBytes = mountDiffRequireU64(obj.output_bytes, 'output_bytes')
+  if (outputBytes > MOUNT_DIFF_DEFAULT_OUTPUT_BYTES) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff output_bytes exceeds max_output_bytes')
+  }
+  const lineCount = mountDiffRequireU64(obj.line_count, 'line_count')
+  if (lineCount > MOUNT_DIFF_DEFAULT_MAX_LINES) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff line_count exceeds max_lines')
+  }
+  if (lineCount !== lineCountSum) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff line_count does not equal returned hunk lines')
+  }
+  if (outputBytes < returnedMinRawBytes) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff output_bytes is below the returned hunk raw lower bound')
+  }
+  if (hunksRaw.length > 0 && outputBytes === 0) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff non-empty hunks require positive output_bytes')
+  }
+  if (outputBytes === 0 && (hunksRaw.length > 0 || lineCount !== 0)) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff output_bytes=0 requires empty hunks and line_count=0')
+  }
+  if (
+    typeof obj.complete !== 'boolean' ||
+    typeof obj.truncated !== 'boolean' ||
+    typeof obj.shallow !== 'boolean'
+  ) {
+    mountDiffFail('flags_invalid', 'mount-diff complete/truncated/shallow must be booleans')
+  }
+  if (!Array.isArray(obj.incomplete_reasons)) {
+    mountDiffFail('reasons_invalid', 'mount-diff incomplete_reasons must be an array')
+  }
+  const reasons = obj.incomplete_reasons
+  if (reasons.length > MOUNT_DIFF_REASONS.length) {
+    mountDiffFail('reasons_invalid', 'mount-diff incomplete_reasons is too long')
+  }
+  const reasonSet = new Set<string>()
+  for (const reason of reasons) {
+    if (
+      typeof reason !== 'string' ||
+      !(MOUNT_DIFF_REASONS as readonly string[]).includes(reason)
+    ) {
+      mountDiffFail('reasons_invalid', 'mount-diff incomplete_reasons contains an unknown reason')
+    }
+    if (reasonSet.has(reason)) {
+      mountDiffFail('reasons_invalid', 'mount-diff incomplete_reasons contains duplicates')
+    }
+    reasonSet.add(reason)
+  }
+  const orderedReasons = MOUNT_DIFF_REASONS.filter((reason) => reasonSet.has(reason))
+  if (
+    reasons.length !== orderedReasons.length ||
+    reasons.some((reason, index) => reason !== orderedReasons[index])
+  ) {
+    mountDiffFail('reasons_invalid', 'mount-diff incomplete_reasons must follow fixed production order')
+  }
+  const hasOutput = reasonSet.has('output_byte_limit_reached')
+  const hasLine = reasonSet.has('line_limit_reached')
+  const hasTimeout = reasonSet.has('timeout_reached')
+  const hasShallow = reasonSet.has('shallow_repository')
+  if (obj.complete !== (reasons.length === 0)) {
+    mountDiffFail('flags_invalid', 'mount-diff complete must equal incomplete_reasons empty')
+  }
+  if (obj.truncated !== (hasOutput || hasLine || hasTimeout)) {
+    mountDiffFail('flags_invalid', 'mount-diff truncated must equal presence of cap reasons')
+  }
+  if (obj.shallow !== hasShallow) {
+    mountDiffFail('flags_invalid', 'mount-diff shallow must equal presence of shallow_repository')
+  }
+  if (hasOutput && !hasTimeout && outputBytes !== MOUNT_DIFF_DEFAULT_OUTPUT_BYTES) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff output_byte_limit_reached requires output_bytes == max_output_bytes')
+  }
+  if (
+    hasOutput &&
+    hasTimeout &&
+    outputBytes !== 0 &&
+    outputBytes !== MOUNT_DIFF_DEFAULT_OUTPUT_BYTES
+  ) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff output/timeout cap requires output_bytes 0 or max_output_bytes')
+  }
+  if (hasLine && outputBytes === 0) {
+    mountDiffFail('output_bytes_invalid', 'mount-diff line_limit_reached requires positive output_bytes')
+  }
+  if (hasLine) {
+    const lineLimitMinBytes =
+      returnedMinRawBytes + 2 * (MOUNT_DIFF_DEFAULT_MAX_LINES + 1 - lineCount)
+    if (outputBytes < lineLimitMinBytes) {
+      mountDiffFail('output_bytes_invalid', 'mount-diff line_limit_reached output_bytes below minimum raw bound')
+    }
+  }
+  if ((hasOutput || hasTimeout) && outputBytes === 0) {
+    if (hunksRaw.length > 0 || lineCount !== 0 || hasLine) {
+      mountDiffFail('output_bytes_invalid', 'mount-diff zero-byte output/timeout prefix cannot contain hunks or line_limit_reached')
+    }
+  }
+  if (obj.same_blob) {
+    if (hunksRaw.length > 0 || lineCount !== 0 || outputBytes !== 0 || obj.truncated) {
+      mountDiffFail('same_blob_invalid', 'same_blob=true requires hunks=[], line_count=0, output_bytes=0 and truncated=false')
+    }
+    if (
+      reasons.length !== 0 &&
+      !(reasons.length === 1 && reasons[0] === 'shallow_repository')
+    ) {
+      mountDiffFail('reasons_invalid', 'same_blob=true allows only no reason or shallow_repository')
+    }
+  } else {
+    if (
+      hunksRaw.length === 0 &&
+      !(hasOutput || hasLine || hasTimeout)
+    ) {
+      mountDiffFail('hunks_invalid', 'same_blob=false with empty hunks requires a cap reason')
+    }
+    if (obj.complete && (hunksRaw.length === 0 || outputBytes === 0)) {
+      mountDiffFail('hunks_invalid', 'complete differing-blob diff requires a hunk and positive output_bytes')
+    }
+  }
+  const passedHunks: MountDiffHunk[] = parsedHunks.map((hunk, index) => ({
+    old_start: hunk.old_start,
+    old_lines: hunk.old_lines,
+    new_start: hunk.new_start,
+    new_lines: hunk.new_lines,
+    header: String((hunksRaw[index] as Record<string, unknown>).header),
+    lines: hunk.lines,
+  }))
+  const finalReasons = orderedReasons.slice()
+  return {
+    old_snapshot_id: oldSnapshotId,
+    new_snapshot_id: newSnapshotId,
+    mount,
+    project_name: projectName,
+    old_recorded_commit: oldRecordedCommit,
+    new_recorded_commit: newRecordedCommit,
+    workspace_path: workspacePath,
+    repo_relative_path: repoRelativePath,
+    path,
+    old_commit: oldCommit as string,
+    new_commit: newCommit as string,
+    old_blob: oldBlobStr,
+    new_blob: newBlobStr,
+    same_blob: obj.same_blob,
+    context_lines: obj.context_lines,
+    max_output_bytes: obj.max_output_bytes,
+    max_lines: obj.max_lines,
+    timeout_ms: obj.timeout_ms,
+    hunks: passedHunks,
+    output_bytes: outputBytes,
+    line_count: lineCount,
+    complete: obj.complete,
+    truncated: obj.truncated,
+    shallow: obj.shallow,
+    diff_note: obj.diff_note,
+    incomplete_reasons: finalReasons,
+  }
+}
+
+async function fetchMountDiffResponse(url: string): Promise<MountHistoryFetchResult> {
+  const response = await fetch(`${API_BASE}${url}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  })
+  const text = await response.text()
+  const contentType = response.headers.get('content-type') ?? ''
+  let body: unknown = null
+  let jsonParsed = false
+  let parseError: string | null = null
+  if (text.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed
+        jsonParsed = true
+      } else {
+        parseError = 'JSON payload is not an object'
+      }
+    } catch (error) {
+      parseError = error instanceof Error ? error.message : String(error)
+    }
+  } else {
+    parseError = 'empty response body'
+  }
+  const trimmed = text.trimStart().toLowerCase()
+  const htmlLike =
+    contentType.toLowerCase().includes('text/html') ||
+    trimmed.startsWith('<!doctype html') ||
+    trimmed.startsWith('<html')
+  return {
+    status: response.status,
+    contentType,
+    body,
+    rawText: text,
+    jsonParsed,
+    htmlLike,
+    parseError,
+  }
+}
+
+function renderMountDiffErrorState(
+  target: HTMLElement,
+  options: {
+    className: string
+    kind: string
+    code: string
+    title: string
+    message: string
+    status?: number
+    detailCode?: string
+  },
+): void {
+  const body = el('div', 'file-history-body mount-diff-body')
+  const box = el(
+    'div',
+    `file-history-error mount-diff-error-box ${options.className}`,
+    `${options.title} (${options.code}): ${options.message}`,
+  )
+  box.dataset.errorCode = options.code
+  box.dataset.errorKind = options.kind
+  if (options.status !== undefined) {
+    box.dataset.httpStatus = String(options.status)
+  }
+  if (options.detailCode) {
+    box.dataset.detailCode = options.detailCode
+  }
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  target.appendChild(body)
+}
+
+function renderMountDiffProvenanceUnavailable(
+  target: HTMLElement,
+  message: string,
+  detailCode: string,
+): void {
+  renderMountDiffErrorState(target, {
+    className: 'mount-diff-provenance-unavailable',
+    kind: 'provenance_unconfirmed',
+    code: 'mount_diff_provenance_unconfirmed',
+    title: 'Mount file diff provenance could not be confirmed',
+    message: `${message}; no fallback to single-repository file diff was performed. The file remains readable.`,
+    detailCode,
+  })
+}
+
+function renderMountDiffHtmlFallback(
+  target: HTMLElement,
+  status: number,
+  contentType: string,
+): void {
+  renderMountDiffErrorState(target, {
+    className: 'mount-diff-html-fallback',
+    kind: 'html_fallback',
+    code: 'mount_diff_html_fallback',
+    title: 'Mount file diff unavailable (HTML/SPA fallback)',
+    message: `HTTP ${status} returned HTML/non-JSON (${contentType || 'no JSON content-type'}) instead of a typed mount-diff response (unregistered route or static SPA fallback); no fallback to single-repository file diff was performed. The file remains readable.`,
+    status,
+  })
+}
+
+function renderMountDiffTypedError(
+  target: HTMLElement,
+  status: number,
+  code: string,
+  message: string,
+): void {
+  const titles: Record<string, string> = {
+    snapshot_mismatch: 'Mount file diff snapshot mismatch',
+    mount_file_authorization_unavailable: 'Mount file diff authorization unavailable',
+    mount_file_provenance_unavailable: 'Mount file diff provenance unavailable',
+    mount_file_uncaptured: 'Mount file diff path not captured',
+    not_found: 'Mount file diff path unavailable',
+    snapshot_revision_unavailable: 'Mount file diff revision unavailable',
+    file_diff_repository_identity_mismatch: 'Mount file diff repository identity mismatch',
+    file_diff_unsupported_change: 'Mount file diff unsupported change',
+    file_diff_non_text_blob: 'Mount file diff non-text blob',
+    file_diff_input_too_large: 'Mount file diff input too large',
+    history_repository_unavailable: 'Mount file diff repository unavailable',
+    history_repository_unsupported: 'Mount file diff repository unsupported',
+    history_object_missing: 'Mount file diff object missing',
+    history_git_unsupported: 'Mount file diff Git unsupported',
+    bad_request: 'Invalid mount diff request',
+    internal: 'Mount file diff internal error',
+    busy: 'Mount file diff busy',
+    network_error: 'Mount file diff request failed',
+  }
+  const title =
+    titles[code] ??
+    (status >= 500 ? 'Mount file diff failed' : 'Mount file diff typed error')
+  const detail = status > 0 ? `HTTP ${status}: ${message}` : message
+  const className =
+    code === 'snapshot_mismatch'
+      ? 'mount-diff-typed-error mount-diff-snapshot-mismatch'
+      : code === 'busy'
+        ? 'mount-diff-typed-error mount-diff-busy'
+        : 'mount-diff-typed-error'
+  renderMountDiffErrorState(target, {
+    className,
+    kind: status > 0 ? 'typed_error' : 'request_failed',
+    code,
+    title,
+    message: `${detail}; no fallback to ${code === 'snapshot_mismatch' ? 'the current snapshot or ' : ''}single-repository file diff was performed. The file remains readable.`,
+    ...(status > 0 ? { status } : {}),
+  })
+}
+
+function mountDiffStateIsCurrent(state: MountDiffPanelState): boolean {
+  return (
+    mountDiffPanel === state &&
+    state.token === mountDiffToken &&
+    state.epoch === viewEpoch &&
+    state.detail === detailEpoch &&
+    currentPath === state.path &&
+    snapshotId === state.snapshot &&
+    currentFilePin === state.snapshot &&
+    mountFileDiffCapability === true &&
+    mountFileDiffPair?.oldSnapshotId === state.oldPin &&
+    mountFileDiffPair?.newSnapshotId === state.newPin &&
+    state.panel.isConnected
+  )
+}
+
+function renderMountDiffHunk(hunk: MountDiffHunk): HTMLElement {
+  const box = el('div', 'mount-diff-hunk')
+  box.dataset.oldStart = String(hunk.old_start)
+  box.dataset.oldLines = String(hunk.old_lines)
+  box.dataset.newStart = String(hunk.new_start)
+  box.dataset.newLines = String(hunk.new_lines)
+  box.appendChild(el('div', 'mount-diff-hunk-header', hunk.header))
+  const lines = el('div', 'mount-diff-lines')
+  const markers: Record<MountDiffLineKind, string> = {
+    context: ' ',
+    deletion: '-',
+    addition: '+',
+    no_newline: '\\',
+  }
+  for (const line of hunk.lines) {
+    const row = el('div', `mount-diff-line mount-diff-line-${line.kind}`)
+    row.dataset.kind = line.kind
+    if (line.old_line !== null) row.dataset.oldLine = String(line.old_line)
+    if (line.new_line !== null) row.dataset.newLine = String(line.new_line)
+    row.appendChild(
+      el('span', 'mount-diff-line-old', line.old_line === null ? '' : String(line.old_line)),
+    )
+    row.appendChild(
+      el('span', 'mount-diff-line-new', line.new_line === null ? '' : String(line.new_line)),
+    )
+    row.appendChild(el('span', 'mount-diff-line-marker', markers[line.kind]))
+    row.appendChild(el('span', 'mount-diff-line-text', line.text))
+    lines.appendChild(row)
+  }
+  box.appendChild(lines)
+  return box
+}
+
+function renderMountDiff(panel: HTMLElement, res: MountDiffResponse): void {
+  const body = el('div', 'mount-diff-body')
+  body.dataset.oldSnapshotId = res.old_snapshot_id
+  body.dataset.newSnapshotId = res.new_snapshot_id
+  body.dataset.mount = res.mount
+  body.dataset.projectName = res.project_name
+  body.dataset.oldRecordedCommit = res.old_recorded_commit
+  body.dataset.newRecordedCommit = res.new_recorded_commit
+  body.dataset.workspacePath = res.workspace_path
+  body.dataset.repoRelativePath = res.repo_relative_path
+  body.dataset.path = res.path
+  body.dataset.oldCommit = res.old_commit
+  body.dataset.newCommit = res.new_commit
+  body.dataset.oldBlob = res.old_blob
+  body.dataset.newBlob = res.new_blob
+  body.dataset.sameBlob = String(res.same_blob)
+  body.dataset.contextLines = String(res.context_lines)
+  body.dataset.maxOutputBytes = String(res.max_output_bytes)
+  body.dataset.maxLines = String(res.max_lines)
+  body.dataset.timeoutMs = String(res.timeout_ms)
+  body.dataset.outputBytes = String(res.output_bytes)
+  body.dataset.lineCount = String(res.line_count)
+  body.dataset.complete = String(res.complete)
+  body.dataset.truncated = String(res.truncated)
+  body.dataset.shallow = String(res.shallow)
+  body.dataset.incompleteReasons = res.incomplete_reasons.join(',')
+  panel.dataset.path = res.workspace_path
+  panel.dataset.snapshotId = res.new_snapshot_id
+  panel.dataset.oldSnapshotId = res.old_snapshot_id
+  panel.dataset.newSnapshotId = res.new_snapshot_id
+  panel.dataset.mount = res.mount
+  panel.dataset.projectName = res.project_name
+  panel.dataset.workspacePath = res.workspace_path
+  panel.dataset.repoRelativePath = res.repo_relative_path
+  panel.dataset.oldRecordedCommit = res.old_recorded_commit
+  panel.dataset.newRecordedCommit = res.new_recorded_commit
+  panel.dataset.oldCommit = res.old_commit
+  panel.dataset.newCommit = res.new_commit
+  panel.dataset.oldBlob = res.old_blob
+  panel.dataset.newBlob = res.new_blob
+  panel.dataset.sameBlob = String(res.same_blob)
+  panel.dataset.complete = String(res.complete)
+  panel.dataset.truncated = String(res.truncated)
+  panel.dataset.shallow = String(res.shallow)
+  panel.dataset.outputBytes = String(res.output_bytes)
+  panel.dataset.lineCount = String(res.line_count)
+  panel.dataset.incompleteReasons = res.incomplete_reasons.join(',')
+  body.appendChild(
+    el(
+      'div',
+      'file-diff-direction mount-diff-direction',
+      `old snapshot ${res.old_snapshot_id} (${res.old_commit}) → new snapshot ${res.new_snapshot_id} (${res.new_commit})`,
+    ),
+  )
+  body.appendChild(el('div', 'mount-diff-mount', `Mount: ${res.mount}`))
+  body.appendChild(el('div', 'mount-diff-project', `Project: ${res.project_name}`))
+  body.appendChild(
+    el('div', 'mount-diff-workspace-path', `Workspace path: ${res.workspace_path}`),
+  )
+  body.appendChild(
+    el('div', 'mount-diff-repo-relative-path', `Repo-relative path: ${res.repo_relative_path}`),
+  )
+  body.appendChild(
+    el(
+      'div',
+      'mount-diff-recorded-commit',
+      `Recorded commits: old ${res.old_recorded_commit} → new ${res.new_recorded_commit}`,
+    ),
+  )
+  body.appendChild(
+    el(
+      'div',
+      'file-diff-meta mount-diff-meta',
+      `same_blob ${res.same_blob} · output_bytes ${res.output_bytes} / ${res.max_output_bytes} · lines ${res.line_count} / ${res.max_lines} · context ${res.context_lines} · timeout ${res.timeout_ms}ms`,
+    ),
+  )
+  const incomplete =
+    !res.complete ||
+    res.truncated ||
+    res.shallow ||
+    res.incomplete_reasons.length > 0
+  if (incomplete) {
+    const partial = el(
+      'div',
+      'file-history-partial mount-diff-partial',
+      `Incomplete mount diff · complete=${res.complete} truncated=${res.truncated} shallow=${res.shallow} · output_bytes=${res.output_bytes}/${res.max_output_bytes} · line_count=${res.line_count}/${res.max_lines}`,
+    )
+    partial.dataset.complete = String(res.complete)
+    partial.dataset.truncated = String(res.truncated)
+    partial.dataset.shallow = String(res.shallow)
+    partial.dataset.incompleteReasons = res.incomplete_reasons.join(',')
+    const reasonsEl = el('div', 'mount-diff-partial-reasons')
+    for (const reason of res.incomplete_reasons) {
+      const label = el('span', `mount-diff-partial-reason mount-diff-partial-${reason}`, reason)
+      reasonsEl.appendChild(label)
+    }
+    partial.appendChild(reasonsEl)
+    if (res.incomplete_reasons.includes('shallow_repository')) {
+      partial.appendChild(
+        el('div', 'mount-diff-partial-shallow', 'Shallow repository: history depth is explicitly incomplete.'),
+      )
+    }
+    const capReasons = res.incomplete_reasons.filter((reason) =>
+      reason === 'output_byte_limit_reached' ||
+      reason === 'line_limit_reached' ||
+      reason === 'timeout_reached',
+    )
+    if (capReasons.length > 0) {
+      partial.appendChild(
+        el('div', 'mount-diff-partial-cap', `Cap reached: ${capReasons.join(', ')}`),
+      )
+    }
+    const otherReasons = res.incomplete_reasons.filter((reason) =>
+      ![
+        'output_byte_limit_reached',
+        'line_limit_reached',
+        'timeout_reached',
+        'shallow_repository',
+      ].includes(reason),
+    )
+    if (otherReasons.length > 0) {
+      partial.appendChild(
+        el('div', 'mount-diff-partial-other', `Other incomplete reasons: ${otherReasons.join(', ')}`),
+      )
+    }
+    body.appendChild(partial)
+  } else {
+    body.appendChild(
+      el(
+        'div',
+        'file-history-complete mount-diff-complete',
+        `Complete mount diff · output_bytes=${res.output_bytes}/${res.max_output_bytes} · line_count=${res.line_count}/${res.max_lines}`,
+      ),
+    )
+  }
+  if (res.same_blob) {
+    const same = el(
+      'div',
+      'mount-diff-same-blob',
+      'Same blob: old and new commits contain the same file content; no textual hunks.',
+    )
+    same.dataset.sameBlob = 'true'
+    body.appendChild(same)
+  } else if (res.hunks.length === 0) {
+    const emptyClass = incomplete
+      ? 'mount-diff-empty-partial'
+      : 'mount-diff-empty'
+    body.appendChild(
+      el(
+        'div',
+        emptyClass,
+        incomplete
+          ? 'No complete hunks were returned before the bounded cutoff; this is not a complete diff.'
+          : 'No hunks were returned for this path.',
+      ),
+    )
+  } else {
+    const hunks = el('div', 'mount-diff-hunks')
+    for (const hunk of res.hunks) hunks.appendChild(renderMountDiffHunk(hunk))
+    body.appendChild(hunks)
+  }
+  body.appendChild(el('div', 'mount-diff-note', res.diff_note))
+  panel.appendChild(body)
+}
+
+async function openMountFileDiff() {
+  const path = currentPath
+  const snapshot = snapshotId
+  const filePin = currentFilePin
+  if (!path || !snapshot) return
+  const epoch = viewEpoch
+  const detail = detailEpoch
+  if (
+    mountDiffPanel &&
+    mountDiffPanel.path === path &&
+    mountDiffPanel.snapshot === snapshot &&
+    mountDiffPanel.epoch === epoch &&
+    mountDiffPanel.detail === detail &&
+    mountDiffPanel.panel.isConnected
+  ) {
+    return
+  }
+  invalidateRelationshipsPanel()
+  invalidateRefPreviewPanel()
+  dismissFileHistoryPanel()
+  dismissFileBlamePanel()
+  dismissFileDiffPanel()
+  dismissMountFileBlamePanel()
+  cancelFileHistoryVersionVerification()
+  const token = ++mountDiffToken
+  const pair = mountFileDiffPair
+  const panel = el('div', 'file-history-panel mount-diff-panel')
+  panel.dataset.path = path
+  panel.dataset.snapshotId = snapshot
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'Mount file diff')
+  const close = () => {
+    if (mountDiffPanel?.token !== token) return
+    mountDiffToken += 1
+    mountDiffPanel = null
+    clearXref()
+  }
+  const head = el('div', 'file-history-head mount-diff-head')
+  head.appendChild(
+    el('div', 'file-history-title mount-diff-title', 'Mount file diff'),
+  )
+  const closeButton = el(
+    'button',
+    'file-history-close mount-diff-close',
+    'Close',
+  )
+  closeButton.type = 'button'
+  closeButton.setAttribute('aria-label', 'Close mount file diff panel')
+  closeButton.onclick = close
+  head.appendChild(closeButton)
+  panel.appendChild(head)
+  panel.appendChild(
+    el(
+      'div',
+      'file-history-meta mount-diff-panel-meta',
+      `Pinned snapshot ${snapshot} · workspace path ${path}`,
+    ),
+  )
+  const loading = el(
+    'div',
+    'loading file-history-loading mount-diff-loading',
+    'Loading mount file diff…',
+  )
+  panel.appendChild(loading)
+  xrefEl.replaceChildren(panel)
+  xrefEl.scrollTop = 0
+
+  const state: MountDiffPanelState = {
+    token,
+    path,
+    snapshot,
+    oldPin: pair?.oldSnapshotId ?? '',
+    newPin: pair?.newSnapshotId ?? '',
+    epoch,
+    detail,
+    panel,
+    mount: '',
+    projectName: '',
+    recordedCommit: '',
+    workspacePath: path,
+    repoRelativePath: '',
+  }
+  mountDiffPanel = state
+  const isCurrent = () => mountDiffStateIsCurrent(state)
+
+  if (
+    mountFileDiffCapability !== true ||
+    !pair ||
+    pair.newSnapshotId !== snapshot ||
+    filePin !== snapshot ||
+    mountBlameLiteralPathIssue(path) !== null
+  ) {
+    loading.remove()
+    const issue =
+      mountFileDiffCapabilityIssue ??
+      (!pair || pair.newSnapshotId !== snapshot || filePin !== snapshot
+        ? 'mount_file_diff_pair_or_file_pin_unverified'
+        : 'invalid_workspace_path')
+    renderMountDiffErrorState(panel, {
+      className: 'mount-diff-not-configured',
+      kind: 'authorization_not_configured',
+      code: 'mount_file_diff_not_configured',
+      title: 'Mount file diff unavailable',
+      message: `the fixed mount_file_diff capability/pair does not match this verified file view (${issue}); no request was sent and the file remains readable.`,
+    })
+    return
+  }
+  state.oldPin = pair.oldSnapshotId
+  state.newPin = pair.newSnapshotId
+  panel.dataset.oldSnapshotId = pair.oldSnapshotId
+  panel.dataset.newSnapshotId = pair.newSnapshotId
+  try {
+    const catalog = await ensureWorkspaceMountCatalog(snapshot)
+    if (!isCurrent()) return
+    if (catalog.status !== 'available' || catalog.kind !== 'mounted') {
+      loading.remove()
+      if (catalog.kind === 'single-repo') {
+        renderMountDiffProvenanceUnavailable(
+          panel,
+          'the verified workspace catalog has no captured mounts (single-repository/legacy workspace); mount ownership cannot be confirmed',
+          'workspace_not_mounted',
+        )
+      } else {
+        renderMountDiffProvenanceUnavailable(
+          panel,
+          `the fixed snapshot workspace mount catalog could not be verified (${catalog.reason})`,
+          'workspace_catalog_unverified',
+        )
+      }
+      return
+    }
+    const ambiguousMounts = mountCatalogAmbiguousOwnership(catalog.mounts)
+    if (ambiguousMounts) {
+      loading.remove()
+      renderMountDiffProvenanceUnavailable(
+        panel,
+        `the verified workspace catalog contains duplicate/nested/overlapping mounts ${JSON.stringify(ambiguousMounts.left)} and ${JSON.stringify(ambiguousMounts.right)}; mount ownership is ambiguous and no diff request was sent`,
+        'ambiguous_mount_ownership',
+      )
+      return
+    }
+    const ownerOption = mountHistoryOwnerForPath(path, catalog.mounts)
+    if (!ownerOption) {
+      loading.remove()
+      renderMountDiffProvenanceUnavailable(
+        panel,
+        `workspace path ${JSON.stringify(path)} is not owned by any captured mount in the verified catalog (exact longest segment-boundary ownership)`,
+        'no_mount_owner',
+      )
+      return
+    }
+    const owner = catalog.repositories.find(
+      (entry) => entry.mount === ownerOption.mount,
+    )
+    if (!owner || !owner.name) {
+      loading.remove()
+      renderMountDiffProvenanceUnavailable(
+        panel,
+        `the verified catalog has no project identity for mount ${ownerOption.mount}`,
+        'mount_project_unconfirmed',
+      )
+      return
+    }
+    let projectIssue: string | null = null
+    try {
+      mountDiffCheckProjectName(owner.name)
+    } catch (error) {
+      projectIssue =
+        error instanceof Error ? error.message : String(error)
+    }
+    if (projectIssue) {
+      loading.remove()
+      renderMountDiffProvenanceUnavailable(
+        panel,
+        `the verified catalog project identity for mount ${ownerOption.mount} is invalid (${projectIssue})`,
+        'mount_project_unconfirmed',
+      )
+      return
+    }
+    const recordedCommit = verifiedCleanMountCatalogRepositoryCommit(owner)
+    if (!recordedCommit) {
+      loading.remove()
+      renderMountDiffProvenanceUnavailable(
+        panel,
+        `captured mount ${ownerOption.mount} has no verified clean recorded commit with consistent captured provenance in the catalog (revision_status=${owner.revisionStatus ?? 'unknown'}, revision=${owner.revision ?? 'unknown'})`,
+        'catalog_commit_unconfirmed',
+      )
+      return
+    }
+    const repoRelative = path.slice(ownerOption.mount.length + 1)
+    if (!repoRelative || mountBlameLiteralPathIssue(repoRelative) !== null) {
+      loading.remove()
+      renderMountDiffProvenanceUnavailable(
+        panel,
+        `workspace path ${JSON.stringify(path)} does not contain a normalized repo-relative file path under mount ${ownerOption.mount}`,
+        'path_not_file_under_mount',
+      )
+      return
+    }
+    state.mount = ownerOption.mount
+    state.projectName = owner.name
+    state.recordedCommit = recordedCommit
+    state.workspacePath = path
+    state.repoRelativePath = repoRelative
+    if (!isCurrent()) return
+    const expected: MountDiffExpected = {
+      snapshot,
+      oldSnapshotId: pair.oldSnapshotId,
+      newSnapshotId: pair.newSnapshotId,
+      mount: ownerOption.mount,
+      projectName: owner.name,
+      recordedCommit,
+      workspacePath: path,
+      repoRelativePath: repoRelative,
+    }
+    const url =
+      `/api/v1/file/mount-diff?old_snapshot_id=${qs(pair.oldSnapshotId)}` +
+      `&new_snapshot_id=${qs(pair.newSnapshotId)}&path=${qs(path)}`
+    let fetched: MountHistoryFetchResult
+    try {
+      fetched = await fetchMountDiffResponse(url)
+    } catch (error) {
+      if (!isCurrent()) return
+      loading.remove()
+      const message = error instanceof Error ? error.message : String(error)
+      renderMountDiffTypedError(panel, 0, 'network_error', message)
+      return
+    }
+    if (!isCurrent()) return
+    loading.remove()
+    if (fetched.htmlLike) {
+      renderMountDiffHtmlFallback(panel, fetched.status, fetched.contentType)
+      return
+    }
+    if (!fetched.jsonParsed) {
+      if (fetched.status >= 200 && fetched.status < 300) {
+        renderMountDiffProvenanceUnavailable(
+          panel,
+          `the HTTP ${fetched.status} mount-diff response was not valid JSON (${fetched.parseError ?? 'non-object body'})`,
+          'malformed_success',
+        )
+      } else {
+        renderMountDiffHtmlFallback(panel, fetched.status, fetched.contentType)
+      }
+      return
+    }
+    if (fetched.status < 200 || fetched.status >= 300) {
+      const errorBody = fetched.body as Record<string, unknown>
+      const code =
+        typeof errorBody.code === 'string' && errorBody.code.length > 0
+          ? errorBody.code
+          : `http_${fetched.status}`
+      const message =
+        typeof errorBody.error === 'string' && errorBody.error.length > 0
+          ? errorBody.error
+          : `HTTP ${fetched.status}`
+      renderMountDiffTypedError(panel, fetched.status, code, message)
+      return
+    }
+    try {
+      const res = validateMountFileDiffResponse(fetched.body, expected)
+      if (!isCurrent()) return
+      renderMountDiff(panel, res)
+    } catch (error) {
+      if (!isCurrent()) return
+      if (error instanceof MountDiffValidationError) {
+        renderMountDiffProvenanceUnavailable(
+          panel,
+          `the mount-diff response was rejected (${error.message})`,
+          error.detailCode,
+        )
+      } else {
+        renderMountDiffProvenanceUnavailable(
+          panel,
+          `the mount-diff response could not be validated (${String(error)})`,
+          'validation_failed',
+        )
+      }
+    }
+  } catch (error) {
+    if (!isCurrent()) return
+    loading.remove()
+    renderMountDiffProvenanceUnavailable(
+      panel,
+      `mount diff could not be verified (${String(error)})`,
+      'provenance_failed',
+    )
+  }
+}
+
 async function openFileDiff() {
   dismissFileHistoryPanel()
   dismissFileBlamePanel()
   dismissMountFileBlamePanel()
+  dismissMountFileDiffPanel()
   invalidateRelationshipsPanel()
   invalidateRefPreviewPanel()
   const path = currentPath
@@ -17303,6 +18861,7 @@ async function showXref(
   dismissFileBlamePanel()
   dismissFileDiffPanel()
   dismissMountFileBlamePanel()
+  dismissMountFileDiffPanel()
   invalidateRelationshipsPanel()
   invalidateRefPreviewPanel()
   const detail = ++detailEpoch
@@ -17315,7 +18874,7 @@ async function showXref(
       `/api/v1/xref?path=${qs(currentPath)}&line=${line0}&character=${char0}` +
         (snapshotId ? `&snapshot_id=${qs(snapshotId)}` : ''),
     )
-    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel || fileDiffPanel || mountBlamePanel) return
+    if (epoch !== viewEpoch || detail !== detailEpoch || fileHistoryPanel || fileBlamePanel || fileDiffPanel || mountBlamePanel || mountDiffPanel) return
     const target = res.targets.find(
       (candidate) => candidate.symbol_id === res.primary_symbol_id,
     )
@@ -17331,7 +18890,7 @@ async function showXref(
     }
     renderXref(res, detail)
   } catch (e) {
-    if (detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel && !fileDiffPanel && !mountBlamePanel) {
+    if (detail === detailEpoch && !fileHistoryPanel && !fileBlamePanel && !fileDiffPanel && !mountBlamePanel && !mountDiffPanel) {
       if (isSnapshotError(e)) {
         showSnapshotError(e)
         return
