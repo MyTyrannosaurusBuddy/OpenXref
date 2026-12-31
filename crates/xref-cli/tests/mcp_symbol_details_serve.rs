@@ -265,6 +265,68 @@ impl Fixture {
         )
         .unwrap()
     }
+
+    #[cfg(unix)]
+    fn install_raw_generation(&self, source_gen: &str, raw_id: &str) {
+        fn copy_dir(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let target = dst.join(entry.file_name());
+                if path.is_dir() {
+                    copy_dir(&path, &target);
+                } else {
+                    fs::copy(&path, &target).unwrap();
+                }
+            }
+        }
+
+        let src = self.index.join("generations").join(source_gen);
+        let dst = self.index.join("generations").join(raw_id);
+        copy_dir(&src, &dst);
+        let manifest_path = dst.join("manifest.json");
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["generation"] = json!(raw_id);
+        if let Some(segments) = manifest.get_mut("segments").and_then(Value::as_array_mut) {
+            for segment in segments {
+                if segment.get("generation").and_then(Value::as_str) == Some(source_gen) {
+                    segment["generation"] = json!(raw_id);
+                }
+            }
+        }
+        if let Some(packs) = manifest
+            .get_mut("content")
+            .and_then(|content| content.get_mut("packs"))
+            .and_then(Value::as_array_mut)
+        {
+            for pack in packs {
+                if pack.get("id").and_then(Value::as_str) == Some(source_gen) {
+                    pack["id"] = json!(raw_id);
+                }
+                if pack.get("generation").and_then(Value::as_str) == Some(source_gen) {
+                    pack["generation"] = json!(raw_id);
+                }
+            }
+        }
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let conn = Connection::open(dst.join("index.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE files SET content_pack=?1 WHERE content_pack=?2",
+            params![raw_id, source_gen],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE meta SET value=?1 WHERE key='generation'",
+            params![raw_id],
+        )
+        .unwrap();
+    }
 }
 
 fn free_port() -> u16 {
@@ -1166,6 +1228,23 @@ fn mcp_symbol_details_real_git_scip_http_parity_options_and_errors() {
         .unwrap()
         .contains("re-pin"));
     assert_eq!(proxy_a.take_requests().len(), 1);
+    // Non-empty raw whitespace pins are forwarded byte-literally; wrong pins
+    // keep backend pin-priority 409 snapshot_mismatch with direct HTTP parity.
+    for whitespace_pin in [" ", "\t", "\n", "\r\n"] {
+        let result = client.call_tool(
+            "openxref_symbol_details",
+            json!({"snapshot_id": whitespace_pin, "symbol_id": api_id}),
+        );
+        assert_error(&result, "snapshot_mismatch", 409);
+        let direct_path = details_path(whitespace_pin, &api_id.to_string(), None, None, None);
+        assert_eq!(
+            proxy_a.take_requests(),
+            vec![format!("GET {direct_path} HTTP/1.1")]
+        );
+        let (status, direct) = http_get(port_a, &direct_path).unwrap();
+        assert_eq!(status, 409, "{direct}");
+        assert_eq!(result["result"]["structuredContent"], direct);
+    }
     let result = client.call_tool(
         "openxref_symbol_details",
         json!({"snapshot_id": fx.gen_a, "symbol_id": i64::MAX}),
@@ -1230,7 +1309,6 @@ fn mcp_symbol_details_local_validation_zero_requests_and_raw_pin_encoding() {
     for bad in [
         json!({}),
         json!({"snapshot_id": "", "symbol_id": 7}),
-        json!({"snapshot_id": "   ", "symbol_id": 7}),
         json!({"snapshot_id": null, "symbol_id": 7}),
         json!({"snapshot_id": 1, "symbol_id": 7}),
         json!({"snapshot_id": "pin"}),
@@ -1450,4 +1528,37 @@ fn mcp_symbol_details_malformed_backend_payloads_fail_closed() {
         assert_eq!(mock.requests().len(), 1, "{label}");
         let _ = client.finish();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_symbol_details_whitespace_only_generation_200_parity() {
+    let fx = Fixture::new();
+    let api_id = fx.symbol_id(&fx.gen_b, ORIGIN_A, RAW_API_FN);
+    let raw_pin = " \t";
+    fx.install_raw_generation(&fx.gen_b, raw_pin);
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    let _server = start_server(binary, &fx.index, &fx.repo, port, Some(raw_pin));
+    let proxy = RecordingProxy::start(port);
+    let mut client = McpClient::start(binary, &proxy.url());
+    client.init();
+    proxy.take_requests();
+    let result = client.call_tool(
+        "openxref_symbol_details",
+        json!({"snapshot_id": raw_pin, "symbol_id": api_id}),
+    );
+    let structured = assert_success(&result);
+    let direct_path = details_path(raw_pin, &api_id.to_string(), None, None, None);
+    assert_eq!(
+        proxy.take_requests(),
+        vec![format!("GET {direct_path} HTTP/1.1")]
+    );
+    let (status, direct) = http_get(port, &direct_path).unwrap();
+    assert_eq!(status, 200, "{direct}");
+    assert_eq!(structured, &direct);
+    assert_eq!(structured["snapshot_id"], raw_pin);
+    assert_eq!(structured["symbol_id"], api_id);
+    assert_eq!(structured.as_object().unwrap().len(), 24);
+    let _ = client.finish();
 }

@@ -6577,7 +6577,6 @@ async def verify_interop(
             {"snapshot_id": pin_a, "symbol_id": target_id, "location_limit": None},
             {"snapshot_id": pin_a, "symbol_id": target_id, "location_limit": 1.5},
             {"snapshot_id": "", "symbol_id": target_id},
-            {"snapshot_id": " ", "symbol_id": target_id},
         ]
         before_symbol_details_local = len(proxy_a.snapshot())
         for bad_args in symbol_details_local_bad:
@@ -11231,7 +11230,9 @@ async def verify_interop(
 
         # 15. Proxy request totals must equal exact expected adapter requests.
         expected_a_proxy = (
-            1  # discover
+
+            + 4  # #289 openxref_symbol_details: default + location_limit=1 + wrong pin + symbol_id=0
+            + 1  # discover
             + 1  # search
             + 3  # search_ast main + cursor page1/page2
             + 3  # include positive + heuristic + invalid occurrence

@@ -7715,8 +7715,10 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `tools/verify_mcp_sdk_interop.py`。
   - `openxref_symbol_details`（#289）：第 23 个只读本地 MCP 工具，薄映射既有
     `GET /api/v1/symbols/details`（#286/#284），不修改 HTTP/库/索引/授权/
-    其他工具。严格闭集 schema：required 显式 raw 非空 `snapshot_id`（空/纯空白/
-    缺/错类型本地 typed 400 零后端请求；非空 padded/wrong pin 不 trim）、
+    其他工具。严格闭集 schema：required 显式 raw 非空 `snapshot_id`（缺失/真正空串/
+    错类型本地 typed 400 零后端请求；任何非空 raw pin 含纯空白/LF/CR 均按字节原样一次
+    编码转发，不 trim、不二次编码：错 pin 由后端返回 409 snapshot_mismatch，
+    真实合法的纯空白 generation id 可正常返回 200）、
     required exact signed i64 JSON integer `symbol_id`（float/exponent/string/
     bool/null/array/object/超出 signed i64 本地 400 零请求；可表示整数含 <=0 与
     >2^53 一次原样十进制转发，保留后端 pin-priority 409 与 typed 400），以及

@@ -388,7 +388,7 @@ Git 仓库创建/提交 + 现有 L1/SCIP index/import 路径，不依赖 Git bla
 `xref mcp` 新增第 23 个只读本地工具 `openxref_symbol_details`，作为既有默认
 只读 HTTP `GET /api/v1/symbols/details` 的薄适配，不改变库层 SQL/投影、
 HTTP/CLI serve/Web/context、索引格式、部署或授权。输入为闭集 object：
-required raw 非空 `snapshot_id`（byte-literal 一次编码，不 trim/不重编码二次）
+required raw 非空 `snapshot_id`（仅缺失/真正空串/错类型本地 typed 400 零请求；任何非空 raw pin 含纯空白/LF/CR 均 byte-literal 一次编码转发、不 trim/不重编码二次，错 pin 由后端 409 snapshot_mismatch，真实合法纯空白 generation 可 200）
 与 required exact signed i64 JSON integer `symbol_id`；可选 strict exact 64-bit
 integer `location_limit`（1..=100，default 20）、`max_output_bytes`
 （1..=262144，default 262144）、`max_source_read_bytes`（1..=67108864，default
