@@ -5707,7 +5707,10 @@ positive `symbol_id` 发一次 GET（query 仅 `snapshot_id`/`symbol_id`）；�
 名称重查、不隐式 CURRENT、不自动续页/请求所有候选；非安全整数不发送舍入
 请求也不渲染成真实 handle。Capability 仅来自 `capabilities.endpoints` 包含
 `/api/v1/symbols/details`，缺失显示明确不可用且零请求、不猜支持。200 闭集
-24 字段响应先本地严格校验 pin/id/必要结构/身份再显示；按 #286 原始 nullable
+24 字段响应先本地严格校验 pin/id/必要结构/身份与 #286 work/partial 守恒
+（candidate/accessed/has_more、returned+invalid<=accessed、partial 归因与预算
+恰一未归因行、VM>0、line-index 最小证据/可归因上界、按字段顺序重算精确
+compact core output_bytes）再显示；按 #286 原始 nullable
 metadata、symbol origin/confidence、per-location 原始 role/origin/confidence
 分别展示（同坐标不同 role/origin 不合并），区分 `located`/
 `no_stored_locations`/`no_readable_location`、404 未知、409 pin mismatch、

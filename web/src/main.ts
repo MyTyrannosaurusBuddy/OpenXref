@@ -5635,6 +5635,22 @@ function validateSymbolDetailsResponse(
         'symbol_details_response_mismatch',
       )
     }
+    const span = endByte - startByte
+    if (
+      startByte < (line - 1) + (col - 1) ||
+      (line === 1 && col !== Math.min(startByte + 1, 4294967295)) ||
+      endByte < (endLine - 1) + (endCol - 1) ||
+      (endLine === 1 && endCol !== Math.min(endByte + 1, 4294967295)) ||
+      (endLine === line
+        ? endCol !== Math.min(col + span, 4294967295)
+        : span < (endLine - line) + (endCol - 1))
+    ) {
+      throw new ApiError(
+        `symbol details ${label} byte/line/col arithmetic is inconsistent`,
+        502,
+        'symbol_details_response_mismatch',
+      )
+    }
     locations.push({
       location_id: locationId,
       file_id: fileId,
@@ -5774,6 +5790,20 @@ function validateSymbolDetailsResponse(
       'symbol_details_response_mismatch',
     )
   }
+  if (hasMore && locationRowsAccessed !== locationLimit) {
+    throw new ApiError(
+      'symbol details response.work.has_more_location_rows requires accessed == location_limit',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  if (locations.length + invalidRowsSkipped > locationRowsAccessed) {
+    throw new ApiError(
+      'symbol details response returned + invalid rows exceed accessed rows',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
   const lineIndexesBuilt = symbolDetailsSafeInteger(
     raw.work.line_indexes_built,
     'work.line_indexes_built',
@@ -5793,12 +5823,26 @@ function validateSymbolDetailsResponse(
       'symbol_details_response_mismatch',
     )
   }
+  if ((lineIndexesBuilt === 0) !== (lineIndexBytesScanned === 0)) {
+    throw new ApiError(
+      'symbol details response line_indexes_built and line_index_bytes_scanned must both be zero or both positive',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
   const sqliteVmSteps = symbolDetailsSafeInteger(
     raw.work.sqlite_vm_steps,
     'work.sqlite_vm_steps',
     0,
     Number.MAX_SAFE_INTEGER,
   )
+  if (sqliteVmSteps <= 0) {
+    throw new ApiError(
+      'symbol details response.work.sqlite_vm_steps must be positive',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
   const workOutputBytes = symbolDetailsSafeInteger(
     raw.work.output_bytes,
     'work.output_bytes',
@@ -5881,24 +5925,37 @@ function validateSymbolDetailsResponse(
       )
     }
     if (reason === 'location_limit') {
-      if (!partialHasMore || partialAccessed !== locationLimit) {
+      if (
+        !partialHasMore ||
+        partialAccessed !== locationLimit ||
+        candidateRowsRead !== locationLimit + 1 ||
+        locations.length + invalidRowsSkipped !== locationRowsAccessed
+      ) {
         throw new ApiError(
-          'symbol details location_limit partial conflicts with access/has_more',
+          'symbol details location_limit partial conflicts with accessed/candidate/attribution',
           502,
           'symbol_details_response_mismatch',
         )
       }
     } else if (reason === 'output_byte_budget' || reason === 'source_read_budget') {
-      if (partialHasMore) {
+      if (
+        partialHasMore ||
+        locations.length >= locationLimit ||
+        locations.length + invalidRowsSkipped !== locationRowsAccessed - 1
+      ) {
         throw new ApiError(
-          'symbol details early-budget partial must have has_more=false',
+          'symbol details early-budget partial conflicts with attribution/has_more/location_limit',
           502,
           'symbol_details_response_mismatch',
         )
       }
-    } else if (reason === 'invalid_location_rows' && partialInvalid === 0) {
+    } else if (
+      reason === 'invalid_location_rows' &&
+      (partialInvalid === 0 ||
+        locations.length + invalidRowsSkipped !== locationRowsAccessed)
+    ) {
       throw new ApiError(
-        'symbol details invalid_location_rows partial skipped zero rows',
+        'symbol details invalid_location_rows partial conflicts with attribution',
         502,
         'symbol_details_response_mismatch',
       )
@@ -5910,9 +5967,13 @@ function validateSymbolDetailsResponse(
       locations_returned: partialReturned,
       has_more_location_rows: partialHasMore,
     }
-  } else if (invalidRowsSkipped !== 0 || hasMore) {
+  } else if (
+    invalidRowsSkipped !== 0 ||
+    hasMore ||
+    locations.length !== locationRowsAccessed
+  ) {
     throw new ApiError(
-      'symbol details response.partial is null despite skipped/more rows',
+      'symbol details response.partial is null despite skipped/more rows or unattributed access',
       502,
       'symbol_details_response_mismatch',
     )
@@ -5920,6 +5981,7 @@ function validateSymbolDetailsResponse(
   if (locationsStatus === 'no_stored_locations') {
     if (
       locationRowsAccessed !== 0 ||
+      candidateRowsRead !== 0 ||
       invalidRowsSkipped !== 0 ||
       locationsReturned !== 0 ||
       partial !== null ||
@@ -5936,6 +5998,85 @@ function validateSymbolDetailsResponse(
   if (locationsStatus === 'no_readable_location' && locationRowsAccessed <= 0) {
     throw new ApiError(
       'symbol details no_readable_location requires accessed location rows',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const returnedMaxEndByFile = new Map<number, number>()
+  for (const location of locations) {
+    const prior = returnedMaxEndByFile.get(location.file_id)
+    if (prior === undefined || location.end_byte > prior) {
+      returnedMaxEndByFile.set(location.file_id, location.end_byte)
+    }
+  }
+  const distinctReturnedFiles = returnedMaxEndByFile.size
+  if (lineIndexesBuilt < distinctReturnedFiles) {
+    throw new ApiError(
+      'symbol details response line_indexes_built is below distinct returned file_ids',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  let requiredScannedBytes = 0
+  for (const maxEnd of returnedMaxEndByFile.values()) {
+    requiredScannedBytes += maxEnd
+  }
+  if (lineIndexBytesScanned < requiredScannedBytes) {
+    throw new ApiError(
+      'symbol details response line_index_bytes_scanned is below returned file evidence',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const budgetStoppedNewFile =
+    partial?.reason === 'output_byte_budget' ? 1 : 0
+  const maxAttributableBuilt =
+    distinctReturnedFiles + invalidRowsSkipped + budgetStoppedNewFile
+  if (lineIndexesBuilt > maxAttributableBuilt) {
+    throw new ApiError(
+      'symbol details response line_indexes_built exceeds attributable file_ids',
+      502,
+      'symbol_details_response_mismatch',
+    )
+  }
+  const coreProjection = {
+    snapshot_id: snapshotId,
+    symbol_id: symbolId,
+    scheme,
+    key,
+    raw_symbol: rawSymbol,
+    lang,
+    name,
+    kind,
+    container,
+    signature,
+    params,
+    scope,
+    origin,
+    confidence,
+    is_local: isLocal,
+    internal_linkage: internalLinkage,
+    locations: locations.map((location) => ({
+      location_id: location.location_id,
+      file_id: location.file_id,
+      path: location.path,
+      role: location.role,
+      origin: location.origin,
+      confidence: location.confidence,
+      start_byte: location.start_byte,
+      end_byte: location.end_byte,
+      line: location.line,
+      col: location.col,
+      end_line: location.end_line,
+      end_col: location.end_col,
+    })),
+  }
+  const expectedCoreBytes = new TextEncoder().encode(
+    JSON.stringify(coreProjection),
+  ).length
+  if (outputBytes !== expectedCoreBytes) {
+    throw new ApiError(
+      'symbol details response.output_bytes does not equal exact compact core UTF-8 JSON bytes',
       502,
       'symbol_details_response_mismatch',
     )

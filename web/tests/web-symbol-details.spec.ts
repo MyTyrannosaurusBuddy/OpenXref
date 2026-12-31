@@ -40,6 +40,10 @@ const ENTRIES = new Map<number, CandidateEntry>([
   [505, { symbol_id: 505, name: 'mutated_id_handle', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
   [506, { symbol_id: 506, name: 'mutated_pin_handle', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
   [507, { symbol_id: 507, name: 'mutated_shape_handle', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
+  [508, { symbol_id: 508, name: 'contradict_access_zero', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
+  [509, { symbol_id: 509, name: 'contradict_unattributed_no_readable', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
+  [510, { symbol_id: 510, name: 'contradict_over_attributed', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
+  [511, { symbol_id: 511, name: 'valid_unicode_budget_partial', scheme: 'l1', kind: 'function', lang: 'c', container: 'Outer' }],
   [9007199254740992, { symbol_id: 9007199254740992, name: 'unsafe_handle', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
 ])
 
@@ -89,12 +93,49 @@ function work(
   }
 }
 
+function compactCoreBytes(response: Record<string, unknown>): number {
+  const locations = response.locations as Array<Record<string, unknown>>
+  const core = {
+    snapshot_id: response.snapshot_id,
+    symbol_id: response.symbol_id,
+    scheme: response.scheme,
+    key: response.key,
+    raw_symbol: response.raw_symbol,
+    lang: response.lang,
+    name: response.name,
+    kind: response.kind,
+    container: response.container,
+    signature: response.signature,
+    params: response.params,
+    scope: response.scope,
+    origin: response.origin,
+    confidence: response.confidence,
+    is_local: response.is_local,
+    internal_linkage: response.internal_linkage,
+    locations: locations.map((loc) => ({
+      location_id: loc.location_id,
+      file_id: loc.file_id,
+      path: loc.path,
+      role: loc.role,
+      origin: loc.origin,
+      confidence: loc.confidence,
+      start_byte: loc.start_byte,
+      end_byte: loc.end_byte,
+      line: loc.line,
+      col: loc.col,
+      end_line: loc.end_line,
+      end_col: loc.end_col,
+    })),
+  }
+  return new TextEncoder().encode(JSON.stringify(core)).length
+}
+
 function detailsResponse(
   symbolId: number,
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   const item = entry(symbolId)
-  return {
+  const response: Record<string, unknown> = {
     snapshot_id: SNAPSHOT,
     symbol_id: symbolId,
     scheme: item.scheme,
@@ -115,10 +156,19 @@ function detailsResponse(
     locations_status: 'located',
     partial: null,
     work: work(),
-    output_bytes: 200,
     ...DEFAULT_OPTIONS,
     ...overrides,
   }
+  const exactBytes = compactCoreBytes(response)
+  response.output_bytes = exactBytes
+  if (
+    typeof response.work === 'object' &&
+    response.work !== null &&
+    !Array.isArray(response.work)
+  ) {
+    ;(response.work as Record<string, unknown>).output_bytes = exactBytes
+  }
+  return response
 }
 
 function defaultDetails(symbolId: number): Record<string, unknown> {
@@ -237,18 +287,17 @@ function defaultDetails(symbolId: number): Record<string, unknown> {
       partial: {
         reason: 'location_limit',
         location_rows_accessed: 20,
-        invalid_location_rows_skipped: 0,
+        invalid_location_rows_skipped: 19,
         locations_returned: 1,
         has_more_location_rows: true,
       },
       work: work({
         location_rows_accessed: 20,
         candidate_rows_read: 21,
+        invalid_location_rows_skipped: 19,
         locations_returned: 1,
         has_more_location_rows: true,
-        output_bytes: 200,
       }),
-      output_bytes: 200,
     })
   }
   if (symbolId === 402) {
@@ -330,6 +379,108 @@ function defaultDetails(symbolId: number): Record<string, unknown> {
       locations_status: 'located',
     })
   }
+  if (symbolId === 508) {
+    return detailsResponse(508, {
+      locations: [location(5101)],
+      locations_status: 'located',
+      partial: null,
+      work: work({
+        location_rows_accessed: 0,
+        candidate_rows_read: 0,
+        invalid_location_rows_skipped: 0,
+        locations_returned: 1,
+        has_more_location_rows: false,
+        line_indexes_built: 0,
+        line_index_bytes_scanned: 0,
+        sqlite_vm_steps: 0,
+      }),
+    })
+  }
+  if (symbolId === 509) {
+    return detailsResponse(509, {
+      locations: [],
+      locations_status: 'no_readable_location',
+      partial: null,
+      work: work({
+        location_rows_accessed: 1,
+        candidate_rows_read: 1,
+        invalid_location_rows_skipped: 0,
+        locations_returned: 0,
+        has_more_location_rows: false,
+        line_indexes_built: 0,
+        line_index_bytes_scanned: 0,
+        sqlite_vm_steps: 12,
+      }),
+    })
+  }
+  if (symbolId === 510) {
+    return detailsResponse(510, {
+      locations: [location(5102)],
+      locations_status: 'located',
+      partial: {
+        reason: 'invalid_location_rows',
+        location_rows_accessed: 1,
+        invalid_location_rows_skipped: 1,
+        locations_returned: 1,
+        has_more_location_rows: false,
+      },
+      work: work({
+        location_rows_accessed: 1,
+        candidate_rows_read: 1,
+        invalid_location_rows_skipped: 1,
+        locations_returned: 1,
+        has_more_location_rows: false,
+        output_bytes: 0,
+      }),
+      output_bytes: 0,
+    })
+  }
+  if (symbolId === 511) {
+    return detailsResponse(511, {
+      raw_symbol: 'int valid_unicode_budget_partial(void)',
+      container: 'Outer',
+      signature: null,
+      params: null,
+      scope: null,
+      origin: 'l1-scip',
+      confidence: 'exact',
+      is_local: false,
+      internal_linkage: true,
+      locations: [
+        location(5103, {
+          file_id: 9,
+          path: 'src/中文 é 😀.c',
+          role: 'declaration',
+          origin: 'producer-a@1',
+          confidence: 'exact',
+          start_byte: 20,
+          end_byte: 27,
+          line: 2,
+          col: 15,
+          end_line: 2,
+          end_col: 22,
+        }),
+      ],
+      locations_status: 'located',
+      partial: {
+        reason: 'output_byte_budget',
+        location_rows_accessed: 2,
+        invalid_location_rows_skipped: 0,
+        locations_returned: 1,
+        has_more_location_rows: false,
+      },
+      work: work({
+        location_rows_accessed: 2,
+        candidate_rows_read: 2,
+        invalid_location_rows_skipped: 0,
+        locations_returned: 1,
+        has_more_location_rows: false,
+        line_indexes_built: 1,
+        line_index_bytes_scanned: 40,
+        sqlite_vm_steps: 31,
+      }),
+    })
+  }
   return detailsResponse(symbolId)
 }
 
@@ -338,6 +489,7 @@ function prefixEntries(prefix: string): CandidateEntry[] {
   if (prefix === 'states') return [entry(102), entry(103)]
   if (prefix === 'partials') return [entry(401), entry(402), entry(403), entry(404)]
   if (prefix === 'errors') return [entry(501), entry(502), entry(503), entry(504), entry(505), entry(506), entry(507)]
+  if (prefix === 'validation') return [entry(508), entry(509), entry(510), entry(511)]
   if (prefix === 'unsafe') return [entry(9007199254740992)]
   if (prefix === 'first') return [entry(111)]
   if (prefix === 'second') return [entry(112)]
@@ -908,7 +1060,7 @@ test('three locations_status states and all four partial reasons render distinct
       reason: 'location_limit',
       explanation: 'tail total is unknown',
       accessed: '20',
-      invalid: '0',
+      invalid: '19',
       returned: '1',
       hasMore: 'true',
     },
@@ -1256,6 +1408,61 @@ test('delayed A/B, rapid duplicate, close, search switch, back and delayed error
     'aria-expanded',
     'false',
   )
+})
+
+test('work/partial conservation negatives are rejected with one GET and no success DOM while valid Unicode budget partial still renders', async ({
+  page,
+}) => {
+  const requests = recordRequests(page)
+  await installMocks(page)
+  await page.goto('./?q=validation&mode=symbol-prefix')
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(4)
+
+  for (const [symbolId, label] of [
+    [508, 'returned with zero accessed/invalid and zero work evidence'],
+    [509, 'accessed row left unattributed with partial=null'],
+    [510, 'returned+invalid exceeds accessed'],
+  ] as const) {
+    const before = detailsRequests(requests).length
+    await page.locator(`.symbol-details-open[data-symbol-id="${symbolId}"]`).click()
+    const panel = page.locator('.symbol-details-panel')
+    await expect(panel, label).toHaveAttribute('data-state', 'error')
+    await expect(panel.locator('.symbol-details-response-mismatch')).toBeVisible()
+    await expect(panel.locator('.symbol-details-error')).toHaveAttribute(
+      'data-http-status',
+      '502',
+    )
+    await expect(panel.locator('.symbol-details-error')).toHaveAttribute(
+      'data-error-code',
+      'symbol_details_response_mismatch',
+    )
+    await expect(panel.locator('.symbol-details-status')).toHaveCount(0)
+    await expect(panel.locator('.symbol-details-metadata')).toHaveCount(0)
+    await expect(panel.locator('.symbol-details-location')).toHaveCount(0)
+    expect(detailsRequests(requests), label).toHaveLength(before + 1)
+    expectExactDetailsQuery(detailsRequests(requests)[before], symbolId)
+  }
+
+  // Adjacent valid control: exact compact-core output_bytes, nullable metadata,
+  // Unicode byte-column location and one-row output_byte_budget partial pass.
+  const beforeControl = detailsRequests(requests).length
+  await page.locator('.symbol-details-open[data-symbol-id="511"]').click()
+  const panel = page.locator('.symbol-details-panel')
+  await expect(panel).toHaveAttribute('data-state', 'located')
+  await expect(panel).toHaveAttribute('data-partial', 'true')
+  await expect(panel).toHaveAttribute('data-partial-reason', 'output_byte_budget')
+  await expect(panel.locator('.symbol-details-raw-symbol .symbol-details-value')).toHaveText(
+    'int valid_unicode_budget_partial(void)',
+  )
+  await expect(panel.locator('.symbol-details-location .symbol-details-location-path .symbol-details-value')).toHaveText(
+    'src/中文 é 😀.c',
+  )
+  await expect(panel.locator('.symbol-details-partial-explanation')).toContainText(
+    'omitted whole, never truncated',
+  )
+  await expect(panel.locator('.symbol-details-output-bytes .symbol-details-value')).not.toHaveText('200')
+  expect(detailsRequests(requests)).toHaveLength(beforeControl + 1)
+  expectExactDetailsQuery(detailsRequests(requests)[beforeControl], 511)
 })
 
 test('narrow viewport keeps the details panel readable and keyboard-focusable without clipping', async ({

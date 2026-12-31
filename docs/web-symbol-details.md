@@ -45,13 +45,25 @@
   网格、`min-width:0`、`overflow-wrap:anywhere` 与焦点可见样式，无水平裁切。
 - 200 响应先做本地闭集验证再渲染：要求 24 字段顶层闭集、location 12 字段
   闭集、partial 5 字段闭集、work 11 字段闭集、精确安全整数/范围/顺序/
-  `start_byte<end_byte`/line-col 关系、`locations_status` 与 locations 长度和
-  no_stored 计数一致、partial 与 work 计数一致、`output_bytes==work.output_bytes`
-  且不超过 `max_output_bytes`、固定算法名与默认 options 回显、响应
-  `snapshot_id`==请求 pin、`symbol_id`==所选候选且 metadata 身份
-  (`name/scheme/kind/lang/container`) 与候选一致。任何不符都不展示成功内容，
-  映射为 `.symbol-details-response-mismatch`（502
-  `symbol_details_response_mismatch`）或 pin mismatch；错误不泄露本地路径。
+  `start_byte<end_byte`/line-col 与 byte 算术可行性、`locations_status` 与
+  locations 长度和 no_stored 计数一致、partial 与 work 计数一致，并镜像
+  #286 `check_symbol_details_data_semantics` 的 work/partial 守恒约束：
+  `candidate_rows_read == accessed + (has_more?1:0)`、`has_more => accessed ==
+  location_limit`、`returned + invalid <= accessed`；partial=null 要求
+  `invalid=0/has_more=false/len(locations)==accessed`；location_limit 与
+  invalid_location_rows 须 `returned+invalid==accessed` 且 limit 需
+  candidate=limit+1；output/source budget partial 要求 has_more=false、
+  `len(locations)<location_limit` 且恰留一条未归因 accessed 行
+  (`returned+invalid==accessed-1`)；`sqlite_vm_steps>0`、
+  `line_indexes_built`/`line_index_bytes_scanned` 同为零或同为正，且满足返回
+  distinct file_id 的最小 built/scanned 证据与可归因上界（含 output budget
+  停止行至多 +1）。`output_bytes` 必须等于按库字段顺序与原始 UTF-8 重新生成的
+  compact core JSON 实际字节数（`==work.output_bytes` 且 `<=max_output_bytes`）、
+  固定算法名与默认 options 回显、响应 `snapshot_id`==请求 pin、
+  `symbol_id`==所选候选且 metadata 身份 (`name/scheme/kind/lang/container`)
+  与候选一致。任何不符都不展示成功内容，映射为
+  `.symbol-details-response-mismatch`（502 `symbol_details_response_mismatch`）
+  或 pin mismatch；错误不泄露本地路径。
 
 ## 展示语义
 
@@ -104,8 +116,11 @@
   Tab 快速导航回归、三态、四种 partial reason 的真实 rendered 文本、
   nullable/同坐标不同 role-origin 不合并/Unicode CRLF UTF-8 byte column
   标签、404/409/typed 500/503/错误 identity/错误 pin/闭集结构不符/capability
-  缺失/非安全整数零请求、延迟 A→B 乱序/重复 pending/关闭/切搜索/Back/迟到
-  错误、900x600 键盘焦点与面板不裁切。
+  缺失/非安全整数零请求、三条 #286 同型 work/partial 守恒负控（零访问仍
+  returned、accessed 无归因 partial=null、returned+invalid>accessed）均单 GET
+  且无成功 DOM、合法 Unicode/nullable output_byte_budget partial 正控与按字段
+  顺序实际重算的 compact core bytes、延迟 A→B 乱序/重复 pending/关闭/切搜索/
+  Back/迟到错误、900x600 键盘焦点与面板不裁切。
 - `web/tests/web-symbol-details-real.e2e.ts`（真实临时 Git A/B + 真实提交的
   `tools/scip-fixture-java` SCIP 产物按固定 project_root 严格导入两个
   `producer-*` origins + 真实 L1 + SQLite 注入 >20 locations 有界夹具，
