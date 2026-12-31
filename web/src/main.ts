@@ -5951,11 +5951,12 @@ function validateSymbolDetailsResponse(
       }
     } else if (
       reason === 'invalid_location_rows' &&
-      (partialInvalid === 0 ||
+      (partialHasMore ||
+        partialInvalid === 0 ||
         locations.length + invalidRowsSkipped !== locationRowsAccessed)
     ) {
       throw new ApiError(
-        'symbol details invalid_location_rows partial conflicts with attribution',
+        'symbol details invalid_location_rows partial conflicts with attribution/has_more',
         502,
         'symbol_details_response_mismatch',
       )

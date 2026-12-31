@@ -50,9 +50,11 @@
   #286 `check_symbol_details_data_semantics` 的 work/partial 守恒约束：
   `candidate_rows_read == accessed + (has_more?1:0)`、`has_more => accessed ==
   location_limit`、`returned + invalid <= accessed`；partial=null 要求
-  `invalid=0/has_more=false/len(locations)==accessed`；location_limit 与
-  invalid_location_rows 须 `returned+invalid==accessed` 且 limit 需
-  candidate=limit+1；output/source budget partial 要求 has_more=false、
+  `invalid=0/has_more=false/len(locations)==accessed`；location_limit 须
+  `returned+invalid==accessed` 且 `has_more=true`/candidate=limit+1；
+  invalid_location_rows 须 `returned+invalid==accessed`、`invalid>0` 且
+  `has_more=false`（观察到 K+1 行却声称 inspected window completed 时拒绝）；
+  output/source budget partial 要求 has_more=false、
   `len(locations)<location_limit` 且恰留一条未归因 accessed 行
   (`returned+invalid==accessed-1`)；`sqlite_vm_steps>0`、
   `line_indexes_built`/`line_index_bytes_scanned` 同为零或同为正，且满足返回
@@ -116,10 +118,13 @@
   Tab 快速导航回归、三态、四种 partial reason 的真实 rendered 文本、
   nullable/同坐标不同 role-origin 不合并/Unicode CRLF UTF-8 byte column
   标签、404/409/typed 500/503/错误 identity/错误 pin/闭集结构不符/capability
-  缺失/非安全整数零请求、三条 #286 同型 work/partial 守恒负控（零访问仍
-  returned、accessed 无归因 partial=null、returned+invalid>accessed）均单 GET
-  且无成功 DOM、合法 Unicode/nullable output_byte_budget partial 正控与按字段
-  顺序实际重算的 compact core bytes、延迟 A→B 乱序/重复 pending/关闭/切搜索/
+  缺失/非安全整数零请求、四条 #286 同型 work/partial 守恒负控（零访问仍
+  returned、accessed 无归因 partial=null、returned+invalid>accessed、以及
+  invalid_location_rows 在 accessed=20/candidate=21/returned=1/invalid=19/
+  has_more=true 时仍声称 window completed）均单 GET 且无成功 DOM、与最后一条
+  同型但 reason=location_limit/has_more=true 的邻近合法正控、合法
+  Unicode/nullable output_byte_budget partial 正控与按字段顺序实际重算的
+  compact core bytes、延迟 A→B 乱序/重复 pending/关闭/切搜索/
   Back/迟到错误、900x600 键盘焦点与面板不裁切。
 - `web/tests/web-symbol-details-real.e2e.ts`（真实临时 Git A/B + 真实提交的
   `tools/scip-fixture-java` SCIP 产物按固定 project_root 严格导入两个

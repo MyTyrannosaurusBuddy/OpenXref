@@ -44,6 +44,8 @@ const ENTRIES = new Map<number, CandidateEntry>([
   [509, { symbol_id: 509, name: 'contradict_unattributed_no_readable', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
   [510, { symbol_id: 510, name: 'contradict_over_attributed', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
   [511, { symbol_id: 511, name: 'valid_unicode_budget_partial', scheme: 'l1', kind: 'function', lang: 'c', container: 'Outer' }],
+  [512, { symbol_id: 512, name: 'valid_limit_with_invalid_rows', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
+  [513, { symbol_id: 513, name: 'invalid_rows_with_more_claim', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
   [9007199254740992, { symbol_id: 9007199254740992, name: 'unsafe_handle', scheme: 'l1', kind: 'function', lang: 'c', container: null }],
 ])
 
@@ -481,6 +483,54 @@ function defaultDetails(symbolId: number): Record<string, unknown> {
       }),
     })
   }
+  if (symbolId === 512) {
+    // Adjacent valid control: same accessed/candidate/returned/invalid shape
+    // as 513, but location_limit honestly reports has_more=true after K+1.
+    return detailsResponse(512, {
+      locations: [location(5121)],
+      partial: {
+        reason: 'location_limit',
+        location_rows_accessed: 20,
+        invalid_location_rows_skipped: 19,
+        locations_returned: 1,
+        has_more_location_rows: true,
+      },
+      work: work({
+        location_rows_accessed: 20,
+        candidate_rows_read: 21,
+        invalid_location_rows_skipped: 19,
+        locations_returned: 1,
+        has_more_location_rows: true,
+        line_indexes_built: 1,
+        line_index_bytes_scanned: 40,
+        sqlite_vm_steps: 20,
+      }),
+    })
+  }
+  if (symbolId === 513) {
+    // Invalid negative control: observes K+1 (has_more=true) yet claims the
+    // inspected window completed with invalid_location_rows; #286 rejects it.
+    return detailsResponse(513, {
+      locations: [location(5131)],
+      partial: {
+        reason: 'invalid_location_rows',
+        location_rows_accessed: 20,
+        invalid_location_rows_skipped: 19,
+        locations_returned: 1,
+        has_more_location_rows: true,
+      },
+      work: work({
+        location_rows_accessed: 20,
+        candidate_rows_read: 21,
+        invalid_location_rows_skipped: 19,
+        locations_returned: 1,
+        has_more_location_rows: true,
+        line_indexes_built: 1,
+        line_index_bytes_scanned: 40,
+        sqlite_vm_steps: 20,
+      }),
+    })
+  }
   return detailsResponse(symbolId)
 }
 
@@ -489,7 +539,9 @@ function prefixEntries(prefix: string): CandidateEntry[] {
   if (prefix === 'states') return [entry(102), entry(103)]
   if (prefix === 'partials') return [entry(401), entry(402), entry(403), entry(404)]
   if (prefix === 'errors') return [entry(501), entry(502), entry(503), entry(504), entry(505), entry(506), entry(507)]
-  if (prefix === 'validation') return [entry(508), entry(509), entry(510), entry(511)]
+  if (prefix === 'validation') {
+    return [entry(508), entry(509), entry(510), entry(511), entry(512), entry(513)]
+  }
   if (prefix === 'unsafe') return [entry(9007199254740992)]
   if (prefix === 'first') return [entry(111)]
   if (prefix === 'second') return [entry(112)]
@@ -1416,7 +1468,7 @@ test('work/partial conservation negatives are rejected with one GET and no succe
   const requests = recordRequests(page)
   await installMocks(page)
   await page.goto('./?q=validation&mode=symbol-prefix')
-  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(4)
+  await expect(page.locator('.symbol-prefix-hit')).toHaveCount(6)
 
   for (const [symbolId, label] of [
     [508, 'returned with zero accessed/invalid and zero work evidence'],
@@ -1442,6 +1494,46 @@ test('work/partial conservation negatives are rejected with one GET and no succe
     expect(detailsRequests(requests), label).toHaveLength(before + 1)
     expectExactDetailsQuery(detailsRequests(requests)[before], symbolId)
   }
+
+  // Adjacent invalid_location_rows -> has_more=false contract control: same
+  // shape as valid 512 (accessed=20, candidate=21, returned=1, invalid=19,
+  // has_more=true, exact recomputed core bytes) but claims invalid reason.
+  const beforeInvalidHasMore = detailsRequests(requests).length
+  await page.locator('.symbol-details-open[data-symbol-id="513"]').click()
+  const invalidHasMorePanel = page.locator('.symbol-details-panel')
+  await expect(
+    invalidHasMorePanel,
+    'invalid_location_rows with has_more=true and K+1 observed rows',
+  ).toHaveAttribute('data-state', 'error')
+  await expect(invalidHasMorePanel.locator('.symbol-details-response-mismatch')).toBeVisible()
+  await expect(invalidHasMorePanel.locator('.symbol-details-error')).toHaveAttribute(
+    'data-http-status',
+    '502',
+  )
+  await expect(invalidHasMorePanel.locator('.symbol-details-error')).toHaveAttribute(
+    'data-error-code',
+    'symbol_details_response_mismatch',
+  )
+  await expect(invalidHasMorePanel.locator('.symbol-details-status')).toHaveCount(0)
+  await expect(invalidHasMorePanel.locator('.symbol-details-metadata')).toHaveCount(0)
+  await expect(invalidHasMorePanel.locator('.symbol-details-location')).toHaveCount(0)
+  expect(detailsRequests(requests)).toHaveLength(beforeInvalidHasMore + 1)
+  expectExactDetailsQuery(detailsRequests(requests)[beforeInvalidHasMore], 513)
+
+  // Adjacent valid 512 control: same shape with honest location_limit reason
+  // and has_more=true succeeds with exactly one GET.
+  const beforeAdjacentPositive = detailsRequests(requests).length
+  await page.locator('.symbol-details-open[data-symbol-id="512"]').click()
+  const adjacentPositivePanel = page.locator('.symbol-details-panel')
+  await expect(adjacentPositivePanel).toHaveAttribute('data-state', 'located')
+  await expect(adjacentPositivePanel).toHaveAttribute('data-partial', 'true')
+  await expect(adjacentPositivePanel).toHaveAttribute('data-partial-reason', 'location_limit')
+  await expect(
+    adjacentPositivePanel.locator('.symbol-details-partial-has-more-location-rows .symbol-details-value'),
+  ).toHaveText('true')
+  await expect(adjacentPositivePanel.locator('.symbol-details-location')).toHaveCount(1)
+  expect(detailsRequests(requests)).toHaveLength(beforeAdjacentPositive + 1)
+  expectExactDetailsQuery(detailsRequests(requests)[beforeAdjacentPositive], 512)
 
   // Adjacent valid control: exact compact-core output_bytes, nullable metadata,
   // Unicode byte-column location and one-row output_byte_budget partial pass.
