@@ -852,7 +852,7 @@ test.describe.serial('real Git/TCP/Chromium Web mount file blame (#287)', () => 
     expect(caps.endpoints).toContain('/api/v1/file/mount-blame')
     expect(caps.endpoints).not.toContain('/api/v1/file/mount-history')
     expect(caps.features.file_blame).toBe(true)
-    expect(Object.keys(caps.limits)).toHaveLength(71)
+    expect(Object.keys(caps.limits)).toHaveLength(76)
     expect(caps.limits.blame_max_lines).toBe(200)
     expect(caps.limits.blame_max_output_bytes).toBe(262144)
     expect(caps.limits.blame_timeout_ms).toBe(5000)
@@ -1418,9 +1418,9 @@ test.describe.serial('real Git/TCP/Chromium Web mount file blame (#287)', () => 
     }
     expect(defaultCaps.features.mount_file_blame).toBeUndefined()
     expect(defaultCaps.endpoints).not.toContain('/api/v1/file/mount-blame')
-    expect(defaultCaps.endpoints).toHaveLength(34)
-    expect(Object.keys(defaultCaps.features)).toHaveLength(32)
-    expect(Object.keys(defaultCaps.limits)).toHaveLength(71)
+    expect(defaultCaps.endpoints).toHaveLength(35)
+    expect(Object.keys(defaultCaps.features)).toHaveLength(33)
+    expect(Object.keys(defaultCaps.limits)).toHaveLength(76)
     const defaultRaw = await fetch(
       `${defaultServer.url}/api/v1/file/mount-blame?snapshot_id=${encodeURIComponent(fixture.genA)}&path=${encodeURIComponent(`${MOUNT_A}/${SAME_PATH}`)}&start_line=1&end_line=2`,
     )
@@ -1514,9 +1514,9 @@ test.describe.serial('real Git/TCP/Chromium Web mount file blame (#287)', () => 
     expect(bothCaps.features.mount_file_history).toBe(true)
     expect(bothCaps.endpoints).toContain('/api/v1/file/mount-blame')
     expect(bothCaps.endpoints).toContain('/api/v1/file/mount-history')
-    expect(bothCaps.endpoints).toHaveLength(36)
-    expect(Object.keys(bothCaps.features)).toHaveLength(34)
-    expect(Object.keys(bothCaps.limits)).toHaveLength(71)
+    expect(bothCaps.endpoints).toHaveLength(37)
+    expect(Object.keys(bothCaps.features)).toHaveLength(35)
+    expect(Object.keys(bothCaps.limits)).toHaveLength(76)
     expect(bothCaps.limits).toEqual(defaultCaps.limits)
     const bothBlame = (workspacePath: string) =>
       fetch(

@@ -735,7 +735,7 @@ test.describe.serial('real Git/TCP/Chromium Web mount file history (#279)', () =
     }
     expect(caps.features.mount_file_history).toBe(true)
     expect(caps.endpoints).toContain('/api/v1/file/mount-history')
-    expect(Object.keys(caps.limits)).toHaveLength(71)
+    expect(Object.keys(caps.limits)).toHaveLength(76)
     expect(capsText).not.toContain(fixture.repo)
     expect(capsText).not.toContain(fixture.index)
     expect(capsText).not.toContain(fixture.tempRoot)
