@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "algorithm": "blake3",
+  "revision": "fixture-kotlin-20261216",
+  "build_inputs": "scip-java 0.14.2 release fat jar sha256=4b587aef590add1c36d12c0df916c03475eec126b4023b7aac84bec8b4887891 (bundled scip-kotlin-analysis standalone indexer + aggregate); openjdk version \"21.0.13.1\" 2026-11-17 LTS; direct KotlinAnalysisIndexer on src/**/*.kt with sourceroot=fixture root, classpath=scip-java fat jar; no Gradle/Maven",
+  "documents": {
+    "src/demo/Main.kt": "ca6c9f80030504768e702dfbf53002bdb4e54860271185c7e8ba2f6ecf8b0b9f",
+    "src/demo/MathUtil.kt": "11e33610128131f1fa360452ce12e2d3eacae9c53254c7042a98ec62f55134fc"
+  }
+}

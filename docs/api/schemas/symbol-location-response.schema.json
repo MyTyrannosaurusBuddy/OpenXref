@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/symbol-location-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot single-identity symbol location response",
+  "description": "Draft 2020-12 closed response contract for the existing GET /api/v1/symbols/location route (#104/#105; #233 documentation-only formalization of this already-implemented path; no production behavior change; distinct from the opt-in retained #227 adapter and from other symbol routes). #270 reuses this same closed schema as the successful data of POST /api/v1/context kind=symbol_location (the route and context item share the thin query/render helper; the context item adds only item-local bad_request for legal i64 <=0 and not_found/symbol_location_limit_exceeded/internal item errors, inherits the batch exact pin, and passes the shared batch source-read budget hook for actual line-index scans (ordinary GET passes no hook)). The route is a thin read-only adapter over Searcher::symbol_location_by_id(snapshot_id, symbol_id). It returns exactly one of two closed 200 shapes: status='located' with nine top-level fields snapshot_id,symbol_id,name,scheme,kind,lang,container,status,location (location has exactly nine fields location_id,path,role,start_byte,end_byte,line,col,end_line,end_col), or status='no_readable_location' with exactly eight identity+status fields and NO location property (never null). No work/total/cursor/next_cursor/symbol/location-null or other diagnostic field is exposed. Two-parameter strict query validation accepts only snapshot_id and symbol_id with one form/percent decode; unknown/duplicate decoded keys, malformed percent escapes and invalid UTF-8 are typed 400 before pin comparison. Missing/empty snapshot_id is 400 bad_request (Rust is_empty only, no trim); any non-empty raw pin is compared byte-literally WITHOUT trimming to the loaded snapshot, so wrong/old/non-resident/CURRENT/whitespace-wrapped/padded/LF-containing pins are 409 snapshot_mismatch before symbol_id validation, with no CURRENT/worktree/other-generation fallback; legally loaded generation ids with LF/CR/whitespace are not forbidden and work when once-encoded. symbol_id must be a required strict ASCII positive decimal i64 in 1..=9223372036854775807; leading zeros (including long zero-padded strings) parse numerically, while missing/empty/0/negative/+1/%2B1/fractional/hex/scientific/whitespace/NUL/non-ASCII/overflow values are 400 bad_request and never clamped. Successful identity strings are opaque stored SQLite values (container nullable); snapshot_id is a non-empty loader safe generation component mirroring segments::is_safe_component and helper also rejects lone surrogate code points unrepresentable in Rust String/SQLite UTF-8 (helper-only; legal Unicode/control/NUL/empty metadata are not forbidden). Located location_id is a signed i64 full range, path mirrors #104's verified safe repo-relative path (non-empty UTF-8 <=4096 bytes, no NUL/control/leading slash/backslash/colon/empty/dot segments; spaces, Unicode and literal +,% allowed; helper checks UTF-8 byte length and lone surrogates), role is raw non-empty stored role without NUL/control, start_byte/end_byte are 0-based UTF-8 byte offsets in the half-open [start_byte,end_byte) range as u32 (0..=4294967295, start<end), and line/col/end_line/end_col are raw stored 1-based line / 1-based byte-column display cache values as u32 (1..=4294967295; end_line>=line; same-line end_col>col) verified against pinned content bytes (LF line starts, CRLF leaves CR on preceding line, byte columns count UTF-8 bytes not UTF-16 code units). Schema encodes closed shapes, types, identity opaque strings, nullable container, symbol_id 1..=i64MAX, snapshot safe-component pattern, location_id i64 bounds, path safe-shaped pattern/maxLength, role non-empty/no-control pattern, and u32 coordinate bounds. The independent semantic helper check_symbol_location_data_semantics enforces byte-length/UTF-8 encodability/lone-surrogate rejection, exact safe path and role checks, start<end, coordinate ordering/coupling, locally provable #104 byte-offset/line_col_at arithmetic feasibility (offset >= (line-1)+(col-1) per endpoint; line==1 col == min(offset+1, u32::MAX); same-line end_col == min(col + (end_byte-start_byte), u32::MAX); cross-line end_byte-start_byte >= (end_line-line) + end_col - 1 using Python arbitrary-width integers and u32 saturation; schema intentionally does not encode dynamic arithmetic) and request raw-pin/raw-symbol-id/echo/status/identity/location context. Local checks do NOT authenticate symbol existence/id provenance, candidate location ownership/file-id/path/hash/size/pack agreement, raw Git/snapshot content bytes, UTF-8 boundary endpoints, line/col display-cache correctness against content, candidate row selection priority (first valid definition in ascending location_id, else declaration over other roles with lowest location_id), invalid-row skipping, or the 4096/4097 candidate limit: those require the independent raw SQLite + raw Git/content oracle in SymbolLocationContractHttpSchemaTest. Unknown symbol_id is 404 not_found; 4097th candidate with no earlier selected valid definition is 500 symbol_location_limit_exceeded (distinct retryable=false safe message, never no_readable_location/404/409); generic storage/internal failures are sanitized 500 internal (unreproducible storage 500 states are not fabricated; existing Rust mapping unit tests cited); 503 busy uses the standard error envelope. HEAD is explicit 405 Method Not Allowed + Allow: GET + empty body with zero query extraction/database work; other methods 405. All errors use the closed {error,code,retryable} envelope.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/located_response"
+    },
+    {
+      "$ref": "#/$defs/no_readable_location_response"
+    }
+  ],
+  "$defs": {
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location_id",
+        "path",
+        "role",
+        "start_byte",
+        "end_byte",
+        "line",
+        "col",
+        "end_line",
+        "end_col"
+      ],
+      "properties": {
+        "location_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Stored SQLite symbol_locations.id read as signed SQLite i64 full range. Normal builder autoincrement ids are positive, while loadable injected metadata may contain any i64; no builder-only positive CHECK is invented."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^(?!/)(?![\\s\\S]*/$)(?!.*//)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\\\:])(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|$))[\\s\\S]+$(?![\\s\\S])",
+          "description": "Validated repo-relative path from the loaded snapshot file metadata for the selected location, verbatim with '/' separators. #104 candidate validation requires non-empty UTF-8 path <=4096 bytes, no NUL/control chars (Rust char::is_control), no leading '/', no backslash or colon, and only non-empty path components other than '.'/'..'; spaces, Unicode, emoji and literal +,% remain ordinary characters. Schema maxLength is a code-point bound; helper checks UTF-8 byte length <=4096 and exact safe-path/UTF-8-encodability constraints. Actual file ownership and raw content bytes are oracle-only."
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f-\\u009f])[\\s\\S]+$(?![\\s\\S])",
+          "description": "Raw stored symbol_locations.role verbatim (e.g. definition, declaration or another stored non-empty role); never relabeled. #104 rejects empty role, NUL and control chars (Rust char::is_control), and the schema pattern encodes NUL/C0/C1 control rejection while helper enforces exact UTF-8 encodability."
+        },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Stored 0-based UTF-8 byte offset start of the half-open [start_byte, end_byte) range, exposed as Rust u32 (0..=4294967295). Stored rows are i64 and must fit u32; start_byte < end_byte and UTF-8 boundary/file-size/content checks are semantic/oracle constraints."
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Stored 0-based UTF-8 byte offset end of the half-open [start_byte, end_byte) range, exposed as Rust u32 (0..=4294967295); must satisfy start_byte < end_byte and valid UTF-8 boundary/content bytes."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based line display-cache value from symbol_locations.line exposed as Rust u32 (1..=4294967295); not converted to 0-based and not UTF-16. Must equal the line derived from start_byte over pinned content bytes (only LF starts a new line; CRLF keeps CR on the preceding line)."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based byte column display-cache value from symbol_locations.col exposed as Rust u32 (1..=4294967295); counts UTF-8 bytes, not Unicode scalar/UTF-16 units, and must equal the column derived from start_byte over pinned content bytes."
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based line display-cache value for end_byte exposed as Rust u32 (1..=4294967295); must be >= line and equal the line derived from end_byte over pinned content bytes."
+        },
+        "end_col": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based byte column display-cache value for end_byte exposed as Rust u32 (1..=4294967295); same-line spans require end_col > col, and it must equal the column derived from end_byte over pinned content bytes."
+        }
+      }
+    },
+    "located_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "symbol_id",
+        "name",
+        "scheme",
+        "kind",
+        "lang",
+        "container",
+        "status",
+        "location"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+          "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loader safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash, backslash, colon or NUL), while legal loaded LF/CR/whitespace generation ids are allowed and never trimmed. Handler rejects only missing/empty snapshot_id and compares raw non-empty request pins byte-literally without trimming; response schema only mirrors the loader's minimal safe component constraint without OS-specific restrictions."
+        },
+        "symbol_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807,
+          "description": "Positive SQLite symbols.id i64 echoed from the strict positive ASCII decimal request parameter (leading zeros parse numerically); never clamped."
+        },
+        "name": {
+          "type": "string",
+          "description": "Stored SQLite symbols.name TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted (null is not loadable). Semantic helper requires UTF-8 encodability and rejects lone surrogate code points only; no builder-only length/enum restriction."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "Stored SQLite symbols.scheme TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted. Semantic helper rejects lone surrogate code points only."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Stored SQLite symbols.kind TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted. Semantic helper rejects lone surrogate code points only."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Stored SQLite symbols.lang TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted. Semantic helper rejects lone surrogate code points only."
+        },
+        "container": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Stored SQLite symbols.container nullable identity field: null or opaque UTF-8 string (empty/control/NUL/Unicode permitted; never normalized or used as a filter here). Semantic helper requires UTF-8 encodability for strings and rejects lone surrogate code points only."
+        },
+        "status": {
+          "const": "located",
+          "description": "'located' when a valid stored location was selected and ownership/coordinate validation passed."
+        },
+        "location": {
+          "$ref": "#/$defs/location",
+          "description": "Closed nine-field selected location object for status='located'."
+        }
+      }
+    },
+    "no_readable_location_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "symbol_id",
+        "name",
+        "scheme",
+        "kind",
+        "lang",
+        "container",
+        "status"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+          "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loader safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash, backslash, colon or NUL), while legal loaded LF/CR/whitespace generation ids are allowed and never trimmed. Handler rejects only missing/empty snapshot_id and compares raw non-empty request pins byte-literally without trimming; response schema only mirrors the loader's minimal safe component constraint without OS-specific restrictions."
+        },
+        "symbol_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9223372036854775807,
+          "description": "Positive SQLite symbols.id i64 echoed from the strict positive ASCII decimal request parameter (leading zeros parse numerically); never clamped."
+        },
+        "name": {
+          "type": "string",
+          "description": "Stored SQLite symbols.name TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted (null is not loadable). Semantic helper requires UTF-8 encodability and rejects lone surrogate code points only; no builder-only length/enum restriction."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "Stored SQLite symbols.scheme TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted. Semantic helper rejects lone surrogate code points only."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Stored SQLite symbols.kind TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted. Semantic helper rejects lone surrogate code points only."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Stored SQLite symbols.lang TEXT NOT NULL identity value verbatim; opaque UTF-8 string including empty/control/NUL/Unicode permitted. Semantic helper rejects lone surrogate code points only."
+        },
+        "container": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Stored SQLite symbols.container nullable identity field: null or opaque UTF-8 string (empty/control/NUL/Unicode permitted; never normalized or used as a filter here). Semantic helper requires UTF-8 encodability for strings and rejects lone surrogate code points only."
+        },
+        "status": {
+          "const": "no_readable_location",
+          "description": "'no_readable_location' for a known identity with no readable local location (orphan/external/no rows/all candidates invalid). The location property MUST be absent (never null) and no work field exists."
+        }
+      }
+    }
+  }
+}

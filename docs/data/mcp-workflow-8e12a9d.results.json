@@ -1,0 +1,910 @@
+{
+  "schema": "openxref-mcp-workflow-benchmark-v1",
+  "ok": true,
+  "status": "success",
+  "fixture": {
+    "fixture_id": "mcp-workflow-fixture-v1",
+    "generator_version": 1,
+    "files": [
+      "include/target_api.h",
+      "src/bench_target.c",
+      "src/callers/caller_01.c",
+      "src/callers/caller_02.c",
+      "src/callers/caller_03.c",
+      "src/callers/caller_04.c",
+      "src/callers/caller_05.c",
+      "src/no_hit.c"
+    ],
+    "file_count": 8,
+    "bytes": 1115,
+    "digest_sha256": "767d54c8cb04a91230b4838e641840351fa5ba7eefde5a43723816f3bbb67dc1",
+    "line_endings": "LF",
+    "target_symbol": "bench_target",
+    "definition": {
+      "path": "src/bench_target.c",
+      "start_line": 2,
+      "start_character": 4,
+      "end_line": 2,
+      "end_character": 16,
+      "start_byte": 40,
+      "end_byte": 52
+    },
+    "file_window": {
+      "path": "src/bench_target.c",
+      "start_line": 0,
+      "end_line": 10,
+      "total_lines": 6,
+      "lines": [
+        "#include \"../include/target_api.h\"",
+        "",
+        "int bench_target(int value) {",
+        "    return value + 1;",
+        "}",
+        ""
+      ]
+    },
+    "expected_refs": [
+      {
+        "path": "src/callers/caller_01.c",
+        "start_byte": 94,
+        "end_byte": 106,
+        "start_line": 4,
+        "start_character": 11,
+        "end_line": 4,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_01.c",
+        "start_byte": 130,
+        "end_byte": 142,
+        "start_line": 5,
+        "start_character": 11,
+        "end_line": 5,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_01.c",
+        "start_byte": 166,
+        "end_byte": 178,
+        "start_line": 6,
+        "start_character": 11,
+        "end_line": 6,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_02.c",
+        "start_byte": 94,
+        "end_byte": 106,
+        "start_line": 4,
+        "start_character": 11,
+        "end_line": 4,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_02.c",
+        "start_byte": 130,
+        "end_byte": 142,
+        "start_line": 5,
+        "start_character": 11,
+        "end_line": 5,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_03.c",
+        "start_byte": 94,
+        "end_byte": 106,
+        "start_line": 4,
+        "start_character": 11,
+        "end_line": 4,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_03.c",
+        "start_byte": 130,
+        "end_byte": 142,
+        "start_line": 5,
+        "start_character": 11,
+        "end_line": 5,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_03.c",
+        "start_byte": 166,
+        "end_byte": 178,
+        "start_line": 6,
+        "start_character": 11,
+        "end_line": 6,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_04.c",
+        "start_byte": 94,
+        "end_byte": 106,
+        "start_line": 4,
+        "start_character": 11,
+        "end_line": 4,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_05.c",
+        "start_byte": 94,
+        "end_byte": 106,
+        "start_line": 4,
+        "start_character": 11,
+        "end_line": 4,
+        "end_character": 23
+      },
+      {
+        "path": "src/callers/caller_05.c",
+        "start_byte": 130,
+        "end_byte": 142,
+        "start_line": 5,
+        "start_character": 11,
+        "end_line": 5,
+        "end_character": 23
+      }
+    ],
+    "expected_ref_count": 11,
+    "expected_distinct_paths": [
+      "src/callers/caller_01.c",
+      "src/callers/caller_02.c",
+      "src/callers/caller_03.c",
+      "src/callers/caller_04.c",
+      "src/callers/caller_05.c"
+    ],
+    "non_hit": {
+      "path": "src/no_hit.c",
+      "symbol": "unrelated_control",
+      "definition": {
+        "path": "src/no_hit.c",
+        "start_line": 2,
+        "start_character": 4,
+        "end_line": 2,
+        "end_character": 21,
+        "start_byte": 40,
+        "end_byte": 57
+      },
+      "total_lines": 6,
+      "lines": [
+        "#include \"../include/target_api.h\"",
+        "",
+        "int unrelated_control(int value) {",
+        "    return value * 2;",
+        "}",
+        ""
+      ]
+    }
+  },
+  "binary": {
+    "path": "/workspace/redacted\\target\\debug\\xref.exe",
+    "sha256": "bf26914a07741cb82e37b9cbc5c3c6c4cee3d2c7dc7f08a04a5c3d80b47ea4f3",
+    "size_bytes": 29151232,
+    "build_info": {
+      "version": "0.1.0",
+      "commit": "8e12a9dec07efb91766ca106a37982ba2c5d524f",
+      "dirty": "false",
+      "index_format": "22"
+    },
+    "build_info_ms": 85.166,
+    "git_head": "c1bf723de56091eac51bdf8fac10a0bdfdf30a8c",
+    "git_dirty": null,
+    "resolved_path": "/workspace/redacted\\target\\debug\\xref.exe"
+  },
+  "pin": "gen-1797851020271",
+  "environment": {
+    "platform": "redacted",
+    "system": "Windows",
+    "machine": "redacted",
+    "python": "0.0.0",
+    "cpu_count": 1
+  },
+  "arguments": {
+    "binary": "target/debug/xref.exe",
+    "page_limit": 3,
+    "repeats": 5,
+    "max_pages": 20,
+    "timeout_s": 30.0
+  },
+  "pins": {
+    "workflow_pin": "gen-1797851020271",
+    "source": "index CURRENT",
+    "health_snapshot_id": "gen-1797851020271",
+    "stats_snapshot_id": "gen-1797851020271"
+  },
+  "workflow": {
+    "description": "openxref_file -> openxref_xref -> openxref_refs following server next_cursor verbatim to completion, repeated on one pinned snapshot and warm server/MCP session",
+    "pin": "gen-1797851020271",
+    "page_limit": 3,
+    "max_pages": 20,
+    "repeats": 5,
+    "expected": {
+      "references": 11,
+      "distinct_paths": [
+        "src/callers/caller_01.c",
+        "src/callers/caller_02.c",
+        "src/callers/caller_03.c",
+        "src/callers/caller_04.c",
+        "src/callers/caller_05.c"
+      ],
+      "pages": 4,
+      "page_sizes": [
+        3,
+        3,
+        3,
+        2
+      ],
+      "tool_calls_per_repeat": 6
+    },
+    "observed": {
+      "references_per_repeat": 11,
+      "pages_per_repeat": 4,
+      "page_sizes_per_repeat": [
+        3,
+        3,
+        3,
+        2
+      ],
+      "tool_calls_per_repeat": 6,
+      "tool_calls_total": 30,
+      "returned_items_per_repeat": {
+        "openxref_file_lines": 6,
+        "openxref_xref_targets": 1,
+        "openxref_refs_references": 11
+      },
+      "returned_items_total": {
+        "openxref_file_lines": 30,
+        "openxref_xref_targets": 5,
+        "openxref_refs_references": 55
+      },
+      "all_repeats_used_server_cursor_verbatim": true,
+      "all_repeats_validated_against_independent_oracle": true,
+      "all_repeats_http_parity": true
+    },
+    "samples": [
+      {
+        "repeat_index": 0,
+        "stage_ms": {
+          "openxref_file": 1.554,
+          "openxref_xref": 2.047,
+          "openxref_refs_pages": [
+            2.847,
+            3.181,
+            2.986,
+            2.622
+          ],
+          "openxref_refs_total": 11.636
+        },
+        "workflow_ms": 15.237,
+        "validation_http_ms": 120.884,
+        "refs_pages": 4,
+        "refs_page_sizes": [
+          3,
+          3,
+          3,
+          2
+        ],
+        "tool_calls": {
+          "total": 6,
+          "openxref_file": 1,
+          "openxref_xref": 1,
+          "openxref_refs": 4
+        },
+        "returned_items": {
+          "openxref_file_lines": 6,
+          "openxref_xref_targets": 1,
+          "openxref_refs_references": 11
+        },
+        "refs_cursors_used": [
+          null,
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+        ],
+        "protocol_reply_bytes": 31412,
+        "effective_data_bytes": 10824,
+        "bytes_breakdown": {
+          "openxref_file": {
+            "protocol_reply_bytes": 1305,
+            "effective_data_bytes": 258
+          },
+          "openxref_xref": {
+            "protocol_reply_bytes": 3983,
+            "effective_data_bytes": 1535
+          },
+          "openxref_refs_pages": [
+            {
+              "protocol_reply_bytes": 6736,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7284,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7282,
+              "effective_data_bytes": 2487
+            },
+            {
+              "protocol_reply_bytes": 4822,
+              "effective_data_bytes": 1572
+            }
+          ]
+        },
+        "elapsed_including_validation_ms": 139.16
+      },
+      {
+        "repeat_index": 1,
+        "stage_ms": {
+          "openxref_file": 1.253,
+          "openxref_xref": 1.939,
+          "openxref_refs_pages": [
+            2.601,
+            2.406,
+            2.313,
+            2.056
+          ],
+          "openxref_refs_total": 9.374
+        },
+        "workflow_ms": 12.567,
+        "validation_http_ms": 140.614,
+        "refs_pages": 4,
+        "refs_page_sizes": [
+          3,
+          3,
+          3,
+          2
+        ],
+        "tool_calls": {
+          "total": 6,
+          "openxref_file": 1,
+          "openxref_xref": 1,
+          "openxref_refs": 4
+        },
+        "returned_items": {
+          "openxref_file_lines": 6,
+          "openxref_xref_targets": 1,
+          "openxref_refs_references": 11
+        },
+        "refs_cursors_used": [
+          null,
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+        ],
+        "protocol_reply_bytes": 31414,
+        "effective_data_bytes": 10824,
+        "bytes_breakdown": {
+          "openxref_file": {
+            "protocol_reply_bytes": 1306,
+            "effective_data_bytes": 258
+          },
+          "openxref_xref": {
+            "protocol_reply_bytes": 3984,
+            "effective_data_bytes": 1535
+          },
+          "openxref_refs_pages": [
+            {
+              "protocol_reply_bytes": 6736,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7284,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7282,
+              "effective_data_bytes": 2487
+            },
+            {
+              "protocol_reply_bytes": 4822,
+              "effective_data_bytes": 1572
+            }
+          ]
+        },
+        "elapsed_including_validation_ms": 154.084
+      },
+      {
+        "repeat_index": 2,
+        "stage_ms": {
+          "openxref_file": 1.446,
+          "openxref_xref": 1.968,
+          "openxref_refs_pages": [
+            2.742,
+            2.487,
+            2.509,
+            2.057
+          ],
+          "openxref_refs_total": 9.795
+        },
+        "workflow_ms": 13.21,
+        "validation_http_ms": 142.918,
+        "refs_pages": 4,
+        "refs_page_sizes": [
+          3,
+          3,
+          3,
+          2
+        ],
+        "tool_calls": {
+          "total": 6,
+          "openxref_file": 1,
+          "openxref_xref": 1,
+          "openxref_refs": 4
+        },
+        "returned_items": {
+          "openxref_file_lines": 6,
+          "openxref_xref_targets": 1,
+          "openxref_refs_references": 11
+        },
+        "refs_cursors_used": [
+          null,
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+        ],
+        "protocol_reply_bytes": 31414,
+        "effective_data_bytes": 10824,
+        "bytes_breakdown": {
+          "openxref_file": {
+            "protocol_reply_bytes": 1306,
+            "effective_data_bytes": 258
+          },
+          "openxref_xref": {
+            "protocol_reply_bytes": 3984,
+            "effective_data_bytes": 1535
+          },
+          "openxref_refs_pages": [
+            {
+              "protocol_reply_bytes": 6736,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7284,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7282,
+              "effective_data_bytes": 2487
+            },
+            {
+              "protocol_reply_bytes": 4822,
+              "effective_data_bytes": 1572
+            }
+          ]
+        },
+        "elapsed_including_validation_ms": 157.125
+      },
+      {
+        "repeat_index": 3,
+        "stage_ms": {
+          "openxref_file": 1.566,
+          "openxref_xref": 1.969,
+          "openxref_refs_pages": [
+            3.127,
+            3.266,
+            3.128,
+            3.154
+          ],
+          "openxref_refs_total": 12.674
+        },
+        "workflow_ms": 16.209,
+        "validation_http_ms": 154.886,
+        "refs_pages": 4,
+        "refs_page_sizes": [
+          3,
+          3,
+          3,
+          2
+        ],
+        "tool_calls": {
+          "total": 6,
+          "openxref_file": 1,
+          "openxref_xref": 1,
+          "openxref_refs": 4
+        },
+        "returned_items": {
+          "openxref_file_lines": 6,
+          "openxref_xref_targets": 1,
+          "openxref_refs_references": 11
+        },
+        "refs_cursors_used": [
+          null,
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+        ],
+        "protocol_reply_bytes": 31414,
+        "effective_data_bytes": 10824,
+        "bytes_breakdown": {
+          "openxref_file": {
+            "protocol_reply_bytes": 1306,
+            "effective_data_bytes": 258
+          },
+          "openxref_xref": {
+            "protocol_reply_bytes": 3984,
+            "effective_data_bytes": 1535
+          },
+          "openxref_refs_pages": [
+            {
+              "protocol_reply_bytes": 6736,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7284,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7282,
+              "effective_data_bytes": 2487
+            },
+            {
+              "protocol_reply_bytes": 4822,
+              "effective_data_bytes": 1572
+            }
+          ]
+        },
+        "elapsed_including_validation_ms": 176.828
+      },
+      {
+        "repeat_index": 4,
+        "stage_ms": {
+          "openxref_file": 1.754,
+          "openxref_xref": 2.229,
+          "openxref_refs_pages": [
+            2.871,
+            2.891,
+            24.595,
+            2.472
+          ],
+          "openxref_refs_total": 32.829
+        },
+        "workflow_ms": 36.813,
+        "validation_http_ms": 128.127,
+        "refs_pages": 4,
+        "refs_page_sizes": [
+          3,
+          3,
+          3,
+          2
+        ],
+        "tool_calls": {
+          "total": 6,
+          "openxref_file": 1,
+          "openxref_xref": 1,
+          "openxref_refs": 4
+        },
+        "returned_items": {
+          "openxref_file_lines": 6,
+          "openxref_xref_targets": 1,
+          "openxref_refs_references": 11
+        },
+        "refs_cursors_used": [
+          null,
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30312e63222c2273746172745f62797465223a3136362c22656e645f62797465223a3137387d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30332e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d",
+          "refs1:7b2276223a312c22736e617073686f745f6964223a2267656e2d31373937383531303230323731222c2273796d626f6c5f6964223a332c226f726967696e223a6e756c6c2c2270617468223a227372632f63616c6c6572732f63616c6c65725f30342e63222c2273746172745f62797465223a39342c22656e645f62797465223a3130367d"
+        ],
+        "protocol_reply_bytes": 31414,
+        "effective_data_bytes": 10824,
+        "bytes_breakdown": {
+          "openxref_file": {
+            "protocol_reply_bytes": 1306,
+            "effective_data_bytes": 258
+          },
+          "openxref_xref": {
+            "protocol_reply_bytes": 3984,
+            "effective_data_bytes": 1535
+          },
+          "openxref_refs_pages": [
+            {
+              "protocol_reply_bytes": 6736,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7284,
+              "effective_data_bytes": 2486
+            },
+            {
+              "protocol_reply_bytes": 7282,
+              "effective_data_bytes": 2487
+            },
+            {
+              "protocol_reply_bytes": 4822,
+              "effective_data_bytes": 1572
+            }
+          ]
+        },
+        "elapsed_including_validation_ms": 165.998
+      }
+    ],
+    "aggregate": {
+      "repeats": 5,
+      "workflow_ms": {
+        "samples": [
+          15.237,
+          12.567,
+          13.21,
+          16.209,
+          36.813
+        ],
+        "min": 12.567,
+        "median": 15.237,
+        "max": 36.813
+      },
+      "stage_openxref_file_ms": {
+        "samples": [
+          1.554,
+          1.253,
+          1.446,
+          1.566,
+          1.754
+        ],
+        "min": 1.253,
+        "median": 1.554,
+        "max": 1.754
+      },
+      "stage_openxref_xref_ms": {
+        "samples": [
+          2.047,
+          1.939,
+          1.968,
+          1.969,
+          2.229
+        ],
+        "min": 1.939,
+        "median": 1.969,
+        "max": 2.229
+      },
+      "stage_openxref_refs_total_ms": {
+        "samples": [
+          11.636,
+          9.374,
+          9.795,
+          12.674,
+          32.829
+        ],
+        "min": 9.374,
+        "median": 11.636,
+        "max": 32.829
+      },
+      "stage_openxref_refs_pages_ms": {
+        "samples": [
+          2.847,
+          3.181,
+          2.986,
+          2.622,
+          2.601,
+          2.406,
+          2.313,
+          2.056,
+          2.742,
+          2.487,
+          2.509,
+          2.057,
+          3.127,
+          3.266,
+          3.128,
+          3.154,
+          2.871,
+          2.891,
+          24.595,
+          2.472
+        ],
+        "min": 2.056,
+        "median": 2.795,
+        "max": 24.595
+      },
+      "protocol_reply_bytes_per_repeat": {
+        "samples": [
+          31412.0,
+          31414.0,
+          31414.0,
+          31414.0,
+          31414.0
+        ],
+        "min": 31412.0,
+        "median": 31414.0,
+        "max": 31414.0
+      },
+      "effective_data_bytes_per_repeat": {
+        "samples": [
+          10824.0,
+          10824.0,
+          10824.0,
+          10824.0,
+          10824.0
+        ],
+        "min": 10824.0,
+        "median": 10824.0,
+        "max": 10824.0
+      },
+      "note": "Raw samples are retained above; median/min/max are descriptive only, not SLO claims."
+    }
+  },
+  "non_hit_control": {
+    "passed": true,
+    "path": "src/no_hit.c",
+    "symbol": "unrelated_control",
+    "target_symbol_id": 20,
+    "distinct_from_target_symbol": true,
+    "references_returned": 0,
+    "empty_complete_without_cursor": true,
+    "http_parity": true,
+    "tool_calls": {
+      "openxref_file": 1,
+      "openxref_xref": 1,
+      "openxref_refs": 1
+    },
+    "tool_roundtrip_ms": {
+      "openxref_file": 1.694,
+      "openxref_xref": 1.946,
+      "openxref_refs": 1.769
+    },
+    "validation_http_ms": 59.253,
+    "control_wall_ms": 65.023
+  },
+  "negative_controls": {
+    "wrong_pin": {
+      "passed": true,
+      "snapshot_id_sent": "gen-wrong-pin-negative-control",
+      "attempts_per_tool": 1,
+      "automatic_retry": false,
+      "fallback_to_current_snapshot": false,
+      "typed_error_code": "snapshot_mismatch",
+      "checks": [
+        {
+          "tool": "openxref_file",
+          "attempts": 1,
+          "isError": true,
+          "code": "snapshot_mismatch",
+          "retryable": false,
+          "http_status": 409,
+          "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
+          "contains_response": false,
+          "matches_direct_http_409": true,
+          "tool_roundtrip_ms": 1.319,
+          "direct_http_ms": 18.673
+        },
+        {
+          "tool": "openxref_xref",
+          "attempts": 1,
+          "isError": true,
+          "code": "snapshot_mismatch",
+          "retryable": false,
+          "http_status": 409,
+          "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
+          "contains_response": false,
+          "matches_direct_http_409": true,
+          "tool_roundtrip_ms": 1.086,
+          "direct_http_ms": 19.507
+        },
+        {
+          "tool": "openxref_refs",
+          "attempts": 1,
+          "isError": true,
+          "code": "snapshot_mismatch",
+          "retryable": false,
+          "http_status": 409,
+          "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
+          "contains_response": false,
+          "matches_direct_http_409": true,
+          "tool_roundtrip_ms": 0.838,
+          "direct_http_ms": 18.61
+        }
+      ]
+    },
+    "cross_generation": {
+      "new_generation_pin": "gen-1797851022195",
+      "new_generation_index_ms": 250.83,
+      "new_generation_server_startup_ms": 531.0,
+      "new_generation_mcp_startup_ms": 70.575,
+      "pins_are_distinct": true,
+      "new_pin_positive_control_passed": true,
+      "old_pin_rejected_without_fallback": {
+        "passed": true,
+        "snapshot_id_sent": "gen-1797851020271",
+        "attempts_per_tool": 1,
+        "automatic_retry": false,
+        "fallback_to_current_snapshot": false,
+        "typed_error_code": "snapshot_mismatch",
+        "checks": [
+          {
+            "tool": "openxref_file",
+            "attempts": 1,
+            "isError": true,
+            "code": "snapshot_mismatch",
+            "retryable": false,
+            "http_status": 409,
+            "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
+            "contains_response": false,
+            "matches_direct_http_409": true,
+            "tool_roundtrip_ms": 1.147,
+            "direct_http_ms": 20.254
+          },
+          {
+            "tool": "openxref_xref",
+            "attempts": 1,
+            "isError": true,
+            "code": "snapshot_mismatch",
+            "retryable": false,
+            "http_status": 409,
+            "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
+            "contains_response": false,
+            "matches_direct_http_409": true,
+            "tool_roundtrip_ms": 0.867,
+            "direct_http_ms": 19.722
+          },
+          {
+            "tool": "openxref_refs",
+            "attempts": 1,
+            "isError": true,
+            "code": "snapshot_mismatch",
+            "retryable": false,
+            "http_status": 409,
+            "hint": "snapshot changed; re-pin to the currently loaded snapshot_id",
+            "contains_response": false,
+            "matches_direct_http_409": true,
+            "tool_roundtrip_ms": 0.79,
+            "direct_http_ms": 18.373
+          }
+        ]
+      }
+    }
+  },
+  "one_time": {
+    "fixture_generation_ms": 6.801,
+    "index_build_ms": 259.851,
+    "server_startup_ms": 562.0,
+    "mcp_startup_ms": 70.703,
+    "mcp_discovery_ms": 0.364,
+    "preflight_tool_calls": {
+      "openxref_file": 1,
+      "openxref_xref": 1,
+      "note": "one-time preflight to discover target symbol id and warm/control validation; excluded from repeat timings"
+    },
+    "non_hit_control_wall_ms": 65.023,
+    "total_script_wall_ms": 3308.258,
+    "mcp_protocol": {
+      "protocolVersion": "2025-03-26",
+      "serverInfo": {
+        "name": "openxref",
+        "version": "0.1.0"
+      },
+      "tools": [
+        "openxref_file",
+        "openxref_refs",
+        "openxref_xref"
+      ]
+    }
+  },
+  "second_generation_setup_ms": 250.83,
+  "metric_definitions": {
+    "protocol_reply_bytes": "Sum of raw UTF-8 byte lengths of the newline-delimited JSON-RPC response lines read from xref mcp stdout for the workflow's tools/call requests, including trailing newline and all JSON-RPC/MCP envelope, content and structuredContent metadata; excludes initialize/tools/list, preflight, non-hit control and negative controls.",
+    "effective_data_bytes": "Sum of UTF-8 byte lengths of compact canonical JSON (ensure_ascii=False, sort_keys=True, separators=(',',':')) of structuredContent.response (the v1 file/xref/refs payload) for the workflow's tools/call requests; excludes JSON-RPC/MCP envelopes and structuredContent metadata and is re-serialized from parsed JSON, so whitespace/key order can differ from raw wire bytes.",
+    "returned_items": "openxref_file_lines = number of file lines returned; openxref_xref_targets = targets[] length in the point xref response; openxref_refs_references = total references returned across all refs pages of one workflow repeat.",
+    "page_and_call_counts": "refs_pages counts openxref_refs tool calls from first page through the page whose response has next_cursor=null; tool_calls.total = 1 openxref_file + 1 openxref_xref + refs_pages openxref_refs.",
+    "cursor_rule": "Every next page sends the previous response's server-issued next_cursor string verbatim; no offset reconstruction, cursor synthesis, hidden retry, or automatic re-pin.",
+    "http_parity": "Every file/xref/refs page response object is compared exactly with a direct GET /api/v1/file, /api/v1/xref or /api/v1/refs request using the same pinned snapshot and parameters; refs also checks limits pass-through of complete/truncated/next_cursor/next_offset/evidence_complete/evidence_budget_reached/partial_reason."
+  },
+  "timing_definitions": {
+    "fixture_generation_ms": "Wall time to write the deterministic fixture files from the in-script generator (no child process).",
+    "index_build_ms": "Wall time spawning the xref index subprocess through process exit; includes process startup and one-time index build, excludes fixture generation.",
+    "server_startup_ms": "Wall time from spawning xref serve to the first HTTP 200 /api/v1/health with ready=true; includes process startup and snapshot opening/readiness checks.",
+    "mcp_startup_ms": "Wall time from immediately before spawning xref mcp through receiving the initialize response; includes process spawn, stdout/stderr reader setup and the JSON-RPC initialize round-trip.",
+    "mcp_discovery_ms": "Wall time from sending notifications/initialized through receiving the tools/list response.",
+    "per_tool_roundtrip_ms": "Wall time from writing one JSON-RPC tools/call request line to receiving its matching response line on the already-started warm server/MCP session; excludes startup, preflight, validation, direct HTTP parity calls and Python parsing overhead outside that window.",
+    "workflow_ms": "For one repeat, sum of the openxref_file round-trip, openxref_xref round-trip and every openxref_refs page round-trip; excludes validation/direct HTTP checks; raw per-repeat samples and median/min/max distributions are reported.",
+    "validation_http_ms": "Sum of timed direct HTTP GET parity checks performed for one repeat; outside workflow tool timings.",
+    "elapsed_including_validation_ms": "Whole repeat wall time including MCP tool calls, independent validation and direct HTTP parity checks.",
+    "cache_state": "Warm session reads only; no cold OS page cache or cold database/cache state is forced or claimed. Timings are local wall-clock samples, not SLOs."
+  },
+  "limitations": [
+    "Single local synthetic C fixture; not a real-repository or production latency/SLO claim.",
+    "No LLM, public network service, remote MCP transport, RPC batch continuation, or new HTTP/MCP feature is used.",
+    "Warm in-process session reads only: OS page cache and SQLite/internal caches are not dropped or measured cold; no cold-cache claim.",
+    "Tool round-trip timings are single-machine wall-clock samples (Python perf_counter around one JSON-RPC line write/read); no concurrency or load testing.",
+    "Direct HTTP parity checks and independent validation run outside the measured tool round-trip timings; validation_http_ms is reported separately.",
+    "No automatic retries are performed for tool calls or validation failures; errors/timeouts/page limits exit non-zero with ok=false."
+  ],
+  "total_script_wall_ms": 3308.258
+}

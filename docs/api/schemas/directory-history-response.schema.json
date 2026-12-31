@@ -1,0 +1,383 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/directory-history-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot first-parent directory history response",
+  "description": "Closed sixteen-field response for the existing GET /api/v1/directory/history route (#92/#93/#226 documentation-only formalization; no production behavior change). It is a bounded read-only first-parent history for one literal normalized non-root repo-relative directory path at the clean Git commit recorded in the loaded immutable snapshot manifest source_revision; this is independent from the loopback-opt-in paged /api/v1/directory/history/pages contract and from /api/v1/file/history. Top-level fields are snapshot_id, recorded_commit, path, max_commits_scanned, max_output_bytes, entries (closed seven-field FileHistoryEntry metadata: commit, parents, author_name, author_email, author_time, committer_time, subject), commits_scanned, output_bytes, has_next, range_exhausted, complete, truncated, shallow, renames_followed, rename_boundary_note and incomplete_reasons. OIDs are full lowercase 40/64-hex (no trailing LF) with one uniform digest length across recorded_commit, every entry commit and every parent OID (pure SHA-1 40-hex or pure SHA-256 64-hex; mixed lengths rejected locally), timestamps signed i64 Unix seconds, author/subject opaque lossy UTF-8 strings; no diff/source content, file ids, cursor/next_page_token or current-page/page_size/limit field exists. Static schema encodings include bounds, closed shapes, allowed reason enum/uniqueness, fixed renames_followed=false/DIRECTORY_RENAME_BOUNDARY_NOTE, flag/reason membership coupling (complete/reasons, truncated/scan-or-output, shallow/shallow_repository, range_exhausted/has_next/scan), complete=>entries nonempty because a complete first-parent history of an existing directory must reach a creation/root tree change, snapshot_id requiring at least one character outside the Rust/Unicode White_Space set (matching Rust trim().is_empty() rejection while non-blank raw pins are never trimmed), and uniform OID digest length across recorded_commit and all entry commit/parent OIDs (40-hex all or 64-hex all). Dynamic local invariants enforced by check_directory_history_data_semantics in tools/test_api_v1_schema.py cover exact Rust serde_json compact entry output_bytes sum and <=max_output_bytes, entries length <= commits_scanned <= max_commits_scanned, unique entry commit OID identities, has_next => output_byte_limit_reached and commits_scanned < max_commits_scanned, commit_scan_limit_reached => commits_scanned==max_commits_scanned, output_byte_limit_reached => entries length < commits_scanned (the rejecting changed commit is counted in commits_scanned but not returned), exact range_exhausted == (not has_next and not commit_scan_limit_reached), complete == (range_exhausted and reasons empty) == reasons empty, truncated == (scan or output), shallow == shallow_repository, fixed reason push order [commit_scan_limit_reached, output_byte_limit_reached, shallow_repository], uniform OID digest length, recorded_commit appearing in entries only as entries[0], entries[0].commit == recorded_commit when entries length == commits_scanned (every scanned commit was returned), and raw unpadded pin request context. A recorded commit whose same-path tree is unchanged may legitimately be absent from entries even with complete=true (gap: entries < commits_scanned, e.g. later D changing only an unrelated file while this directory tree is unchanged); presence is not forced for complete results. Legal edge shapes include scan cap exactly S complete vs S-1 partial, output cap exact fit complete vs one less partial, output cap on the last window commit (has_next=false, range_exhausted=true when no older ancestry was cut, or scan+output reasons with range_exhausted=false when older ancestry was cut), shallow-only (truncated=false, complete=false), and combined scan+output(+shallow) reasons in fixed order; no unobservable raw Git stdout equality is imposed. Local checks do NOT authenticate real first-parent ancestry/order, side-branch exclusion, merge handling relative to first parent, directory tree OID changes/creation/deletion/recreation/rename boundary, recorded source_revision provenance/authorized root, or exact entry metadata attribution/OIDs: those are verified with an independent raw Git rev-list --first-parent --max-count + ls-tree tree-OID + cat-file commit oracle in DirectoryHistoryContractHttpSchemaTest; locally legal identity/entry/recorded_commit replacements (e.g. in an unchanged-recorded gap) still require that oracle; no full ancestor/parent closure is forced locally because Git grafts can alter traversal. The real SHA-256 HTTP fixture uses explicit test-only manifest normalization and does not claim SHA-256 capture end-to-end; no 200 complete fallback on errors and no fabricated unreproducible 500 are claimed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "recorded_commit",
+    "path",
+    "max_commits_scanned",
+    "max_output_bytes",
+    "entries",
+    "commits_scanned",
+    "output_bytes",
+    "has_next",
+    "range_exhausted",
+    "complete",
+    "truncated",
+    "shallow",
+    "renames_followed",
+    "rename_boundary_note",
+    "incomplete_reasons"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?=[\\s\\S]*[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000])[\\s\\S]*$",
+      "description": "Loaded in-memory fixed snapshot id that answered the request; non-empty opaque loaded generation identifier. The pattern requires at least one character outside the Rust/Unicode White_Space set (U+0009..U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000), matching Rust str::trim().is_empty() rejection; non-blank pins are not trimmed for byte-literal comparison and no extra CR/LF restriction is added."
+    },
+    "recorded_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Full lowercase 40- or 64-hex Git commit OID from the clean single-repository manifest source_revision commit; trailing LF/uppercase/partial OIDs are rejected by the strict pattern and exact provenance is oracle-verified. All entry commit and parent OIDs must use this same digest length (40 SHA-1 or 64 SHA-256; enforced by schema allOf and helper). If recorded_commit appears in entries it must be entries[0], and if entries length == commits_scanned then entries[0].commit == recorded_commit; an unchanged recorded commit may be absent from complete entries when commits_scanned > entries length."
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Validated normalized literal non-root repo-relative directory request path echoed verbatim; production validate_path rules (non-empty, <=4096 UTF-8 bytes, forward slashes, not absolute, no backslash/control/NUL, no empty/'.'/'..' component; colon/NFC/NFD/+/literal %/_/*/[1] ordinary) are enforced by the independent helper; the path must be a Git tree at recorded_commit else typed 404 not_found (oracle-verified)."
+    },
+    "max_commits_scanned": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "description": "Validated requested first-parent commit scan cap (default 256, range 1..=4096, strict ASCII decimal, never clamped); echoed verbatim."
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1048576,
+      "description": "Validated requested serialized-entry output byte cap (default 262144, range 1..=1048576, strict ASCII decimal, never clamped); echoed verbatim."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": { "$ref": "#/$defs/entry" },
+      "description": "First-parent commits whose same-path directory tree OID differs from the first parent's (newest to oldest), whose complete entry fit the output cap until any first non-fitting changed commit stopped scanning; closed seven-field metadata entries. Empty is legal for output-cap partials, scan-cap windows with no changed commit, or shallow boundary partials; complete=true requires non-empty entries for an existing directory (a complete first-parent history reaches a root/creation tree change). Entry commit OID identities are unique within the page, all entry commit/parent OIDs share recorded_commit's digest length, entries length is <= commits_scanned, recorded_commit may appear only as entries[0], and every scanned commit returned (entries length == commits_scanned) requires entries[0].commit == recorded_commit; a complete result may omit an unchanged recorded_commit (gap entries < commits_scanned). Exact ancestry/tree-change attribution is verified only by the independent raw Git oracle."
+    },
+    "commits_scanned": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "description": "First-parent commits inspected in the bounded window (including unchanged commits, the root/shallow boundary or the first changed commit whose entry exceeded the output cap). 1 <= commits_scanned <= max_commits_scanned; commit_scan_limit_reached requires == max_commits_scanned; has_next requires < max_commits_scanned (helper)."
+    },
+    "output_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1048576,
+      "description": "Exact sum of compact UTF-8 JSON lengths of returned entries as serialized by Rust serde_json::to_vec(&FileHistoryEntry) in declaration field order (empty entries => 0); rejected output-cap entry is not counted; 0 <= output_bytes <= max_output_bytes and equality to the sum are enforced by the helper."
+    },
+    "has_next": {
+      "type": "boolean",
+      "description": "True iff the bounded scan loop stopped before inspecting all commits in max_commits_scanned window due to output_byte_limit_reached (there is no pagination call/cursor). Implies output_byte_limit_reached, range_exhausted=false, truncated=true, complete=false and commits_scanned < max_commits_scanned."
+    },
+    "range_exhausted": {
+      "type": "boolean",
+      "description": "True iff every commit in the configured first-parent window was inspected and older ancestry was not cut by max_commits_scanned; equivalent to (not has_next and not commit_scan_limit_reached). Complete requires range_exhausted and empty incomplete_reasons."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True iff range_exhausted is true and incomplete_reasons is empty (instance of reasons-empty due to flag coupling); any scan/output/shallow reason forces complete=false. Complete cannot coexist with truncated/shallow/has_next and requires non-empty entries for an existing directory."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff incomplete_reasons contains commit_scan_limit_reached or output_byte_limit_reached; shallow-only partial has truncated=false."
+    },
+    "shallow": {
+      "type": "boolean",
+      "description": "Whether the repository was detected as shallow; true iff incomplete_reasons contains shallow_repository. Shallow alone forces complete=false without forcing truncated=true and can combine with scan/output reasons in fixed order before shallow_repository."
+    },
+    "renames_followed": {
+      "const": false,
+      "description": "Fixed false: directory history is for this literal repo-relative directory path only; directory renames are not followed."
+    },
+    "rename_boundary_note": {
+      "const": "directory history is for this literal repo-relative directory path only; directory renames are not followed and appear as a same-path deletion plus an addition at the new path",
+      "description": "Fixed production DIRECTORY_RENAME_BOUNDARY_NOTE explaining the literal directory path rename boundary."
+    },
+    "incomplete_reasons": {
+      "type": "array",
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "commit_scan_limit_reached",
+          "output_byte_limit_reached",
+          "shallow_repository"
+        ]
+      },
+      "description": "Unique subset of production incomplete reasons in fixed push order [commit_scan_limit_reached, output_byte_limit_reached, shallow_repository]; scan and output and shallow reasons may coexist, with scan/output before shallow. Schema enforces allowed values/uniqueness/membership coupling; helper enforces exact order and count/flag relations."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "truncated": { "const": false },
+          "shallow": { "const": false },
+          "has_next": { "const": false },
+          "range_exhausted": { "const": true },
+          "entries": { "minItems": 1 },
+          "incomplete_reasons": { "maxItems": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "complete": { "const": false } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": ["commit_scan_limit_reached", "output_byte_limit_reached"]
+            },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": false } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": ["commit_scan_limit_reached", "output_byte_limit_reached"]
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "shallow": { "const": true } },
+        "required": ["shallow"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "shallow_repository" },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "shallow": { "const": false } },
+        "required": ["shallow"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "shallow_repository" },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "has_next": { "const": true } },
+        "required": ["has_next"]
+      },
+      "then": {
+        "properties": {
+          "range_exhausted": { "const": false },
+          "complete": { "const": false },
+          "truncated": { "const": true },
+          "incomplete_reasons": {
+            "contains": { "const": "output_byte_limit_reached" },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "range_exhausted": { "const": true } },
+        "required": ["range_exhausted"]
+      },
+      "then": {
+        "properties": {
+          "has_next": { "const": false },
+          "incomplete_reasons": {
+            "contains": { "const": "commit_scan_limit_reached" },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "range_exhausted": { "const": false } },
+        "required": ["range_exhausted"]
+      },
+      "then": {
+        "anyOf": [
+          {
+            "properties": { "has_next": { "const": true } },
+            "required": ["has_next"]
+          },
+          {
+            "properties": {
+              "incomplete_reasons": {
+                "contains": { "const": "commit_scan_limit_reached" },
+                "minContains": 1
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "commit_scan_limit_reached" },
+            "minContains": 1
+          }
+        },
+        "required": ["incomplete_reasons"]
+      },
+      "then": {
+        "properties": {
+          "has_next": { "const": false },
+          "range_exhausted": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "recorded_commit": {
+            "pattern": "^[0-9a-f]{40}$(?![\\s\\S])"
+          }
+        },
+        "required": ["recorded_commit"]
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "items": {
+              "properties": {
+                "commit": { "pattern": "^[0-9a-f]{40}$(?![\\s\\S])" },
+                "parents": {
+                  "items": { "pattern": "^[0-9a-f]{40}$(?![\\s\\S])" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "recorded_commit": {
+            "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+          }
+        },
+        "required": ["recorded_commit"]
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "items": {
+              "properties": {
+                "commit": { "pattern": "^[0-9a-f]{64}$(?![\\s\\S])" },
+                "parents": {
+                  "items": { "pattern": "^[0-9a-f]{64}$(?![\\s\\S])" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "parents",
+        "author_name",
+        "author_email",
+        "author_time",
+        "committer_time",
+        "subject"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+          "description": "Full lowercase 40- or 64-hex Git commit OID from the raw commit object; trailing LF/uppercase/partial rejected. Its digest length must equal recorded_commit's digest length (40 SHA-1 or 64 SHA-256; uniform per repository, enforced by schema allOf and helper)."
+        },
+        "parents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+            "description": "Parent commit OID sharing the same 40- or 64-hex digest length as recorded_commit and entry commit."
+          },
+          "description": "All parent full lowercase 40/64-hex OIDs from the raw commit object in header order (root zero, merge multiple; never first-parent-only or single-parent restricted); every parent OID shares the recorded_commit/entry commit digest length. Parent graph closure/complete ancestry is not forced locally (grafts/gaps require the independent raw Git oracle)."
+        },
+        "author_name": {
+          "type": "string",
+          "description": "Opaque production lossy-decoded author name text (Rust str::trim on name portion); may be empty or contain Unicode, emoji, quotes or control characters; no invented restriction."
+        },
+        "author_email": {
+          "type": "string",
+          "description": "Opaque production lossy-decoded author email text; no invented non-empty/format/date/path restriction."
+        },
+        "author_time": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Signed i64 Unix seconds from raw author header; negative/zero/i64 boundaries legal; not assumed nonnegative or monotonic."
+        },
+        "committer_time": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Signed i64 Unix seconds from raw committer header; negative/zero/i64 boundaries legal; not assumed monotonic."
+        },
+        "subject": {
+          "type": "string",
+          "description": "Opaque production lossy-decoded first line of raw commit message with trailing CR stripped; no non-empty/date/path restriction."
+        }
+      }
+    }
+  }
+}

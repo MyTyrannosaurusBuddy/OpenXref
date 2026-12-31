@@ -1,0 +1,19 @@
+[package]
+name = "xref-basename-cost-meter"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+[features]
+mount_scoped = []
+
+[dependencies]
+xref-index = { path = "../../crates/xref-index" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

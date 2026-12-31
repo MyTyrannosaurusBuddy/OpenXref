@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/files-prefix-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot file path raw-prefix keyset response",
+  "description": "Draft 2020-12 closed response contract for the existing GET /api/v1/files/prefix route (#60/#74/#219; #235 documentation-only formalization of this already-implemented path; no production behavior change; distinct from the opt-in retained #219 adapter and from /api/v1/files, /api/v1/files/basename and /api/v1/files/basename-prefix). The route is a thin read-only adapter over Searcher::file_path_prefix_page(prefix, Some(limit), after) over the immutable PathDirectoryIndex sorted path list. It returns exactly seven top-level fields snapshot_id,prefix,files,next_cursor,truncated,complete,work (no limit echo, total, offset, file_id, total count or extra work fields). Query validation uses ApiQuery<V1FilesPrefix>: prefix is a required String decoded once by standard form decoding (missing prefix is 400 bad_request; explicit empty prefix= is legal; raw complete-path UTF-8 byte prefix case-sensitive starts_with with no segment/basename logic, no trim/normalization/case folding/separator completion and at most 4096 UTF-8 bytes; NUL/control/space/+/%/*/_/?/Unicode are ordinary bytes after one decode, malformed percent escapes remain literal and invalid UTF-8 percent bytes decode lossily to U+FFFD, not 400); limit defaults to 20 and effective numeric value must be 1..=100 never clamped (serde_urlencoded usize parses ASCII decimal with optional leading + and leading zeros, rejects empty/sign-minus/whitespace/fractional/overflow; out-of-range is typed 400 bad_request); snapshot_id is optional, absent means the currently loaded snapshot, any present raw value (including empty or whitespace) is compared byte-literally without trimming and mismatch is 409 snapshot_mismatch without CURRENT/other-generation fallback; cursor is optional hex-encoded JSON; unknown query extensions are ignored, duplicate prefix/limit/cursor/snapshot_id fields are typed 400 at extraction. Successful files rows are closed four-field rows path,lang,size,mtime read from SQLite/reconstituted snapshot metadata: path is verbatim opaque stored repo-relative UTF-8 string (non-empty; PathDirectoryIndex excludes empty paths) and must byte-literally start with the echoed prefix; lang is opaque SQLite TEXT NOT NULL UTF-8 string; size is u64 from Store::all_files reading SQLite INTEGER i64 and casting to u64 (full 0..=2^64-1 permitted); mtime is signed i64 SQLite captured Unix milliseconds (full i64 permitted). Rows are ordered nondecreasingly by full path UTF-8 bytes ascending, then internal file id ascending (id not exposed): equal/duplicate path rows and identical four-field rows are legal loadable synthetic metadata because files.path is not UNIQUE (only files.path_key and doc_id are unique and Store::all_files does not deduplicate; normal Git/builder paths are unique because builder writes path_key=path), therefore no uniqueItems or strict-order rule exists. Keyset continuation is stateless: after=last_path seeks the first path strictly greater than last_path via upper_bound, so a synthetic duplicate path that straddles a page boundary is skipped by that existing production behavior (documented, not changed here); a valid synthetic cursor whose anchor path does not exist seeks by that anchor. len(files)<=limit; truncated is true iff a (limit+1)-th matching row exists via one lookahead, so truncated=true implies len(files)==limit and non-empty, len(files)<limit implies truncated=false, and exact len==limit may be truncated=false (exact tail) or true; complete=!truncated; next_cursor is non-null iff truncated=true and otherwise null. next_cursor is canonical lowercase even-length hex of compact JSON with closed fields v,snapshot_id,prefix,last_path, where v=1, snapshot_id and prefix equal the response echo, last_path equals the last returned files path (non-empty and starts_with(prefix)); request cursor parsing accepts ASCII lowercase/uppercase hex up to 32 KiB encoded length (32768 hex characters/bytes, decoded JSON up to 16384 bytes; raw length non-empty, even <=32768), serde JSON closed fields with deny_unknown_fields and integer u32 v (v other integer => 400 unsupported_cursor_version; syntax/type/missing/duplicate/unknown/empty-or-oversize/non-hex => 400 invalid_cursor; empty cursor.snapshot_id, empty last_path, prefix >4096 bytes or last_path not starts_with(prefix) => 400 invalid_cursor; cursor snapshot mismatch => 409 snapshot_mismatch; same-pin cursor prefix mismatch => 409 cursor_prefix_mismatch); non-canonical accepted request JSON (uppercase hex, whitespace, reordered keys, Unicode escapes) is allowed by serde and not rewritten. work is a closed six-field object: algorithm is exactly 'sorted_path_prefix_binary_search'; binary_search_probes is the lower_bound/upper_bound binary-search comparison count over the sorted non-empty path list (depends on actual snapshot path count/probe trace, not a cross-version constant); sequential_paths_checked counts sequential candidate path checks including the one lookahead/nonmatching boundary, is at least entries_returned and at most limit+1 and at most entries_returned+1 in loadable snapshots, equals limit+1 when truncated=true, is 0 or 1 for an empty page, and positive sequential requires positive probes; when prefix=='' and complete=true every non-empty PathDirectoryIndex path matches and a complete page can stop only at the array end (no nonmatching boundary or missing-id skip exists), so sequential_paths_checked == len(files); when additionally the request context explicitly omits cursor, binary_search_probes == len(files).bit_length() for empty-prefix complete pages (never applied to continuation/unknown cursor context); paths_accessed equals binary_search_probes + sequential_paths_checked; entries_returned equals len(files); metadata_rows_read is always 0 (no SQL metadata reads). The semantic helper check_files_prefix_data_semantics enforces locally provable shape/UTF-8 encodability (rejecting lone surrogate code points impossible in Rust String/SQLite), safe generation component snapshot_id, prefix UTF-8 byte bound 4096 and request/echo context, file u64/i64 domains, non-empty opaque path/lang, full-path byte starts_with(prefix) and nondecreasing path order with legal duplicates, next_cursor canonical decode/binding and null coupling, len/limit/truncated/complete coupling, and all work invariants; schema encodes only closed shapes, static bounds/patterns, complete=!truncated, truncated<->non-null cursor, empty-files/truncated coupling and next_cursor hex shape. Local checks do NOT authenticate SQLite row provenance, captured size/mtime, actual Git ls-tree paths/blob sizes, K+1 truth when len==limit, exact probe/sequential counts or hidden-id tie order: those require independent raw SQLite files-row oracle plus raw Git ls-tree/blob checks on real clean A/B/C fixtures in FilesPrefixContractHttpSchemaTest, with synthetic injected SQLite metadata (duplicate/empty/control paths, extreme metadata, 10k/100k bounded-seek scale) explicitly distinguished from real Git source files. A POSIX-only real Git/normal-builder regression (path_key==path, no SQLite injection) covers legal control-byte paths whose serde JSON escaping expands a successful page cursor beyond the 32 KiB request cap, making that emitted cursor unreplayable (400 invalid_cursor); this is an existing production defect documented and tested separately, not solved by the output schema, and needs a separate production cursor-format fix. HEAD keeps the existing axum GET fallback (same status/Content-Type/Content-Length, empty body, real handler execution, not 405/zero work); POST/PUT/DELETE/PATCH/OPTIONS are 405; generic worker/storage errors map to sanitized 500 internal; 503 busy uses standard retryable=true error envelope with Retry-After; unreproducible 500 states are not fabricated.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "prefix",
+    "files",
+    "next_cursor",
+    "truncated",
+    "complete",
+    "work"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loaded safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash, backslash, colon or NUL), while legal loaded LF/CR/whitespace generation ids are allowed and never trimmed. Request snapshot_id is optional; absent uses current loaded snapshot, and any present raw value (including empty or whitespace) is compared byte-literally without trimming and mismatch is typed 409 snapshot_mismatch with no fallback."
+    },
+    "prefix": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Literal decoded query prefix echo. May be empty (explicit prefix= is legal and matches every non-empty path); at most 4096 UTF-8 bytes (schema maxLength is only a code-point upper bound, helper enforces bytes and also legal 4096-byte multiline/multibyte cases). No trim, case folding, Unicode normalization, separator completion or wildcard/glob/regex interpretation; NUL/control/space/+/%/*/_/?/backslash/slash/Unicode are ordinary bytes after one form decode (malformed percent remains literal; invalid UTF-8 percent bytes are lossily replaced with U+FFFD by the real extractor, not 400). Missing prefix is 400 bad_request; duplicate prefix is 400 at extraction."
+    },
+    "files": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Raw complete-path UTF-8 byte-prefix matches ordered nondecreasingly by full stored path UTF-8 bytes ascending, with equal paths in internal file-id order (not exposed). Matching is full-path path.starts_with(prefix), never basename/segment/substring; 'a' also matches 'ab'. Duplicate path rows and identical four-field JSON rows are legal loadable synthetic metadata because SQLite files.path is not UNIQUE and Store::all_files does not deduplicate (normal Git/builder paths are unique); no uniqueItems or strict-order rule exists. Empty path rows are excluded by PathDirectoryIndex. Empty array is a legal no-hit or complete-tail result and requires truncated=false, complete=true and next_cursor=null. len(files)<=effective limit (1..=100, default 20); truncated=true requires len(files)==limit and non-empty; exact len==limit permits truncated=false (exact tail) or true (real K+1 lookahead)."
+    },
+    "next_cursor": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 2,
+      "pattern": "^(?:[0-9a-f]{2})+$",
+      "description": "Continuation cursor or null. Server output is lowercase even-length hex of compact JSON with exact fields v=1,snapshot_id,prefix,last_path (struct field order; prefix/snapshot_id bind the response echo; last_path is the last returned files path, non-empty and starts_with(prefix)). Non-null iff truncated=true and complete=false; null iff truncated=false and complete=true. Request cursor parsing accepts lowercase or uppercase ASCII hex up to 32768 encoded characters/bytes (non-empty, even; decoded JSON up to 16384 bytes), serde JSON closed fields with duplicate/unknown/missing/type errors => 400 invalid_cursor, integer u32 v != 1 => 400 unsupported_cursor_version, empty snapshot_id/empty last_path/prefix >4096 bytes/last_path not starts_with(prefix) => 400 invalid_cursor, cursor snapshot mismatch => 409 snapshot_mismatch, same-pin prefix mismatch => 409 cursor_prefix_mismatch. Stateless keyset seek after=last_path via strict > upper_bound; does not validate that last_path exists or authenticate earlier pages, and a nonexistent valid anchor still seeks; synthetic duplicate path rows straddling a page boundary are skipped by this existing production behavior. Request-parser 32 KiB cap does not cap encoded output: a truncated page can emit a canonical >32 KiB next_cursor that the request parser then rejects with 400 invalid_cursor. This is NOT limited to synthetic metadata: real Git/normal-builder POSIX paths with legal control bytes (each control byte expands to six JSON bytes in serde escapes plus repeated prefix/last_path and hex doubling) or manually injected metadata with > ~16 KiB last_path can both trigger it. Emitting the cursor does not make it replayable; the output schema has no maxLength and does NOT solve this existing production defect (a separate production cursor-format fix is needed)."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff at least one additional matching row exists beyond the returned K entries (single K+1 lookahead), which implies len(files)==effective limit and non-empty files; false for empty, len<limit, or exact-K tail. complete is always !truncated and next_cursor is non-null iff truncated."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True iff truncated=false (tail/no-hit page); false iff truncated=true (next_cursor non-null)."
+    },
+    "work": {
+      "$ref": "#/$defs/work",
+      "description": "Closed bounded path-index access work counters, no limit/total/offset or other field. algorithm is sorted_path_prefix_binary_search; binary_search_probes is exact binary-search probes over the sorted non-empty path list (depends on actual path count/probe trace); sequential_paths_checked is candidates checked sequentially (entries_returned <= sequential <= entries_returned+1, sequential <= limit+1, sequential==limit+1 when truncated, 0/1 for empty pages, positive sequential requires positive probes; empty prefix complete page requires sequential_paths_checked == len(files) because every non-empty path matches and complete stops only at array end; when cursor omission is explicit, empty prefix complete requires binary_search_probes == len(files).bit_length(); not applied to continuation/unknown cursor context); paths_accessed == binary_search_probes + sequential_paths_checked; entries_returned == len(files); metadata_rows_read == 0."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": true
+          }
+        },
+        "required": [
+          "complete"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          },
+          "next_cursor": {
+            "const": null
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": false
+          }
+        },
+        "required": [
+          "complete"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": true
+          },
+          "next_cursor": {
+            "type": "string"
+          },
+          "files": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "complete": {
+            "const": false
+          },
+          "next_cursor": {
+            "type": "string"
+          },
+          "files": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": false
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "complete": {
+            "const": true
+          },
+          "next_cursor": {
+            "const": null
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "next_cursor"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": true
+          },
+          "complete": {
+            "const": false
+          },
+          "files": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "next_cursor": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "next_cursor"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          },
+          "complete": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "files": {
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "files"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          },
+          "complete": {
+            "const": true
+          },
+          "next_cursor": {
+            "const": null
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "lang",
+        "size",
+        "mtime"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Stored repo-relative path from SQLite files.path (TEXT NOT NULL), verbatim with original spelling and '/' separators (no trim/case folding/Unicode normalization); opaque stored text with no invented length/CR/LF/NUL restriction beyond non-empty PathDirectoryIndex membership and valid UTF-8 encodability (helper rejects lone surrogates only). Its full UTF-8 bytes must start with the echoed prefix; parent directory prefixes match only when the prefix itself is a byte prefix of the full path. Duplicate rows are legal for loadable synthetic metadata.",
+          "minLength": 1
+        },
+        "lang": {
+          "type": "string",
+          "description": "Stored SQLite files.lang TEXT NOT NULL language string; opaque text including empty/control/CR/LF/NUL permitted (null is not loadable and rejected). Semantic helper requires UTF-8 encodability (rejects lone surrogates only); no builder-only enum or length restriction."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "PathPrefixEntry.size u64 from FileMeta.size: Store::all_files reads SQLite files.size INTEGER as i64 and casts it to u64, so the full u64 range 0..=2^64-1 is representable (negative SQLite i64 values wrap into upper u64 range; normal indexes capture actual byte length bounded by max_file_size)."
+        },
+        "mtime": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Captured SQLite files.mtime read as signed i64 (Unix milliseconds at index time, 0 when unavailable/pre-epoch; not Git commit time and not current disk stat); full SQLite i64 range permitted with no DDL CHECK."
+        }
+      }
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "binary_search_probes",
+        "sequential_paths_checked",
+        "paths_accessed",
+        "entries_returned",
+        "metadata_rows_read"
+      ],
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "const": "sorted_path_prefix_binary_search",
+          "description": "Exact algorithm identifier emitted by PathPrefixWork for raw path-prefix binary-search keyset paging."
+        },
+        "binary_search_probes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Exact path comparisons performed by the lower-bound (or upper_bound after cursor) binary search over the sorted non-empty path list. Depends on actual snapshot path count and probe trace; not a cross-version fixed number. Zero iff path_order is empty (all paths empty/none); a probe count is >0 whenever path list is non-empty. For empty-prefix complete pages with explicitly omitted cursor context, helper proves binary_search_probes == len(files).bit_length(); this equality is not applied to continuation or unknown cursor contexts."
+        },
+        "sequential_paths_checked": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Exact sequential path_order checks after the binary-search position: counts each candidate visited including a nonmatching boundary break or the one K+1 truncation lookahead. In loadable snapshots entries_returned <= sequential_paths_checked <= entries_returned+1; <= limit+1; equals limit+1 when truncated=true; 0 or 1 for an empty page; positive sequential implies positive binary_search_probes. For prefix=='' and complete=true every non-empty path matches and the loop reaches only the path_order array end (no nonmatching boundary or missing-id skip), so sequential_paths_checked == len(files) is locally provable even without an oracle; non-empty prefixes may stop after an extra nonmatching boundary check."
+        },
+        "paths_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Always binary_search_probes + sequential_paths_checked (exact sum; no SQL metadata row reads are counted here)."
+        },
+        "entries_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Always len(files) (0..=limit). No total/offset/limit echo is exposed."
+        },
+        "metadata_rows_read": {
+          "type": "integer",
+          "const": 0,
+          "description": "Always 0: this route serves file metadata from the immutable snapshot FileMeta map and performs zero SQLite metadata row reads."
+        }
+      }
+    }
+  }
+}

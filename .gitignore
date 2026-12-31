@@ -1,0 +1,13 @@
+/target
+/.xref
+/output
+/web/node_modules
+/web/dist
+/web/dist-openxref
+/web/test-results
+/web/playwright-report
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+__pycache__/
+*.pyc

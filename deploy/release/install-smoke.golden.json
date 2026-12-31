@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-install-smoke-golden",
+  "fixture": {
+    "git_commit": "8794072c1698be221ceb1f2dac463b28b5bffa1c",
+    "git_author_name": "OpenXref Smoke",
+    "git_author_email": "smoke@example.invalid",
+    "git_date": "2000-01-01T00:00:00Z",
+    "files": {
+      "README.txt": "OpenXref install smoke fixture.\n",
+      "src/a.c": "int xref_smoke_alpha(void) { return 0; }\nint xref_smoke_use(void) { return xref_smoke_alpha(); }\n"
+    }
+  },
+  "source_revision": {
+    "schema_version": 1,
+    "kind": "git",
+    "status": "clean",
+    "commit": "8794072c1698be221ceb1f2dac463b28b5bffa1c",
+    "observed_head": "8794072c1698be221ceb1f2dac463b28b5bffa1c",
+    "dirty": false,
+    "capture": {
+      "captured_files": 2,
+      "matched_head_blobs": 2,
+      "modified_in_index_count": 0,
+      "untracked_in_index_count": 0,
+      "head_changed_during_capture": false,
+      "worktree_changed_during_capture": false
+    }
+  },
+  "index": {
+    "files": 2,
+    "symbols": 2,
+    "refs": 1
+  },
+  "search": {
+    "query": "xref_smoke_alpha",
+    "expected_complete": true,
+    "expected_truncated": false,
+    "candidate_files": 1,
+    "scanned_files": 1,
+    "hits": [
+      {
+        "path": "src/a.c",
+        "kind": "match",
+        "text": "int xref_smoke_alpha(void) { return 0; }",
+        "start_line": 0,
+        "end_line": 0,
+        "start_byte": 4,
+        "end_byte": 20,
+        "start_character": 4,
+        "end_character": 20,
+        "highlight_start": 4,
+        "highlight_end": 20
+      },
+      {
+        "path": "src/a.c",
+        "kind": "match",
+        "text": "int xref_smoke_use(void) { return xref_smoke_alpha(); }",
+        "start_line": 1,
+        "end_line": 1,
+        "start_byte": 75,
+        "end_byte": 91,
+        "start_character": 34,
+        "end_character": 50,
+        "highlight_start": 34,
+        "highlight_end": 50
+      }
+    ]
+  },
+  "file": {
+    "request": {
+      "path": "src/a.c",
+      "start_line": 0,
+      "end_line": 2
+    },
+    "expected": {
+      "path": "src/a.c",
+      "start_line": 0,
+      "end_line": 2,
+      "total_lines": 3,
+      "lang": "c",
+      "encoding": "utf-8-lossy",
+      "lines": [
+        "int xref_smoke_alpha(void) { return 0; }",
+        "int xref_smoke_use(void) { return xref_smoke_alpha(); }"
+      ]
+    }
+  },
+  "xref": {
+    "points": [
+      {
+        "label": "definition",
+        "path": "src/a.c",
+        "line": 0,
+        "character": 4,
+        "expected": {
+          "status": "resolved",
+          "via_reference": false,
+          "candidate_count": 1,
+          "targets": [
+            {
+              "name": "xref_smoke_alpha",
+              "kind": "function",
+              "role": "definition",
+              "scheme": "l1",
+              "via": null,
+              "origins": ["l1"],
+              "location": {
+                "path": "src/a.c",
+                "start_byte": 4,
+                "end_byte": 20,
+                "start_line": 0,
+                "end_line": 0,
+                "start_character": 4,
+                "end_character": 20
+              },
+              "definition": {
+                "path": "src/a.c",
+                "start_byte": 4,
+                "end_byte": 20,
+                "start_line": 0,
+                "end_line": 0,
+                "start_character": 4,
+                "end_character": 20,
+                "role": "definition",
+                "origins": ["l1"]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "label": "reference",
+        "path": "src/a.c",
+        "line": 1,
+        "character": 34,
+        "expected": {
+          "status": "resolved",
+          "via_reference": true,
+          "candidate_count": 1,
+          "targets": [
+            {
+              "name": "xref_smoke_alpha",
+              "kind": "function",
+              "role": "definition",
+              "scheme": "l1",
+              "via": null,
+              "origins": ["l1"],
+              "location": {
+                "path": "src/a.c",
+                "start_byte": 4,
+                "end_byte": 20,
+                "start_line": 0,
+                "end_line": 0,
+                "start_character": 4,
+                "end_character": 20
+              },
+              "definition": {
+                "path": "src/a.c",
+                "start_byte": 4,
+                "end_byte": 20,
+                "start_line": 0,
+                "end_line": 0,
+                "start_character": 4,
+                "end_character": 20,
+                "role": "definition",
+                "origins": ["l1"]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "stats": {
+    "files": 2,
+    "indexed_files": 2,
+    "symbols": 2,
+    "refs": 1
+  }
+}

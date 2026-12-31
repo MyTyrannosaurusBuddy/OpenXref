@@ -1,0 +1,959 @@
+{
+  "schema": "openxref-agent-context-projection-feasibility-v1",
+  "ok": true,
+  "status": "success",
+  "source": {
+    "workflow_report": "docs/data/agent-workflow-ab-linux-v6.12-06ac8ac.results.json",
+    "tasks_manifest": "tools/agent-workflow-ab.tasks.json",
+    "corpus_manifest": "docs/data/linux-v6.12-sched.manifest.json",
+    "workflow_report_schema": "openxref-agent-workflow-ab-benchmark-v2",
+    "workflow_report_canonical_sha256": "c8c01055e52e4193da0ab2261d3abe0ef3c2a0a3b344f0613cf7b03eaeb36333",
+    "tasks_manifest_canonical_sha256": "d635a42c9ac6ed57f0467b0ddcfffdeecf2aeb75f0d4f81e943e9d6bca7a18d0",
+    "corpus_manifest_canonical_sha256": "a4655bccaee5294b7deafce493bf10d6f0d705464a7374528b68bd9db0fa96d1",
+    "pin_a": "gen-1798609462259",
+    "pin_b": "gen-1798609464966",
+    "raw_response_bodies_count": 12,
+    "raw_response_body_hashes": {
+      "0725c585d4ab6536b7a0c818abe37855e9665163be199f5ccaf014c8bb160cbe": "0725c585d4ab6536b7a0c818abe37855e9665163be199f5ccaf014c8bb160cbe",
+      "257749b0d620bb5803f753bdde7d7f49730935bef4e89a782872e269dbd811be": "257749b0d620bb5803f753bdde7d7f49730935bef4e89a782872e269dbd811be",
+      "28efc03690d1632605d74a8c9dedce94814dc21d302899d0e44bd5bebd90650e": "28efc03690d1632605d74a8c9dedce94814dc21d302899d0e44bd5bebd90650e",
+      "363f2844865b0c4196cdab32ae71e186ddf338584af11559d3f0e972cd3c4e06": "363f2844865b0c4196cdab32ae71e186ddf338584af11559d3f0e972cd3c4e06",
+      "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822": "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822",
+      "6a828950a67522227457996196b3e6eeda814e8a8d4e81e68d0cce559046625b": "6a828950a67522227457996196b3e6eeda814e8a8d4e81e68d0cce559046625b",
+      "6e58b2a1817d1199b4b54b954002345df71487cca283240715e954324fc20909": "6e58b2a1817d1199b4b54b954002345df71487cca283240715e954324fc20909",
+      "6f63cf524283731fe369d999aa718e90779391365108305d7847825f99303495": "6f63cf524283731fe369d999aa718e90779391365108305d7847825f99303495",
+      "851b358b368afb85d573e6b6086864174e299571f2e318a08eb46113defc8f00": "851b358b368afb85d573e6b6086864174e299571f2e318a08eb46113defc8f00",
+      "8aae06551862a5b295065080c16d0ed3fc3abb80bc4af5f4fa2f8a9de00b42a9": "8aae06551862a5b295065080c16d0ed3fc3abb80bc4af5f4fa2f8a9de00b42a9",
+      "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982": "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982",
+      "a3b9f4fe93887ce2aa80b0d35591ab0f0774655dbef8fea3638ffe796a9a000b": "a3b9f4fe93887ce2aa80b0d35591ab0f0774655dbef8fea3638ffe796a9a000b"
+    },
+    "raw_response_body_bytes": {
+      "0725c585d4ab6536b7a0c818abe37855e9665163be199f5ccaf014c8bb160cbe": 496,
+      "257749b0d620bb5803f753bdde7d7f49730935bef4e89a782872e269dbd811be": 1983,
+      "28efc03690d1632605d74a8c9dedce94814dc21d302899d0e44bd5bebd90650e": 1466,
+      "363f2844865b0c4196cdab32ae71e186ddf338584af11559d3f0e972cd3c4e06": 1398,
+      "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822": 2614,
+      "6a828950a67522227457996196b3e6eeda814e8a8d4e81e68d0cce559046625b": 225,
+      "6e58b2a1817d1199b4b54b954002345df71487cca283240715e954324fc20909": 1677,
+      "6f63cf524283731fe369d999aa718e90779391365108305d7847825f99303495": 343,
+      "851b358b368afb85d573e6b6086864174e299571f2e318a08eb46113defc8f00": 1069,
+      "8aae06551862a5b295065080c16d0ed3fc3abb80bc4af5f4fa2f8a9de00b42a9": 544,
+      "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982": 2595,
+      "a3b9f4fe93887ce2aa80b0d35591ab0f0774655dbef8fea3638ffe796a9a000b": 961
+    },
+    "raw_source_report_unmodified_by_tool": true,
+    "tasks_oracle_sha256": {
+      "search_select_file_xref": "be20397b58d1d7652c3b877e3f8725e5a850d38549a670563b51a9bae8b68ef7",
+      "prefix_location_file_refs_exact_pages": "927c6d7a1fc97e128c8a31108a1181ed4af4296f8b02530466992f45b0928fd4"
+    }
+  },
+  "contracts": {
+    "fields_v1": {
+      "mode": "fields_v1",
+      "default_off": true,
+      "supported_item_kinds": [
+        "file",
+        "xref",
+        "refs",
+        "symbol_location"
+      ],
+      "identity_validation": "supported success item kinds are file/xref/refs/symbol_location; every success item.data must contain a non-empty string snapshot_id equal to the validated envelope/expected pin; missing/null/wrong-type/mismatch, unsupported item kinds and missing required provenance fail closed typed in project and reconstruct; reconstruction never masks missing or mismatched source identity",
+      "opt_in_request": {
+        "target": "POST /api/v1/context",
+        "field": "projection",
+        "value": "fields_v1",
+        "encoding": "canonical compact JSON POST body; existing snapshot_id/items unchanged; projection member added",
+        "counting": "request body bytes include the added projection request parameter; response bytes include projected response encoding and recomputed response_bytes"
+      },
+      "safe_dedup": [
+        {
+          "id": "item_data_snapshot_id",
+          "target": "context item success data",
+          "condition": "data.snapshot_id == envelope.snapshot_id",
+          "remove": [
+            "snapshot_id"
+          ],
+          "reconstruct": "restore snapshot_id from envelope snapshot_id"
+        },
+        {
+          "id": "xref_definitions_array",
+          "target": "kind=xref target",
+          "condition": "definitions is a singleton array exactly equal to definition",
+          "remove": [
+            "definitions"
+          ],
+          "reconstruct": "definitions=[definition]"
+        },
+        {
+          "id": "xref_locations_array",
+          "target": "kind=xref target",
+          "condition": "locations is a singleton array exactly equal to definition",
+          "remove": [
+            "locations"
+          ],
+          "reconstruct": "locations=[definition]"
+        }
+      ],
+      "explicit_omissions": [
+        {
+          "path": "xref.refs_endpoint",
+          "reason": "caller explicitly opts into omitting the refs routing convenience pointer; not required evidence or provenance"
+        },
+        {
+          "path": "xref.refs_for",
+          "reason": "caller explicitly opts into omitting the duplicate refs convenience pointer; primary_symbol_id and target symbol_id remain"
+        }
+      ],
+      "preserved": [
+        "context envelope schema_version/snapshot_id/complete/partial_reason/limit_status/work/budget; response_bytes is recomputed to the projected actual byte length",
+        "item wrapper index/kind/ok and typed error object; errors are never converted to success or projected",
+        "all source evidence lines, path, 0-based UTF-16/byte coordinates, lang/encoding",
+        "symbol identity name/kind/scheme/symbol_id/role, origins, confidence/confidence_scope, raw_symbol, rank, via, definition",
+        "refs exact_path/limit/origin/complete/terminal/evidence_complete/evidence_budget_reached/partial_reason/requested_symbol_id, references/evidence/origins/untargeted_origins and the exact real next_cursor continuation",
+        "symbol_location container/kind/lang/location/symbol_id/name/scheme/status",
+        "budget/work partition counts, file_bytes_read, per-item work and limit_status"
+      ],
+      "reconstruction_contract": "safe dedup fields are deterministically reconstructed from retained fields; explicit omissions are declared and verified as non-required convenience fields; no custom compression or alternate wire encoding is used.",
+      "backward_compatibility": "default responses unchanged; opt-in mode only; not implemented in production by this study"
+    },
+    "compact_evidence_v1": {
+      "mode": "compact_evidence_v1",
+      "default_off": true,
+      "supported_item_kinds": [
+        "file",
+        "xref",
+        "refs",
+        "symbol_location"
+      ],
+      "identity_validation": "supported success item kinds are file/xref/refs/symbol_location; every success item.data must contain a non-empty string snapshot_id equal to the validated envelope/expected pin; missing/null/wrong-type/mismatch, unsupported item kinds and missing required provenance fail closed typed in project and reconstruct; reconstruction never masks missing or mismatched source identity",
+      "opt_in_request": {
+        "target": "POST /api/v1/context",
+        "field": "projection",
+        "value": "compact_evidence_v1",
+        "encoding": "canonical compact JSON POST body; existing snapshot_id/items unchanged; projection member added",
+        "counting": "request body bytes include the added projection request parameter; response bytes include projected response encoding and recomputed response_bytes"
+      },
+      "safe_dedup": [
+        {
+          "id": "item_data_snapshot_id",
+          "target": "context item success data",
+          "condition": "data.snapshot_id == envelope.snapshot_id",
+          "remove": [
+            "snapshot_id"
+          ],
+          "reconstruct": "restore snapshot_id from envelope snapshot_id"
+        },
+        {
+          "id": "xref_definitions_array",
+          "target": "kind=xref target",
+          "condition": "definitions is a singleton array exactly equal to definition",
+          "remove": [
+            "definitions"
+          ],
+          "reconstruct": "definitions=[definition]"
+        },
+        {
+          "id": "xref_locations_array",
+          "target": "kind=xref target",
+          "condition": "locations is a singleton array exactly equal to definition",
+          "remove": [
+            "locations"
+          ],
+          "reconstruct": "locations=[definition]"
+        },
+        {
+          "id": "refs_duplicate_summary_scalars",
+          "target": "kind=refs references[]",
+          "condition": "refs item has evidence_complete=true, evidence_budget_reached=false, partial_reason=null, and is either complete=true or a real non-terminal continuation with preserved string next_cursor; each reference has exactly one resolved primary tuple; via_alias=false; origins == [evidence.origin] single origin; untargeted_origins=[]; primary_conflict=false; primary_is_final=true; evidence_partial=false; partial_reason=null; candidates_truncated=false; status=resolved; relation=primary; and each listed scalar equals the corresponding tuple field",
+          "remove": [
+            "status",
+            "relation",
+            "confidence",
+            "confidence_scope",
+            "target_rank",
+            "target_symbol_id"
+          ],
+          "reconstruct": "copy omitted summary scalars from the single resolved primary evidence tuple (rank->target_rank); any alias/multi-origin/untargeted/conflict/partial/mixed reference keeps all summary scalars and full evidence untouched"
+        }
+      ],
+      "explicit_omissions": [
+        {
+          "path": "xref.refs_endpoint",
+          "reason": "caller explicitly opts into omitting the refs routing convenience pointer; not required evidence or provenance"
+        },
+        {
+          "path": "xref.refs_for",
+          "reason": "caller explicitly opts into omitting the duplicate refs convenience pointer; primary_symbol_id and target symbol_id remain"
+        }
+      ],
+      "preserved": [
+        "context envelope schema_version/snapshot_id/complete/partial_reason/limit_status/work/budget; response_bytes recomputed to projected bytes",
+        "item wrapper index/kind/ok and typed error object",
+        "file lines/path/coords/lang/encoding and symbol_location full identity/coords",
+        "xref target identity, origins, confidence/confidence_scope, definition, raw_symbol, rank, via and full evidence",
+        "refs full evidence array (all origins/ranks/confidences/target ids), origins/untargeted_origins/primary_conflict/primary_is_final/partial flags, multi-origin scalars, exact next_cursor and continuation fields",
+        "budget/work partition counts, file_bytes_read, per-item work and limit_status"
+      ],
+      "reconstruction_contract": "single resolved-primary non-alias single-origin non-conflict non-partial evidence tuple redundant refs summary scalars are deterministically reconstructed from the retained full evidence tuple only when the refs item is evidence-complete, not budget-reached/partial, and either complete or a real non-terminal continuation with next_cursor; alias/untargeted/multi-origin/multi-tuple/conflicting/partial references are never trimmed; xref/file snapshot_id and duplicate xref arrays reconstruct exactly; no custom compression or dictionary encoding.",
+      "backward_compatibility": "default responses unchanged; opt-in mode only; not implemented in production by this study"
+    }
+  },
+  "equivalence": {
+    "context_item_data_vs_get": [
+      {
+        "task": "search_select_file_xref",
+        "context_step": "context_file_xref",
+        "item_index": 0,
+        "kind": "file",
+        "context_body_sha256": "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982",
+        "item_data_sha256": "8aae06551862a5b295065080c16d0ed3fc3abb80bc4af5f4fa2f8a9de00b42a9",
+        "item_data_bytes": 544,
+        "get_step": "file",
+        "get_body_sha256": "8aae06551862a5b295065080c16d0ed3fc3abb80bc4af5f4fa2f8a9de00b42a9",
+        "get_body_bytes": 544,
+        "equal_bytes": true,
+        "equal_sha256": true
+      },
+      {
+        "task": "search_select_file_xref",
+        "context_step": "context_file_xref",
+        "item_index": 1,
+        "kind": "xref",
+        "context_body_sha256": "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982",
+        "item_data_sha256": "363f2844865b0c4196cdab32ae71e186ddf338584af11559d3f0e972cd3c4e06",
+        "item_data_bytes": 1398,
+        "get_step": "xref",
+        "get_body_sha256": "363f2844865b0c4196cdab32ae71e186ddf338584af11559d3f0e972cd3c4e06",
+        "get_body_bytes": 1398,
+        "equal_bytes": true,
+        "equal_sha256": true
+      },
+      {
+        "task": "prefix_location_file_refs_exact_pages",
+        "context_step": "context_symbol_location",
+        "item_index": 0,
+        "kind": "symbol_location",
+        "context_body_sha256": "a3b9f4fe93887ce2aa80b0d35591ab0f0774655dbef8fea3638ffe796a9a000b",
+        "item_data_sha256": "6f63cf524283731fe369d999aa718e90779391365108305d7847825f99303495",
+        "item_data_bytes": 343,
+        "get_step": "location",
+        "get_body_sha256": "6f63cf524283731fe369d999aa718e90779391365108305d7847825f99303495",
+        "get_body_bytes": 343,
+        "equal_bytes": true,
+        "equal_sha256": true
+      },
+      {
+        "task": "prefix_location_file_refs_exact_pages",
+        "context_step": "context_file_refs_page1",
+        "item_index": 0,
+        "kind": "file",
+        "context_body_sha256": "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822",
+        "item_data_sha256": "0725c585d4ab6536b7a0c818abe37855e9665163be199f5ccaf014c8bb160cbe",
+        "item_data_bytes": 496,
+        "get_step": "file",
+        "get_body_sha256": "0725c585d4ab6536b7a0c818abe37855e9665163be199f5ccaf014c8bb160cbe",
+        "get_body_bytes": 496,
+        "equal_bytes": true,
+        "equal_sha256": true
+      },
+      {
+        "task": "prefix_location_file_refs_exact_pages",
+        "context_step": "context_file_refs_page1",
+        "item_index": 1,
+        "kind": "refs",
+        "context_body_sha256": "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822",
+        "item_data_sha256": "28efc03690d1632605d74a8c9dedce94814dc21d302899d0e44bd5bebd90650e",
+        "item_data_bytes": 1466,
+        "get_step": "refs_page1",
+        "get_body_sha256": "28efc03690d1632605d74a8c9dedce94814dc21d302899d0e44bd5bebd90650e",
+        "get_body_bytes": 1466,
+        "equal_bytes": true,
+        "equal_sha256": true
+      },
+      {
+        "task": "prefix_location_file_refs_exact_pages",
+        "context_step": "context_refs_page2",
+        "item_index": 0,
+        "kind": "refs",
+        "context_body_sha256": "6e58b2a1817d1199b4b54b954002345df71487cca283240715e954324fc20909",
+        "item_data_sha256": "851b358b368afb85d573e6b6086864174e299571f2e318a08eb46113defc8f00",
+        "item_data_bytes": 1069,
+        "get_step": "refs_page2",
+        "get_body_sha256": "851b358b368afb85d573e6b6086864174e299571f2e318a08eb46113defc8f00",
+        "get_body_bytes": 1069,
+        "equal_bytes": true,
+        "equal_sha256": true
+      }
+    ],
+    "all_equal": true,
+    "checked_unique_pairs": 6
+  },
+  "byte_decomposition": {
+    "tasks": {
+      "search_select_file_xref": {
+        "workflow": {
+          "repeats_checked": 20,
+          "all_repeats_identical": true,
+          "plain_get": {
+            "request_body_bytes": 0,
+            "response_body_bytes": 3925,
+            "total_body_bytes": 3925
+          },
+          "existing_context": {
+            "request_body_bytes": 196,
+            "response_body_bytes": 4578,
+            "total_body_bytes": 4774,
+            "context_batches": [
+              {
+                "step": "context_file_xref",
+                "original_response_sha256": "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982",
+                "request_body_sha256": "11c493064dfa9945aa611283ae34fe1d54fa9a28c808bdb10fe6d20a77de7d88",
+                "request_body_bytes": 196,
+                "response_body_bytes": 2595,
+                "data_bytes": 1942,
+                "item_wrapper_and_framing_bytes": 97,
+                "work_serialized_bytes": 374,
+                "envelope_other_bytes": 182,
+                "work_removal_delta_bytes": 375,
+                "hypothetical_without_work_response_bytes": 2220
+              }
+            ],
+            "data_bytes_total": 1942,
+            "item_wrapper_and_framing_bytes_total": 97,
+            "work_serialized_bytes_total": 374,
+            "envelope_other_bytes_total": 182,
+            "work_removal_delta_bytes_total": 375,
+            "response_bytes_delta_vs_get": 653,
+            "total_body_bytes_delta_vs_get": 849,
+            "response_bytes_delta_after_work_removal_vs_get": 278,
+            "total_body_bytes_delta_after_work_removal_vs_get": 474,
+            "work_removal_alone_offsets_response_delta": false,
+            "work_removal_alone_offsets_total_body_delta": false
+          }
+        },
+        "candidates": {
+          "fields_v1": {
+            "request_body_bytes": 221,
+            "response_body_bytes": 3965,
+            "total_body_bytes": 4186,
+            "phase1_get_response_bytes": 1983,
+            "context_batches": [
+              {
+                "step": "context_file_xref",
+                "projection_field": "fields_v1",
+                "original_response_sha256": "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982",
+                "original_response_bytes": 2595,
+                "projected_response_sha256": "5c5ab5f5babc53242bcacfaf55b3d16b58f1bbd857cbfae709897811bf97bd9e",
+                "projected_response_bytes": 1982,
+                "original_request_sha256": "11c493064dfa9945aa611283ae34fe1d54fa9a28c808bdb10fe6d20a77de7d88",
+                "original_request_bytes": 196,
+                "projected_request_sha256": "d0d3e0608e1dbe277c2f42c02596c29c06cacf071b26d4673cad6b1d6812ed74",
+                "projected_request_bytes": 221,
+                "response_delta_vs_original_context": -613,
+                "request_delta_vs_original_context": 25,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id",
+                  "xref_definitions_array",
+                  "xref_locations_array"
+                ],
+                "explicit_omissions_applied": [
+                  "xref.refs_endpoint",
+                  "xref.refs_for"
+                ],
+                "projection_contract": "fields_v1"
+              }
+            ],
+            "response_bytes_delta_vs_get": 40,
+            "response_body_bytes_delta_vs_get": 40,
+            "total_body_bytes_delta_vs_get": 261,
+            "response_bytes_delta_vs_context": -613,
+            "response_body_bytes_delta_vs_context": -613,
+            "total_body_bytes_delta_vs_context": -588,
+            "response_body_bytes_saving_vs_context": 613,
+            "total_body_bytes_saving_vs_context": 588,
+            "evidence_equivalence": {
+              "all_checks_passed": true,
+              "checks": [
+                {
+                  "id": "safe_reconstruction_equal",
+                  "matched": true
+                },
+                {
+                  "id": "envelope_work_and_limits_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "items_wrappers_and_errors_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "provenance_confidence_origins_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "budget_work_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_preserved_in_projected_bodies",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_unchanged_and_derived_without_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_search_body_unchanged",
+                  "matched": true
+                },
+                {
+                  "id": "search_hits_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "file_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "xref_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_and_continuation_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "task_oracle_evidence_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "candidate_derivation_without_oracle",
+                  "matched": true
+                }
+              ],
+              "safe_reconstruction_equal": true,
+              "envelope_work_and_limits_preserved": true,
+              "items_wrappers_and_errors_preserved": true,
+              "provenance_confidence_origins_preserved": true,
+              "refs_cursor_and_continuation_preserved": true,
+              "task_oracle_evidence_preserved": true,
+              "candidate_derivation_without_oracle": true
+            }
+          },
+          "compact_evidence_v1": {
+            "request_body_bytes": 231,
+            "response_body_bytes": 3965,
+            "total_body_bytes": 4196,
+            "phase1_get_response_bytes": 1983,
+            "context_batches": [
+              {
+                "step": "context_file_xref",
+                "projection_field": "compact_evidence_v1",
+                "original_response_sha256": "a223b698c9a7c1c8698c849048e3119db70951af3cfcba86828e8871b0897982",
+                "original_response_bytes": 2595,
+                "projected_response_sha256": "5c5ab5f5babc53242bcacfaf55b3d16b58f1bbd857cbfae709897811bf97bd9e",
+                "projected_response_bytes": 1982,
+                "original_request_sha256": "11c493064dfa9945aa611283ae34fe1d54fa9a28c808bdb10fe6d20a77de7d88",
+                "original_request_bytes": 196,
+                "projected_request_sha256": "031693246fc5d4ca51185b78d83c718d569a8b0c55190e974c951e4781df67a3",
+                "projected_request_bytes": 231,
+                "response_delta_vs_original_context": -613,
+                "request_delta_vs_original_context": 35,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id",
+                  "xref_definitions_array",
+                  "xref_locations_array"
+                ],
+                "explicit_omissions_applied": [
+                  "xref.refs_endpoint",
+                  "xref.refs_for"
+                ],
+                "projection_contract": "compact_evidence_v1"
+              }
+            ],
+            "response_bytes_delta_vs_get": 40,
+            "response_body_bytes_delta_vs_get": 40,
+            "total_body_bytes_delta_vs_get": 271,
+            "response_bytes_delta_vs_context": -613,
+            "response_body_bytes_delta_vs_context": -613,
+            "total_body_bytes_delta_vs_context": -578,
+            "response_body_bytes_saving_vs_context": 613,
+            "total_body_bytes_saving_vs_context": 578,
+            "evidence_equivalence": {
+              "all_checks_passed": true,
+              "checks": [
+                {
+                  "id": "safe_reconstruction_equal",
+                  "matched": true
+                },
+                {
+                  "id": "envelope_work_and_limits_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "items_wrappers_and_errors_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "provenance_confidence_origins_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "budget_work_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_preserved_in_projected_bodies",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_unchanged_and_derived_without_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_search_body_unchanged",
+                  "matched": true
+                },
+                {
+                  "id": "search_hits_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "file_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "xref_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_and_continuation_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "task_oracle_evidence_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "candidate_derivation_without_oracle",
+                  "matched": true
+                }
+              ],
+              "safe_reconstruction_equal": true,
+              "envelope_work_and_limits_preserved": true,
+              "items_wrappers_and_errors_preserved": true,
+              "provenance_confidence_origins_preserved": true,
+              "refs_cursor_and_continuation_preserved": true,
+              "task_oracle_evidence_preserved": true,
+              "candidate_derivation_without_oracle": true
+            }
+          }
+        }
+      },
+      "prefix_location_file_refs_exact_pages": {
+        "workflow": {
+          "repeats_checked": 20,
+          "all_repeats_identical": true,
+          "plain_get": {
+            "request_body_bytes": 0,
+            "response_body_bytes": 3599,
+            "total_body_bytes": 3599
+          },
+          "existing_context": {
+            "request_body_bytes": 865,
+            "response_body_bytes": 5477,
+            "total_body_bytes": 6342,
+            "context_batches": [
+              {
+                "step": "context_symbol_location",
+                "original_response_sha256": "a3b9f4fe93887ce2aa80b0d35591ab0f0774655dbef8fea3638ffe796a9a000b",
+                "request_body_sha256": "9c389c2155e83908d4ec45cfa8064becffb37ca236af646af228a6fccf83df8b",
+                "request_body_bytes": 89,
+                "response_body_bytes": 961,
+                "data_bytes": 343,
+                "item_wrapper_and_framing_bytes": 64,
+                "work_serialized_bytes": 373,
+                "envelope_other_bytes": 181,
+                "work_removal_delta_bytes": 374,
+                "hypothetical_without_work_response_bytes": 587
+              },
+              {
+                "step": "context_file_refs_page1",
+                "original_response_sha256": "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822",
+                "request_body_sha256": "ccd56baf6ee183860ec76e22c119452b07fbcc149dc2b5198dfadc8c51ce2a71",
+                "request_body_bytes": 226,
+                "response_body_bytes": 2614,
+                "data_bytes": 1962,
+                "item_wrapper_and_framing_bytes": 97,
+                "work_serialized_bytes": 373,
+                "envelope_other_bytes": 182,
+                "work_removal_delta_bytes": 374,
+                "hypothetical_without_work_response_bytes": 2240
+              },
+              {
+                "step": "context_refs_page2",
+                "original_response_sha256": "6e58b2a1817d1199b4b54b954002345df71487cca283240715e954324fc20909",
+                "request_body_sha256": "05eabd8040fbc3ae37aee7f171279adc8db2acfa9742c394dc49a62ef071fb6a",
+                "request_body_bytes": 550,
+                "response_body_bytes": 1677,
+                "data_bytes": 1069,
+                "item_wrapper_and_framing_bytes": 53,
+                "work_serialized_bytes": 373,
+                "envelope_other_bytes": 182,
+                "work_removal_delta_bytes": 374,
+                "hypothetical_without_work_response_bytes": 1303
+              }
+            ],
+            "data_bytes_total": 3374,
+            "item_wrapper_and_framing_bytes_total": 214,
+            "work_serialized_bytes_total": 1119,
+            "envelope_other_bytes_total": 545,
+            "work_removal_delta_bytes_total": 1122,
+            "response_bytes_delta_vs_get": 1878,
+            "total_body_bytes_delta_vs_get": 2743,
+            "response_bytes_delta_after_work_removal_vs_get": 756,
+            "total_body_bytes_delta_after_work_removal_vs_get": 1621,
+            "work_removal_alone_offsets_response_delta": false,
+            "work_removal_alone_offsets_total_body_delta": false
+          }
+        },
+        "candidates": {
+          "fields_v1": {
+            "request_body_bytes": 940,
+            "response_body_bytes": 5341,
+            "total_body_bytes": 6281,
+            "phase1_get_response_bytes": 225,
+            "context_batches": [
+              {
+                "step": "context_symbol_location",
+                "projection_field": "fields_v1",
+                "original_response_sha256": "a3b9f4fe93887ce2aa80b0d35591ab0f0774655dbef8fea3638ffe796a9a000b",
+                "original_response_bytes": 961,
+                "projected_response_sha256": "f4a4c057ab53fa6587e795d578bcd3208d3f86fe14ac76edcd0b1a2b48d92861",
+                "projected_response_bytes": 927,
+                "original_request_sha256": "9c389c2155e83908d4ec45cfa8064becffb37ca236af646af228a6fccf83df8b",
+                "original_request_bytes": 89,
+                "projected_request_sha256": "94e8a88e14e7f2330ef50b53323976af1e8fb85c8a04a1015ecacf29709ab4d6",
+                "projected_request_bytes": 114,
+                "response_delta_vs_original_context": -34,
+                "request_delta_vs_original_context": 25,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id"
+                ],
+                "explicit_omissions_applied": [],
+                "projection_contract": "fields_v1"
+              },
+              {
+                "step": "context_file_refs_page1",
+                "projection_field": "fields_v1",
+                "original_response_sha256": "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822",
+                "original_response_bytes": 2614,
+                "projected_response_sha256": "4acb2e903480b6a75ea1eb59356ee1f2802dc2a2db6b9d057ff5c88b2bf9b1eb",
+                "projected_response_bytes": 2546,
+                "original_request_sha256": "ccd56baf6ee183860ec76e22c119452b07fbcc149dc2b5198dfadc8c51ce2a71",
+                "original_request_bytes": 226,
+                "projected_request_sha256": "af72c0e3b47a3867c1f20784bf2d864671429469d0864f587eae6f151dd063dd",
+                "projected_request_bytes": 251,
+                "response_delta_vs_original_context": -68,
+                "request_delta_vs_original_context": 25,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id"
+                ],
+                "explicit_omissions_applied": [],
+                "projection_contract": "fields_v1"
+              },
+              {
+                "step": "context_refs_page2",
+                "projection_field": "fields_v1",
+                "original_response_sha256": "6e58b2a1817d1199b4b54b954002345df71487cca283240715e954324fc20909",
+                "original_response_bytes": 1677,
+                "projected_response_sha256": "b3ba356e5af355b4c61753043ee631fd900a22f38d355d91601f3ef46fbb2e08",
+                "projected_response_bytes": 1643,
+                "original_request_sha256": "05eabd8040fbc3ae37aee7f171279adc8db2acfa9742c394dc49a62ef071fb6a",
+                "original_request_bytes": 550,
+                "projected_request_sha256": "ebf61bc49cd1bf451e7885077068cb1a6524935381458a755b93e6f71a9da2d2",
+                "projected_request_bytes": 575,
+                "response_delta_vs_original_context": -34,
+                "request_delta_vs_original_context": 25,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id"
+                ],
+                "explicit_omissions_applied": [],
+                "projection_contract": "fields_v1"
+              }
+            ],
+            "response_bytes_delta_vs_get": 1742,
+            "response_body_bytes_delta_vs_get": 1742,
+            "total_body_bytes_delta_vs_get": 2682,
+            "response_bytes_delta_vs_context": -136,
+            "response_body_bytes_delta_vs_context": -136,
+            "total_body_bytes_delta_vs_context": -61,
+            "response_body_bytes_saving_vs_context": 136,
+            "total_body_bytes_saving_vs_context": 61,
+            "evidence_equivalence": {
+              "all_checks_passed": true,
+              "checks": [
+                {
+                  "id": "safe_reconstruction_equal",
+                  "matched": true
+                },
+                {
+                  "id": "envelope_work_and_limits_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "items_wrappers_and_errors_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "provenance_confidence_origins_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "budget_work_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_preserved_in_projected_bodies",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_unchanged_and_derived_without_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_prefix_body_unchanged",
+                  "matched": true
+                },
+                {
+                  "id": "location_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "file_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "refs_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "refs_real_continuation_cursor_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_and_continuation_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "task_oracle_evidence_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "candidate_derivation_without_oracle",
+                  "matched": true
+                }
+              ],
+              "safe_reconstruction_equal": true,
+              "envelope_work_and_limits_preserved": true,
+              "items_wrappers_and_errors_preserved": true,
+              "provenance_confidence_origins_preserved": true,
+              "refs_cursor_and_continuation_preserved": true,
+              "task_oracle_evidence_preserved": true,
+              "candidate_derivation_without_oracle": true
+            }
+          },
+          "compact_evidence_v1": {
+            "request_body_bytes": 970,
+            "response_body_bytes": 5071,
+            "total_body_bytes": 6041,
+            "phase1_get_response_bytes": 225,
+            "context_batches": [
+              {
+                "step": "context_symbol_location",
+                "projection_field": "compact_evidence_v1",
+                "original_response_sha256": "a3b9f4fe93887ce2aa80b0d35591ab0f0774655dbef8fea3638ffe796a9a000b",
+                "original_response_bytes": 961,
+                "projected_response_sha256": "f4a4c057ab53fa6587e795d578bcd3208d3f86fe14ac76edcd0b1a2b48d92861",
+                "projected_response_bytes": 927,
+                "original_request_sha256": "9c389c2155e83908d4ec45cfa8064becffb37ca236af646af228a6fccf83df8b",
+                "original_request_bytes": 89,
+                "projected_request_sha256": "0de904fe211a3c2dd7a97adfc91e53e97fad6bee3222aa6ebbb64f887791e02e",
+                "projected_request_bytes": 124,
+                "response_delta_vs_original_context": -34,
+                "request_delta_vs_original_context": 35,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id"
+                ],
+                "explicit_omissions_applied": [],
+                "projection_contract": "compact_evidence_v1"
+              },
+              {
+                "step": "context_file_refs_page1",
+                "projection_field": "compact_evidence_v1",
+                "original_response_sha256": "5539214a2fd402746b45c6cd89cadf2b68bbfe3ee3845c71c8a17f4f10bb8822",
+                "original_response_bytes": 2614,
+                "projected_response_sha256": "b0cc990ff709188b5c7eaaf038f3ffa740016eb165ceee3be447f938765be076",
+                "projected_response_bytes": 2411,
+                "original_request_sha256": "ccd56baf6ee183860ec76e22c119452b07fbcc149dc2b5198dfadc8c51ce2a71",
+                "original_request_bytes": 226,
+                "projected_request_sha256": "e5791a8e4b3dbac26cc7a3e552486072e3a826790def3b4f77fe28e35ec2851e",
+                "projected_request_bytes": 261,
+                "response_delta_vs_original_context": -203,
+                "request_delta_vs_original_context": 35,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id",
+                  "refs_duplicate_summary_scalars"
+                ],
+                "explicit_omissions_applied": [],
+                "projection_contract": "compact_evidence_v1"
+              },
+              {
+                "step": "context_refs_page2",
+                "projection_field": "compact_evidence_v1",
+                "original_response_sha256": "6e58b2a1817d1199b4b54b954002345df71487cca283240715e954324fc20909",
+                "original_response_bytes": 1677,
+                "projected_response_sha256": "dde96abd33cacc16b79d51312d7d42f3351ce17892f25ff52f4753003d88c6f5",
+                "projected_response_bytes": 1508,
+                "original_request_sha256": "05eabd8040fbc3ae37aee7f171279adc8db2acfa9742c394dc49a62ef071fb6a",
+                "original_request_bytes": 550,
+                "projected_request_sha256": "63a7b01fe622f7207d05fb1066411b3a48195aa14622cfcc34c4b1c69544bed3",
+                "projected_request_bytes": 585,
+                "response_delta_vs_original_context": -169,
+                "request_delta_vs_original_context": 35,
+                "safe_dedup_fields_removed": [
+                  "item_data_snapshot_id",
+                  "refs_duplicate_summary_scalars"
+                ],
+                "explicit_omissions_applied": [],
+                "projection_contract": "compact_evidence_v1"
+              }
+            ],
+            "response_bytes_delta_vs_get": 1472,
+            "response_body_bytes_delta_vs_get": 1472,
+            "total_body_bytes_delta_vs_get": 2442,
+            "response_bytes_delta_vs_context": -406,
+            "response_body_bytes_delta_vs_context": -406,
+            "total_body_bytes_delta_vs_context": -301,
+            "response_body_bytes_saving_vs_context": 406,
+            "total_body_bytes_saving_vs_context": 301,
+            "evidence_equivalence": {
+              "all_checks_passed": true,
+              "checks": [
+                {
+                  "id": "safe_reconstruction_equal",
+                  "matched": true
+                },
+                {
+                  "id": "envelope_work_and_limits_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "items_wrappers_and_errors_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "provenance_confidence_origins_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "budget_work_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_preserved_in_projected_bodies",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_unchanged_and_derived_without_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "phase1_prefix_body_unchanged",
+                  "matched": true
+                },
+                {
+                  "id": "location_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "file_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "refs_evidence_equal_oracle",
+                  "matched": true
+                },
+                {
+                  "id": "refs_real_continuation_cursor_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "refs_cursor_and_continuation_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "task_oracle_evidence_preserved",
+                  "matched": true
+                },
+                {
+                  "id": "candidate_derivation_without_oracle",
+                  "matched": true
+                }
+              ],
+              "safe_reconstruction_equal": true,
+              "envelope_work_and_limits_preserved": true,
+              "items_wrappers_and_errors_preserved": true,
+              "provenance_confidence_origins_preserved": true,
+              "refs_cursor_and_continuation_preserved": true,
+              "task_oracle_evidence_preserved": true,
+              "candidate_derivation_without_oracle": true
+            }
+          }
+        }
+      }
+    },
+    "tokenization_measured": false,
+    "latency_measured": false,
+    "bytes_are_proxy_only": true
+  },
+  "conclusion": {
+    "recommendation": "do_not_implement",
+    "any_candidate_beats_plain_get_total_body_bytes": false,
+    "any_candidate_beats_existing_context_total_body_bytes": true,
+    "best_candidate_vs_plain_get_total_body_bytes": {
+      "search_select_file_xref": {
+        "fields_v1": 261,
+        "compact_evidence_v1": 271
+      },
+      "prefix_location_file_refs_exact_pages": {
+        "fields_v1": 2682,
+        "compact_evidence_v1": 2442
+      }
+    },
+    "best_candidate_vs_existing_context_total_body_bytes": {
+      "search_select_file_xref": {
+        "fields_v1": -588,
+        "compact_evidence_v1": -578
+      },
+      "prefix_location_file_refs_exact_pages": {
+        "fields_v1": -61,
+        "compact_evidence_v1": -301
+      }
+    },
+    "basis": "Canonical UTF-8 JSON body bytes only (request body incl. explicit projection field + response encoding); bytes are only a proxy, not a token count, no tokenizer/LLM token savings or inference/latency performance is measured or claimed. Any candidate beats plain GET total body bytes: False; beats existing context total body bytes: True. The #276 context overhead + explicit projection request bytes exceed the reducible duplicated fields on these frozen workflows.",
+    "tokenization_measured": false,
+    "latency_measured": false,
+    "bytes_are_proxy_only": true,
+    "no_token_savings_claim": true,
+    "no_latency_claim": true
+  },
+  "limitations": [
+    "Byte counts are canonical UTF-8 JSON body bytes including explicit projection request field and projected response encoding; bytes are only a proxy, not a token count, no tokenizer is run and no LLM token savings or inference performance is claimed.",
+    "No latency/end-to-end measurement or production optimization is performed; projection is offline only and does not modify production HTTP/CLI/MCP/Web/API/schema, nor does it rewrite or replace #276 raw report/tasks/verifier.",
+    "Context batch envelope/work/budget, snapshot_id pin, exact source lines/coordinates, provenance/identity fields, origins, confidence/confidence_scope, completeness/partial/ambiguous/typed error semantics, refs evidence and real exact_path v2 continuation cursor are preserved; safe dedup is reconstructible, while explicit omissions are declared caller-selected convenience fields (xref.refs_endpoint/refs_for), never required task evidence.",
+    "Candidate derivation uses only actual phase-1 response bodies and #276-derived context request parameters; no hidden oracle is injected into request construction/selection; L1 heuristic scope is not promoted to semantic proof and cross-project/generation bare symbol mixing is rejected by pin/snapshot checks.",
+    "Empty/partial/ambiguous/typed error/cursor/multi-origin/budget edge cases require the offline projection contract to fail closed or preserve data; the archived report covers the frozen Linux v6.12 A slice tasks only, not full API capability claims.",
+    "This study is diagnostic and may report negative byte benefit; no recommendation to implement production projection is made unless reproducible net byte benefit is proven, and no custom compression/protocol complexity is used."
+  ]
+}

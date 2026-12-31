@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/file-symbols-response.schema.json",
+  "title": "OpenXref API v1 single-file symbol outline response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["snapshot_id", "path", "symbols", "truncated"],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot id; non-empty opaque loaded identifier."
+    },
+    "path": {
+      "type": "string",
+      "description": "Opaque decoded request path echoed verbatim; an indexed snapshot path, not an arbitrary disk path lookup. No builder-only nonempty/CR-LF/regex restriction is added beyond the real loader."
+    },
+    "symbols": {
+      "type": "array",
+      "maxItems": 2000,
+      "items": { "$ref": "#/$defs/symbol" },
+      "description": "Concrete symbol-location list from SQLite symbols JOIN symbol_locations filtered by file_id and independently excluding kind variable/field when requested, ordered by the hidden SQLite location (line, col, id) and limited by effective_limit+1. The same symbol_id and even identical location rows may repeat (different location/role/origin rows can map to identical response fields); this schema deliberately has no uniqueItems or distinct-id assumption. Ordering is by hidden SQL location fields, not by symbol_id or the returned UTF-16 fields. Empty array is legal. truncated=true requires a non-empty list of exactly effective_limit items (effective_limit = omitted 500, clamp(requested, 1, 2000)); truncated=false requires at most effective_limit items. The static cap is 2000 and no total count is claimed."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True only when the filtered SQL row list had more than effective_limit concrete locations (proved by LIMIT effective_limit+1); then exactly effective_limit symbols are returned and the array is non-empty. False does not claim anything about symbols beyond the returned list; an empty list with truncated=false is valid."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "symbols": { "minItems": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "symbol": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol_id",
+        "name",
+        "kind",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character"
+      ],
+      "properties": {
+        "symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite i64 symbol row id from symbols.id; snapshot-scoped, not a cross-snapshot identity."
+        },
+        "name": {
+          "type": "string",
+          "description": "Stored symbol name from SQLite symbols.name (TEXT NOT NULL): opaque loader/storage text without builder-only regex, enum or nonempty restrictions."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Stored symbol kind from SQLite symbols.kind (TEXT NOT NULL): opaque loader/storage text without a builder-only enum restriction (normal builder emits values such as function/method/struct/class/field/variable/macro)."
+        },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Raw u32 start_byte from the matched SQLite symbol_locations row, preserved verbatim without recomputation. Loadable metadata may contain unusual values; no builder-only ordering or file-length relation is assumed here."
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Raw u32 end_byte from the matched SQLite symbol_locations row, preserved verbatim. Do not assume end_byte >= start_byte: the loader accepts SQLite rows that violate builder habits."
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based line computed by Utf16LineIndex from the fixed stored pack content decoded with String::from_utf8_lossy; the raw byte is clamped to the decoded text length and retreated to a UTF-8 char boundary without changing the echoed start_byte."
+        },
+        "start_character": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based UTF-16 code-unit column on start_line (SMP characters count as two units; CRLF and non-ASCII are measured on the same lossy decoded text)."
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based line computed by the same Utf16LineIndex clamp/char-boundary rule from end_byte."
+        },
+        "end_character": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based UTF-16 code-unit column on end_line from end_byte under the same clamp/char-boundary rule."
+        }
+      }
+    }
+  }
+}

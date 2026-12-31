@@ -1,0 +1,480 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-incremental-mutations-golden",
+  "generator": {
+    "name": "tools/bench-incremental-semantics.py",
+    "version": 1,
+    "seed": 20261218,
+    "base_mod_files": 10,
+    "initial_file_count": 15,
+    "final_file_count": 15,
+    "mutations": [
+      {
+        "op": "add",
+        "path": "src/added_a.c"
+      },
+      {
+        "op": "add",
+        "path": "src/added_b.c"
+      },
+      {
+        "op": "delete",
+        "path": "src/delete_a.c"
+      },
+      {
+        "op": "delete",
+        "path": "src/delete_b.c"
+      },
+      {
+        "op": "rename",
+        "old_path": "src/rename_before_a.c",
+        "new_path": "src/rename_after_a.c"
+      },
+      {
+        "op": "rename",
+        "old_path": "src/rename_before_b.c",
+        "new_path": "src/rename_after_b.c"
+      }
+    ]
+  },
+  "expected_versions": {
+    "index_format": 22,
+    "extractor_version": 43
+  },
+  "expected_files": {
+    "initial": [
+      "src/delete_a.c",
+      "src/delete_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_before_a.c",
+      "src/rename_before_b.c"
+    ],
+    "final": [
+      "src/added_a.c",
+      "src/added_b.c",
+      "src/keep.c",
+      "src/mod_00.c",
+      "src/mod_01.c",
+      "src/mod_02.c",
+      "src/mod_03.c",
+      "src/mod_04.c",
+      "src/mod_05.c",
+      "src/mod_06.c",
+      "src/mod_07.c",
+      "src/mod_08.c",
+      "src/mod_09.c",
+      "src/rename_after_a.c",
+      "src/rename_after_b.c"
+    ],
+    "deleted": [
+      "src/delete_a.c",
+      "src/delete_b.c"
+    ],
+    "added": [
+      "src/added_a.c",
+      "src/added_b.c"
+    ],
+    "renamed": [
+      {
+        "old": "src/rename_before_a.c",
+        "new": "src/rename_after_a.c"
+      },
+      {
+        "old": "src/rename_before_b.c",
+        "new": "src/rename_after_b.c"
+      }
+    ],
+    "removed": [
+      "src/delete_a.c",
+      "src/delete_b.c",
+      "src/rename_before_a.c",
+      "src/rename_before_b.c"
+    ],
+    "old_paths": [
+      "src/delete_a.c",
+      "src/delete_b.c",
+      "src/rename_before_a.c",
+      "src/rename_before_b.c"
+    ]
+  },
+  "queries": [
+    {
+      "id": "deleted_search_old",
+      "snapshot": "old",
+      "query": "mutation_deleted_a",
+      "expected_paths": [
+        "src/delete_a.c"
+      ],
+      "expected_hit_count": 2,
+      "expected_complete": true
+    },
+    {
+      "id": "deleted_search_new",
+      "snapshot": "new",
+      "query": "mutation_deleted_a",
+      "expected_paths": [],
+      "expected_hit_count": 0,
+      "expected_complete": true
+    },
+    {
+      "id": "deleted_caller_search_old",
+      "snapshot": "old",
+      "query": "deleted_a_caller",
+      "expected_paths": [
+        "src/delete_a.c"
+      ],
+      "expected_hit_count": 1,
+      "expected_complete": true
+    },
+    {
+      "id": "deleted_caller_search_new",
+      "snapshot": "new",
+      "query": "deleted_a_caller",
+      "expected_paths": [],
+      "expected_hit_count": 0,
+      "expected_complete": true
+    },
+    {
+      "id": "rename_search_old",
+      "snapshot": "old",
+      "query": "mutation_rename_a",
+      "expected_paths": [
+        "src/rename_before_a.c"
+      ],
+      "expected_hit_count": 2,
+      "expected_complete": true
+    },
+    {
+      "id": "rename_search_new",
+      "snapshot": "new",
+      "query": "mutation_rename_a",
+      "expected_paths": [
+        "src/rename_after_a.c"
+      ],
+      "expected_hit_count": 2,
+      "expected_complete": true
+    },
+    {
+      "id": "added_search_old",
+      "snapshot": "old",
+      "query": "mutation_added_a",
+      "expected_paths": [],
+      "expected_hit_count": 0,
+      "expected_complete": true
+    },
+    {
+      "id": "added_search_new",
+      "snapshot": "new",
+      "query": "mutation_added_a",
+      "expected_paths": [
+        "src/added_a.c"
+      ],
+      "expected_hit_count": 2,
+      "expected_complete": true
+    },
+    {
+      "id": "keep_search_old",
+      "snapshot": "old",
+      "query": "mutation_keep_symbol",
+      "expected_paths": [
+        "src/keep.c"
+      ],
+      "expected_hit_count": 2,
+      "expected_complete": true
+    },
+    {
+      "id": "keep_search_new",
+      "snapshot": "new",
+      "query": "mutation_keep_symbol",
+      "expected_paths": [
+        "src/keep.c"
+      ],
+      "expected_hit_count": 2,
+      "expected_complete": true
+    }
+  ],
+  "point_xrefs": [
+    {
+      "id": "keep_point_old",
+      "snapshot": "old",
+      "path": "src/keep.c",
+      "line": 1,
+      "character": 31,
+      "symbol": "mutation_keep_symbol",
+      "expected_status": "resolved",
+      "expected_definition_path": "src/keep.c",
+      "expected_definition_line": 0
+    },
+    {
+      "id": "keep_point_new",
+      "snapshot": "new",
+      "path": "src/keep.c",
+      "line": 1,
+      "character": 31,
+      "symbol": "mutation_keep_symbol",
+      "expected_status": "resolved",
+      "expected_definition_path": "src/keep.c",
+      "expected_definition_line": 0
+    },
+    {
+      "id": "delete_point_old",
+      "snapshot": "old",
+      "path": "src/delete_a.c",
+      "line": 1,
+      "character": 36,
+      "symbol": "mutation_deleted_a",
+      "expected_status": "resolved",
+      "expected_definition_path": "src/delete_a.c",
+      "expected_definition_line": 0
+    },
+    {
+      "id": "rename_point_old",
+      "snapshot": "old",
+      "path": "src/rename_before_a.c",
+      "line": 1,
+      "character": 35,
+      "symbol": "mutation_rename_a",
+      "expected_status": "resolved",
+      "expected_definition_path": "src/rename_before_a.c",
+      "expected_definition_line": 0
+    },
+    {
+      "id": "rename_point_new",
+      "snapshot": "new",
+      "path": "src/rename_after_a.c",
+      "line": 1,
+      "character": 35,
+      "symbol": "mutation_rename_a",
+      "expected_status": "resolved",
+      "expected_definition_path": "src/rename_after_a.c",
+      "expected_definition_line": 0
+    },
+    {
+      "id": "added_point_new",
+      "snapshot": "new",
+      "path": "src/added_a.c",
+      "line": 1,
+      "character": 34,
+      "symbol": "mutation_added_a",
+      "expected_status": "resolved",
+      "expected_definition_path": "src/added_a.c",
+      "expected_definition_line": 0
+    },
+    {
+      "id": "deleted_point_new_absent",
+      "snapshot": "new",
+      "path": "src/delete_a.c",
+      "line": 1,
+      "character": 36,
+      "expect_missing": true,
+      "expected_missing_error": "file not found"
+    },
+    {
+      "id": "rename_before_point_new_absent",
+      "snapshot": "new",
+      "path": "src/rename_before_a.c",
+      "line": 1,
+      "character": 35,
+      "expect_missing": true,
+      "expected_missing_error": "file not found"
+    },
+    {
+      "id": "added_point_old_absent",
+      "snapshot": "old",
+      "path": "src/added_a.c",
+      "line": 1,
+      "character": 34,
+      "expect_missing": true,
+      "expected_missing_code": "not_found"
+    }
+  ],
+  "old_generation": {
+    "must_remain_readable": true,
+    "readable_files": [
+      {
+        "path": "src/delete_a.c",
+        "contains": "mutation_deleted_a"
+      },
+      {
+        "path": "src/delete_b.c",
+        "contains": "mutation_deleted_b"
+      },
+      {
+        "path": "src/rename_before_a.c",
+        "contains": "mutation_rename_a"
+      },
+      {
+        "path": "src/keep.c",
+        "contains": "mutation_keep_symbol"
+      }
+    ],
+    "absent_files": [
+      "src/added_a.c",
+      "src/added_b.c",
+      "src/rename_after_a.c",
+      "src/rename_after_b.c"
+    ]
+  },
+  "extractor_bump": {
+    "from": {
+      "extractor_version": 42,
+      "index_format": 21,
+      "generation": "gen-1797416773982"
+    },
+    "to": {
+      "extractor_version": 43,
+      "index_format": 22,
+      "generation": "gen-1797571864229"
+    },
+    "verification_generation": {
+      "extractor_version": 43,
+      "index_format": 21,
+      "generation": "gen-1797496227437",
+      "symbols": 399018,
+      "refs": 2215111,
+      "note": "Extractor 43 on format 21 has identical symbol/ref counts to the format-22 generation, so the recorded delta is attributable to extractor 42->43 rather than index format 21->22."
+    },
+    "corpus": {
+      "project": "xnu",
+      "source_commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+      "files": 5683
+    },
+    "commit": "46b13056d8d9065776ff19dabe71af40801befb6",
+    "reason": "Extractor 43 stops unnamed C/C++ parameter type identifiers (for example `void f(thread_t)` and `thread_t *`) from being published as variable definitions; removing those bogus variables stops suppressing the type occurrence as a definition position and stops them shadowing the real type, which explains the symbol and reference redistribution.",
+    "symbols": {
+      "old_total": 405202,
+      "new_total": 399018,
+      "delta_total": -6184,
+      "old_by_kind": {
+        "class": 398,
+        "enum": 340,
+        "field": 38627,
+        "function": 62776,
+        "macro": 52533,
+        "namespace": 38,
+        "struct": 14257,
+        "type_alias": 5335,
+        "union": 123,
+        "variable": 230775
+      },
+      "new_by_kind": {
+        "class": 398,
+        "enum": 340,
+        "field": 38627,
+        "function": 62776,
+        "macro": 52533,
+        "namespace": 38,
+        "struct": 14257,
+        "type_alias": 5335,
+        "union": 123,
+        "variable": 224591
+      },
+      "delta_by_kind": {
+        "class": 0,
+        "enum": 0,
+        "field": 0,
+        "function": 0,
+        "macro": 0,
+        "namespace": 0,
+        "struct": 0,
+        "type_alias": 0,
+        "union": 0,
+        "variable": -6184
+      }
+    },
+    "refs": {
+      "old_total": 2201798,
+      "new_total": 2215111,
+      "delta_total": 13313,
+      "old_by_status": {
+        "ambiguous": 211951,
+        "resolved": 1525412,
+        "unresolved": 163612,
+        "unsupported": 300823
+      },
+      "new_by_status": {
+        "ambiguous": 214834,
+        "resolved": 1529177,
+        "unresolved": 170268,
+        "unsupported": 300832
+      },
+      "delta_by_status": {
+        "ambiguous": 2883,
+        "resolved": 3765,
+        "unresolved": 6656,
+        "unsupported": 9
+      },
+      "old_by_kind_status": {
+        "call": {
+          "ambiguous": 43306,
+          "resolved": 254581,
+          "unresolved": 22582,
+          "unsupported": 2056
+        },
+        "reference": {
+          "ambiguous": 111592,
+          "resolved": 1114563,
+          "unresolved": 129305,
+          "unsupported": 298757
+        },
+        "type": {
+          "ambiguous": 57053,
+          "resolved": 156268,
+          "unresolved": 11725,
+          "unsupported": 10
+        }
+      },
+      "new_by_kind_status": {
+        "call": {
+          "ambiguous": 43115,
+          "resolved": 254421,
+          "unresolved": 22929,
+          "unsupported": 2060
+        },
+        "reference": {
+          "ambiguous": 102880,
+          "resolved": 1120890,
+          "unresolved": 131888,
+          "unsupported": 298758
+        },
+        "type": {
+          "ambiguous": 68839,
+          "resolved": 153866,
+          "unresolved": 15451,
+          "unsupported": 14
+        }
+      },
+      "delta_by_kind_status": {
+        "call": {
+          "ambiguous": -191,
+          "resolved": -160,
+          "unresolved": 347,
+          "unsupported": 4
+        },
+        "reference": {
+          "ambiguous": -8712,
+          "resolved": 6327,
+          "unresolved": 2583,
+          "unsupported": 1
+        },
+        "type": {
+          "ambiguous": 11786,
+          "resolved": -2402,
+          "unresolved": 3726,
+          "unsupported": 4
+        }
+      }
+    },
+    "note": "Historical extractor-bump record from existing read-only XNU generations on the compute cloud; no new generation was built and this is distribution evidence, not an accuracy oracle."
+  }
+}

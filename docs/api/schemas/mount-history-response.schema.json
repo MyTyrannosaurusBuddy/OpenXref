@@ -1,0 +1,386 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/mount-history-response.schema.json",
+  "title": "OpenXref API v1 opt-in fixed-snapshot single-authorized-mount file history response",
+  "description": "Closed eighteen-field response for the explicit opt-in GET /api/v1/file/mount-history route (#262/#266), a thin read-only adapter over #261 recent_mount_file_history_for_snapshot. It fixes snapshot_id, mount, project_name, recorded_commit, workspace_path and repo_relative_path plus the complete #70 bounded recent-history fields/entries/partial/reasons (limit, max_commits_scanned, max_output_bytes, entries, commits_scanned, output_bytes, complete, truncated, shallow, renames_followed, rename_boundary_note, incomplete_reasons). The route is not registered by the default router or default CLI serve without an explicit --mount-history-root mapping (or embedder constructor) (404 without static_dir; a configured static_dir keeps the existing SPA static fallback HTML, never mount-history JSON); CLI opt-in is local loopback-only with repeatable MOUNT=ABSOLUTE_LOCAL_ROOT (first '=' split, normalized mount key, platform-absolute root), preserves existing CLI options via the shared router constructor, never echoes configured absolute roots to HTTP, and leaves default/retained/no-opt-in capabilities unchanged (34/32/71); when this explicit route is registered only features.mount_file_history=true and the /api/v1/file/mount-history endpoint are added (35 endpoints/33 features, limits unchanged, coupled by capabilities schema/validator, no roots/mappings/object storage). It only accepts snapshot_id, path and the #70 limit/max_commits_scanned/max_output_bytes query parameters; repository/mount/project/commit/revision selection is not accepted. Responses never include the local absolute source root, authorized mount root or workspace_repositories provenance block; selected mounts whose captured manifest project_name has an absolute-path shape are rejected typed 409 mount_file_provenance_unavailable without echoing the name. Supported scope is fixed-snapshot single-authorized-mount history: ordinary standalone Git mounts plus the default official git-repo v2.75 split layout (.repo/projects gitdirs + .repo/project-objects object stores + mount .git symlinks) verified by #268 in a small Linux/WSL fixture, with the portable git init --separate-git-dir control covered across platforms. Windows/macOS official Repo layouts, AOSP full trees, Soong, deployment, repo --worktree mode, and Repo+shallow/promisor/missing-object combinations are not verified or claimed; see docs/repo-split-layout.md. JSON Schema alone does not prove cross-field numeric/flag/identity invariants: the independent mount-specific check_mount_history_data_semantics checker in tools/test_api_v1_schema.py enforces identity/path-segment/literal-path/non-absolute project_name plus expected mount/commit/path context and projects the reusable #70 fields into check_file_history_data_semantics.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "mount",
+    "project_name",
+    "recorded_commit",
+    "workspace_path",
+    "repo_relative_path",
+    "limit",
+    "max_commits_scanned",
+    "max_output_bytes",
+    "entries",
+    "commits_scanned",
+    "output_bytes",
+    "complete",
+    "truncated",
+    "shallow",
+    "renames_followed",
+    "rename_boundary_note",
+    "incomplete_reasons"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot id that answered the request; non-empty opaque loaded generation identifier with no extra CR/LF or builder-only character restriction."
+    },
+    "mount": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Unique captured workspace-relative mount identity (normalized path segments) returned by #261; not a project name and never a local absolute host path."
+    },
+    "project_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Captured manifest project name metadata for the selected mount; may be the same string for different mounts. Must be non-empty text without control characters or an absolute-path shape (POSIX leading '/', Windows drive-letter prefix, UNC/leading backslash); an absolute-shaped selected project_name fails closed with typed 409 mount_file_provenance_unavailable and is never returned, so responses never contain a local root path."
+    },
+    "recorded_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Clean single-repository manifest source_revision commit used as the pinned history start, normalized by the Rust parser to a full lowercase 40- or 64-hex Git OID. The strict end anchor rejects a trailing LF, uppercase, non-hex and partial lengths."
+    },
+    "workspace_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Literal validated workspace-relative request path echoed verbatim (mount + '/' + repo_relative_path; no trim/case/Unicode normalization, no percent-decoding or local absolute root)."
+    },
+    "repo_relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Literal mount-relative path derived by exact segment-boundary mount ownership and used by the shared #70 history core; never a local absolute path."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Validated requested result-count limit, default 20 and maximum 100; out-of-range values are 400 bad_request and never clamped. Response echoes the effective requested value."
+    },
+    "max_commits_scanned": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "description": "Validated requested commit scan cap, default 256 and maximum 4096; out-of-range values are 400 bad_request and never clamped. Response echoes the effective requested value."
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1048576,
+      "description": "Validated requested serialized-entry output byte cap, default 262144 (256 KiB) and maximum 1048576 (1 MiB); out-of-range values are 400 bad_request and never clamped. Response echoes the effective requested value."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/entry"
+      },
+      "description": "Newest-to-oldest commit metadata prefix for the literal path (no diff/source bytes). Empty is legal (for example an oversized first entry or raw commit object under the output cap, a scan cap reached before any touching commit, or a sparse shallow result); length <= limit and <= commits_scanned is enforced by the helper. Entry commit OID identities are unique within one page (one bounded ancestry traversal visits each commit identity at most once; parent-list duplicates/time ordering are not forced) and this identity uniqueness is enforced by the semantic helper rather than whole-object uniqueItems; when output_byte_limit_reached is present, helper enforces length STRICTLY less than min(limit, commits_scanned), while real oversized/cap-S-minus-1 empty-result controls remain legal."
+    },
+    "commits_scanned": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "description": "Ancestor commits inspected in the bounded full-ancestry rev-list window, including commits that did not touch the path and the extra touching commit that triggers limit_reached. Local invariant 1 <= commits_scanned <= max_commits_scanned is enforced by the helper."
+    },
+    "output_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1048576,
+      "description": "Exact sum of compact UTF-8 JSON lengths of each returned entry as serialized by Rust serde_json::to_vec(&FileHistoryEntry) in declaration field order (commit, parents, author_name, author_email, author_time, committer_time, subject), not HTTP response body length or raw Git bytes; empty entries => 0. Local invariants 0 <= output_bytes <= max_output_bytes and exact equality to the sum are enforced by the helper."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True iff incomplete_reasons is empty. False requires at least one incomplete reason; shallow-only incomplete results have complete=false, truncated=false, shallow=true."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff incomplete_reasons contains limit_reached, commit_scan_limit_reached or output_byte_limit_reached. Shallow-only incomplete results have truncated=false."
+    },
+    "shallow": {
+      "type": "boolean",
+      "description": "Whether the repository was detected as shallow; true iff incomplete_reasons contains shallow_repository. Shallow alone forces complete=false without forcing truncated=true and does not require entries to fill limit."
+    },
+    "renames_followed": {
+      "const": false,
+      "description": "Fixed false: history is for this literal repo-relative path only; renames are not followed."
+    },
+    "rename_boundary_note": {
+      "const": "file history is for this literal repo-relative path only; renames are not followed, so earlier commits may exist under a different path",
+      "description": "Fixed production RENAME_BOUNDARY_NOTE explaining the literal path rename boundary."
+    },
+    "incomplete_reasons": {
+      "type": "array",
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "limit_reached",
+          "commit_scan_limit_reached",
+          "output_byte_limit_reached",
+          "shallow_repository"
+        ]
+      },
+      "description": "Unique subset of production incomplete reasons in fixed push order [limit_reached, commit_scan_limit_reached, output_byte_limit_reached, shallow_repository]; limit_reached and commit_scan_limit_reached are mutually exclusive. Schema enforces allowed values/uniqueness/boolean membership and limit/scan exclusion; the semantic helper additionally enforces exact order and numeric scan/limit/output coupling, including output_byte_limit_reached => entries length strictly less than min(limit, commits_scanned) (a cap reason exists only when a selected next complete entry cannot be obtained/fit; a full selected page cannot merely append the output reason)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": true
+          }
+        },
+        "required": [
+          "complete"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          },
+          "shallow": {
+            "const": false
+          },
+          "incomplete_reasons": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": false
+          }
+        },
+        "required": [
+          "complete"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": [
+                "limit_reached",
+                "commit_scan_limit_reached",
+                "output_byte_limit_reached"
+              ]
+            },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": false
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": [
+                "limit_reached",
+                "commit_scan_limit_reached",
+                "output_byte_limit_reached"
+              ]
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "shallow": {
+            "const": true
+          }
+        },
+        "required": [
+          "shallow"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "shallow_repository"
+            },
+            "minContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "shallow": {
+            "const": false
+          }
+        },
+        "required": [
+          "shallow"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "shallow_repository"
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "limit_reached"
+            },
+            "minContains": 1
+          }
+        },
+        "required": [
+          "incomplete_reasons"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "commit_scan_limit_reached"
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "commit_scan_limit_reached"
+            },
+            "minContains": 1
+          }
+        },
+        "required": [
+          "incomplete_reasons"
+        ]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "const": "limit_reached"
+            },
+            "minContains": 0,
+            "maxContains": 0
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "parents",
+        "author_name",
+        "author_email",
+        "author_time",
+        "committer_time",
+        "subject"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+          "description": "Full lowercase 40- or 64-hex Git commit OID from the raw commit object; trailing LF, uppercase and partial lengths are rejected by the strict pattern."
+        },
+        "parents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])"
+          },
+          "description": "All parent full lowercase 40- or 64-hex commit OIDs from the real raw commit object in header order; empty for a root commit and multiple entries for a merge commit (never restricted to first-parent or a single parent). Exact preservation is verified with an independent raw cat-file oracle."
+        },
+        "author_name": {
+          "type": "string",
+          "description": "Opaque production lossy-decoded author name text from the raw commit author header (Rust str::trim on the name portion); may be empty or contain non-ASCII, emoji, quotes or control characters. No minLength/maxLength/date/path restriction is imposed."
+        },
+        "author_email": {
+          "type": "string",
+          "description": "Opaque production lossy-decoded author email text from the raw commit author header; may be empty or contain any real header characters. No minLength/format/date/path restriction is imposed."
+        },
+        "author_time": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Signed i64 Unix seconds parsed from the raw commit author header; negative, zero and both i64 boundary values are legal; not assumed nonnegative or monotonic."
+        },
+        "committer_time": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Signed i64 Unix seconds parsed from the raw commit committer header; negative, zero and both i64 boundary values are legal; not assumed nonnegative or monotonic."
+        },
+        "subject": {
+          "type": "string",
+          "description": "Opaque production lossy-decoded first line of the raw commit message with trailing CR characters stripped; may be empty or contain Unicode, emoji, quotes or control characters. No non-empty/date/path restriction is imposed."
+        }
+      }
+    }
+  }
+}

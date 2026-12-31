@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/health-response.schema.json",
+  "title": "OpenXref API v1 health response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "liveness",
+    "readiness",
+    "ready",
+    "failed_checks",
+    "overloaded",
+    "snapshot_id",
+    "loaded_generation",
+    "workers",
+    "active_jobs",
+    "available_workers",
+    "queue_timeout_ms",
+    "admission",
+    "build"
+  ],
+  "properties": {
+    "status": { "type": "string", "enum": ["ok", "degraded"] },
+    "liveness": { "const": "ok" },
+    "readiness": {
+      "type": "string",
+      "enum": ["loaded_snapshot", "degraded"],
+      "description": "loaded_snapshot when ready, degraded otherwise; HTTP status stays 200."
+    },
+    "ready": { "type": "boolean" },
+    "failed_checks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "oneOf": [
+          { "const": "connection_pool" },
+          { "const": "snapshot_sqlite" },
+          { "type": "string", "pattern": "^content_pack:" },
+          { "const": "static:index.html" },
+          { "const": "static:build-info.json" }
+        ]
+      },
+      "allOf": [
+        {
+          "contains": { "const": "connection_pool" },
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": { "const": "snapshot_sqlite" },
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": { "const": "static:index.html" },
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": { "const": "static:build-info.json" },
+          "minContains": 0,
+          "maxContains": 1
+        }
+      ],
+      "description": "Empty when ready; otherwise stable names/prefixes preserving real loader diagnostics: connection_pool is transient overload (back off/retry), while snapshot_sqlite, content_pack:<id>, static:index.html, static:build-info.json are persistent resource failures (alert/repair). The suffix after 'content_pack:' is the loaded opaque pack id exactly as accepted by the loader (it may be empty or contain JSON-escaped CR/LF), and duplicate content_pack entries are preserved when multiple pack references fail; each of the four fixed names/consts appears at most once because production pushes each fixed check at most once. Probes classify by exact value or prefix before ':', never free text. No other values are accepted by the closed schema."
+    },
+    "overloaded": {
+      "type": "boolean",
+      "description": "Same-sample boolean: active_jobs >= workers || available_workers == 0 (enforced by semantic checker)."
+    },
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot generation; non-empty opaque loaded identifier (no additional CR/LF restriction beyond the real loader), equals loaded_generation exactly (enforced by the independent semantic checker), never a disk CURRENT re-read."
+    },
+    "loaded_generation": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot generation; non-empty opaque loaded identifier, equals snapshot_id exactly."
+    },
+    "workers": { "type": "integer", "minimum": 1, "maximum": 64 },
+    "active_jobs": { "type": "integer", "minimum": 0 },
+    "available_workers": { "type": "integer", "minimum": 0 },
+    "queue_timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 300000,
+      "description": "Effective admission queue timeout: OPENXREF_QUEUE_TIMEOUT_MS clamp(1, 300000), default 10000; private cfg(test) injection is outside this default HTTP contract."
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Process-local structured admission telemetry; individual counters are loaded independently from atomics. Only same-sample relations guaranteed by the handler locals (available_permits == available_workers, executing_now == active_jobs) are static semantic invariants; no cross-field conservation/equality is required under concurrent non-atomic sampling.",
+      "required": [
+        "queue_entries_total",
+        "waiting_now",
+        "available_permits",
+        "in_flight_now",
+        "queue_timeouts_total",
+        "queue_cancelled_total",
+        "queue_closed_total",
+        "queue_acquired_total",
+        "queue_wait_ms_total",
+        "queue_wait_ms_max",
+        "queue_timeout_wait_ms_total",
+        "queue_timeout_wait_ms_max",
+        "queue_cancelled_wait_ms_total",
+        "queue_cancelled_wait_ms_max",
+        "queue_closed_wait_ms_total",
+        "queue_closed_wait_ms_max",
+        "executing_now",
+        "executions_never_started_total",
+        "executions_started_total",
+        "executions_finished_total",
+        "executions_succeeded_total",
+        "executions_errored_total",
+        "executions_panicked_total",
+        "search_cancelled_executions_total",
+        "search_cancelled_before_start_total",
+        "execution_ms_total",
+        "execution_ms_max"
+      ],
+      "properties": {
+        "queue_entries_total": { "type": "integer", "minimum": 0 },
+        "waiting_now": { "type": "integer", "minimum": 0 },
+        "available_permits": { "type": "integer", "minimum": 0 },
+        "in_flight_now": { "type": "integer", "minimum": 0 },
+        "queue_timeouts_total": { "type": "integer", "minimum": 0 },
+        "queue_cancelled_total": { "type": "integer", "minimum": 0 },
+        "queue_closed_total": { "type": "integer", "minimum": 0 },
+        "queue_acquired_total": { "type": "integer", "minimum": 0 },
+        "queue_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "queue_timeout_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_timeout_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "queue_cancelled_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_cancelled_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "queue_closed_wait_ms_total": { "type": "integer", "minimum": 0 },
+        "queue_closed_wait_ms_max": { "type": "integer", "minimum": 0 },
+        "executing_now": { "type": "integer", "minimum": 0 },
+        "executions_never_started_total": { "type": "integer", "minimum": 0 },
+        "executions_started_total": { "type": "integer", "minimum": 0 },
+        "executions_finished_total": { "type": "integer", "minimum": 0 },
+        "executions_succeeded_total": { "type": "integer", "minimum": 0 },
+        "executions_errored_total": { "type": "integer", "minimum": 0 },
+        "executions_panicked_total": { "type": "integer", "minimum": 0 },
+        "search_cancelled_executions_total": { "type": "integer", "minimum": 0 },
+        "search_cancelled_before_start_total": { "type": "integer", "minimum": 0 },
+        "execution_ms_total": { "type": "integer", "minimum": 0 },
+        "execution_ms_max": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "commit", "dirty", "index_format"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1, "not": { "pattern": "[\\r\\n]" } },
+        "commit": {
+          "oneOf": [
+            { "type": "string", "pattern": "^[0-9a-f]{40}$", "minLength": 40, "maxLength": 40 },
+            { "type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64 },
+            { "const": "unknown" }
+          ]
+        },
+        "dirty": { "enum": ["true", "false", "unknown"] },
+        "index_format": {
+          "const": 22,
+          "description": "Current INDEX_FORMAT constant (22) matching capabilities/workspace/stats runtime build."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "commit": { "const": "unknown" } },
+            "required": ["commit"]
+          },
+          "then": { "properties": { "dirty": { "const": "unknown" } } }
+        }
+      ],
+      "description": "Running binary build provenance (version/commit/dirty/index_format), same process runtime identity as capabilities/stats/workspace; never corpus revision or index builder manifest identity."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "ready": { "const": true } },
+        "required": ["ready"]
+      },
+      "then": {
+        "properties": {
+          "status": { "const": "ok" },
+          "readiness": { "const": "loaded_snapshot" },
+          "failed_checks": { "maxItems": 0 }
+        }
+      },
+      "else": {
+        "properties": {
+          "status": { "const": "degraded" },
+          "readiness": { "const": "degraded" },
+          "failed_checks": { "minItems": 1 }
+        }
+      }
+    }
+  ]
+}

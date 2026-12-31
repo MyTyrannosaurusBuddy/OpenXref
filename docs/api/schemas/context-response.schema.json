@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/context-response.schema.json",
+  "title": "OpenXref API v1 POST /api/v1/context HTTP 200 response envelope",
+  "description": "Closed HTTP 200 envelope for the existing bounded POST /api/v1/context batch (#42/#66/#128/#150/#183/#186/#187/#189/#263/#267/#270): schema_version=1, snapshot_id, ordered item success/error wrappers (existing context-item-error.schema.json reused unchanged), complete/partial_reason, limit_status, response_bytes and work/budget totals. Successful item data is always a JSON object; kind=file data uses the shared file-response.schema.json, kind=xref data uses the shared xref-response.schema.json (#186, same shapes as GET /api/v1/file and GET /api/v1/xref on success; budget exhaustion is an item error, never a partial data shape), kind=refs data uses the shared refs-response.schema.json (#187, the same closed legacy/exact_path shapes as GET /api/v1/refs on success, including #267 exact_path cursor continuation pages; budget/deadline exhaustion is an item error, while inner refs page partial flags remain legal data), kind=relationships data uses the shared relationships-response.schema.json (#189, the same closed 7-field page and 12-field edge shapes as GET /api/v1/relationships on success; budget/deadline exhaustion is an item error), kind=search data uses the shared search-response.schema.json (#263, the same closed GET /api/v1/search first-page shape at offset=0 for the fixed batch pin; budget/deadline exhaustion is an item error, never a partial data shape), and kind=symbol_location data uses the shared symbol-location-response.schema.json (#270, the same closed located / no_readable_location shapes as GET /api/v1/symbols/location on success; no_readable_location is a successful independent status with no location property, while bad_request/not_found/symbol_location_limit_exceeded/internal are item-local errors with no data). Cross-field numeric equations (items_requested=len(items)=sum of partitions, items_processed=successful+failed, response_bytes=serialized byte length of this response, index 0..n-1, used/limit semantics, per-kind counts including search_items_ok and symbol_location_items_ok, where symbol_location items charge actual pinned-content line-index scan bytes to file_bytes_read) and batch-vs refs-inner-partial distinctions are documented in docs/api/schema-contract.md and verified by the real HTTP harness.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "snapshot_id",
+    "items",
+    "complete",
+    "partial_reason",
+    "limit_status",
+    "response_bytes",
+    "work"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/item" }
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True only when no batch cumulative budget/deadline limit was hit and work.skipped_items=0; item-local errors and refs inner partial pages do not make complete=false. complete=false does not require skipped_items>0 (the last item may hit a limit)."
+    },
+    "partial_reason": {
+      "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }]
+    },
+    "limit_status": { "$ref": "#/$defs/limitStatus" },
+    "response_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2097152,
+      "description": "Actual serialized byte length of this JSON response (compact serde_json output); equals the final response bytes, bounded by the fixed 2 MiB response cap."
+    },
+    "work": { "$ref": "#/$defs/work" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "partial_reason": { "type": "null" },
+          "limit_status": {
+            "properties": { "hit": { "const": false } },
+            "required": ["hit"]
+          },
+          "work": {
+            "properties": { "skipped_items": { "const": 0 } },
+            "required": ["skipped_items"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "complete": { "const": false } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "partial_reason": { "type": "string", "minLength": 1 },
+          "limit_status": {
+            "properties": { "hit": { "const": true } },
+            "required": ["hit"]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "kind": {
+      "type": "string",
+      "enum": ["file", "xref", "refs", "relationships", "search", "symbol_location"]
+    },
+    "item": {
+      "oneOf": [
+        { "$ref": "#/$defs/successItem" },
+        { "$ref": "#/$defs/errorItem" }
+      ]
+    },
+    "successItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "kind", "ok", "data"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "kind": { "$ref": "#/$defs/kind" },
+        "ok": { "const": true },
+        "data": {
+          "type": "object",
+          "description": "Successful item's route-shaped data object. For kind=file data must match the closed shared file-response.schema.json; for kind=xref data must match the closed shared xref-response.schema.json; for kind=refs data must match the closed shared refs-response.schema.json; for kind=relationships data must match the closed shared relationships-response.schema.json; for kind=search data must match the closed shared search-response.schema.json (fixed-pin GET /api/v1/search first page at offset=0); for kind=symbol_location data must match the closed shared symbol-location-response.schema.json (same GET /api/v1/symbols/location located/no_readable_location shapes)."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "file" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "data": { "$ref": "./file-response.schema.json" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "xref" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "data": { "$ref": "./xref-response.schema.json" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "refs" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "data": { "$ref": "./refs-response.schema.json" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "relationships" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "data": { "$ref": "./relationships-response.schema.json" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "search" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "data": { "$ref": "./search-response.schema.json" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "symbol_location" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "data": { "$ref": "./symbol-location-response.schema.json" }
+            }
+          }
+        }
+      ]
+    },
+    "errorItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "kind", "ok", "error"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "kind": { "$ref": "#/$defs/kind" },
+        "ok": { "const": false },
+        "error": { "$ref": "./context-item-error.schema.json" }
+      }
+    },
+    "limitStatus": {
+      "description": "Exactly one of four structures: hit=false with all three fields null, or hit=true with kind deadline/request_work_bytes/response_bytes and its fixed batch limit constant.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": false },
+            "kind": { "type": "null" },
+            "limit": { "type": "null" },
+            "used": { "type": "null" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": true },
+            "kind": { "const": "deadline" },
+            "limit": { "const": 5000 },
+            "used": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": true },
+            "kind": { "const": "request_work_bytes" },
+            "limit": { "const": 8388608 },
+            "used": { "type": "integer", "minimum": 0, "maximum": 8388608 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hit", "kind", "limit", "used"],
+          "properties": {
+            "hit": { "const": true },
+            "kind": { "const": "response_bytes" },
+            "limit": { "const": 2097152 },
+            "used": { "type": "integer", "minimum": 0, "maximum": 2097152 }
+          }
+        }
+      ]
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items_requested",
+        "items_processed",
+        "successful_items",
+        "failed_items",
+        "skipped_items",
+        "file_items_ok",
+        "xref_items_ok",
+        "refs_items_ok",
+        "relationships_items_ok",
+        "search_items_ok",
+        "symbol_location_items_ok",
+        "file_bytes_read",
+        "budget"
+      ],
+      "properties": {
+        "items_requested": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "items_processed": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "successful_items": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "failed_items": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "skipped_items": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "file_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "xref_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "refs_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "relationships_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "search_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "symbol_location_items_ok": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "file_bytes_read": { "type": "integer", "minimum": 0, "maximum": 8388608 },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "items",
+            "request_bytes",
+            "response_bytes",
+            "work_file_bytes",
+            "deadline_ms"
+          ],
+          "properties": {
+            "items": { "const": 16 },
+            "request_bytes": { "const": 262144 },
+            "response_bytes": { "const": 2097152 },
+            "work_file_bytes": { "const": 8388608 },
+            "deadline_ms": { "const": 5000 }
+          }
+        }
+      }
+    }
+  }
+}

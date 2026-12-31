@@ -1,0 +1,55 @@
+name: ci-mcp-stdio-readiness-stability
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Independent repetitions of the original failing mcp_stdio refs test per runner
+        required: false
+        default: "20"
+      full_repeat:
+        description: Repetitions of the complete concurrent mcp_stdio test file
+        required: false
+        default: "1"
+
+jobs:
+  mcp-stdio-readiness-stability:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Repeat original failing mcp_stdio test and full concurrent suite
+        shell: bash
+        env:
+          REPEAT: ${{ inputs.repeat }}
+          FULL_REPEAT: ${{ inputs.full_repeat }}
+          RUNNER_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          echo "runner=$RUNNER_OS targeted_repeat=$REPEAT full_repeat=$FULL_REPEAT"
+          targeted_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-cli --test mcp_stdio \
+              mcp_stdio_refs_pages_errors_cursor_ownership_and_generation_parity \
+              -- --exact --nocapture
+            echo "targeted_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "targeted_repeat_times=${REPEAT} exit=0 total_s=$(( $(date +%s) - targeted_start ))"
+          full_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$FULL_REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-cli --test mcp_stdio -- --test-threads=8
+            echo "full_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "full_repeat_times=${FULL_REPEAT} exit=0 total_s=$(( $(date +%s) - full_start ))"

@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/symbol-name-prefix-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot symbol-name prefix Top-K response",
+  "description": "Closed five-field response for the existing GET /api/v1/symbols/name-prefix route (#102/#103/#228 documentation-only formalization; no production behavior change; the opt-in retained #225 adapter is separate and not extended here). The route is a thin read-only adapter over Searcher::symbol_name_prefix_top_k for one literal UTF-8 byte prefix at the loaded immutable fixed snapshot; it does not return locations, totals, cursors, next_cursor, work counters, filters or cross-snapshot identities. Top-level fields are snapshot_id (actual loaded pin), prefix (literal decoded UTF-8 prefix echo), limit (effective requested K 1..100), entries (closed six-field stored identity rows: symbol_id, name, scheme, kind, lang, container; container SQL NULL becomes JSON null; same-name different-identity rows are preserved, not merged) and truncated (K+1 lookahead: true iff at least one additional matching identity exists beyond K; exact K may be truncated false or true). snapshot_id is a non-empty loaded safe generation component mirroring segments::is_safe_component (non-empty, not '.' or '..', no slash, backslash, colon or NUL); legal loaded LF/CR/whitespace generation ids remain allowed and are not trimmed (no additional trim/OS-path restriction), raw request pin semantics/wrong-pin 409 are unchanged, and query context byte-literal pin matching is enforced by the semantic helper. Opaque stored metadata strings (name/scheme/kind/lang/container) may be empty or contain legal Unicode/control/NUL text; lone surrogate code points are not representable in Rust String/SQLite UTF-8 and are rejected by the semantic helper (JSON Schema cannot express this transport constraint beyond JSON text). prefix is non-empty, NUL-free and at most 4096 UTF-8 bytes (schema minLength/maxLength are code-point bounds plus NUL pattern; the helper independently enforces the UTF-8 byte limit, no trim/case folding/Unicode normalization and literal %/_/*/+/%2B behavior). Entries are ordered by name UTF-8 bytes ascending then symbol_id ascending, every name byte-literally starts with echoed prefix, symbol_id identity values are unique within the page (same-name different IDs are legal), and truncated=true requires len(entries)==limit while len(entries)<limit requires truncated=false; these cross-field/byte/order/uniqueness invariants and request echo context are enforced by check_symbol_name_prefix_data_semantics in tools/test_api_v1_schema.py. Static schema encodings cover closed shapes, integer/i64 bounds, limit 1..100, entries maxItems 100, prefix NUL-free/non-empty/code-point bound, uniqueItems for identical entry objects and truncated-true=>entries non-empty / entries-empty=>truncated false. Local checks do NOT authenticate actual SQLite row provenance/availability, real K+1 existence when len==limit, or any real snapshot identity beyond context: those use an independent SQLite symbols identity-row oracle (byte prefix filter, independent name-bytes then symbol_id sort, K+1 lookahead) plus raw Git blob function-name checks in SymbolNamePrefixContractHttpSchemaTest; locally legal entry/order/echo replacements are rejected only by oracle context. Unreproducible storage 500 states are not fabricated; existing Rust error-mapping unit tests cover sanitized generic 500 internal.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "prefix",
+    "limit",
+    "entries",
+    "truncated"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loaded safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash, backslash, colon or NUL), while legal loaded LF/CR/whitespace generation ids are allowed and never trimmed. Handler rejects only empty snapshot_id (is_empty, not trim) and compares raw non-blank request pins byte-literally; response schema local check mirrors only the loader's minimal safe component constraint without OS-specific restrictions."
+    },
+    "prefix": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[^\\u0000]*$(?![\\s\\S])",
+      "description": "Literal decoded UTF-8 prefix echo; non-empty, NUL-free and <=4096 UTF-8 bytes (maxLength is a code-point upper bound; helper enforces the exact UTF-8 byte limit). No trim, case folding, Unicode normalization or wildcard semantics; % _ * are ordinary bytes; '+' form-decodes to space and literal + uses %2B."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective K requested by the caller (default 20 when omitted; strict ASCII decimal 1..=100, never clamped; leading zeros parse numerically and echo the numeric value)."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/entry"
+      },
+      "description": "Matching stored symbol identities ordered by name UTF-8 bytes ascending then symbol_id ascending; same-name different-identity rows are preserved, symbol_id values are unique within the page (helper), every name byte-literally starts with echoed prefix (helper), len(entries)<=limit, truncated true requires len==limit and len<limit requires truncated false; truncated false with len==limit is legal exact-K. No location/path/total/cursor/work field is returned; locations are never joined and orphan/external identities remain eligible. Local helper does not invent provenance or K+1 truth when len==limit; independent SQLite rows oracle verifies actual rows and truncation."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff a K+1th matching identity exists beyond the returned K entries (decided by K+1 lookahead); implies len(entries)==limit and non-empty entries. False is legal for fewer than K rows or exact K rows with no K+1 row; the semantic helper checks the count coupling and oracle context verifies exact-K non-truncated vs real K+1 truncated."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "entries": {
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "entries"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol_id",
+        "name",
+        "scheme",
+        "kind",
+        "lang",
+        "container"
+      ],
+      "properties": {
+        "symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite i64 symbol row id scoped to the loaded snapshot; the same integer is not a cross-snapshot identity and is not forced positive. Unique within the returned page (helper); same-name different IDs are legal and preserved."
+        },
+        "name": {
+          "type": "string",
+          "description": "Opaque stored symbol name text; no invented non-empty/CR/LF/length restriction beyond the store, and must byte-literally start with echoed prefix and participate in name UTF-8 byte order (helper)."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "Opaque stored symbol scheme (no enum restriction beyond the store)."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Opaque stored symbol kind (no enum restriction beyond the store)."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Opaque stored symbol language; empty string is legal (e.g. external identity); no enum restriction."
+        },
+        "container": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Stored container text, or JSON null when SQL container IS NULL; empty string is legal; no enum restriction."
+        }
+      }
+    }
+  }
+}

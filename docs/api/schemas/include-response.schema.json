@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/include-response.schema.json",
+  "title": "OpenXref API v1 include/import resolution response",
+  "oneOf": [
+    { "$ref": "#/$defs/normalResponse" },
+    { "$ref": "#/$defs/invalidOccurrenceResponse" }
+  ],
+  "$defs": {
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "line", "character"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Resolved indexed file path (opaque stored path string, sorted by UTF-8 bytes and deduplicated; not a filesystem lookup result or compiler include resolution guarantee)."
+        },
+        "line": {
+          "type": "integer",
+          "const": 0,
+          "description": "Resolved target coordinates are always 0/0."
+        },
+        "character": {
+          "type": "integer",
+          "const": 0,
+          "description": "Resolved target coordinates are always 0/0."
+        }
+      }
+    },
+    "normalResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "path",
+        "line",
+        "target",
+        "truncated",
+        "status",
+        "targets"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Loaded in-memory fixed snapshot id; non-empty opaque identifier."
+        },
+        "path": {
+          "type": "string",
+          "description": "Opaque decoded request source path echoed verbatim (no builder-only CR/LF/length restriction); it is an indexed snapshot path, not an arbitrary disk path lookup."
+        },
+        "line": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based requested source line echoed verbatim (u32 range) or null when omitted for heuristic lookup; null/omitted does not claim occurrence validation."
+        },
+        "target": {
+          "type": "string",
+          "description": "Opaque decoded include/import target echoed verbatim (backslash-to-slash normalization happens only inside existing resolver candidate matching)."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True only when more than MAX_INCLUDE_CANDIDATES=64 distinct candidates existed; then status is ambiguous and exactly 64 targets are returned. 64 targets with truncated=false is also possible; the cap is not an exact total."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["resolved", "unresolved", "ambiguous"],
+          "description": "Coupled to target count and truncated: 0 targets => unresolved/false; 1 target => resolved/false; 2..64 targets => ambiguous; truncated=true requires exactly 64 targets and ambiguous. Normal unresolved has no reason field."
+        },
+        "targets": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/target" },
+          "description": "Resolved candidate index paths in UTF-8 byte order, deduplicated, each with coordinates 0/0."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "targets": { "maxItems": 0 } },
+            "required": ["targets"]
+          },
+          "then": {
+            "properties": {
+              "status": { "const": "unresolved" },
+              "truncated": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "const": "unresolved" } },
+            "required": ["status"]
+          },
+          "then": {
+            "properties": {
+              "targets": { "maxItems": 0 },
+              "truncated": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "targets": { "minItems": 1, "maxItems": 1 } },
+            "required": ["targets"]
+          },
+          "then": {
+            "properties": {
+              "status": { "const": "resolved" },
+              "truncated": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "const": "resolved" } },
+            "required": ["status"]
+          },
+          "then": {
+            "properties": {
+              "targets": { "minItems": 1, "maxItems": 1 },
+              "truncated": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "targets": { "minItems": 2 } },
+            "required": ["targets"]
+          },
+          "then": {
+            "properties": { "status": { "const": "ambiguous" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "const": "ambiguous" } },
+            "required": ["status"]
+          },
+          "then": {
+            "properties": { "targets": { "minItems": 2 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "truncated": { "const": true } },
+            "required": ["truncated"]
+          },
+          "then": {
+            "properties": {
+              "targets": { "minItems": 64, "maxItems": 64 },
+              "status": { "const": "ambiguous" }
+            }
+          }
+        }
+      ]
+    },
+    "invalidOccurrenceResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot_id",
+        "path",
+        "line",
+        "target",
+        "truncated",
+        "status",
+        "reason",
+        "targets"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Loaded in-memory fixed snapshot id."
+        },
+        "path": {
+          "type": "string",
+          "description": "Opaque decoded request source path echoed verbatim."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Required non-null 0-based requested line when occurrence validation was requested and failed."
+        },
+        "target": {
+          "type": "string",
+          "description": "Opaque decoded include/import target echoed verbatim."
+        },
+        "truncated": { "const": false },
+        "status": { "const": "unresolved" },
+        "reason": {
+          "const": "no indexed include occurrence at this line",
+          "description": "Fixed reason present only on invalid indexed occurrence responses (line supplied but no exact SQLite includes row matches file/line/target/quoted)."
+        },
+        "targets": {
+          "type": "array",
+          "maxItems": 0,
+          "items": { "$ref": "#/$defs/target" },
+          "description": "Invalid occurrence returns an empty targets array."
+        }
+      }
+    }
+  }
+}

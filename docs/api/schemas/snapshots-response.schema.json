@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/snapshots-response.schema.json",
+  "title": "OpenXref API v1 snapshots catalog response",
+  "description": "Draft 2020-12 closed response contract for the existing GET /api/v1/snapshots route (#241 documentation-only formalization of this already-implemented path; no production behavior change). This route is a read-only live-disk manifest catalog alongside the fixed loaded generation identity; it is not publication/readiness/reader/GC proof, does not perform atomic snapshots of a live filesystem and does not promise a bounded catalog scan. GET has no ApiQuery/extractor or required/validated query parameters: arbitrary query text (extra/repeated/wrong pin/revision/filter/limit etc.) is ignored by the handler and cannot select another directory; malformed URI syntax is limited by the real HTTP parser. index_dir comes from the already-loaded searcher and never switches generation per request. The handler reads only CURRENT and the generations directory (entry names, manifest.json bytes and JSON parse), never checks all packs/SQLite files/actual readiness, never fetches/writes/checkouts and never changes CURRENT, loaded snapshot, Git/index files or catalog state. Successful 200 responses are the closed six-field object snapshot_id,loaded_generation,current_generation,current_known,catalog_complete,snapshots. snapshot_id and loaded_generation are the same already-loaded snapshot identity, a non-empty loader safe component (UTF-8 scalar; not '.'/'..', no slash/backslash/colon/NUL) produced by segments::is_safe_component; legal LF/CR/whitespace generation names remain allowed untrimmed because this is the loader identity, not a request pin. current_generation is independent CURRENT read via fs::read_to_string, Rust trim, non-empty else null; current_known is true iff current_generation is non-null. current_generation can be any trimmed non-empty valid UTF-8 string (unsafe component, slash, unknown generation, missing directory, no matching catalog row all remain allowed and are not defaulted or filtered); invalid UTF-8/missing/unreadable/empty/whitespace-only CURRENT yields null/false without affecting catalog_complete. catalog_complete is true only when the generations read_dir iteration plus every entry's manifest read and JSON parse completed without error; it is false if generations/read_dir is missing or not a directory, an entry cannot be read, or any entry's manifest.json is missing/unreadable/malformed JSON. Broken/missing entries are omitted from snapshots and set catalog_complete=false; the remaining readable entries are still returned and their own validity flags are independent of catalog_complete. catalog_complete does not assert catalog consistency, directory/manifest compatibility, format compatibility, checker/loader acceptance, durability or that all published entries were verified. snapshots is an array of closed 13-field rows generation,manifest_generation,manifest_matches_directory,status,created_ms,files,symbols,refs,format,format_compatible,builder,current,loaded (no total/cursor/next_cursor). generation is the directory entry name projected with Rust to_string_lossy and constrained only by the minimal single-directory-entry filename domain (non-empty, not '.'/'..', no '/' separator and no NUL; backslash/colon/control/U+FFFD/whitespace/LF and arbitrary UTF-8 remain legal; NOT the loader safe component domain; on POSIX distinct non-UTF-8 entry names can produce the same lossy generation string; duplicates are allowed and the schema/helper do not enforce uniqueItems or unique loaded/current rows). manifest_generation is manifest['generation'] when it is a JSON string, else the empty string. manifest_matches_directory is literal string equality; status is exactly discovered when matches and invalid otherwise. created_ms,files,symbols,refs,builder are the raw serde_json Value projections of the corresponding manifest fields (missing or primitive-root/missing-type projections produce null; parseable malformed manifests preserve arbitrary JSON string/number/object/array/bool/null values as-is; no invented metadata types/enums or coercion to expected builder schema; serde_json parses lexical integer token -0 as f64 -0.0 while ordinary 0 stays int 0 and lexical -0.0 stays float -0.0; strict type and signed-zero distinctions are preserved by helper/oracle). format is manifest['format'].as_u64(): a strict unsigned integer 0..=18446744073709551615 or null (negative/fractional/string/bool/object/array/primitive/null -> null; no coercion; schema's JSON Schema integer numeric equivalence accepts 22.0 on the wire standard but the semantic helper rejects non-int float/bool and actual production cannot coerce 22.0 to 22). format_compatible is true iff manifest_matches_directory and format==22 (actual locked xref_index::pipeline::INDEX_FORMAT); a matching directory with compatible numeric format but invalid JSON shape is only as strong as this projection, never full loader validation. current is true iff generation literally equals current_generation (current_generation null -> all false); loaded is true iff generation literally equals loaded_generation; rows may be zero, no row may have current/loaded true (e.g. CURRENT unknown or loaded manifest removed), or a single row can have both true; the loaded generation is not guaranteed to appear. Ordering is created_ms.as_i64().unwrap_or(0) descending, then generation UTF-8 byte order ascending; as_i64 accepts only strict signed i64 -9223372036854775808..=9223372036854775807, so u64 > i64::MAX, fractional/float, null, bool, string/object/array primitives all sort with key 0; negative i64 values sort numerically before 0 and Positive i64 values after 0. Equal ordering keys (including duplicate lossy generation strings or same created/projected generation) have no guaranteed relative order; the schema/helper only reject a provably decreasing key (created key ascending or equal-created generation descending) and never invent tie order. check_snapshots_data_semantics enforces closed shapes/UTF-8 encodability safe snapshot_id/loaded identity equality/current trim+known coupling/flag/status/format compatibility/order/duplicate rows allowed/optional independent disk oracle context. snapshots_disk_oracle independently lists generations, parses raw manifest.json JSON and CURRENT bytes, and recomputes all six top fields and 13 fields per row for the filesystem state; local helper alone cannot authenticate omission/replacement against actual files or concurrent filesystem changes, so tests compare actual TCP payloads to before/after filesystem/directory/Git fingerprints and reject local row replacement/omission/flag/status/format/order mutations with the independent oracle. HEAD preserves the existing GET fallback: the route has no explicit HEAD handler, so HEAD executes the real GET handler under shared admission and returns the same status/Content-Type/Content-Length with an empty body (even after catalog changes); other methods are 405 with Allow: GET,HEAD. GET/HEAD use the existing shared admission queue/workers: 503 busy is retryable=true with Retry-After 1 under saturation; 500 internal is declared for proven internal failure mapping (e.g. unresolvable index directory) but local tests do not fabricate unreachable storage/internal failures. Errors use the closed error.schema.json {error,code,retryable} envelope. This schema/helper formalizes only the already-existing route and does not claim publication/readiness/GC/atomic catalog/deployment/parent #42 completion.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "loaded_generation",
+    "current_generation",
+    "current_known",
+    "catalog_complete",
+    "snapshots"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Already-loaded fixed snapshot identity returned by searcher.snapshot_id(); identical to loaded_generation (helper enforces equality). Non-empty loader safe generation component mirroring segments::is_safe_component (not '.'/'..', no slash/backslash/colon/NUL); legal LF/CR/whitespace ids remain allowed untrimmed. Request query cannot change it and no generation switch occurs per request."
+    },
+    "loaded_generation": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Generation loaded by this process (searcher.generation()), identical to snapshot_id; remains fixed across requests even when CURRENT moves. No row with loaded=true is required to exist in snapshots (manifest may be unreadable/missing)."
+    },
+    "current_generation": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "description": "Independent fs::read_to_string(index_dir/CURRENT) result mapped through Rust trim and non-empty filter, else null. Any trimmed non-empty valid UTF-8 string is legal including unsafe components, unknown names, slash/backslash/colon/NUL or interior whitespace; no safe-component restriction or fallback. Must be null iff current_known=false; non-null values must already be Rust-trimmed (no leading/trailing Rust whitespace). CURRENT missing/empty/whitespace-only/invalid UTF-8/unreadable/directory -> null and does not affect catalog_complete."
+    },
+    "current_known": {
+      "type": "boolean",
+      "description": "Strict boolean exactly equal to (current_generation is not null), indicating only that CURRENT was read as non-empty after trim; it does not imply the generation directory exists, is legal/compatible/loaded, or matches any catalog row."
+    },
+    "catalog_complete": {
+      "type": "boolean",
+      "description": "Strict boolean true iff generations read_dir iteration and every entry's manifest.json read+JSON parse completed without error. Missing/non-directory generations, entry iteration error, missing/unreadable/malformed manifest all set false and omit affected entries; false is not a statement that the remaining rows are invalid, and true does not guarantee downstream loader acceptance or consistent/durable catalog state. CURRENT read failures never affect this flag."
+    },
+    "snapshots": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/snapshot"
+      },
+      "description": "Closed 13-field rows for every readable JSON manifest entry even when its shape is malformed/primitive; missing/unparseable entries are omitted with catalog_complete=false. Duplicate lossy generation rows are legal. Sorted by created_ms.as_i64().unwrap_or(0) descending, then generation UTF-8 byte ascending; equal-key tie order unspecified. May be empty with catalog_complete=true; no row need be current/loaded; loaded/current rows are not fabricated."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "current_known": {
+            "const": true
+          }
+        },
+        "required": [
+          "current_known"
+        ]
+      },
+      "then": {
+        "properties": {
+          "current_generation": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "current_known": {
+            "const": false
+          }
+        },
+        "required": [
+          "current_known"
+        ]
+      },
+      "then": {
+        "properties": {
+          "current_generation": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generation",
+        "manifest_generation",
+        "manifest_matches_directory",
+        "status",
+        "created_ms",
+        "files",
+        "symbols",
+        "refs",
+        "format",
+        "format_compatible",
+        "builder",
+        "current",
+        "loaded"
+      ],
+      "properties": {
+        "generation": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\u0000])[\\s\\S]+$(?![\\s\\S])",
+          "description": "Directory entry file_name.to_string_lossy() projection constrained only by the minimal single-directory-entry filename domain: non-empty, not '.'/'..', no '/' separator and no NUL (regex pattern mirrors those checks; schema minLength plus pattern). Arbitrary UTF-8 including U+FFFD replacement, backslash, colon, control characters, whitespace/LF remain legal (this is NOT the loader safe-component domain). Distinct POSIX non-UTF-8 names may share one lossy projection; duplicates are not rejected."
+        },
+        "manifest_generation": {
+          "type": "string",
+          "description": "manifest['generation'] when the manifest JSON value is a string, else empty string (missing/non-string/primitive root)."
+        },
+        "manifest_matches_directory": {
+          "type": "boolean",
+          "description": "Literal equality manifest_generation == generation; no case folding/normalization/trimming."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "discovered",
+            "invalid"
+          ],
+          "description": "discovered iff manifest_matches_directory is true, otherwise invalid; does not imply loader/pack/SQLite validation."
+        },
+        "created_ms": {
+          "description": "Raw serde_json Value projection of manifest['created_ms'] (missing/primitive root -> null); any JSON value preserved verbatim, including numbers outside i64 or non-integer/null/string/object/array/bool. serde_json parses lexical integer token -0 as f64 -0.0 (not integer 0), preserving float type and negative sign; ordinary 0 stays integer 0. The semantic helper/oracle preserve this strict lexical/type/sign distinction."
+        },
+        "files": {
+          "description": "Raw serde_json Value projection of manifest['files'] (missing/primitive root -> null); any JSON value preserved verbatim, including wrong types/strings/objects/arrays/bools/null and lexical -0 -> f64 -0.0 vs ordinary 0 -> int 0."
+        },
+        "symbols": {
+          "description": "Raw serde_json Value projection of manifest['symbols'] (missing/primitive root -> null); any JSON value preserved verbatim."
+        },
+        "refs": {
+          "description": "Raw serde_json Value projection of manifest['refs'] (missing/primitive root -> null); any JSON value preserved verbatim."
+        },
+        "format": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "manifest['format'].as_u64() projection: strict unsigned 64-bit integer or null. Ordinary lexical 0 -> integer 0; lexical -0 is parsed by serde_json as f64 -0.0 so as_u64 -> null; lexical -0.0/negative/fractional/float/string/bool/object/array/null/primitive root -> null with no coercion. JSON Schema integer numeric equivalence may accept 22.0 on the wire standard, but the semantic helper rejects float/bool types because production cannot produce them here."
+        },
+        "format_compatible": {
+          "type": "boolean",
+          "description": "True iff manifest_matches_directory and format == 22 (locked xref_index::pipeline::INDEX_FORMAT). False for matching non-22 formats, mismatching directories, unreadable/non-u64 formats and malformed metadata; schema/helper enforce this coupling without claiming full loader validation."
+        },
+        "builder": {
+          "description": "Raw serde_json Value projection of manifest['builder'] (missing/primitive root -> null); any JSON value preserved verbatim."
+        },
+        "current": {
+          "type": "boolean",
+          "description": "True iff generation literally equals the top-level current_generation (duplicate lossy generation rows can all be current=true); false for every row when current_generation is null. Does not require current_generation to be a safe component or exist."
+        },
+        "loaded": {
+          "type": "boolean",
+          "description": "True iff generation literally equals the top-level loaded_generation; may be absent from rows when the loaded generation's manifest is unavailable and never triggers generation switching."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "manifest_matches_directory": {
+                "const": true
+              }
+            },
+            "required": [
+              "manifest_matches_directory"
+            ]
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "discovered"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "manifest_matches_directory": {
+                "const": false
+              }
+            },
+            "required": [
+              "manifest_matches_directory"
+            ]
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "const": "invalid"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format_compatible": {
+                "const": true
+              }
+            },
+            "required": [
+              "format_compatible"
+            ]
+          },
+          "then": {
+            "properties": {
+              "manifest_matches_directory": {
+                "const": true
+              },
+              "format": {
+                "const": 22
+              }
+            }
+          }
+        }
+      ],
+      "description": "Closed 13-field snapshot row; raw metadata projections are not constrained to expected builder metadata schemas. Local semantic proof: manifest_matches_directory == (manifest_generation == generation); matching rows can duplicate; current/loaded flags exactly compare top-level strings; format strict u64-or-null; format_compatible iff matches and format==22; sort ordering is checked independently."
+    }
+  }
+}

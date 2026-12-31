@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/symbol-name-substring-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot literal symbol name substring Top-K response",
+  "description": "Draft 2020-12 closed response contract for the existing opt-in GET /api/v1/symbols/name-substring route (#108/#109; #237 documentation-only formalization of this already-implemented path; no production behavior change; distinct from the opt-in retained #230 adapter and from /api/v1/symbols, /api/v1/symbols/name-prefix, /api/v1/symbols/location and /api/v1/symbols/name-qualified). The route is a thin read-only adapter over Searcher::symbol_name_substring_top_k(snapshot_id, substring, Some(limit)) once; it never scans/sorts/filters/locates/augments results, never reads/switches CURRENT/worktree, and has no Web/MCP/CLI consumer or pagination. Default server state is disabled: after strict three-parameter query validation, GET returns typed 409 symbol_name_substring_unavailable (retryable=false, no entries/outcome/work); explicit xref serve --symbol-name-substring on a loopback bind enables it (programmatic router_with_workers_and_symbol_name_substring true); loopback enforcement happens before any pool/router opening. Query validation is a strict three-parameter whitelist (snapshot_id, substring, limit): keys and values each percent/form-decode once as valid UTF-8 (no writeback/double decode); unknown parameters (offset/cursor/prefix/name/role/path, encoded-key variants, limit extras), duplicate decoded keys (including encoded variants), malformed percent escapes and invalid/truncated UTF-8 are typed 400 bad_request at validation before the disabled check. Disabled state therefore wins over pin/substring/limit parsing (valid strict query -> 409 unavailable) while malformed/unknown/duplicate query stays 400. When enabled: snapshot_id is required and must be non-empty (missing/empty is 400 bad_request; Rust is_empty only, no trim); any non-empty raw pin is compared byte-literally WITHOUT trimming and mismatch is 409 snapshot_mismatch before limit/substring validation/library scan (whitespace/padded/old/wrong pins are 409; no CURRENT/worktree fallback). substring is required (missing/empty -> 400), literal UTF-8 scalar text with no NUL and at most 4096 UTF-8 bytes (4096-byte ASCII and multibyte are legal; schema maxLength is only a code-point bound and helper enforces bytes); no trim, case folding, Unicode NFC/NFD normalization, SQL LIKE/glob/regex or wildcard interpretation: space, CJK, emoji, literal +/%/*/_ and case are ordinary characters after standard form once-decoding (+ -> space; literal + needs %2B; literal % needs %25; %2525 -> %25). limit is optional strict ASCII decimal digits only (no sign/plus/whitespace/fractional/exponent), default 20, effective range 1..=100, leading zeros including long zero-padded strings parse numerically, empty/0/101/over-max/non-digit/overflow are 400 bad_request, never clamped. Successful 200 responses are the closed five-field object snapshot_id,substring,limit,entries,outcome (no total/cursor/next_cursor/work/locations). snapshot_id is a non-empty loader safe generation component mirroring segments::is_safe_component (not '.'/'..', no slash/backslash/colon/NUL; legal LF/CR/whitespace ids remain allowed untrimmed); substring is the literal decoded echo (schema minLength/maxLength/pattern cover non-empty/NUL-free/code-point bound while helper enforces UTF-8 bytes and lone-surrogate rejection); limit is the effective K 1..=100. entries is an array of closed six-field identity rows symbol_id,name,scheme,kind,lang,container: symbol_id is signed SQLite i64 full range -2^63..=2^63-1 (rowid/INTEGER PRIMARY KEY; synthetic loadable rows with negative/zero/i64 extremes remain representable); name/scheme/kind/lang are opaque SQLite TEXT NOT NULL Rust UTF-8 strings (no invented builder-only name/length/control restrictions; empty/control/NUL metadata are schema-legal and helper rejects only lone surrogate code points unrepresentable in Rust String/SQLite); container is SQL TEXT nullable (JSON string or null; empty/control/NUL strings allowed); every entry's name must literally contain the echo substring (str::contains, UTF-8 bytes), entries preserve duplicate names with different symbol identities (never merged) and include orphan/external/no-location symbols without joining/faking locations; entries are ordered nondecreasingly by (name UTF-8 bytes ascending, symbols.id ascending) with unique symbol_id (SQLite primary key) and no duplicate identity rows; len(entries)<=limit; no total/cursor/work/locations or location fields. outcome is exactly one of complete/truncated/budget_exhausted and is surfaced verbatim: complete means a single ordered streaming cursor reached SQLite row exhaustion with no K+1 match (empty entries + complete is the only no-match state; exact K entries + complete is legal when no more match); truncated means the K+1th matching row was observed within the scan budget (requires len(entries)==limit, non-empty) and proves more matches exist; budget_exhausted means the independent hard row budget of 4096 scanned rows was reached before a K+1 match, so entries holds matches seen within budget (can be empty or up to K) and whether more matches exist is unknown (never flattened to 404 or complete; empty budget_exhausted is not no-match). Exact boundary: scanning 4096 rows ends as budget_exhausted even when the 4096th row is the last row in the table (budget check precedes the next EOF fetch), while 4095 rows can reach complete; a 4097th matching row beyond budget leaves outcome budget_exhausted (possibly empty entries); K+1 match observed at or before row 4096 is truncated (takes precedence). Semantic helper check_symbol_name_substring_data_semantics enforces closed shapes/UTF-8 encodability/safe snapshot/echo/limit-substring context/literal match/order/unique ids/i64/u64 SQL types/len<=limit/truncated=>len==limit and outcome enum, plus optional independent SQLite source-row oracle (Python name UTF8 byte/id ordered scan, 4096 budget check and K+1 lookahead). Local helper cannot authenticate actual symbols table row provenance, scan termination/outcome truth, hidden candidate completeness or scan/work counts from the response alone: those require independent raw SQLite symbols-row oracle plus raw Git blob/ls-tree checks on real clean A/B/C fixtures (and explicitly labelled synthetic loadable SQLite metadata for 4095/4096/4097 budgets, literal Unicode/special names, same-name identities, NULL/opaque containers and i64 id boundaries). HEAD is an explicit GET-only 405 + Allow: GET + empty body with zero query extraction/database work (even when disabled, malformed, or saturated); other methods are 405 (actual Allow: GET,HEAD), GET unchanged after HEAD. Errors use the closed {error,code,retryable} envelope: 400 bad_request (strict query/missing empty pin/invalid substring/limit), 409 enum symbol_name_substring_unavailable or snapshot_mismatch (retryable=false), 500 sanitized internal for Storage/internal failures without fabricating unreachable storage faults locally, 503 busy retryable=true with Retry-After.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "substring",
+    "limit",
+    "entries",
+    "outcome"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loaded safe generation component mirroring segments::is_safe_component (not '.'/'..', no slash/backslash/colon/NUL); legal LF/CR/whitespace ids remain allowed and are never trimmed. Request pin is required non-empty; empty is 400 bad_request, non-empty raw pins compare byte-literally without trimming and mismatch is 409 snapshot_mismatch before limit/substring validation."
+    },
+    "substring": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?![\\s\\S]*\\u0000)[\\s\\S]+$(?![\\s\\S])",
+      "description": "Literal decoded substring echo (#108/#109). Non-empty, NUL-free, at most 4096 UTF-8 bytes (schema maxLength bounds Unicode code points; helper enforces UTF-8 bytes and lone-surrogate rejection). No trim/case folding/Unicode normalization/SQL LIKE/glob/regex/wildcard semantics: space, CJK, emoji, +/%/*/_ are ordinary characters; standard form decoding happens once (+ -> space, literal + requires %2B, literal % requires %25, %2525 -> %25)."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective requested literal substring Top-K limit 1..=100, default 20, never clamped. Parsed strictly from ASCII decimal digits only: leading zeros (including long zero-padded strings) parse numerically; empty/0/101/over-max/sign/+1/%2B1/fractional/exponent/whitespace/overflow are 400 bad_request."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/entry"
+      },
+      "description": "Closed six-field identity rows ordered nondecreasingly by (name UTF-8 bytes ascending, symbols.id ascending), with unique symbol_id (SQLite primary key). Duplicate names with different symbol identities are preserved and never merged; orphan/external/no-location symbols are included without location fabrication/joining. Every entry name literally contains the echoed substring. len(entries)<=limit. outcome=truncated requires len(entries)==limit (non-empty); complete and budget_exhausted allow 0..=limit entries. No total/cursor/next_cursor/work/locations or file_id fields are exposed."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "truncated",
+        "budget_exhausted"
+      ],
+      "description": "Explicit #108/#109 three-state terminal outcome surfaced verbatim: complete = ordered cursor reached row exhaustion with no K+1 match (empty entries + complete is the only no-match result; exact K entries + complete is allowed); truncated = K+1th matching row observed within the scan budget (len(entries)==limit, non-empty); budget_exhausted = hard 4096-row budget reached before a K+1 match (entries 0..=K, more matches unknown; never 404/complete; empty budget_exhausted is not no-match). 4096 scanned rows end budget_exhausted even if that was the final table row; 4095 rows can be complete; a matching row beyond budget is invisible to outcome."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "truncated"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol_id",
+        "name",
+        "scheme",
+        "kind",
+        "lang",
+        "container"
+      ],
+      "properties": {
+        "symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite symbols.id rowid/INTEGER PRIMARY KEY read as signed i64 full range -2^63..=2^63-1. Normal builder captures positive ids; synthetic loadable metadata may use negative/zero/extreme i64 values without fabricated bounds."
+        },
+        "name": {
+          "type": "string",
+          "description": "SQLite symbols.name TEXT NOT NULL Rust String; opaque UTF-8 text with no invented length/control/NUL limitation (helper rejects only lone surrogate code points; normal builder symbol names are identifiers). Must literally contain the echoed substring."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "SQLite symbols.scheme TEXT NOT NULL opaque UTF-8 string (normal builder uses l1/scip/etc); helper checks UTF-8 encodability only and preserves raw stored value verbatim."
+        },
+        "kind": {
+          "type": "string",
+          "description": "SQLite symbols.kind TEXT NOT NULL opaque UTF-8 string (e.g. function/class/variable/macro); no enum restriction is invented; helper checks UTF-8 encodability only."
+        },
+        "lang": {
+          "type": "string",
+          "description": "SQLite symbols.lang TEXT NOT NULL opaque UTF-8 language string; empty/control/CR/LF/NUL permitted by schema, helper rejects lone surrogates only."
+        },
+        "container": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "SQLite symbols.container nullable TEXT: JSON string (including empty/control/NUL opaque text) or null; helper checks UTF-8 encodability only when string. Never synthesized or joined from locations."
+        }
+      }
+    }
+  }
+}

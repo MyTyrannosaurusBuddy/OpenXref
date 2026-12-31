@@ -1,0 +1,409 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/symbol-details-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot selected symbol details and bounded locations response",
+  "description": "Closed 24-field response contract for the default read-only GET /api/v1/symbols/details route (#286), a thin adapter over the #284 Searcher::symbol_details library projection. The response preserves every public SymbolDetails field verbatim: metadata snapshot_id/symbol_id/scheme/key/raw_symbol/lang/name/kind/container/signature/params/scope/origin/confidence/is_local/internal_linkage (raw_symbol and container/signature/params/scope nullable, never synthesized), bounded raw locations in strictly ascending raw location_id order (each with location_id/file_id/path/role/origin/confidence and raw 0-based UTF-8 byte offsets start_byte<end_byte plus raw stored 1-based line and 1-based UTF-8 byte columns line/col/end_line/end_col; never UTF-16 and never rewritten or deduplicated), locations_status (located|no_stored_locations|no_readable_location), nullable partial (reason location_limit|output_byte_budget|source_read_budget|invalid_location_rows with matching counts/has_more_location_rows), work (algorithm=sqlite_symbol_details_locations_index and honest symbol/location/candidate/invalid/line-index/SQLite VM step counts), exact compact-core output_bytes, and effective option echoes location_limit (default 20, max 100), max_output_bytes (default/max 262144), max_source_read_bytes (default 8 MiB, max 64 MiB). output_bytes/work.output_bytes measure only the compact UTF-8 JSON core projection of snapshot_id,symbol_id,scheme,key,raw_symbol,lang,name,kind,container,signature,params,scope,origin,confidence,is_local,internal_linkage,locations (library declaration field order, no wrapper/status/partial/work/options/HTTP envelope bytes) and are never called HTTP body bytes. Strict query parameters are snapshot_id,symbol_id plus optional location_limit,max_output_bytes,max_source_read_bytes only; missing/empty snapshot_id or malformed/out-of-range/duplicate/unknown query values are 400, wrong/old/whitespace pins are 409 snapshot_mismatch before symbol_id/options, unknown symbol_id is 404 not_found, metadata that cannot fit max_output_bytes is typed 500 symbol_details_output_byte_budget_too_small (never a truncated payload), generic storage/internal failures are sanitized 500 internal, HEAD is explicit 405 Allow GET with empty body and zero work, and partial results remain 200 with partial/work (never claimed as complete definitions/declarations). Independent helper check_symbol_details_data_semantics enforces exact core-byte equality, location id order/raw coordinate arithmetic feasibility, status/partial/work/limit/budget relationships, positive sqlite_vm_steps, minimal #284 structural line-index bounds (line_indexes_built >= distinct returned file_ids; line_index_bytes_scanned >= sum of max returned end_byte per returned file_id; built capped by returned/invalid attributable file_ids plus at most one output-budget-stopped row), row conservation (location_limit/invalid_location_rows/complete require returned + invalid == accessed; budget stops leave exactly one unattributed row) and optional pin/request context; these are structural consistency minima, not provenance authentication; raw SQLite/content-pack/Git-blob provenance and actual line-index bytes require the independent oracle in SymbolDetailsContractHttpSchemaTest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "symbol_id",
+    "scheme",
+    "key",
+    "raw_symbol",
+    "lang",
+    "name",
+    "kind",
+    "container",
+    "signature",
+    "params",
+    "scope",
+    "origin",
+    "confidence",
+    "is_local",
+    "internal_linkage",
+    "locations",
+    "locations_status",
+    "partial",
+    "work",
+    "output_bytes",
+    "location_limit",
+    "max_output_bytes",
+    "max_source_read_bytes"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed verbatim; non-empty loader safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash/backslash/colon/NUL), while legal loaded LF/CR/whitespace generation ids are allowed and never trimmed. Requests reject missing/empty snapshot_id as 400 and compare non-empty raw pins byte-literally; any wrong/old/whitespace pin is 409 snapshot_mismatch before symbol_id/options."
+    },
+    "symbol_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807,
+      "description": "Positive SQLite symbols.id i64 selected by primary key and echoed from the strict positive ASCII decimal request symbol_id (leading zeros parse numerically; zero/negative/sign/fraction/hex/whitespace/overflow are 400; never clamped)."
+    },
+    "scheme": {
+      "type": "string",
+      "description": "Raw persisted symbols.scheme TEXT NOT NULL value verbatim; opaque UTF-8 string (empty/control/NUL/Unicode allowed; helper rejects lone surrogates only)."
+    },
+    "key": {
+      "type": "string",
+      "description": "Raw persisted symbols.key TEXT NOT NULL value verbatim; opaque UTF-8 string."
+    },
+    "raw_symbol": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Raw persisted nullable symbols.raw_symbol verbatim; null when absent, never synthesized from a name or source text."
+    },
+    "lang": {
+      "type": "string",
+      "description": "Raw persisted symbols.lang TEXT NOT NULL value verbatim; opaque string (external placeholders commonly use empty text)."
+    },
+    "name": {
+      "type": "string",
+      "description": "Raw persisted symbols.name TEXT NOT NULL value verbatim; opaque UTF-8 string; never used to select or merge identities on this route."
+    },
+    "kind": {
+      "type": "string",
+      "description": "Raw persisted symbols.kind TEXT NOT NULL value verbatim; opaque string."
+    },
+    "container": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Raw persisted nullable symbols.container verbatim; null when absent, opaque string otherwise."
+    },
+    "signature": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Raw persisted nullable symbols.signature verbatim; null when not persisted (never read from source or synthesized); long values are returned intact when they fit max_output_bytes and never truncated."
+    },
+    "params": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Raw persisted nullable symbols.params verbatim; null when absent."
+    },
+    "scope": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Raw persisted nullable symbols.scope verbatim; null when absent."
+    },
+    "origin": {
+      "type": "string",
+      "description": "Persisted symbols row origin verbatim (row metadata, not attribution for every location and not necessarily any location origin); opaque string."
+    },
+    "confidence": {
+      "type": "string",
+      "description": "Persisted symbols row confidence verbatim (row metadata, not a per-location claim); opaque string."
+    },
+    "is_local": {
+      "type": "boolean",
+      "description": "Persisted symbols.is_local boolean from the exact primary-key row."
+    },
+    "internal_linkage": {
+      "type": "boolean",
+      "description": "Persisted symbols.internal_linkage boolean from the exact primary-key row."
+    },
+    "locations": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/location"
+      },
+      "description": "Bounded deterministic list of validated raw symbol_locations rows for this symbol, strictly ascending by stored location_id (no deduplication, origin filter, coordinate inference or role folding). Length <= location_limit; duplicates at identical coordinates with different role/origin/confidence remain separate items. Returned list may be partial according to partial/work and never proves all definitions/declarations."
+    },
+    "locations_status": {
+      "type": "string",
+      "enum": [
+        "located",
+        "no_stored_locations",
+        "no_readable_location"
+      ],
+      "description": "Explicit three-state status. located iff locations is non-empty (possibly partial). no_stored_locations iff no candidate SQL row was accessed (external/placeholder/known empty handle; locations empty, work rows/candidate zero, partial null). no_readable_location iff candidate rows were accessed but no readable location returned (locations empty, work.location_rows_accessed>0; combine with partial/work to distinguish invalid vs budget/unread reasons)."
+    },
+    "partial": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/partial"
+        }
+      ],
+      "description": "Null when complete within the inspected window with no invalid rows; otherwise explicit partial reason/counts matching work. Reason precedence is early output/source budget stop, else LocationLimit when K+1 lookahead exists, else InvalidLocationRows. A partial result is never a complete definitions/declarations claim and is returned as HTTP 200."
+    },
+    "work": {
+      "$ref": "#/$defs/work",
+      "description": "Honest measured work counters for the exact successful call; no hidden scanning or extra SQL."
+    },
+    "output_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 262144,
+      "description": "Exact compact core JSON UTF-8 byte length of the 17 core fields snapshot_id,symbol_id,scheme,key,raw_symbol,lang,name,kind,container,signature,params,scope,origin,confidence,is_local,internal_linkage,locations in library declaration field order (no whitespace; Unicode raw UTF-8; diagnostics/options/status/partial/work/HTTP envelope excluded). Equal to work.output_bytes and <= max_output_bytes; helper recomputes exact bytes independently. Never described as HTTP body/envelope bytes."
+    },
+    "location_limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective requested raw location row inspection window K (default 20, hard max 100); echoed from validated request option without clamping."
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 262144,
+      "description": "Effective requested compact-core output byte budget (default/max 262144 = 256 KiB); echoed from validated request option without clamping."
+    },
+    "max_source_read_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 67108864,
+      "description": "Effective requested cumulative pinned content byte scan budget for per-file line-index construction (default 8 MiB, hard max 64 MiB); echoed from validated request option without clamping. Same-file rows reuse one line index and are charged once."
+    }
+  },
+  "$defs": {
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location_id",
+        "file_id",
+        "path",
+        "role",
+        "origin",
+        "confidence",
+        "start_byte",
+        "end_byte",
+        "line",
+        "col",
+        "end_line",
+        "end_col"
+      ],
+      "properties": {
+        "location_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Stored SQLite symbol_locations.id as signed i64 full range; normal autoincrement ids are positive while loadable injected metadata may contain any i64. Strictly ascending across returned locations; not folded or rewritten."
+        },
+        "file_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Validated snapshot files.id from the raw location row as signed SQLite i64 full range; ownership against loaded FileMeta is checked by the library/oracle, schema only bounds i64."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^(?!/)(?![\\s\\S]*/$)(?!.*//)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\\\:])(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|$))[\\s\\S]+$(?![\\s\\S])",
+          "description": "Validated snapshot-relative path for the location's file row verbatim with '/' separators. Non-empty UTF-8 <=4096 bytes, no NUL/control, no leading slash, no backslash or colon, only non-empty components other than '.'/'..'; spaces, Unicode, emoji, literal + and % remain ordinary. Helper checks byte length/UTF-8; oracle checks file ownership and content."
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f-\\u009f])[\\s\\S]+$(?![\\s\\S])",
+          "description": "Raw stored non-empty symbol_locations.role verbatim (definition/declaration/other raw roles never relabeled or folded); rejects empty/NUL/control chars."
+        },
+        "origin": {
+          "type": "string",
+          "description": "Raw stored symbol_locations.origin verbatim for this location row (independent from symbol row origin; opaque string, no origin filter)."
+        },
+        "confidence": {
+          "type": "string",
+          "description": "Raw stored symbol_locations.confidence verbatim for this location row (independent from symbol row confidence; opaque string)."
+        },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Stored 0-based UTF-8 byte offset start of half-open [start_byte,end_byte) as Rust u32; start_byte < end_byte and UTF-8 boundary/content verification are helper/oracle constraints."
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Stored 0-based UTF-8 byte offset end of half-open [start_byte,end_byte) as Rust u32; must exceed start_byte and land on a UTF-8 boundary within pinned bytes (oracle)."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based line display-cache value from symbol_locations.line as Rust u32; not 0-based and not UTF-16; must match pinned content (only LF starts a line; CRLF leaves CR on preceding line; oracle)."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based byte-column display-cache value from symbol_locations.col as Rust u32; counts UTF-8 bytes (not Unicode scalar/UTF-16 units); must match pinned content (helper feasibility + oracle)."
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based line display-cache value for end_byte as Rust u32; >= line and matched to pinned content by oracle."
+        },
+        "end_col": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Raw stored 1-based byte-column display-cache value for end_byte as Rust u32; same-line spans require end_col > col; matched to pinned content by oracle."
+        }
+      }
+    },
+    "partial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "location_rows_accessed",
+        "invalid_location_rows_skipped",
+        "locations_returned",
+        "has_more_location_rows"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "location_limit",
+            "output_byte_budget",
+            "source_read_budget",
+            "invalid_location_rows"
+          ],
+          "description": "Why the bounded list is partial: location_limit = K+1 lookahead observed (at least one unread raw row; total unknown); output_byte_budget = next whole valid location cannot fit max_output_bytes (omitted whole, never truncated); source_read_budget = next new file line-index scan would exceed max_source_read_bytes; invalid_location_rows = inspected window completed with invalid/unreadable rows skipped."
+        },
+        "location_rows_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Candidate location rows actually inspected (including invalid and budget-stopped rows); equals work.location_rows_accessed and <= location_limit."
+        },
+        "invalid_location_rows_skipped": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Inspected rows skipped due to validation/SQLite row-local decode failure; equals work.invalid_location_rows_skipped and <= location_rows_accessed."
+        },
+        "locations_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Number of validated locations returned; equals work.locations_returned and len(locations)."
+        },
+        "has_more_location_rows": {
+          "type": "boolean",
+          "description": "True only when the K+1 lookahead row was observed (LocationLimit); false on early output/source budget stops and invalid-only partials."
+        }
+      }
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "symbol_rows_accessed",
+        "location_rows_accessed",
+        "candidate_rows_read",
+        "invalid_location_rows_skipped",
+        "locations_returned",
+        "has_more_location_rows",
+        "line_indexes_built",
+        "line_index_bytes_scanned",
+        "sqlite_vm_steps",
+        "output_bytes"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sqlite_symbol_details_locations_index"
+        },
+        "symbol_rows_accessed": {
+          "const": 1,
+          "description": "Exactly one symbols primary-key row was accessed on a successful details lookup."
+        },
+        "location_rows_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Candidate location rows inspected/validated (<= location_limit); includes invalid and budget-stopped rows. Independently bounded by the SQL LIMIT location_limit+1 statement."
+        },
+        "candidate_rows_read": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 101,
+          "description": "SQL rows fetched from the LIMIT location_limit+1 query; equals location_rows_accessed + (1 if has_more_location_rows else 0)."
+        },
+        "invalid_location_rows_skipped": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Candidate rows rejected by ownership/path/UTF-8/coordinate validation or row-local SQLite decode failure; <= location_rows_accessed."
+        },
+        "locations_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Validated locations included in locations; equals len(locations)."
+        },
+        "has_more_location_rows": {
+          "type": "boolean",
+          "description": "True iff the location_limit+1 lookahead row was observed; total unread tail is unknown and never estimated."
+        },
+        "line_indexes_built": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Distinct per-file line-start indexes built during this call; same-file rows reuse one cached index and are not charged twice."
+        },
+        "line_index_bytes_scanned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 67108864,
+          "description": "Cumulative pinned file bytes actually scanned to build those line indexes; <= max_source_read_bytes and exact per-file byte sum (oracle). Zero when no line index was built."
+        },
+        "sqlite_vm_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Measured SQLite StatementStatus::VmStep sum for the symbol primary-key statement and bounded locations statement; no third SQL statement is executed."
+        },
+        "output_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 262144,
+          "description": "Exact same compact core JSON byte count as top-level output_bytes (diagnostics/options/HTTP wrapper excluded); equals top-level output_bytes."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/tree-response.schema.json",
+  "title": "OpenXref API v1 tree response",
+  "oneOf": [
+    { "$ref": "#/$defs/legacyResponse" },
+    { "$ref": "#/$defs/paginatedResponse" }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "dir", "lang", "size", "mtime"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Directory or file path stored in the loaded immutable snapshot directory index. Directories use full repo-relative '/' paths; files use the stored SQLite files.path verbatim. Opaque string: no pattern/length/CR/LF restriction is added (in particular no regex '$' that would mistakenly accept a trailing LF as an end anchor)."
+        },
+        "dir": {
+          "type": "boolean",
+          "description": "True for a directory entry, false for a file entry."
+        },
+        "lang": {
+          "type": ["string", "null"],
+          "description": "Directory: null. File: stored SQLite files.lang string (TEXT NOT NULL, loader language name; opaque string including possible empty/CR/LF; not a builder-only enum)."
+        },
+        "size": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Directory: null. File: TreeEntry.size Option<u64> from FileMeta.size (unlike the files HTTP contract's SQLite i64); the schema permits the full u64 range rather than a normal-builder-only bound."
+        },
+        "mtime": {
+          "type": ["integer", "null"],
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Directory: null. File: captured SQLite files.mtime read as i64 (Unix milliseconds at index capture time, 0 when unavailable/pre-epoch; not Git commit time and not current stat); the schema permits the full SQLite i64 range."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "dir": { "const": true } },
+            "required": ["dir"]
+          },
+          "then": {
+            "properties": {
+              "dir": { "const": true },
+              "lang": { "const": null },
+              "size": { "const": null },
+              "mtime": { "const": null }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "dir": { "const": false } },
+            "required": ["dir"]
+          },
+          "then": {
+            "properties": {
+              "dir": { "const": false },
+              "lang": { "type": "string" },
+              "size": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "mtime": {
+                "type": "integer",
+                "minimum": -9223372036854775808,
+                "maximum": 9223372036854775807
+              }
+            }
+          }
+        }
+      ]
+    },
+    "legacyResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["snapshot_id", "entries"],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Loaded in-memory fixed snapshot generation; non-empty opaque loaded identifier (no extra CR/LF restriction; no regex pattern)."
+        },
+        "entries": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/entry" },
+          "description": "Legacy response (neither limit nor cursor requested): closed {snapshot_id, entries} with NO 500-item page-size cap. Directories are ordered first by full path UTF-8 byte order, then files by full path UTF-8 byte order (legacy depth default 1 and effective clamp 1..=3). Path is only trim_matches('/') and an unknown/file prefix returns an empty 200 array. uniqueItems enforces exact object uniqueness; the semantic helper additionally requires unique (dir,path) pairs (same-kind duplicate paths rejected, while a loadable SQLite metadata boundary may legally expose both a dir and a file at the same path; normal Git trees cannot)."
+        }
+      }
+    },
+    "paginatedResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["snapshot_id", "entries", "complete", "next_cursor"],
+      "properties": {
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Loaded in-memory fixed snapshot generation; non-empty opaque loaded identifier."
+        },
+        "entries": {
+          "type": "array",
+          "maxItems": 500,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/entry" },
+          "description": "Opt-in paginated direct children (effective depth=1 only), strict explicit limit 1..=500 (not clamped), directories ordered first by full path UTF-8 byte order then files by full path UTF-8 byte order. Incomplete pages are non-empty; an empty missing/unknown directory is complete=true with next_cursor=null. uniqueItems enforces exact object uniqueness; the semantic helper requires unique (dir,path) pairs (same-kind duplicate paths rejected, loadable SQLite metadata boundary with both dir and file at one path accepted; normal Git trees cannot)."
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "True iff next_cursor is null for tree pagination; complete=false requires a non-empty page and a non-null tree1 cursor."
+        },
+        "next_cursor": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Opaque stateless 'tree1:' hex(JSON) cursor bound to snapshot_id, normalized requested directory (trim '/'), after_kind (dir/file) and after_path of the last returned entry. Server-generated cursors have the strict five-field JSON shape {v:1,snapshot_id,dir,after_kind,after_path} with a real integer v=1 and no duplicate/extra keys; the independent semantic checker validates that generated shape (rejecting float v, extra keys and duplicate keys) plus snapshot/directory/last-entry binding, while the existing input decoder still ignores unknown extra input fields and rejects malformed/duplicate input. No maxLength/pattern is inferred from input decode limits."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "complete": { "const": true } },
+            "required": ["complete"]
+          },
+          "then": {
+            "properties": { "next_cursor": { "const": null } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "complete": { "const": false } },
+            "required": ["complete"]
+          },
+          "then": {
+            "properties": {
+              "next_cursor": { "type": "string", "minLength": 1 },
+              "entries": { "minItems": 1 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "next_cursor": { "type": "string" } },
+            "required": ["next_cursor"]
+          },
+          "then": {
+            "properties": {
+              "complete": { "const": false },
+              "entries": { "minItems": 1 }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

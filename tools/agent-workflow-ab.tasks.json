@@ -1,0 +1,614 @@
+{
+  "schema": "openxref-agent-workflow-ab-tasks-v1",
+  "corpus": {
+    "id": "linux-v6.12-kernel-sched-slice-mcp",
+    "repository": "torvalds/linux",
+    "upstream_url": "https://github.com/torvalds/linux",
+    "tag": "v6.12",
+    "commit": "adc218676eef25575469234709c2d87185ca223a",
+    "slice_paths": [
+      "kernel/sched/core.c",
+      "kernel/sched/cpufreq_schedutil.c",
+      "kernel/sched/fair.c",
+      "kernel/sched/pelt.c",
+      "kernel/sched/pelt.h",
+      "kernel/sched/sched-pelt.h",
+      "kernel/sched/sched.h"
+    ],
+    "file_count": 7,
+    "total_bytes": 801013,
+    "digest_sha256": "fdcaa89fe26e298babbce094a596b5930b7d0e2f63c63848bfab6e87cc974d06",
+    "source_manifest": "docs/data/linux-v6.12-sched.manifest.json",
+    "source_url_template": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/{path}",
+    "generation_b_extra_file": {
+      "path": "kernel/sched/rt.c",
+      "bytes": 71618,
+      "sha256": "7ce06c71ee32631462e305b2055db6add0d31bc278a50f0ab05fa77ed2d1fcb1",
+      "git_blob_sha1": "172c588de54270be8a402908dc6343681a91ded7"
+    },
+    "generation_b_note": "Generation B reuses the same seven real upstream blobs and adds one additional real upstream file kernel/sched/rt.c from the same pinned commit (capture scope extension), providing genuine later-generation-only data without modifying any upstream blob.",
+    "boundary": "Only seven files from kernel/sched are included. This is not a buildable kernel tree: headers outside the slice are absent, so include/type information is partial. No AOSP, full-corpus, or 10k/100k benchmark is claimed; index resolved/unresolved counts are diagnostics, not accuracy.",
+    "truth_method": "Independent truth is recomputed from raw git-show blob bytes (A 7 files) and raw pinned upstream rt.c (B extra real file), verified by Git blob SHA-1 and SHA-256 against pinned public hashes; no MCP/UI/API output is used to derive expected values.",
+    "language_coverage": "C source and C header files (kernel/sched/*.c, *.h) parsed by OpenXref's L1 C/C++-capable tree-sitter extractor; no SCIP/L2 origin is present in this slice"
+  },
+  "tasks": [
+    {
+      "id": "search_select_file_xref",
+      "title": "Adaptive workflow: L0 full-text search detach_tasks -> fixed selection rule picks the unique static int detach_tasks definition -> phase 2 file window + point xref; plain HTTP arm 1 search GET + 2 parallel GETs (3 requests/2 dependent phases) vs context arm 1 search GET + 1 mixed context POST [file,xref] (2 requests/2 dependent phases); direct raw-Git oracle",
+      "expected_status": "success",
+      "expected_classification": "adaptive_l0_search_file_xref",
+      "evidence_class": "l0_text_plus_l1_xref",
+      "workflow": {
+        "params": {
+          "query": {
+            "q": "detach_tasks",
+            "limit": 100
+          },
+          "selection_rule": {
+            "rule_id": "unique_static_int_detach_tasks_definition",
+            "require_complete": true,
+            "require_not_truncated": true,
+            "require_next_offset_null": true,
+            "match_kind": "match",
+            "text_regex": "^\\s*static\\s+int\\s+detach_tasks\\s*\\(",
+            "symbol_slice": "detach_tasks",
+            "point_character_field": "highlight_start",
+            "require_exactly_one": true,
+            "rule_text": "Apply only to the actual phase-1 search response: keep hits with kind==match whose text matches text_regex and text[start_character:end_character]==symbol_slice; require exactly one hit; derive file window and xref point from that hit without selecting from oracle or task truth."
+          },
+          "window_policy": {
+            "start_offset": -4,
+            "end_offset": 8,
+            "semantics": "start_line=max(0,line0+start_offset); end_line=line0+end_offset; GET /api/v1/file and context file item end_line is exclusive"
+          }
+        },
+        "arms": {
+          "http": {
+            "requests": 3,
+            "dependent_phases": 2,
+            "phases": [
+              {
+                "phase": 1,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "search",
+                    "method": "GET",
+                    "route": "/api/v1/search",
+                    "depends_on": []
+                  }
+                ]
+              },
+              {
+                "phase": 2,
+                "parallel": true,
+                "requests": [
+                  {
+                    "step": "file",
+                    "method": "GET",
+                    "route": "/api/v1/file",
+                    "depends_on": [
+                      "search"
+                    ]
+                  },
+                  {
+                    "step": "xref",
+                    "method": "GET",
+                    "route": "/api/v1/xref",
+                    "depends_on": [
+                      "search"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "context": {
+            "requests": 2,
+            "dependent_phases": 2,
+            "phases": [
+              {
+                "phase": 1,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "search",
+                    "method": "GET",
+                    "route": "/api/v1/search",
+                    "depends_on": []
+                  }
+                ]
+              },
+              {
+                "phase": 2,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "context_file_xref",
+                    "method": "POST",
+                    "route": "/api/v1/context",
+                    "depends_on": [
+                      "search"
+                    ],
+                    "items": [
+                      "file",
+                      "xref"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "oracle": {
+        "search": {
+          "q": "detach_tasks",
+          "limit": 100,
+          "complete": true,
+          "truncated": false,
+          "next_offset": null,
+          "hits": [
+            {
+              "path": "kernel/sched/fair.c",
+              "start_line": 9484,
+              "end_line": 9484,
+              "start_character": 47,
+              "end_character": 59,
+              "start_byte": 262038,
+              "end_byte": 262050,
+              "text": "\t\t * lb_gained[env->idle] is updated (other is detach_tasks)",
+              "highlight_start": 47,
+              "highlight_end": 59,
+              "kind": "match"
+            },
+            {
+              "path": "kernel/sched/fair.c",
+              "start_line": 9486,
+              "end_line": 9486,
+              "start_character": 12,
+              "end_character": 24,
+              "start_byte": 262117,
+              "end_byte": 262129,
+              "text": "\t\t * inside detach_tasks().",
+              "highlight_start": 12,
+              "highlight_end": 24,
+              "kind": "match"
+            },
+            {
+              "path": "kernel/sched/fair.c",
+              "start_line": 9495,
+              "end_line": 9495,
+              "start_character": 3,
+              "end_character": 15,
+              "start_byte": 262225,
+              "end_byte": 262237,
+              "text": " * detach_tasks() -- tries to detach up to imbalance load/util/tasks from",
+              "highlight_start": 3,
+              "highlight_end": 15,
+              "kind": "match"
+            },
+            {
+              "path": "kernel/sched/fair.c",
+              "start_line": 9500,
+              "end_line": 9500,
+              "start_character": 11,
+              "end_character": 23,
+              "start_byte": 262449,
+              "end_byte": 262461,
+              "text": "static int detach_tasks(struct lb_env *env)",
+              "highlight_start": 11,
+              "highlight_end": 23,
+              "kind": "match"
+            },
+            {
+              "path": "kernel/sched/fair.c",
+              "start_line": 9552,
+              "end_line": 9552,
+              "start_character": 16,
+              "end_character": 28,
+              "start_byte": 263777,
+              "end_byte": 263789,
+              "text": "\t\t\t * otherwise detach_tasks() will stop only after",
+              "highlight_start": 16,
+              "highlight_end": 28,
+              "kind": "match"
+            },
+            {
+              "path": "kernel/sched/fair.c",
+              "start_line": 9659,
+              "end_line": 9659,
+              "start_character": 52,
+              "end_character": 64,
+              "start_byte": 266071,
+              "end_byte": 266083,
+              "text": " * attach_tasks() -- attaches all tasks detached by detach_tasks() to their",
+              "highlight_start": 52,
+              "highlight_end": 64,
+              "kind": "match"
+            },
+            {
+              "path": "kernel/sched/fair.c",
+              "start_line": 11739,
+              "end_line": 11739,
+              "start_character": 17,
+              "end_character": 29,
+              "start_byte": 324076,
+              "end_byte": 324088,
+              "text": "\t\tcur_ld_moved = detach_tasks(&env);",
+              "highlight_start": 17,
+              "highlight_end": 29,
+              "kind": "match"
+            }
+          ],
+          "hits_sha256": "b08c1911c141912436b23c8c453ade4e7b0497fdd455d51bb9a75d2adfcdfb13",
+          "evidence_note": "L0 literal full-text hits recomputed from raw pinned Git blobs; text hits are not semantic reference edges"
+        },
+        "selected_candidate": {
+          "path": "kernel/sched/fair.c",
+          "line0": 9500,
+          "line1": 9501,
+          "character": 11,
+          "start_character": 11,
+          "end_character": 23,
+          "start_byte": 262449,
+          "end_byte": 262461,
+          "text": "static int detach_tasks(struct lb_env *env)",
+          "line_text": "static int detach_tasks(struct lb_env *env)",
+          "line_sha256": "5b8d534e0e52a46bbbb83392c3e9c6e8c2796d2f8ceeddc7b9a833712b3765bd",
+          "source_golden_id": "migration.detach_tasks.def"
+        },
+        "file_window": {
+          "path": "kernel/sched/fair.c",
+          "requested_start_line": 9496,
+          "requested_end_line": 9508,
+          "returned_start_line": 9496,
+          "returned_end_line": 9508,
+          "total_lines": 13684,
+          "lines": [
+            " * busiest_rq, as part of a balancing operation within domain \"sd\".",
+            " *",
+            " * Returns number of detached tasks if successful and 0 otherwise.",
+            " */",
+            "static int detach_tasks(struct lb_env *env)",
+            "{",
+            "\tstruct list_head *tasks = &env->src_rq->cfs_tasks;",
+            "\tunsigned long util, load;",
+            "\tstruct task_struct *p;",
+            "\tint detached = 0;",
+            "",
+            "\tlockdep_assert_rq_held(env->src_rq);"
+          ],
+          "lines_sha256": "c337ec2b4359ed473cc9fe36cffce7397ab14fc1cfdca9505810b806d7cc07ee"
+        },
+        "xref_point": {
+          "path": "kernel/sched/fair.c",
+          "line0": 9500,
+          "character": 11,
+          "expected_status": "resolved",
+          "expected_via_reference": false,
+          "expected_candidates_truncated": false,
+          "expected_candidate_count": 1,
+          "expected_target": {
+            "name": "detach_tasks",
+            "kind": "function",
+            "scheme": "l1",
+            "role": "definition",
+            "origins": [
+              "l1"
+            ],
+            "confidence": "heuristic",
+            "confidence_scope": "current",
+            "path": "kernel/sched/fair.c",
+            "line0": 9500,
+            "line1": 9501,
+            "start_character": 11,
+            "end_character": 23,
+            "start_byte": 262449,
+            "end_byte": 262461
+          },
+          "source_golden_id": "migration.detach_tasks.def",
+          "semantic_scope": "L1 tree-sitter heuristic point resolution checked against raw pinned blob symbol slice; not a proven SCIP/semantic reference"
+        }
+      }
+    },
+    {
+      "id": "prefix_location_file_refs_exact_pages",
+      "title": "Adaptive workflow: prefix sugov_update_single_freq -> unique exact L1 function candidate -> symbol_location -> file window + exact_path refs page1 (limit=1, real v2 cursor) -> explicit cursor page2 (limit=1); plain HTTP arm 1+1+2 parallel+1=5 requests/4 dependent phases vs context arm 1+1+1+1=4 requests/4 dependent phases; both arms perform the same two actual refs pages; frozen #160 truth reused",
+      "expected_status": "success",
+      "expected_classification": "adaptive_l1_candidate_location_file_refs_exact_pages",
+      "evidence_class": "l1_heuristic",
+      "workflow": {
+        "params": {
+          "prefix": {
+            "prefix": "sugov_update_single_freq",
+            "limit": 20
+          },
+          "selection_rule": {
+            "rule_id": "unique_exact_l1_function_candidate",
+            "require_not_truncated": true,
+            "exact_fields": {
+              "name": "sugov_update_single_freq",
+              "scheme": "l1",
+              "kind": "function"
+            },
+            "require_exactly_one": true,
+            "auto_selected": false,
+            "rule_text": "Filter the actual phase-1 prefix response entries by exact name/scheme/kind; require exactly one exact candidate; never auto-select an ambiguous candidate; derive symbol_id/location from actual responses without putting oracle coordinates into requests."
+          },
+          "window_policy": {
+            "start_offset": -2,
+            "end_offset": 6,
+            "semantics": "start_line=max(0,line0+start_offset); end_line=line0+end_offset; location line is 1-based raw line so line0=line-1; file end_line is exclusive"
+          },
+          "refs": {
+            "limit": 1,
+            "pages": 2,
+            "exact_path_from": "location.path",
+            "cursor_policy": "page1 without cursor; page2 must explicitly send the real page1 next_cursor (exact_path v2 refs1: token); both arms must perform exactly these 2 actual pages; terminal stop when next_cursor is null; no validation/extra calls counted as workflow pages"
+          }
+        },
+        "arms": {
+          "http": {
+            "requests": 5,
+            "dependent_phases": 4,
+            "phases": [
+              {
+                "phase": 1,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "prefix",
+                    "method": "GET",
+                    "route": "/api/v1/symbols/name-prefix",
+                    "depends_on": []
+                  }
+                ]
+              },
+              {
+                "phase": 2,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "location",
+                    "method": "GET",
+                    "route": "/api/v1/symbols/location",
+                    "depends_on": [
+                      "prefix"
+                    ]
+                  }
+                ]
+              },
+              {
+                "phase": 3,
+                "parallel": true,
+                "requests": [
+                  {
+                    "step": "file",
+                    "method": "GET",
+                    "route": "/api/v1/file",
+                    "depends_on": [
+                      "location"
+                    ]
+                  },
+                  {
+                    "step": "refs_page1",
+                    "method": "GET",
+                    "route": "/api/v1/refs",
+                    "depends_on": [
+                      "location"
+                    ]
+                  }
+                ]
+              },
+              {
+                "phase": 4,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "refs_page2",
+                    "method": "GET",
+                    "route": "/api/v1/refs",
+                    "depends_on": [
+                      "refs_page1"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "context": {
+            "requests": 4,
+            "dependent_phases": 4,
+            "phases": [
+              {
+                "phase": 1,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "prefix",
+                    "method": "GET",
+                    "route": "/api/v1/symbols/name-prefix",
+                    "depends_on": []
+                  }
+                ]
+              },
+              {
+                "phase": 2,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "context_symbol_location",
+                    "method": "POST",
+                    "route": "/api/v1/context",
+                    "depends_on": [
+                      "prefix"
+                    ],
+                    "items": [
+                      "symbol_location"
+                    ]
+                  }
+                ]
+              },
+              {
+                "phase": 3,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "context_file_refs_page1",
+                    "method": "POST",
+                    "route": "/api/v1/context",
+                    "depends_on": [
+                      "context_symbol_location"
+                    ],
+                    "items": [
+                      "file",
+                      "refs"
+                    ]
+                  }
+                ]
+              },
+              {
+                "phase": 4,
+                "parallel": false,
+                "requests": [
+                  {
+                    "step": "context_refs_page2",
+                    "method": "POST",
+                    "route": "/api/v1/context",
+                    "depends_on": [
+                      "context_file_refs_page1"
+                    ],
+                    "items": [
+                      "refs"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "oracle": {
+        "prefix": {
+          "prefix": "sugov_update_single_freq",
+          "limit": 20,
+          "candidate_identity": {
+            "name": "sugov_update_single_freq",
+            "scheme": "l1",
+            "kind": "function",
+            "lang": "c",
+            "container": null
+          },
+          "expected_candidate_count": 1,
+          "auto_selected": false,
+          "source": "frozen #160 truth + raw pinned Git blob + manifest golden schedutil.sugov_update_single_freq.def; symbol_id is index-generated and never frozen or injected into requests"
+        },
+        "location": {
+          "status": "located",
+          "path": "kernel/sched/cpufreq_schedutil.c",
+          "raw_line1": 391,
+          "raw_col1": 13,
+          "raw_end_line1": 391,
+          "raw_end_col1": 37,
+          "role": "definition",
+          "start_byte": 11439,
+          "end_byte": 11463,
+          "utf16": {
+            "line0": 390,
+            "line1": 391,
+            "start_character": 12,
+            "end_character": 36,
+            "start_byte": 11439,
+            "end_byte": 11463,
+            "line_text": "static void sugov_update_single_freq(struct update_util_data *hook, u64 time,",
+            "line_sha256": "04f28c6b6fef114009510677a7a1956842ae06f08806c23d847664e143819dc4"
+          }
+        },
+        "file_window": {
+          "path": "kernel/sched/cpufreq_schedutil.c",
+          "requested_start_line": 388,
+          "requested_end_line": 396,
+          "returned_start_line": 388,
+          "returned_end_line": 396,
+          "total_lines": 914,
+          "lines": [
+            "}",
+            "",
+            "static void sugov_update_single_freq(struct update_util_data *hook, u64 time,",
+            "\t\t\t\t     unsigned int flags)",
+            "{",
+            "\tstruct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);",
+            "\tstruct sugov_policy *sg_policy = sg_cpu->sg_policy;",
+            "\tunsigned int cached_freq = sg_policy->cached_raw_freq;"
+          ],
+          "lines_sha256": "7e655676de219db4d423c15fc6d6bd5f8fbf6c3aaabcc4fd5acc02b921ad8d06"
+        },
+        "refs": {
+          "exact_path": "kernel/sched/cpufreq_schedutil.c",
+          "limit": 1,
+          "pages": 2,
+          "cursor_version": 2,
+          "total": 2,
+          "classification_note": "L1 heuristic call/reference evidence; not proof of a complete semantic citation set",
+          "references": [
+            {
+              "path": "kernel/sched/cpufreq_schedutil.c",
+              "line0": 444,
+              "line1": 445,
+              "start_character": 2,
+              "end_character": 26,
+              "start_byte": 13217,
+              "end_byte": 13241,
+              "kind": "call",
+              "origins": [
+                "l1"
+              ],
+              "line_text": "\t\tsugov_update_single_freq(hook, time, flags);",
+              "line_sha256": "6bbaa3f602598e7bb5a220d3832bd6697100feb9305d7602b74777ffa92d89af"
+            },
+            {
+              "path": "kernel/sched/cpufreq_schedutil.c",
+              "line0": 852,
+              "line1": 853,
+              "start_character": 7,
+              "end_character": 31,
+              "start_byte": 23829,
+              "end_byte": 23853,
+              "kind": "reference",
+              "origins": [
+                "l1"
+              ],
+              "line_text": "\t\tuu = sugov_update_single_freq;",
+              "line_sha256": "6c88ee1b084ffd770440ab7c02f296b05caea0391ec7a3ab22377f3bbe7747a0"
+            }
+          ],
+          "page1": {
+            "complete": false,
+            "terminal": false,
+            "evidence_complete": true,
+            "evidence_budget_reached": false,
+            "partial_reason": null,
+            "next_cursor_present": true,
+            "next_cursor_version": 2,
+            "returned_references": 1
+          },
+          "page2": {
+            "complete": true,
+            "terminal": true,
+            "evidence_complete": true,
+            "evidence_budget_reached": false,
+            "partial_reason": null,
+            "next_cursor": null,
+            "next_cursor_version": null,
+            "returned_references": 1
+          },
+          "source_golden_ids": [
+            "schedutil.sugov_update_single_freq.direct_call",
+            "schedutil.sugov_update_single_freq.function_pointer_assignment"
+          ]
+        }
+      }
+    }
+  ]
+}

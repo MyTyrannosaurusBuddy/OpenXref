@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenXref · code search & cross-reference</title>
+  </head>
+  <body>
+    <div id="app">
+      <header>
+        <div class="brand">OpenXref</div>
+        <select id="search-mode" aria-label="Search mode">
+          <option value="full">Full</option>
+          <option value="defs">Definition</option>
+          <option value="symbol">Symbol</option>
+          <option id="search-mode-symbol-prefix" value="symbol-prefix" disabled hidden>Symbol name prefix</option>
+          <option id="search-mode-symbol-substring" value="symbol-substring" disabled hidden>Symbol substring</option>
+          <option id="search-mode-symbol-qualified" value="symbol-qualified" disabled hidden>Qualified symbol</option>
+          <option value="file">File path</option>
+          <option id="search-mode-path-prefix" value="path-prefix" disabled hidden>Path prefix</option>
+          <option id="search-mode-basename" value="basename" disabled hidden>Exact filename</option>
+          <option id="search-mode-basename-prefix" value="basename-prefix" disabled hidden>Filename prefix</option>
+        </select>
+        <span id="search-mount-wrap" class="search-mount-wrap" hidden>
+          <select id="search-mount" aria-label="Full-text mount scope" hidden></select>
+          <button id="search-mount-clear" type="button" class="file-link search-mount-clear" hidden>Clear mount scope</button>
+        </span>
+        <div id="search-field" class="search-field">
+          <input
+            id="search"
+            aria-label="Search code"
+            aria-controls="results basename-prefix-suggestions path-prefix-suggestions symbol-prefix-suggestions"
+            aria-autocomplete="list"
+            aria-expanded="false"
+            placeholder="Search  foo bar · &quot;exact phrase&quot; · /regex/ · file:*.h · lang:c++ · -path:test/"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div
+            id="basename-prefix-suggestions"
+            class="basename-prefix-suggestions"
+            role="listbox"
+            aria-label="Filename prefix suggestions"
+            hidden
+          ></div>
+          <div
+            id="path-prefix-suggestions"
+            class="path-prefix-suggestions"
+            role="listbox"
+            aria-label="Path prefix suggestions"
+            hidden
+          ></div>
+          <div
+            id="symbol-prefix-suggestions"
+            class="symbol-prefix-suggestions"
+            role="listbox"
+            aria-label="Symbol name prefix suggestions"
+            hidden
+          ></div>
+        </div>
+        <input
+          id="symbol-qualified-container"
+          class="symbol-qualified-container"
+          aria-label="Qualified symbol container"
+          placeholder="Container"
+          autocomplete="off"
+          spellcheck="false"
+          hidden
+          disabled
+        />
+        <div id="stats"></div>
+      </header>
+      <main>
+        <aside id="tree" aria-label="Files"></aside>
+        <section id="viewer">
+          <div id="filebar" hidden></div>
+          <div id="file-find" class="file-find" hidden></div>
+          <div
+            id="symbol-location-context"
+            class="symbol-location-context"
+            role="status"
+            aria-label="Selected symbol location"
+            hidden
+          ></div>
+          <details id="outline" hidden>
+            <summary>Outline</summary>
+            <div id="outline-list"></div>
+          </details>
+          <div id="welcome">
+            <h1>OpenXref</h1>
+            <p>Code search and cross-reference.</p>
+            <ul>
+              <li>Type a query and press <kbd>Enter</kbd></li>
+              <li>Press <kbd>↓</kbd> to move through results, <kbd>Enter</kbd> to open, <kbd>Esc</kbd> to return to search</li>
+              <li>Click an identifier in the code to see its definition and references</li>
+            </ul>
+          </div>
+          <div id="results" role="region" aria-label="Search results" hidden></div>
+          <div id="editor" hidden></div>
+        </section>
+        <aside id="xref" aria-label="Cross references">
+          <div class="xref-empty">Cross references appear here.</div>
+        </aside>
+        <div
+          id="xref-resizer"
+          role="separator"
+          tabindex="0"
+          aria-orientation="vertical"
+          aria-label="Resize cross references panel"
+          aria-valuemin="280"
+          aria-valuemax="760"
+          aria-valuenow="330"
+          title="Drag to resize; double-click to reset"
+        ></div>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

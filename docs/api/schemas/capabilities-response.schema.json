@@ -1,0 +1,2121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/capabilities-response.schema.json",
+  "title": "OpenXref API v1 capabilities discovery and effective limits response",
+  "description": "Closed Draft 2020-12 contract for the existing GET /api/v1/capabilities HTTP 200 response (#193). api_version='v1'; snapshot_id is the currently loaded in-memory generation (no query/pin discovery); build is the closed running binary shape (version/commit/dirty; commit is 40/64 lowercase hex or 'unknown', dirty is 'true'/'false'/'unknown' with commit='unknown' forcing dirty='unknown'), and it is never corpus revision; top-level index_format is const 22 (current INDEX_FORMAT) and matches workspace.runtime_build/stats.build. endpoints is the default fixed 34-entry unique inventory including the default read-only GET /api/v1/symbols/details route (#286) (listed does not mean enabled), optionally extended with '/api/v1/file/mount-history' iff the explicit opt-in GET /api/v1/file/mount-history route is registered and/or '/api/v1/file/mount-blame' iff the independent explicit opt-in GET /api/v1/file/mount-blame route is registered (embedding constructor or CLI --mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT; 34..36 entries; neither is enabled by default, retained adapters, mount-history-only opt-in or the other route); features has the default 32 keys (25 const true + 7 dynamic booleans) plus optional independent features.mount_file_history=true and/or features.mount_file_blame=true iff their own route is registered (default/retained/no opt-in/mount-history-only leaves the corresponding feature and endpoint absent); detail objects expose fixed semantics and coupled enabled flags; limits has 71 keys unchanged by mount-history or mount-blame opt-in: 56 compile-time fixed consts plus 15 runtime-effective limits with static clamp bounds (search_execution_deadline_ms 0..u64::MAX; each paged-history group: page_size_default/page_size_max 1..100, commit_scan_limit 1..256, output_bytes_limit 1..262144, max_active_sessions/idle_timeout_ms/max_lifetime_ms >=1 up to u64::MAX; cross-field page_size_default <= page_size_max is enforced by the independent semantic checker); languages is the fixed 18-row compiled L0/L1/L2 capability matrix; optional file_diff_pair is present iff features.file_diff is true and the independent semantic checker additionally enforces pair.new_snapshot_id == snapshot_id. Mount-history/mount-blame discovery never exposes configured absolute roots, authorization mappings, mount-blame root lists or repository object storage metadata, and the independent semantic checker enforces exact per-route endpoint/feature coupling (both independent optional pairs may be present together only when both routes are registered). The handler takes no query parameters: arbitrary query strings are ignored, GET-only routes use axum default HEAD (same status/headers, empty body; no explicit 405), and other methods return 405.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "snapshot_id",
+    "index_format",
+    "build",
+    "endpoints",
+    "limits",
+    "features",
+    "symbol_name_substring",
+    "file_literal_find",
+    "refs_exact_path",
+    "symbol_name_qualified",
+    "tree_descendant",
+    "languages"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "v1"
+    },
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "index_format": {
+      "const": 22,
+      "description": "Current index format constant (INDEX_FORMAT=22); matches workspace.runtime_build/stats.build."
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "commit",
+        "dirty"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "commit": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            {
+              "const": "unknown"
+            }
+          ]
+        },
+        "dirty": {
+          "enum": [
+            "true",
+            "false",
+            "unknown"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "commit": {
+                "const": "unknown"
+              }
+            },
+            "required": [
+              "commit"
+            ]
+          },
+          "then": {
+            "properties": {
+              "dirty": {
+                "const": "unknown"
+              }
+            }
+          }
+        }
+      ],
+      "description": "Running binary build provenance (version/commit/dirty), never corpus revision. Commit is a full 40/64 lowercase hex OID or 'unknown'; dirty is true/false/unknown; commit=unknown requires dirty=unknown; known commit may still have dirty=unknown."
+    },
+    "endpoints": {
+      "type": "array",
+      "minItems": 34,
+      "maxItems": 36,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "/api/v1/capabilities",
+          "/api/v1/health",
+          "/api/v1/stats",
+          "/api/v1/search",
+          "/api/v1/search/ast",
+          "/api/v1/file",
+          "/api/v1/file/find",
+          "/api/v1/file/history",
+          "/api/v1/directory/history",
+          "/api/v1/file/history/pages",
+          "/api/v1/directory/history/pages",
+          "/api/v1/file/blame",
+          "/api/v1/file/diff",
+          "/api/v1/file/symbols",
+          "/api/v1/tree",
+          "/api/v1/tree/descendants",
+          "/api/v1/include",
+          "/api/v1/xref",
+          "/api/v1/xref/spans",
+          "/api/v1/context",
+          "/api/v1/symbols",
+          "/api/v1/symbols/name-prefix",
+          "/api/v1/symbols/location",
+          "/api/v1/symbols/details",
+          "/api/v1/symbols/name-substring",
+          "/api/v1/symbols/name-qualified",
+          "/api/v1/files",
+          "/api/v1/files/prefix",
+          "/api/v1/files/basename",
+          "/api/v1/files/basename-prefix",
+          "/api/v1/refs",
+          "/api/v1/relationships",
+          "/api/v1/workspace",
+          "/api/v1/snapshots",
+          "/api/v1/file/mount-history",
+          "/api/v1/file/mount-blame"
+        ]
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "basename_limit_default",
+        "basename_limit_max",
+        "basename_prefix_limit_default",
+        "basename_prefix_limit_max",
+        "blame_max_lines",
+        "blame_max_output_bytes",
+        "blame_timeout_ms",
+        "context_batch_deadline_ms",
+        "context_body_read_timeout_ms",
+        "context_items_max",
+        "context_request_bytes_max",
+        "context_response_bytes_max",
+        "context_work_file_bytes_max",
+        "diff_context_lines",
+        "diff_max_lines",
+        "diff_max_output_bytes",
+        "diff_timeout_ms",
+        "directory_history_commit_scan_default",
+        "directory_history_commit_scan_max",
+        "directory_history_output_bytes_default",
+        "directory_history_output_bytes_max",
+        "directory_history_pages_commit_scan_limit",
+        "directory_history_pages_idle_timeout_ms",
+        "directory_history_pages_max_active_sessions",
+        "directory_history_pages_max_lifetime_ms",
+        "directory_history_pages_output_bytes_limit",
+        "directory_history_pages_page_size_default",
+        "directory_history_pages_page_size_max",
+        "file_find_limit_default",
+        "file_find_limit_max",
+        "file_find_needle_max_bytes",
+        "file_find_path_max_bytes",
+        "file_find_scan_budget_bytes",
+        "file_lines_max",
+        "file_symbols_max",
+        "files_limit_max",
+        "history_commit_scan_default",
+        "history_commit_scan_max",
+        "history_limit_default",
+        "history_limit_max",
+        "history_output_bytes_default",
+        "history_output_bytes_max",
+        "history_pages_commit_scan_limit",
+        "history_pages_idle_timeout_ms",
+        "history_pages_max_active_sessions",
+        "history_pages_max_lifetime_ms",
+        "history_pages_output_bytes_limit",
+        "history_pages_page_size_default",
+        "history_pages_page_size_max",
+        "offset_max",
+        "refs_limit_max",
+        "relationship_limit_default",
+        "relationship_limit_max",
+        "search_execution_deadline_ms",
+        "search_limit_max",
+        "spans_max",
+        "symbol_name_prefix_limit_default",
+        "symbol_name_prefix_limit_max",
+        "symbol_name_qualified_limit_default",
+        "symbol_name_qualified_limit_max",
+        "symbol_name_qualified_max_bytes",
+        "symbol_name_qualified_scan_rows",
+        "symbol_name_substring_limit_default",
+        "symbol_name_substring_limit_max",
+        "symbol_name_substring_max_bytes",
+        "symbol_name_substring_scan_rows",
+        "symbols_limit_max",
+        "tree_descendant_limit_default",
+        "tree_descendant_limit_max",
+        "tree_descendant_max_bytes",
+        "tree_page_size_max"
+      ],
+      "properties": {
+        "basename_limit_default": {
+          "const": 20
+        },
+        "basename_limit_max": {
+          "const": 100
+        },
+        "basename_prefix_limit_default": {
+          "const": 20
+        },
+        "basename_prefix_limit_max": {
+          "const": 100
+        },
+        "blame_max_lines": {
+          "const": 200
+        },
+        "blame_max_output_bytes": {
+          "const": 262144
+        },
+        "blame_timeout_ms": {
+          "const": 5000
+        },
+        "context_batch_deadline_ms": {
+          "const": 5000
+        },
+        "context_body_read_timeout_ms": {
+          "const": 5000
+        },
+        "context_items_max": {
+          "const": 16
+        },
+        "context_request_bytes_max": {
+          "const": 262144
+        },
+        "context_response_bytes_max": {
+          "const": 2097152
+        },
+        "context_work_file_bytes_max": {
+          "const": 8388608
+        },
+        "diff_context_lines": {
+          "const": 3
+        },
+        "diff_max_lines": {
+          "const": 2000
+        },
+        "diff_max_output_bytes": {
+          "const": 262144
+        },
+        "diff_timeout_ms": {
+          "const": 5000
+        },
+        "directory_history_commit_scan_default": {
+          "const": 256
+        },
+        "directory_history_commit_scan_max": {
+          "const": 4096
+        },
+        "directory_history_output_bytes_default": {
+          "const": 262144
+        },
+        "directory_history_output_bytes_max": {
+          "const": 1048576
+        },
+        "directory_history_pages_commit_scan_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "directory_history_pages_idle_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "directory_history_pages_max_active_sessions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "directory_history_pages_max_lifetime_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "directory_history_pages_output_bytes_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        },
+        "directory_history_pages_page_size_default": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "directory_history_pages_page_size_max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "file_find_limit_default": {
+          "const": 20
+        },
+        "file_find_limit_max": {
+          "const": 200
+        },
+        "file_find_needle_max_bytes": {
+          "const": 4096
+        },
+        "file_find_path_max_bytes": {
+          "const": 4096
+        },
+        "file_find_scan_budget_bytes": {
+          "const": 8388608
+        },
+        "file_lines_max": {
+          "const": 5000
+        },
+        "file_symbols_max": {
+          "const": 2000
+        },
+        "files_limit_max": {
+          "const": 500
+        },
+        "history_commit_scan_default": {
+          "const": 256
+        },
+        "history_commit_scan_max": {
+          "const": 4096
+        },
+        "history_limit_default": {
+          "const": 20
+        },
+        "history_limit_max": {
+          "const": 100
+        },
+        "history_output_bytes_default": {
+          "const": 262144
+        },
+        "history_output_bytes_max": {
+          "const": 1048576
+        },
+        "history_pages_commit_scan_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "history_pages_idle_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "history_pages_max_active_sessions": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "history_pages_max_lifetime_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        },
+        "history_pages_output_bytes_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        },
+        "history_pages_page_size_default": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "history_pages_page_size_max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset_max": {
+          "const": 10000
+        },
+        "refs_limit_max": {
+          "const": 1000
+        },
+        "relationship_limit_default": {
+          "const": 20
+        },
+        "relationship_limit_max": {
+          "const": 100
+        },
+        "search_execution_deadline_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Effective runtime search deadline in whole milliseconds (Duration::as_millis floor, saturated to u64::MAX)."
+        },
+        "search_limit_max": {
+          "const": 200
+        },
+        "spans_max": {
+          "const": 20000
+        },
+        "symbol_name_prefix_limit_default": {
+          "const": 20
+        },
+        "symbol_name_prefix_limit_max": {
+          "const": 100
+        },
+        "symbol_name_qualified_limit_default": {
+          "const": 20
+        },
+        "symbol_name_qualified_limit_max": {
+          "const": 100
+        },
+        "symbol_name_qualified_max_bytes": {
+          "const": 4096
+        },
+        "symbol_name_qualified_scan_rows": {
+          "const": 4096
+        },
+        "symbol_name_substring_limit_default": {
+          "const": 20
+        },
+        "symbol_name_substring_limit_max": {
+          "const": 100
+        },
+        "symbol_name_substring_max_bytes": {
+          "const": 4096
+        },
+        "symbol_name_substring_scan_rows": {
+          "const": 4096
+        },
+        "symbols_limit_max": {
+          "const": 500
+        },
+        "tree_descendant_limit_default": {
+          "const": 20
+        },
+        "tree_descendant_limit_max": {
+          "const": 100
+        },
+        "tree_descendant_max_bytes": {
+          "const": 4096
+        },
+        "tree_page_size_max": {
+          "const": 500
+        }
+      }
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "context_batch",
+        "context_relationships",
+        "cors",
+        "definition_search",
+        "directory_history",
+        "directory_history_pages",
+        "file_basename_prefix_top_k",
+        "file_basename_top_k",
+        "file_blame",
+        "file_diff",
+        "file_history",
+        "file_history_pages",
+        "file_literal_find",
+        "file_outline",
+        "file_path_prefix_cursor",
+        "file_path_search",
+        "full_text",
+        "include_resolution",
+        "query_ast_text_path",
+        "references",
+        "refs_exact_path",
+        "refs_keyset_cursor",
+        "relationships",
+        "snapshot_catalog",
+        "symbol_location_by_id",
+        "symbol_name_prefix_top_k",
+        "symbol_name_qualified_top_k",
+        "symbol_name_substring_top_k",
+        "symbol_search",
+        "tree_descendant_top_k",
+        "tree_direct_children_pagination",
+        "workspace_catalog"
+      ],
+      "properties": {
+        "context_batch": {
+          "const": true
+        },
+        "context_relationships": {
+          "const": true
+        },
+        "definition_search": {
+          "const": true
+        },
+        "directory_history": {
+          "const": true
+        },
+        "file_basename_prefix_top_k": {
+          "const": true
+        },
+        "file_basename_top_k": {
+          "const": true
+        },
+        "file_blame": {
+          "const": true
+        },
+        "file_history": {
+          "const": true
+        },
+        "file_literal_find": {
+          "const": true
+        },
+        "file_outline": {
+          "const": true
+        },
+        "file_path_prefix_cursor": {
+          "const": true
+        },
+        "file_path_search": {
+          "const": true
+        },
+        "full_text": {
+          "const": true
+        },
+        "include_resolution": {
+          "const": true
+        },
+        "query_ast_text_path": {
+          "const": true
+        },
+        "references": {
+          "const": true
+        },
+        "refs_exact_path": {
+          "const": true
+        },
+        "refs_keyset_cursor": {
+          "const": true
+        },
+        "relationships": {
+          "const": true
+        },
+        "snapshot_catalog": {
+          "const": true
+        },
+        "symbol_location_by_id": {
+          "const": true
+        },
+        "symbol_name_prefix_top_k": {
+          "const": true
+        },
+        "symbol_search": {
+          "const": true
+        },
+        "tree_direct_children_pagination": {
+          "const": true
+        },
+        "workspace_catalog": {
+          "const": true
+        },
+        "cors": {
+          "type": "boolean"
+        },
+        "directory_history_pages": {
+          "type": "boolean"
+        },
+        "file_diff": {
+          "type": "boolean"
+        },
+        "file_history_pages": {
+          "type": "boolean"
+        },
+        "symbol_name_qualified_top_k": {
+          "type": "boolean"
+        },
+        "symbol_name_substring_top_k": {
+          "type": "boolean"
+        },
+        "tree_descendant_top_k": {
+          "type": "boolean"
+        },
+        "mount_file_history": {
+          "const": true,
+          "description": "Optional capability discovery present only when the explicit opt-in GET /api/v1/file/mount-history route is registered (embedder opt-in constructor or CLI --mount-history-root). Absent for default/retained/no-opt-in servers and mount-blame-only servers; never exposes roots, mappings or repository object storage metadata."
+        },
+        "mount_file_blame": {
+          "const": true,
+          "description": "Optional independent capability discovery present only when the explicit opt-in GET /api/v1/file/mount-blame route is registered (embedding constructor or local loopback-only CLI --mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT with its own independent root list). Absent for default/retained/no-opt-in servers, default CLI serve without the flag and mount-history-only servers; never exposes mount-blame roots, authorization mappings or repository object storage metadata."
+        }
+      }
+    },
+    "symbol_name_substring": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "loopback_only",
+        "scan_row_budget",
+        "covers_large_index_full_scan",
+        "limitation"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "loopback_only": {
+          "const": true
+        },
+        "scan_row_budget": {
+          "const": 4096
+        },
+        "covers_large_index_full_scan": {
+          "const": false
+        },
+        "limitation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "symbol_name_qualified": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "loopback_only",
+        "scan_row_budget",
+        "covers_large_index_full_scan",
+        "outcome_after_budget_exhausted",
+        "missing_qualification_metadata_is_not_no_match",
+        "limitation"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "loopback_only": {
+          "const": true
+        },
+        "scan_row_budget": {
+          "const": 4096
+        },
+        "covers_large_index_full_scan": {
+          "const": false
+        },
+        "outcome_after_budget_exhausted": {
+          "const": "unknown"
+        },
+        "missing_qualification_metadata_is_not_no_match": {
+          "const": true
+        },
+        "limitation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "tree_descendant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "loopback_only",
+        "query_work_note",
+        "limitation"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "loopback_only": {
+          "const": true
+        },
+        "query_work_note": {
+          "type": "string",
+          "minLength": 1
+        },
+        "limitation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "file_literal_find": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "endpoint",
+        "limit_default",
+        "limit_max",
+        "needle_max_bytes",
+        "path_max_bytes",
+        "scan_budget_bytes",
+        "outcomes",
+        "bytes_read_note",
+        "limitation"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "endpoint": {
+          "const": "/api/v1/file/find"
+        },
+        "limit_default": {
+          "const": 20
+        },
+        "limit_max": {
+          "const": 200
+        },
+        "needle_max_bytes": {
+          "const": 4096
+        },
+        "path_max_bytes": {
+          "const": 4096
+        },
+        "scan_budget_bytes": {
+          "const": 8388608
+        },
+        "outcomes": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "prefixItems": [
+            {
+              "const": "complete"
+            },
+            {
+              "const": "truncated"
+            },
+            {
+              "const": "budget_exhausted"
+            }
+          ],
+          "items": false
+        },
+        "bytes_read_note": {
+          "type": "string",
+          "minLength": 1
+        },
+        "limitation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "refs_exact_path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "parameter",
+        "cursor_version",
+        "offset_supported",
+        "requires_materialized_postings",
+        "cursor_bound_conditions",
+        "limitation"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "parameter": {
+          "const": "exact_path"
+        },
+        "cursor_version": {
+          "const": 2
+        },
+        "offset_supported": {
+          "const": false
+        },
+        "requires_materialized_postings": {
+          "const": true
+        },
+        "cursor_bound_conditions": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "prefixItems": [
+            {
+              "const": "snapshot_id"
+            },
+            {
+              "const": "symbol_id"
+            },
+            {
+              "const": "origin"
+            },
+            {
+              "const": "exact_path"
+            }
+          ],
+          "items": false
+        },
+        "limitation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "languages": {
+      "type": "array",
+      "minItems": 18,
+      "maxItems": 18,
+      "uniqueItems": true,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "c"
+              },
+              "name": {
+                "const": "c"
+              },
+              "extensions": {
+                "const": [
+                  "c",
+                  "h"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter C; headers may be promoted to C++ by content sniff"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "c++"
+              },
+              "name": {
+                "const": "c++"
+              },
+              "extensions": {
+                "const": [
+                  "cc",
+                  "cpp",
+                  "cxx",
+                  "c++",
+                  "hh",
+                  "hpp",
+                  "hxx",
+                  "h++",
+                  "inl",
+                  "inc"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter C++; class/tag scopes are heuristic"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "java"
+              },
+              "name": {
+                "const": "java"
+              },
+              "extensions": {
+                "const": [
+                  "java"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter Java; dotted imports are package-path aware"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "kotlin"
+              },
+              "name": {
+                "const": "kotlin"
+              },
+              "extensions": {
+                "const": [
+                  "kt",
+                  "kts"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "detected for L0 only; no Kotlin grammar; viewer uses Java grammar fallback"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "python"
+              },
+              "name": {
+                "const": "python"
+              },
+              "extensions": {
+                "const": [
+                  "py",
+                  "pyi",
+                  "pyw"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter Python"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "javascript"
+              },
+              "name": {
+                "const": "javascript"
+              },
+              "extensions": {
+                "const": [
+                  "js",
+                  "mjs",
+                  "cjs",
+                  "jsx"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter JavaScript; JSX is accepted by the grammar"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "typescript"
+              },
+              "name": {
+                "const": "typescript"
+              },
+              "extensions": {
+                "const": [
+                  "ts",
+                  "mts",
+                  "cts"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter TypeScript grammar; angle-bracket type assertions are valid; `lang:typescript` is a family filter including TSX; `lang:plain-ts` selects only .ts"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "tsx"
+              },
+              "name": {
+                "const": "tsx"
+              },
+              "extensions": {
+                "const": [
+                  "tsx"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter TSX grammar; JSX is valid, angle-bracket type assertions are not; `lang:tsx` is exact"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "rust"
+              },
+              "name": {
+                "const": "rust"
+              },
+              "extensions": {
+                "const": [
+                  "rs"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": true
+              },
+              "notes": {
+                "const": "tree-sitter Rust"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "mig"
+              },
+              "name": {
+                "const": "mig"
+              },
+              "extensions": {
+                "const": [
+                  "defs"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": true
+              },
+              "l1_xref": {
+                "const": true
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "MIG interface definitions; routine/simpleroutine entry points are indexed"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "go"
+              },
+              "name": {
+                "const": "go"
+              },
+              "extensions": {
+                "const": [
+                  "go"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "detected for L0 only; no Go grammar"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "shell"
+              },
+              "name": {
+                "const": "shell"
+              },
+              "extensions": {
+                "const": [
+                  "sh",
+                  "bash",
+                  "zsh",
+                  "fish"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "detected for L0 only; no shell grammar"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "make"
+              },
+              "name": {
+                "const": "make"
+              },
+              "extensions": {
+                "const": [
+                  "mk"
+                ]
+              },
+              "filenames": {
+                "const": [
+                  "Makefile",
+                  "makefile",
+                  "GNUmakefile",
+                  "Android.mk",
+                  "CMakeLists.txt"
+                ]
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "build files are text-only in L1"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "blueprint"
+              },
+              "name": {
+                "const": "blueprint"
+              },
+              "extensions": {
+                "const": [
+                  "bp"
+                ]
+              },
+              "filenames": {
+                "const": [
+                  "Android.bp",
+                  "Blueprints"
+                ]
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "Android.bp is text-only in L1"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "markdown"
+              },
+              "name": {
+                "const": "markdown"
+              },
+              "extensions": {
+                "const": [
+                  "md",
+                  "markdown"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "L0 text only"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "xml"
+              },
+              "name": {
+                "const": "xml"
+              },
+              "extensions": {
+                "const": [
+                  "xml",
+                  "xsd",
+                  "xsl"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "L0 text only"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "json"
+              },
+              "name": {
+                "const": "json"
+              },
+              "extensions": {
+                "const": [
+                  "json",
+                  "jsonc"
+                ]
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "L0 text only"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "extensions",
+              "filenames",
+              "l0_search",
+              "l1_parse",
+              "l1_xref",
+              "l2_import",
+              "l2_verified_producer",
+              "render_highlight",
+              "notes"
+            ],
+            "properties": {
+              "id": {
+                "const": "other"
+              },
+              "name": {
+                "const": "other"
+              },
+              "extensions": {
+                "const": []
+              },
+              "filenames": {
+                "const": []
+              },
+              "l0_search": {
+                "const": true
+              },
+              "l1_parse": {
+                "const": false
+              },
+              "l1_xref": {
+                "const": false
+              },
+              "l2_import": {
+                "const": "external-scip"
+              },
+              "l2_verified_producer": {
+                "const": false
+              },
+              "render_highlight": {
+                "const": false
+              },
+              "notes": {
+                "const": "unknown extension; indexing still depends on size/encoding/exclude policy"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "file_diff_pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "old_snapshot_id",
+        "new_snapshot_id"
+      ],
+      "properties": {
+        "old_snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "new_snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "description": "Read-only configured fixed diff pair snapshot IDs, present iff features.file_diff is true; pair.new_snapshot_id must equal top-level snapshot_id (enforced by independent semantic checker; only snapshot IDs, never paths/tokens/roots)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "features": {
+            "properties": {
+              "symbol_name_substring_top_k": {
+                "const": true
+              }
+            },
+            "required": [
+              "symbol_name_substring_top_k"
+            ]
+          }
+        },
+        "required": [
+          "features"
+        ]
+      },
+      "then": {
+        "properties": {
+          "symbol_name_substring": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "symbol_name_substring": {
+            "properties": {
+              "enabled": {
+                "const": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "features": {
+            "properties": {
+              "symbol_name_qualified_top_k": {
+                "const": true
+              }
+            },
+            "required": [
+              "symbol_name_qualified_top_k"
+            ]
+          }
+        },
+        "required": [
+          "features"
+        ]
+      },
+      "then": {
+        "properties": {
+          "symbol_name_qualified": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "symbol_name_qualified": {
+            "properties": {
+              "enabled": {
+                "const": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "features": {
+            "properties": {
+              "tree_descendant_top_k": {
+                "const": true
+              }
+            },
+            "required": [
+              "tree_descendant_top_k"
+            ]
+          }
+        },
+        "required": [
+          "features"
+        ]
+      },
+      "then": {
+        "properties": {
+          "tree_descendant": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "tree_descendant": {
+            "properties": {
+              "enabled": {
+                "const": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "features": {
+            "properties": {
+              "file_diff": {
+                "const": true
+              }
+            },
+            "required": [
+              "file_diff"
+            ]
+          }
+        },
+        "required": [
+          "features"
+        ]
+      },
+      "then": {
+        "required": [
+          "file_diff_pair"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "file_diff_pair"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "features": {
+            "properties": {
+              "mount_file_history": {
+                "const": true
+              }
+            },
+            "required": [
+              "mount_file_history"
+            ]
+          }
+        },
+        "required": [
+          "features"
+        ]
+      },
+      "then": {
+        "properties": {
+          "endpoints": {
+            "minItems": 35,
+            "maxItems": 36,
+            "contains": {
+              "const": "/api/v1/file/mount-history"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "endpoints": {
+            "contains": {
+              "const": "/api/v1/file/mount-history"
+            }
+          }
+        },
+        "required": [
+          "endpoints"
+        ]
+      },
+      "then": {
+        "properties": {
+          "features": {
+            "required": [
+              "mount_file_history"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "features": {
+            "properties": {
+              "mount_file_blame": {
+                "const": true
+              }
+            },
+            "required": [
+              "mount_file_blame"
+            ]
+          }
+        },
+        "required": [
+          "features"
+        ]
+      },
+      "then": {
+        "properties": {
+          "endpoints": {
+            "minItems": 35,
+            "maxItems": 36,
+            "contains": {
+              "const": "/api/v1/file/mount-blame"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "endpoints": {
+            "contains": {
+              "const": "/api/v1/file/mount-blame"
+            }
+          }
+        },
+        "required": [
+          "endpoints"
+        ]
+      },
+      "then": {
+        "properties": {
+          "features": {
+            "required": [
+              "mount_file_blame"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

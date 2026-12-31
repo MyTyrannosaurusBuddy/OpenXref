@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/symbol-name-qualified-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot exact qualified symbol name Top-K response",
+  "description": "Draft 2020-12 closed response contract for the existing opt-in GET /api/v1/symbols/name-qualified route (#118/#119; #239 documentation-only formalization of this already-implemented path; no production behavior change; distinct from /api/v1/symbols, /api/v1/symbols/name-prefix, /api/v1/symbols/location, /api/v1/symbols/name-substring and the opt-in retained #232 adapter). The route is a thin read-only adapter over Searcher::symbol_name_qualified_top_k(snapshot_id, container, name, Some(limit)) once; it never scans/sorts/filters/locates/augments results, never reads/switches CURRENT/worktree, and has no Web/MCP/CLI consumer or pagination. Default server state is disabled: after strict four-parameter query validation, GET returns typed 409 symbol_name_qualified_unavailable (retryable=false, no entries/outcome/work); explicit xref serve --symbol-name-qualified on a loopback bind enables it (programmatic router_with_workers_and_symbol_name_qualified true); loopback enforcement happens before any pool/router opening. Query validation is a strict four-parameter whitelist (snapshot_id, container, name, limit): keys and values each percent/form-decode once as valid UTF-8 (no writeback/double decode); unknown parameters (offset/cursor/prefix/substring/role/path, encoded-key variants, limit extras), duplicate decoded keys (including encoded variants), malformed percent escapes and invalid/truncated UTF-8 are typed 400 bad_request at validation before the disabled check. Disabled state therefore wins over pin/limit/container/name handling (valid strict query -> 409 unavailable) while malformed/unknown/duplicate query stays 400. When enabled: snapshot_id is required and zero-length/missing is 400 bad_request (Rust is_empty only, NO trim); any non-empty raw pin (including pure whitespace, padded or padded with NBSP/LF/CR, old or wrong) is compared byte-literally WITHOUT trimming and mismatch is 409 snapshot_mismatch before limit/container/name validation and library scan (no CURRENT/worktree fallback). After pin match: limit parses strict ASCII decimal digits only (no sign/plus/whitespace/fraction/exponent), default 20, effective range 1..=100, leading zeros including long zero-padded strings parse numerically, empty/0/101/over-max/non-digit/overflow are 400 bad_request, never clamped; then container and name are validated independently (container before name) as non-empty literal UTF-8 scalar text with no NUL and at most 4096 UTF-8 bytes each (4096-byte ASCII and multibyte legal; 4097 -> 400; schema maxLength is only a code-point bound and helper enforces bytes). No trim, case folding, Unicode NFC/NFD normalization, ::/dot splitting, classification guessing, synthesized qualified name or SQL LIKE/glob/regex/wildcard interpretation: space, CJK, emoji, literal +/%/*/_/::/. and case are ordinary characters after standard form once-decoding (+ -> space; literal + needs %2B; literal % needs %25; %2525 -> %25). Successful 200 responses are the closed seven-field object snapshot_id,container,name,limit,entries,outcome,work (no total/cursor/next_cursor/locations/truncated/complete). snapshot_id is a non-empty loader safe generation component mirroring segments::is_safe_component (not '.'/'..', no slash/backslash/colon/NUL; legal LF/CR/whitespace ids remain allowed untrimmed); container and name are the literal decoded echoes (non-empty, NUL-free, <=4096 UTF-8 bytes); limit is the effective K 1..=100. entries is an array of closed six-field identity rows symbol_id,name,scheme,kind,lang,container: symbol_id is signed SQLite i64 full range -2^63..=2^63-1; entry name and container are exact non-empty echoes of the query inputs (no NULL/empty match result; never guessed from name-only rows); scheme/kind/lang are opaque SQLite TEXT NOT NULL Rust UTF-8 strings (empty/control/NUL metadata are schema-legal and helper rejects only lone surrogate code points unrepresentable in Rust String/SQLite); entries are ordered strictly by symbol_id ascending (same-name/same-container identities never merged, orphan/external/no-location rows included without joining/faking locations); len(entries)<=limit; no total/cursor/locations or file fields. outcome is exactly one of complete/truncated/budget_exhausted/missing_qualification_metadata surfaced verbatim. The single ordered streaming cursor is WHERE name=? ORDER BY name,id LIMIT 4096; only same-name rows enter the cursor (unrelated names are never accessed/counted), exact stored container equality matches, and NULL or empty stored container rows are counted as unqualified_container_rows and never matched/guessed as fallback. Complete means the same-name cursor was exhausted: entries holds every exact match (0..=K, empty+unqualified=0 is the only complete no-match); exact K entries+complete is legal when no K+1 exists; exact matches plus unqualified rows may complete with unqualified>0. Truncated means the K+1th exact match was observed within budget (requires len(entries)==limit, non-empty; matches_seen=len+1; scanned_rows may be 4096 or less). Budget_exhausted means the independent hard 4096-same-name-row scan budget was reached before K+1/exhaustion (scanned_rows=4096; entries 0..=K; whether more matches exist is unknown; never flattened to 404/complete; empty budget_exhausted is not no-match). Exact boundary: 4095 same-name rows can reach complete/missing_qualification_metadata; scanning 4096 same-name rows ends budget_exhausted even when the 4096th row is the final cursor row (budget check precedes the next EOF fetch); a 4097th matching row beyond budget is not observed; K+1 match observed at or before row 4096 is truncated and takes precedence. Missing_qualification_metadata is returned only when the cursor exhausted (scanned_rows<4096), there is no exact match (entries empty, matches_seen=0) and unqualified_container_rows>0; it is not a complete no-match and never falls back to name-only. work is the closed eight-field object algorithm,scan_budget,scanned_rows,matches_seen,unqualified_container_rows,entries_returned,cursor_probes,sqlite_vm_steps: algorithm is exactly sqlite_symbols_name_index_qualified_cursor; scan_budget is exactly 4096; cursor_probes is exactly 1; entries_returned=len(entries) and <=limit; matches_seen=len(entries) for complete/budget_exhausted/missing_qualification_metadata and len(entries)+1 for truncated; matches_seen+unqualified_container_rows<=scanned_rows<=4096; budget_exhausted requires scanned_rows=4096 while complete/missing_qualification_metadata require scanned_rows<4096; missing_qualification_metadata requires entries empty,matches_seen=0,unqualified_container_rows>0; complete with empty entries requires unqualified_container_rows=0; sqlite_vm_steps is the measured SQLite StatementStatus::VmStep count for the single statement, bounded to 0..=2147483647 (production get_status returns i32 and is clamped with max(0); locked rusqlite 0.43.0 Statement::get_status returns i32; getter-return-type bound only, not a claim about actual VM work or reachability of the maximum; wire type-source upper bound only, not a VM-work promise; real same-version execution evidence only; 0 is legal; not recomputable from rows, no invented cross-version fixed count). check_symbol_name_qualified_data_semantics enforces closed shapes/UTF-8 encodability/safe snapshot/echo/limit-container-name context/literal match/order/unique ids/i64/u64 SQL types/len<=limit/all four-state/work proof relations and optional independent SQLite source-row oracle (Python same-name filter, raw name equality, stored NULL/empty unqualified handling, exact container compare, id/name ordered scan, 4096 budget check and K+1 lookahead) that recomputes all non-VM counters and terminal flags; sqlite_vm_steps is validated as an integer in 0..=2147483647 (i32 type-source bound) unless explicitly context-checked, and fixed integer counters scan_budget/cursor_probes are checked as strict non-bool integers equal to 4096/1. Local helper cannot authenticate actual symbols table row provenance, scan termination/outcome truth, hidden candidate completeness or real SQL step counts from the response alone: those require independent raw SQLite symbols-row oracle plus raw Git blob/ls-tree checks on real clean A/B/C fixtures (and explicitly labelled synthetic loadable SQLite metadata for 4095/4096/4097 budgets, missing metadata, literal Unicode/special names/containers, opaque metadata and i64 id boundaries). HEAD is an explicit GET-only 405 + Allow: GET + empty body with zero query extraction/database work (even when disabled, malformed, or saturated); other methods are 405 (actual Allow: GET,HEAD), GET unchanged after HEAD. Errors use the closed {error,code,retryable} envelope: 400 bad_request (strict query/missing empty pin/invalid limit/container/name), 409 enum symbol_name_qualified_unavailable or snapshot_mismatch (retryable=false), 500 sanitized internal for Storage/internal failures without fabricating unreachable storage faults locally, 503 busy retryable=true with Retry-After.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "container",
+    "name",
+    "limit",
+    "entries",
+    "outcome",
+    "work"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loaded safe generation component mirroring segments::is_safe_component (not '.'/'..', no slash/backslash/colon/NUL); legal LF/CR/whitespace ids remain allowed and are never trimmed. Request pin is required non-empty; zero-length is 400 bad_request, any non-empty raw pin compares byte-literally without trimming and mismatch (including pure whitespace/padded/old/wrong pins) is 409 snapshot_mismatch before limit/container/name validation."
+    },
+    "container": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?![\\s\\S]*\\u0000)[\\s\\S]+$(?![\\s\\S])",
+      "description": "Literal decoded stored-container echo (#118/#119). Non-empty, NUL-free, at most 4096 UTF-8 bytes (schema maxLength bounds Unicode code points; helper enforces UTF-8 bytes and lone-surrogate rejection). No trim/case folding/Unicode normalization/::/dot splitting/classification guessing/wildcard semantics; space, CJK, emoji, +/%/*/_ and ::/. are ordinary text after standard form once-decoding (+ -> space, literal + requires %2B, literal % requires %25, %2525 -> %25). Missing/empty/NUL/oversized -> 400 bad_request."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?![\\s\\S]*\\u0000)[\\s\\S]+$(?![\\s\\S])",
+      "description": "Literal decoded symbol-name echo (#118/#119). Non-empty, NUL-free, at most 4096 UTF-8 bytes (schema maxLength bounds Unicode code points; helper enforces bytes). No trim/case folding/NFC/NFD normalization/::/dot splitting/synthesized qualified name/wildcard semantics. Missing/empty/NUL/oversized -> 400 bad_request."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective requested exact qualified Top-K limit 1..=100, default 20, never clamped. Parsed strictly from ASCII decimal digits only: leading zeros (including long zero-padded strings) parse numerically; empty/0/101/over-max/sign/+1/%2B1/fractional/exponent/whitespace/overflow are 400 bad_request."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/entry"
+      },
+      "description": "Closed six-field identity rows ordered strictly by symbol_id ascending; same-name/same-container identities are preserved and never merged; orphan/external/no-location symbols are included without location fabrication/joining. Every entry name/container exactly echoes the non-empty request name/container; len(entries)<=limit. outcome=truncated requires len(entries)==limit (non-empty); outcome=missing_qualification_metadata requires entries empty; complete/budget_exhausted allow 0..=limit. No total/cursor/next_cursor/locations/file_id fields are exposed."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "truncated",
+        "budget_exhausted",
+        "missing_qualification_metadata"
+      ],
+      "description": "Explicit #118/#119 four-state terminal outcome surfaced verbatim: complete = same-name ordered cursor exhausted with no missing-metadata-only no-match (empty entries requires unqualified_container_rows=0; exact K entries complete allowed; exact matches coexist with unqualified rows); truncated = K+1th exact container match observed within the 4096-row same-name scan budget (len(entries)==limit, non-empty, matches_seen=len+1); budget_exhausted = hard 4096-same-name-row budget reached before K+1/exhaustion (scanned_rows=4096, entries 0..=K, more matches unknown, never 404/complete); missing_qualification_metadata = exhausted cursor (scanned_rows<4096), no exact match (entries empty, matches_seen=0), and unqualified_container_rows>0 (NULL/empty container same-name rows), not complete no-match and no name-only fallback. 4096 scanned rows end budget_exhausted even when that was the final same-name row; 4095 can complete/missing; a 4097th matching row beyond budget is invisible; K+1 at row 4096 is truncated and takes precedence."
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "scan_budget",
+        "scanned_rows",
+        "matches_seen",
+        "unqualified_container_rows",
+        "entries_returned",
+        "cursor_probes",
+        "sqlite_vm_steps"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sqlite_symbols_name_index_qualified_cursor",
+          "description": "Fixed algorithm identifier for the single idx_symbols_name equality cursor with application-side exact container filtering."
+        },
+        "scan_budget": {
+          "const": 4096,
+          "description": "Independent hard maximum of same-name symbol rows inspected by one query; unrelated names are never accessed/counted and this does not grow with K or unrelated symbol count."
+        },
+        "scanned_rows": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096,
+          "description": "Same-name rows actually read from the ordered equality cursor (matching, other-container and unqualified rows alike), hard-capped at 4096; unrelated names are excluded."
+        },
+        "matches_seen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 101,
+          "description": "Exact stored-container matches observed, including the K+1th lookahead match iff outcome=truncated (matches_seen=len(entries) otherwise)."
+        },
+        "unqualified_container_rows": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096,
+          "description": "Scanned same-name rows whose stored container was NULL or empty; counted and never matched/guessed as unqualified fallback. Included in scanned_rows and disjoint from exact matches."
+        },
+        "entries_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Number of identity entries placed in entries; always equals len(entries) and <=limit."
+        },
+        "cursor_probes": {
+          "const": 1,
+          "description": "Number of bounded statements executed: always exactly one streaming cursor."
+        },
+        "sqlite_vm_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Measured SQLite StatementStatus::VmStep count for the single statement, surfaced verbatim from production `stmt.get_status(StatementStatus::VmStep).max(0) as usize`. The locked rusqlite 0.43.0 Statement::get_status returns i32, so the wire value's type-source upper bound is strictly 2147483647 (0..=i32::MAX; 0 is legal). This is a getter-return-type bound only, not a claim about actual VM work or reachability of the maximum for this SQL; real same-version execution evidence only; not derivable from source rows alone and no cross-version fixed count is invented."
+        }
+      },
+      "description": "Closed eight-field work accounting proof: algorithm/scan_budget/cursor_probes are fixed constants; scanned_rows<=4096; matches_seen+unqualified_container_rows<=scanned_rows; entries_returned==len(entries); matches_seen==len(entries) unless outcome=truncated where matches_seen==len(entries)+1; truncated requires len==limit and matches_seen<=scanned_rows; budget_exhausted requires scanned_rows==4096; complete and missing_qualification_metadata require scanned_rows<4096; missing_qualification_metadata requires entries empty, matches_seen=0, unqualified>0; complete with empty entries requires unqualified=0; sqlite_vm_steps is validated as an integer in 0..=2147483647 (i32 type-source bound, not recomputable from rows)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "truncated"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "missing_qualification_metadata"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol_id",
+        "name",
+        "scheme",
+        "kind",
+        "lang",
+        "container"
+      ],
+      "properties": {
+        "symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite symbols.id rowid/INTEGER PRIMARY KEY read as signed i64 full range -2^63..=2^63-1. Normal builder captures positive ids; synthetic loadable metadata may use negative/zero/extreme i64 values without fabricated bounds."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^(?![\\s\\S]*\\u0000)[\\s\\S]+$(?![\\s\\S])",
+          "description": "Exact non-empty symbol name echo from the match; equals the response top-level name/query name byte-for-byte (request validation forbids empty/NUL/>4096 UTF-8 bytes). Never NULL/empty as a matching result; SQLite TEXT stored value preserved verbatim."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "SQLite symbols.scheme TEXT NOT NULL opaque UTF-8 string (normal builder uses l1/scip/etc); empty/control/NUL metadata are schema-legal and preserved verbatim; helper rejects only lone surrogate code points; request validators are NOT applied to opaque metadata."
+        },
+        "kind": {
+          "type": "string",
+          "description": "SQLite symbols.kind TEXT NOT NULL opaque UTF-8 string (e.g. function/method/class/struct/variable/macro); empty/control/NUL metadata are schema-legal and preserved verbatim; no enum restriction is invented; helper rejects lone surrogates only."
+        },
+        "lang": {
+          "type": "string",
+          "description": "SQLite symbols.lang TEXT NOT NULL opaque UTF-8 language string; empty/control/NUL metadata are schema-legal and preserved verbatim; helper rejects lone surrogates only."
+        },
+        "container": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^(?![\\s\\S]*\\u0000)[\\s\\S]+$(?![\\s\\S])",
+          "description": "Exact non-empty stored container echo from the exact-stored-container match; equals top-level/query container byte-for-byte. NULL/empty stored containers are counted as unqualified_container_rows and are never returned as matching results; no location join/fabrication."
+        }
+      }
+    }
+  }
+}

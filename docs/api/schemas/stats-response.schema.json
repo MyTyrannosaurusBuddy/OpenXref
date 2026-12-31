@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/stats-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot stats and semantic coverage response",
+  "description": "Closed Draft 2020-12 contract for the existing GET /api/v1/stats HTTP 200 response (#195). snapshot_id and generation are the loaded in-memory generation and match the same loaded snapshot (no query/pin discovery; optional snapshot_id only validates exact equality, absent returns loaded, present empty/whitespace/malformed escapes are compared byte-literally and mismatch returns typed 409 snapshot_mismatch; unknown query parameters are ignored by V1Stats, duplicate snapshot_id is 400 bad_request). build is the closed running binary version/commit/dirty/index_format (commit 40/64 lowercase hex or unknown; dirty true/false/unknown; commit unknown forces dirty unknown; current index_format const 22) and never corpus revision. files is SQLite files row count, indexed_files is the loaded fixed-snapshot file map count (both non-negative and equal for loaded snapshots); symbols and refs are SQLite table row counts. languages lists per-file-language counts {id, files} grouped by files.lang ordered by id, id from the compiled 18-language matrix (units are files, not occurrences; empty array only for an empty snapshot). coverage.by_origin is unique (origin,state,count) rows from document_coverage grouped by origin/state ordered ascending by (origin,state), state in covered/skipped/failed; multiple origins may cover the same file so sum(by_origin.count) can exceed files and is not constrained to equal it. uncovered_snapshot_files is the distinct count of files with no document_coverage row (NOT EXISTS any origin/state); skipped_scip_documents and active_origin are the loaded generation manifest.import skipped/origin fields (may be synthesized/inherited metadata from an incremental build; null/0 when the loaded generation has no import block; not a claim about a global latest/unique producer). Independent semantic oracle enforces identity/build/counts/language grouping/sorting/coverage uniqueness/distinct uncovered/import metadata. The route is GET-only with axum default HEAD (200 same status/headers, empty body; no explicit 405); other methods return 405. No public route, query policy, CLI, MCP, Web, index format or production strategy is added.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "generation",
+    "build",
+    "files",
+    "symbols",
+    "refs",
+    "indexed_files",
+    "languages",
+    "coverage"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "[\\r\\n]"
+      },
+      "description": "Loaded in-memory generation id (equals generation; never pin-discovered from query/disk)."
+    },
+    "generation": {
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "[\\r\\n]"
+      },
+      "description": "Loaded in-memory generation id (equals snapshot_id)."
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "commit",
+        "dirty",
+        "index_format"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "commit": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "minLength": 40,
+              "maxLength": 40
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            {
+              "const": "unknown"
+            }
+          ]
+        },
+        "dirty": {
+          "enum": [
+            "true",
+            "false",
+            "unknown"
+          ]
+        },
+        "index_format": {
+          "const": 22,
+          "description": "Current INDEX_FORMAT constant (22) matching capabilities/workspace/health runtime build."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "commit": {
+                "const": "unknown"
+              }
+            },
+            "required": [
+              "commit"
+            ]
+          },
+          "then": {
+            "properties": {
+              "dirty": {
+                "const": "unknown"
+              }
+            }
+          }
+        }
+      ],
+      "description": "Running binary build provenance (version/commit/dirty/index_format), never corpus revision or index builder manifest identity."
+    },
+    "files": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Count of files rows in the fixed snapshot SQLite database."
+    },
+    "symbols": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Count of symbols rows in the fixed snapshot SQLite database."
+    },
+    "refs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Count of refs occurrences in the fixed snapshot SQLite database."
+    },
+    "indexed_files": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Count of fixed-snapshot file metadata entries loaded into the in-memory Searcher; equals files for loaded snapshots."
+    },
+    "languages": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Per-language file counts grouped from files.lang, ordered ascending by id; unit is files, not symbol/ref occurrences; each appeared group has count >= 1 (empty array only for files=0), and sum(files) == files relies on current files.lang NOT NULL DDL.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "files"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "c",
+              "c++",
+              "java",
+              "kotlin",
+              "python",
+              "javascript",
+              "typescript",
+              "tsx",
+              "rust",
+              "mig",
+              "go",
+              "shell",
+              "make",
+              "blueprint",
+              "markdown",
+              "xml",
+              "json",
+              "other"
+            ]
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "by_origin",
+        "uncovered_snapshot_files",
+        "skipped_scip_documents",
+        "active_origin"
+      ],
+      "properties": {
+        "by_origin": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Unique (origin,state) coverage rows from document_coverage ordered ascending by (origin,state); each appeared group has count >= 1; sum of counts can exceed files across multiple origins and is not constrained equal to files.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "origin",
+              "state",
+              "count"
+            ],
+            "properties": {
+              "origin": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "enum": [
+                  "covered",
+                  "skipped",
+                  "failed"
+                ]
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        },
+        "uncovered_snapshot_files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Distinct snapshot files with no document_coverage row from any origin/state."
+        },
+        "skipped_scip_documents": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Latest import manifest skipped count (documents not in snapshot); 0 when no import metadata exists."
+        },
+        "active_origin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "description": "Loaded generation manifest.import.origin string when present (incremental builds may synthesize/inherit it), or null when the loaded generation has no import metadata."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/file-basename-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot exact file basename Top-K response",
+  "description": "Closed five-field response for the existing GET /api/v1/files/basename route (#87; #229 documentation-only formalization of this already-implemented path; no production behavior change; distinct from the opt-in retained #222 adapter and from /api/v1/files, /api/v1/files/prefix and /api/v1/files/basename-prefix). The route is a thin read-only adapter over Searcher::file_basename_top_k for one literal final path segment at the loaded immutable fixed snapshot; it does not return file_id, totals, cursors, next_cursor, complete, work counters, path substrings or cross-snapshot rows. Top-level fields are snapshot_id (actual loaded pin), basename (literal decoded basename echo), limit (effective requested K 1..=100), files (closed four-field stored file rows in nondecreasing full stored path UTF-8 byte order, equal paths in internal file-id order not exposed: path, lang, size, mtime) and truncated (single K+1 lookahead: true iff another matching row exists beyond K; exact K may be truncated false or true, len<K must be false). snapshot_id is a non-empty loaded safe generation component mirroring segments::is_safe_component (non-empty, not '.' or '..', no slash, backslash, colon or NUL); legal loaded LF/CR/whitespace generation ids remain allowed and are not trimmed (no additional trim/OS-path restriction), request pin parsing/wrong-pin 409 are unchanged, and query context byte-literal pin matching is enforced by the semantic helper. basename is a non-empty literal UTF-8 last path segment with no NUL, slash or backslash and at most 4096 UTF-8 bytes (schema maxLength is only a code-point bound and the helper checks bytes); no trim/case folding/Unicode normalization/wildcard interpretation: %/_/*/+ are ordinary literal characters and form decoding maps raw + to space while literal + requires %2B. files rows are path (SQLite files.path TEXT NOT NULL, opaque string verbatim; no builder-only length/CR/LF/NUL restriction), lang (SQLite files.lang TEXT NOT NULL, opaque string including empty/control/CR/LF; null is not loadable), size (BasenameEntry.size u64 derived from FileMeta.size after Store::all_files reads SQLite INTEGER i64 and casts it to u64; the schema permits the full u64 range 0..=2^64-1 like the tree response, not a normal-builder-only bound and not the signed i64 FileSearchRow range of the separate /api/v1/files route) and mtime (SQLite files.mtime read as signed i64 full range, Unix milliseconds captured at index time, not Git commit time or current stat). All opaque strings and snapshot_id must be UTF-8 encodable: the semantic helper rejects lone surrogate code points that Rust String/SQLite UTF-8 cannot represent (JSON Schema cannot express this transport constraint; helper-only); legal Unicode/control/NUL/empty metadata are not forbidden. Every returned path's final '/' segment byte-literally equals the echoed basename; files are ordered nondecreasingly by full stored path UTF-8 bytes ascending (equal-path rows follow internal file-id order, which is not exposed), and duplicate path rows or even identical four-field JSON rows are legal loadable metadata because SQLite files.path is NOT UNIQUE (only files.path_key and doc_id are unique; Store::all_files does not deduplicate paths); len(files)<=limit, truncated=true requires len(files)==limit (non-empty), while exact len==limit accepts either truncated=false (exact K no K+1) or truncated=true (real K+1); these cross-field/byte/nondecreasing-order invariants and request echo context are enforced by check_file_basename_data_semantics in tools/test_api_v1_schema.py. Static schema encodings cover closed shapes, integer/u64/i64 bounds, limit 1..=100, files maxItems 100, no uniqueItems (duplicate path rows and identical row objects are legal), basename non-empty/NUL-slash-backslash-free/code-point bound and truncated-true=>files non-empty / files-empty=>truncated false. Local checks do NOT authenticate actual SQLite file row provenance/availability, Git blob sizes, captured metadata or real K+1 truth when len==limit: those use an independent raw SQLite files-row oracle (Python UTF-8 byte final-segment filter, independent (path-bytes, internal-id) sort and K+1 lookahead) plus raw Git ls-tree/original blob checks on real clean A/B/C fixtures in FileBasenameContractHttpSchemaTest; synthetic injected SQLite metadata rows are explicitly distinguished from real Git source files. Unreproducible storage 500 states are not fabricated; library validation errors map to typed 400 and generic worker/internal failures use the sanitized error envelope.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "basename",
+    "limit",
+    "files",
+    "truncated"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loaded safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash, backslash, colon or NUL), while legal loaded LF/CR/whitespace generation ids are allowed and never trimmed. Handler rejects only missing/empty snapshot_id and compares raw non-empty request pins byte-literally without trimming; response schema local check mirrors only the loader's minimal safe component constraint without OS-specific restrictions."
+    },
+    "basename": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?![\\s\\S]*[/\\\\\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Literal decoded final path segment echo. Non-empty, no NUL or '/' or '\\\\', at most 4096 UTF-8 bytes (schema maxLength bounds code points; helper enforces bytes). No trim, case folding, Unicode normalization or glob/regex interpretation; literal %/_/*/+ and whitespace are ordinary characters (form decoding maps raw + to space; literal + requires %2B)."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective requested exact-basename Top-K limit 1..=100 default 20; strict ASCII decimal leading zeros parse numerically, never clamped."
+    },
+    "files": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Exact literal-basename matching rows ordered nondecreasingly by full stored path UTF-8 bytes ascending, with equal full paths ordered by internal file id (not exposed). Duplicate path rows and identical JSON row objects are legal loadable metadata because files.path_key/doc_id, not files.path, are unique; no uniqueItems rule. No file_id/total/cursor/complete/work fields. Empty array is a valid no-hit result and requires truncated=false; truncated=true requires at least one entry and len(files)==limit."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "K+1 lookahead: true iff at least one additional matching path exists beyond the returned K entries; true requires len(files)==limit (non-empty), len(files)<limit requires false, and exact len==limit permits either false (exact K with no K+1) or true (real K+1)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "files": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "files": {
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "files"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "lang",
+        "size",
+        "mtime"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Stored repo-relative path from SQLite files.path (TEXT NOT NULL), verbatim with '/' separators and original spelling; opaque stored text with no invented length/CR/LF/NUL restriction. Its final '/' segment must byte-literally equal the echoed basename. Semantic helper requires UTF-8 encodability (rejects lone surrogates only)."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Stored SQLite files.lang TEXT NOT NULL language string; opaque text including empty/control/CR/LF/NUL permitted (null is not loadable and rejected). Semantic helper requires UTF-8 encodability (rejects lone surrogates only); no builder-only enum or length restriction."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "BasenameEntry.size u64 from FileMeta.size: Store::all_files reads SQLite files.size INTEGER as i64 and casts it to u64, so the full u64 range 0..=2^64-1 is representable (like tree-response file size, unlike the signed i64 FileSearchRow size used by the separate /api/v1/files route). In normal indexes this is the actual captured byte length at index time bounded by max_file_size; negative SQLite i64 values wrap into the upper u64 range rather than inventing a nonnegative SQLite CHECK that the schema does not have."
+        },
+        "mtime": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Captured SQLite files.mtime read as signed i64 (Unix milliseconds at index time, 0 when unavailable/pre-epoch; not Git commit time and not current stat); full SQLite i64 range permitted with no DDL CHECK."
+        }
+      }
+    }
+  }
+}

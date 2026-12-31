@@ -1,0 +1,14 @@
+[
+  {
+    "directory": "/redacted/scip-cpp-dual-stage",
+    "file": "/redacted/scip-cpp-dual-stage/src/impl.cpp",
+    "output": "/redacted/scip-cpp-dual-stage/.build/alpha/impl.o",
+    "command": "clang++ -std=c++20 -I/redacted/scip-cpp-dual-stage/include -DUSE_ALPHA -c /redacted/scip-cpp-dual-stage/src/impl.cpp -o /redacted/scip-cpp-dual-stage/.build/alpha/impl.o"
+  },
+  {
+    "directory": "/redacted/scip-cpp-dual-stage",
+    "file": "/redacted/scip-cpp-dual-stage/src/entry.cpp",
+    "output": "/redacted/scip-cpp-dual-stage/.build/alpha/entry.o",
+    "command": "clang++ -std=c++20 -I/redacted/scip-cpp-dual-stage/include -DUSE_ALPHA -c /redacted/scip-cpp-dual-stage/src/entry.cpp -o /redacted/scip-cpp-dual-stage/.build/alpha/entry.o"
+  }
+]

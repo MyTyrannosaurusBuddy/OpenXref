@@ -1,0 +1,42 @@
+{
+  "allow_1m": false,
+  "blockers": [
+    "preflight only: no 1M symbol corpus/index/query execution performed",
+    "1M execution requires explicit --allow-1m opt-in"
+  ],
+  "checks": {
+    "disk_sufficient_estimate": true,
+    "ram_sufficient_estimate": true
+  },
+  "environment": {
+    "cpu_count": 1,
+    "cpu_model": "redacted",
+    "disk_free_bytes": 1099511627776,
+    "disk_total_bytes": 2199023255552,
+    "kernel": "redacted",
+    "machine": "redacted",
+    "platform": "redacted",
+    "python": "0.0.0",
+    "ram_total_kb": 1048576
+  },
+  "estimate": {
+    "basis": "8192 bytes/file + 512 bytes/symbol + 512 MiB base disk; 16 KiB/file + 1 KiB/symbol + 512 MiB RAM",
+    "disk_required_bytes": 3079315456,
+    "files_estimated": 247857,
+    "label": "conservative planning estimate, not a 1M benchmark result",
+    "ram_required_kb": 5490000,
+    "symbols_requested": 1000000
+  },
+  "estimated_symbols_note": "the target is a requested planning scale, not a measured result",
+  "executed": false,
+  "files_estimated": 247857,
+  "kind": "openxref-symbol-navigation-scale-preflight",
+  "limitations": [
+    "no 1M symbols or the estimated files were generated, indexed or measured by this preflight",
+    "estimates are not extrapolated benchmark numbers"
+  ],
+  "resource_estimate_ok": true,
+  "schema_version": 1,
+  "status": "preflight_only",
+  "symbols_requested": 1000000
+}

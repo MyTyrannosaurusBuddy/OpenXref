@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/spans-response.schema.json",
+  "title": "OpenXref API v1 xref/spans response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "path",
+    "start_line",
+    "end_line",
+    "complete",
+    "truncated",
+    "response_bytes",
+    "partial_reason",
+    "includes_truncated",
+    "spans_truncated",
+    "includes_skipped_invalid",
+    "work",
+    "spans",
+    "includes"
+  ],
+  "properties": {
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "path": { "type": "string" },
+    "start_line": { "type": "integer", "minimum": 0 },
+    "end_line": { "type": "integer", "minimum": 0 },
+    "complete": { "type": "boolean" },
+    "truncated": { "type": "boolean" },
+    "response_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Serialized bytes of the returned spans/includes items (excluding the envelope); the complete response body also stays within the 2 MiB budget."
+    },
+    "partial_reason": {
+      "type": ["string", "null"],
+      "description": "Null only when complete=true. Uses structured spans_budget/includes_budget prefixes and may combine reasons; budget hits can make the same span resolve in one window/cap and be conservative ambiguous+partial in another."
+    },
+    "includes_truncated": {
+      "type": "boolean",
+      "description": "True when store include limits or the remaining response byte budget cut the includes array. Independently tracked; never implies spans_truncated."
+    },
+    "spans_truncated": {
+      "type": "boolean",
+      "description": "True when the span cap, evidence row/segment budget, segment cap, or response byte budget cut span evidence. Spans are prioritized before includes."
+    },
+    "includes_skipped_invalid": { "type": "integer", "minimum": 0 },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "definition_rows",
+        "reference_rows",
+        "include_rows",
+        "include_target_bytes"
+      ],
+      "properties": {
+        "definition_rows": { "type": "integer", "minimum": 0 },
+        "reference_rows": { "type": "integer", "minimum": 0 },
+        "include_rows": { "type": "integer", "minimum": 0 },
+        "include_target_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "spans": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/span" }
+    },
+    "includes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/include" }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "truncated": { "const": false },
+          "includes_truncated": { "const": false },
+          "spans_truncated": { "const": false },
+          "partial_reason": { "type": "null" }
+        }
+      },
+      "else": {
+        "properties": {
+          "truncated": { "const": true },
+          "partial_reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": false } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "includes_truncated": { "const": false },
+          "spans_truncated": { "const": false }
+        }
+      },
+      "else": {
+        "anyOf": [
+          { "properties": { "includes_truncated": { "const": true } } },
+          { "properties": { "spans_truncated": { "const": true } } }
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character",
+        "name",
+        "kind",
+        "role",
+        "status",
+        "symbol_id",
+        "candidate_count",
+        "candidate_count_raw",
+        "origins",
+        "scheme",
+        "confidence",
+        "confidence_scope",
+        "incomplete",
+        "partial_reason",
+        "primary_is_final",
+        "candidates_truncated"
+      ],
+      "properties": {
+        "start_line": { "type": "integer", "minimum": 0 },
+        "start_character": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 },
+        "end_character": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "role": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["resolved", "ambiguous", "unresolved", "unsupported"]
+        },
+        "symbol_id": { "type": ["integer", "null"] },
+        "candidate_count": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Known canonical candidate/identity count for this span. Resolved unique definitions and references report at least 1; an observed occurrence with zero candidates reports 0; null only when no occurrence/evidence was observable."
+        },
+        "candidate_count_raw": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Diagnostic pre-truncation count when recorded, falling back to the observed known count. Resolved unique definition spans report 1."
+        },
+        "origins": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "scheme": { "type": ["string", "null"] },
+        "confidence": { "type": ["string", "null"] },
+        "confidence_scope": { "type": ["string", "null"] },
+        "incomplete": {
+          "type": "boolean",
+          "description": "True when this span's evidence/overlap coverage is partial (row budget, omitted overlap frontier, segment cap, or page segment budget). Incomplete spans are conservatively ambiguous and never resolved."
+        },
+        "partial_reason": {
+          "type": ["string", "null"],
+          "description": "Explicit per-span partial reason; budget hits may change the same span's status across windows/cap because prior spans consume the page segment budget."
+        },
+        "primary_is_final": {
+          "type": "boolean",
+          "description": "False when partial_reason is set; status/symbol_id are conservative observed evidence and must not auto-navigate."
+        },
+        "candidates_truncated": {
+          "type": "boolean",
+          "description": "True when an index-time candidate cap or overlap segment cap may have truncated the candidate evidence for this span."
+        }
+      }
+    },
+    "include": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character",
+        "target",
+        "quoted"
+      ],
+      "properties": {
+        "start_line": { "type": "integer", "minimum": 0 },
+        "start_character": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 },
+        "end_character": { "type": "integer", "minimum": 0 },
+        "target": { "type": "string" },
+        "quoted": { "type": "boolean" }
+      }
+    }
+  }
+}

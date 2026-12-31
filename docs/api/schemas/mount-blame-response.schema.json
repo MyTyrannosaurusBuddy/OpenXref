@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/mount-blame-response.schema.json",
+  "title": "OpenXref API v1 explicit-opt-in fixed-snapshot single-authorized-mount bounded line-range blame response",
+  "description": "Closed nineteen-field response for the independent explicit opt-in (embedding constructor or repeatable non-empty loopback-only CLI `--mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT`) GET /api/v1/file/mount-blame route (#283/#285), a thin read-only adapter over #281 pinned_mount_file_blame_for_snapshot. It fixes snapshot_id, mount, project_name, recorded_commit, workspace_path and repo_relative_path plus the complete #217 FileBlame core projection (start_line, end_line, max_lines, max_output_bytes, timeout_ms, lines closed four-field {line_number,commit,source_path,original_line} records, output_bytes, complete, truncated, shallow, moves_copies_followed=false, fixed attribution_note and incomplete_reasons). It never exposes local absolute roots, authorized mount root paths, workspace_repositories provenance host paths, a top-level path, permalink, cross-mount source path or Git stderr. The route is not registered by the default router, default CLI serve without an explicit flag, retained adapters or mount-history-only opt-in; only explicit embedding constructors with their own independent AuthorizedMountRoot list or the explicit repeatable non-empty loopback-only CLI `--mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT` (#285) register it, and failures before/inside #281 blame validation keep typed sanitized statuses and never become an empty complete success or fall back to single-repo blame/mount-history. project_name is captured manifest metadata that must not have an absolute-path shape (POSIX leading '/', Windows drive prefix or UNC/leading '\\'); mount is a normalized workspace-relative mount identity (no colon/backslash/absolute/empty/'.'/'..' components); workspace_path equals mount + '/' + repo_relative_path; source_path in lines is the repo-internal porcelain filename verbatim (not workspace-prefixed, may differ from the requested path after a rename). JSON Schema alone does not prove cross-field mount identity/path relation, normalized path/project-name constraints or all #217 semantic invariants: the independent mount-specific check_mount_blame_data_semantics checker in tools/test_api_v1_schema.py enforces identity/path-segment/project-name/non-absolute constraints and projects the reusable #217 fields into check_file_blame_data_semantics (fixed budgets, closed lines, range/EOF coverage, output-byte bounds/cap coupling, reason order and complete/truncated/shallow coupling). Real Git attribution requires the independent raw git blame --line-porcelain/raw blob oracle used by the Rust real Git/TCP tests.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "mount",
+    "project_name",
+    "recorded_commit",
+    "workspace_path",
+    "repo_relative_path",
+    "start_line",
+    "end_line",
+    "max_lines",
+    "max_output_bytes",
+    "timeout_ms",
+    "lines",
+    "output_bytes",
+    "complete",
+    "truncated",
+    "shallow",
+    "moves_copies_followed",
+    "attribution_note",
+    "incomplete_reasons"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot id that answered the request; non-empty opaque loaded identifier."
+    },
+    "mount": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Unique captured workspace-relative mount identity (normalized path segments) returned by #281; not a project name, never a local absolute host path, colon, backslash or empty/'.'/'..' component."
+    },
+    "project_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Captured manifest project metadata returned by #281; may be duplicated across mounts but must never have an absolute-path shape (POSIX leading '/', Windows drive prefix or UNC/leading '\\\\') and never contain control characters. #281 shared validation rejects an absolute-path-shaped selected project before any Git query with typed 409 mount_file_provenance_unavailable without echoing the name."
+    },
+    "recorded_commit": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+      "description": "Actual clean captured commit of the owning mount used as the pinned blame start, normalized by the Rust parser to a full lowercase 40- or 64-hex Git OID. The end anchor excludes a trailing LF that a loose regex could accept."
+    },
+    "workspace_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Validated normalized literal workspace-relative request path echoed verbatim. Production validate_path rejects empty, >4096 UTF-8 bytes, NUL/control characters, backslash, absolute leading '/', and empty/'.'/'..' components; literal colon is ordinary in path (only mount identity keys reject ':', and the existing index builder may leave colon-named paths uncaptured, which return 404 mount_file_uncaptured); semantic checker enforces workspace_path == mount + '/' + repo_relative_path."
+    },
+    "repo_relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Mount-relative literal path passed to the shared #70/#78 pinned blame core; normalized repo-relative path with no leading mount prefix, absolute/backslash/NUL/control/empty/'.'/'..' components."
+    },
+    "start_line": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615,
+      "description": "Requested 1-based inclusive start line (current 64-bit Rust usize; extraction overflow is 400 and the library rejects zero ranges, end<start, span>max_lines and past-EOF ranges). Successful responses echo the requested positive line."
+    },
+    "end_line": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615,
+      "description": "Requested 1-based inclusive end line; successful responses satisfy end_line >= start_line and end_line-start_line+1 <= max_lines, echoed verbatim."
+    },
+    "max_lines": {
+      "const": 200,
+      "description": "Fixed production budget DEFAULT_BLAME_MAX_LINES=200; v1 query parameters cannot override budgets."
+    },
+    "max_output_bytes": {
+      "const": 262144,
+      "description": "Fixed production stdout byte cap DEFAULT_BLAME_MAX_OUTPUT_BYTES=262144 (256 KiB); request parameters cannot raise or override it."
+    },
+    "timeout_ms": {
+      "const": 5000,
+      "description": "Fixed production library Git subprocess timeout DEFAULT_BLAME_TIMEOUT_MS=5000; this is a child-process option, not an HTTP request SLO and not request-overridable."
+    },
+    "lines": {
+      "type": "array",
+      "maxItems": 200,
+      "items": { "$ref": "#/$defs/line" },
+      "description": "Consecutive complete blame records starting at start_line (line_number == start_line + index, never exceeding end_line), at most requested_lines=min(end_line-start_line+1, max_lines). Every non-truncated response (truncated=false, including complete=true and shallow-only complete=false) covers the exact requested range (len(lines)==end_line-start_line+1, non-empty); only a truncated response (output_byte_limit_reached or timeout_reached) may contain a consecutive complete-record prefix of length 0..=requested_lines (including an empty prefix). source_path is the porcelain filename inside that mount repository (never workspace-prefixed and not rewritten to the requested path after a whole-file rename)."
+    },
+    "output_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 262144,
+      "description": "Bytes read from the git blame stdout pipe, bounded by fixed max_output_bytes=262144. Local invariants: 0 <= output_bytes <= max_output_bytes; output_bytes is at least the conservative sum over returned complete LF-terminated porcelain records of len(commit)+len(str(original_line))+len(str(line_number))+15 (header spaces/LF 3, filename prefix/LF 10, TAB/content-LF 2), so 0/1 bytes cannot carry complete records while a timeout empty prefix/0 bytes stays legal; output_byte_limit_reached without timeout_reached requires output_bytes==262144 (schema encoded); timeout_reached combined with output_byte_limit_reached requires output_bytes in {0, 262144} (only the 262144-byte cap or a cleared 0/empty stalled-pipe prefix; intermediate byte counts are impossible because the bounded reader fills the cap before flagging excess and the stalled receiver either retains that cap or explicitly clears the buffer); output_bytes==262144 alone does not imply output_byte_limit_reached because exact EOF at the cap is legal."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True iff incomplete_reasons is empty (and therefore truncated=false, shallow=false, lines cover the exact requested range). False requires at least one incomplete reason; incomplete is not synonymous with truncated because a shallow repository can return complete=false, truncated=false, shallow=true."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True iff git blame stdout hit the output byte cap or the subprocess timed out, exactly matching presence of output_byte_limit_reached or timeout_reached in incomplete_reasons. A shallow-only incomplete result has truncated=false."
+    },
+    "shallow": {
+      "type": "boolean",
+      "description": "Whether the owning mount repository was detected as shallow; true exactly when shallow_repository is present in incomplete_reasons. Shallow alone forces complete=false without forcing truncated=true."
+    },
+    "moves_copies_followed": {
+      "const": false,
+      "description": "Fixed false: no -M/-C move/copy detection is enabled."
+    },
+    "attribution_note": {
+      "const": "default git blame semantics for the pinned commit and literal path; no -M/-C move/copy detection; porcelain commit, filename and original line are returned verbatim, so source_path is not normalized to the requested path",
+      "description": "Fixed production BLAME_SEMANTICS_NOTE explaining literal path/default blame semantics inside the owning mount repository and that source_path is returned verbatim."
+    },
+    "incomplete_reasons": {
+      "type": "array",
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "output_byte_limit_reached",
+          "timeout_reached",
+          "shallow_repository"
+        ]
+      },
+      "description": "Ordered unique subset of the real enum strings in production push order: output_byte_limit_reached (stdout cap), timeout_reached (subprocess timeout/stalled pipe), shallow_repository. Schema enforces allowed values, uniqueness, flag membership coupling, output_byte_limit_reached without timeout_reached => output_bytes==262144, and output_byte_limit_reached with timeout_reached => output_bytes in {0,262144}; the semantic helper additionally enforces fixed order/dedup, complete/truncated/shallow coupling, non-truncated full-range coverage, the conservative complete-record output_bytes lower bound, and the same exact combined timeout+output-cap stalled-pipe boundary."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "truncated": { "const": false },
+          "shallow": { "const": false },
+          "incomplete_reasons": { "maxItems": 0 },
+          "lines": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "complete": { "const": false } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": {
+              "enum": ["output_byte_limit_reached", "timeout_reached"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "truncated": { "const": false } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "not": {
+              "contains": {
+                "enum": ["output_byte_limit_reached", "timeout_reached"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "shallow": { "const": true } },
+        "required": ["shallow"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "shallow_repository" }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "shallow": { "const": false } },
+        "required": ["shallow"]
+      },
+      "then": {
+        "properties": {
+          "incomplete_reasons": {
+            "not": {
+              "contains": { "const": "shallow_repository" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "incomplete_reasons": {
+            "contains": { "const": "output_byte_limit_reached" }
+          }
+        },
+        "required": ["incomplete_reasons"]
+      },
+      "then": {
+        "if": {
+          "properties": {
+            "incomplete_reasons": {
+              "contains": { "const": "timeout_reached" }
+            }
+          },
+          "required": ["incomplete_reasons"]
+        },
+        "then": {
+          "properties": {
+            "output_bytes": { "enum": [0, 262144] }
+          }
+        },
+        "else": {
+          "properties": {
+            "output_bytes": { "const": 262144 }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "line": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["line_number", "commit", "source_path", "original_line"],
+      "properties": {
+        "line_number": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615,
+          "description": "1-based line number in the requested snapshot workspace path/commit; consecutive from start_line (line_number == start_line + index)."
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])",
+          "description": "Full source commit OID returned in the porcelain header, normalized to lowercase 40- or 64-hex; trailing LF is rejected by the strict end anchor."
+        },
+        "source_path": {
+          "type": "string",
+          "description": "Porcelain filename decoded/unescaped verbatim inside the owning mount repository; never rewritten/normalized to the requested path or prefixed with the workspace mount. Opaque string: no minLength, maxLength, regex, CR/LF or builder-only path-shape restriction is imposed (including renamed source paths and unusual filename characters)."
+        },
+        "original_line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615,
+          "description": "1-based original line number in the source commit/path from the porcelain header; independent of and not derived from/bounded by the snapshot line_number."
+        }
+      }
+    }
+  }
+}

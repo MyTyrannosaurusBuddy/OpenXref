@@ -1,0 +1,40 @@
+{
+  "allow_1m": false,
+  "blockers": [
+    "estimated RAM requirement exceeds reported total RAM",
+    "preflight only: no 1M corpus/index/query execution performed",
+    "1M execution requires explicit --allow-1m opt-in"
+  ],
+  "checks": {
+    "disk_sufficient_estimate": true,
+    "ram_sufficient_estimate": false
+  },
+  "environment": {
+    "cpu_count": 1,
+    "cpu_model": "redacted",
+    "disk_free_bytes": 1099511627776,
+    "disk_total_bytes": 2199023255552,
+    "kernel": "redacted",
+    "machine": "redacted",
+    "platform": "redacted",
+    "python": "0.0.0",
+    "ram_total_kb": 1048576
+  },
+  "estimate": {
+    "basis": "8192 bytes/file + 512 MiB base disk; 8 KiB/file + 512 MiB RAM; candidate in-memory planning 128 bytes/file",
+    "disk_required_bytes": 8728870912,
+    "estimated_candidate_memory_bytes": 128000000,
+    "label": "conservative planning estimate, not a 1M benchmark result",
+    "ram_required_kb": 8524288
+  },
+  "executed": false,
+  "files_requested": 1000000,
+  "kind": "openxref-file-path-candidates-preflight",
+  "limitations": [
+    "no 1M files were generated, indexed or measured by this preflight",
+    "estimates are not extrapolated benchmark results"
+  ],
+  "resource_estimate_ok": false,
+  "schema_version": 1,
+  "status": "preflight_only"
+}

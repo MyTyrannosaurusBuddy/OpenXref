@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "kind": "openxref-upgrade-rollback-golden",
+  "versions": {
+    "old_format_21": {
+      "index_format": 21,
+      "extractor_version": 43
+    },
+    "old_format_22": {
+      "index_format": 22,
+      "extractor_version": 43
+    },
+    "new_format_22": {
+      "index_format": 22,
+      "extractor_version": 43
+    }
+  },
+  "fixture": {
+    "path": "a.c",
+    "content": "int f(void) { return 0; }\nint use(void) { return f(); }\n",
+    "eol_normalization": "Compare hit text and file lines after CRLF/CR -> LF normalization and trailing-EOL stripping; snapshot_id/path/window/length checks remain exact."
+  },
+  "search": {
+    "query": "f",
+    "expected_snapshot_required": true,
+    "expected_complete": true,
+    "expected_truncated": false,
+    "expected_candidate_files": 1,
+    "expected_scanned_files": 1,
+    "hits": [
+      {
+        "path": "a.c",
+        "kind": "match",
+        "text": "int f(void) { return 0; }",
+        "start_line": 0,
+        "end_line": 0,
+        "start_byte": 4,
+        "end_byte": 5,
+        "start_character": 4,
+        "end_character": 5,
+        "highlight_start": 4,
+        "highlight_end": 5
+      },
+      {
+        "path": "a.c",
+        "kind": "match",
+        "text": "int use(void) { return f(); }",
+        "start_line": 1,
+        "end_line": 1,
+        "start_byte": 49,
+        "end_byte": 50,
+        "start_character": 23,
+        "end_character": 24,
+        "highlight_start": 23,
+        "highlight_end": 24
+      }
+    ]
+  },
+  "file": {
+    "request_query": "path=a.c&start_line=0&end_line=2",
+    "path": "a.c",
+    "start_line": 0,
+    "end_line": 2,
+    "total_lines": 3,
+    "lang": "c",
+    "encoding": "utf-8-lossy",
+    "lines": [
+      "int f(void) { return 0; }",
+      "int use(void) { return f(); }"
+    ]
+  }
+}

@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/files-response.schema.json",
+  "title": "OpenXref API v1 files response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["snapshot_id", "files", "next_offset", "complete"],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot generation; non-empty opaque loaded identifier (no additional CR/LF restriction beyond the real loader)."
+    },
+    "files": {
+      "type": "array",
+      "maxItems": 500,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/file" },
+      "description": "Path-substring matches ordered by SQLite's default BINARY collation ORDER BY path (UTF-8 byte order, not case folding). Empty array is a valid no-hit result and requires complete=true and next_offset=null; complete=false/numeric next_offset require a non-empty page. Duplicate paths cannot occur in a loaded index because files.path_key is UNIQUE and path_lookup_key preserves the path spelling verbatim (identity); the semantic checker enforces per-path uniqueness independently of item equality."
+    },
+    "next_offset": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "Numeric next page start offset only when has_more and returned>0 and offset+returned<=10000 (always at least the current returned file count; enforced by the semantic checker). Null when complete or when more candidates exist past the 10000 offset hard cap (complete may then be false)."
+    },
+    "complete": { "type": "boolean" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": { "next_offset": { "const": null } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "complete": { "const": false } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": { "files": { "minItems": 1 } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "files": { "maxItems": 0 } },
+        "required": ["files"]
+      },
+      "then": {
+        "properties": {
+          "complete": { "const": true },
+          "next_offset": { "const": null }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "next_offset": { "type": "integer" } },
+        "required": ["next_offset"]
+      },
+      "then": {
+        "properties": {
+          "complete": { "const": false },
+          "files": { "minItems": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "lang", "size", "mtime"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Stored repo-relative path from SQLite files.path (TEXT NOT NULL): the indexed path verbatim with '/' separators and original spelling, not an arbitrary on-disk filesystem path. Opaque SQLite TEXT; no builder-only length/CR/LF restriction is added here."
+        },
+        "lang": {
+          "type": "string",
+          "description": "SQLite files.lang (TEXT NOT NULL) as returned by the language loader; the Rust FileSearchRow field is Option<String> only as a rusqlite read wrapper, and the NOT NULL column constraint prevents SQL NULL in loadable indexes (the semantic checker rejects null). Opaque stored language string (SQLite TEXT can include empty/CR/LF); not a builder-only enum restriction. The normal loader writes a detected language name."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite files.size (INTEGER NOT NULL) read directly as an i64. The normal loader captures the actual captured byte length at index time (bytes.len(), bounded by max_file_size), not current disk stat; the table DDL has no CHECK/size bound, so the schema permits the full SQLite i64 range."
+        },
+        "mtime": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite files.mtime (INTEGER NOT NULL) read directly as an i64: the captured file metadata().modified() Unix timestamp in milliseconds (duration_since(UNIX_EPOCH).as_millis() as i64; 0 when unavailable/pre-epoch). It is captured index data, not Git commit time and not a current stat; the table DDL has no CHECK/bound, so the schema permits the full SQLite i64 range."
+        }
+      }
+    }
+  }
+}

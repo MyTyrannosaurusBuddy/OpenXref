@@ -1,0 +1,8 @@
+[
+  {
+    "directory": "/redacted/scip-generated-stage2",
+    "file": "/redacted/scip-generated-stage2/src/main.cpp",
+    "output": "/redacted/scip-generated-stage2/.build/main-v2.o",
+    "command": "clang++ -std=c++20 -I/redacted/scip-generated-stage2/include -c /redacted/scip-generated-stage2/src/main.cpp -o /redacted/scip-generated-stage2/.build/main-v2.o"
+  }
+]

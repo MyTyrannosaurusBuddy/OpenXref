@@ -1,0 +1,113 @@
+{
+  "command": "cargo run --release -p xref-index --example tree_index_bench -- --files <N> --repeats 200 --naive-repeats 20",
+  "kind": "openxref-tree-index-bench-suite",
+  "note": "Release build on WSL2; single run; OS page cache not dropped; RSS delta is process high-water/current physical memory around PathDirectoryIndex::from_files after the FileMeta map was already allocated.",
+  "runs": [
+    {
+      "files": 10000,
+      "index_build_ms": 4.752,
+      "index_stats": {
+        "child_dir_links": 23,
+        "directory_nodes": 24,
+        "estimated_heap_bytes": 876454,
+        "file_links": 10000
+      },
+      "kind": "openxref-tree-index-bench",
+      "naive_matches_index": true,
+      "rss": {
+        "after_bytes": 7766016,
+        "before_bytes": 6217728,
+        "delta_bytes": 1548288,
+        "supported": true
+      },
+      "schema_version": 1,
+      "small_dir_query": {
+        "indexed_latency": {
+          "max_ms": 0.000957,
+          "min_ms": 0.000236,
+          "p50_ms": 0.000242,
+          "p95_ms": 0.000264,
+          "samples": 200
+        },
+        "naive_files_scanned": 10000,
+        "naive_latency": {
+          "max_ms": 0.513827,
+          "min_ms": 0.344267,
+          "p50_ms": 0.398074,
+          "p95_ms": 0.461532,
+          "samples": 20
+        },
+        "work": {
+          "algorithm": "immutable_directory_index",
+          "child_dirs_scanned": 0,
+          "child_files_scanned": 5,
+          "directories_visited": 1,
+          "entries_returned": 5
+        }
+      },
+      "target_entries": [
+        "project/target/f0.c",
+        "project/target/f1.c",
+        "project/target/f2.c",
+        "project/target/f3.c",
+        "project/target/f4.c"
+      ],
+      "target_prefix": "project/target",
+      "tool": "crates/xref-index/examples/tree_index_bench.rs"
+    },
+    {
+      "files": 100000,
+      "index_build_ms": 76.948,
+      "index_stats": {
+        "child_dir_links": 203,
+        "directory_nodes": 204,
+        "estimated_heap_bytes": 7184807,
+        "file_links": 100000
+      },
+      "kind": "openxref-tree-index-bench",
+      "naive_matches_index": true,
+      "rss": {
+        "after_bytes": 51560448,
+        "before_bytes": 38248448,
+        "delta_bytes": 13312000,
+        "supported": true
+      },
+      "schema_version": 1,
+      "small_dir_query": {
+        "indexed_latency": {
+          "max_ms": 0.001398,
+          "min_ms": 0.000252,
+          "p50_ms": 0.000258,
+          "p95_ms": 0.000276,
+          "samples": 200
+        },
+        "naive_files_scanned": 100000,
+        "naive_latency": {
+          "max_ms": 19.526833,
+          "min_ms": 14.063158,
+          "p50_ms": 15.912102,
+          "p95_ms": 17.699491,
+          "samples": 20
+        },
+        "work": {
+          "algorithm": "immutable_directory_index",
+          "child_dirs_scanned": 0,
+          "child_files_scanned": 5,
+          "directories_visited": 1,
+          "entries_returned": 5
+        }
+      },
+      "target_entries": [
+        "project/target/f0.c",
+        "project/target/f1.c",
+        "project/target/f2.c",
+        "project/target/f3.c",
+        "project/target/f4.c"
+      ],
+      "target_prefix": "project/target",
+      "tool": "crates/xref-index/examples/tree_index_bench.rs"
+    }
+  ],
+  "schema_version": 1,
+  "tool": "crates/xref-index/examples/tree_index_bench.rs"
+}

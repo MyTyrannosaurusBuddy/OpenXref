@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/error.schema.json",
+  "title": "OpenXref API v1 error envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["error", "code", "retryable"],
+  "properties": {
+    "error": { "type": "string" },
+    "code": {
+      "type": "string",
+      "enum": [
+        "bad_request",
+        "not_found",
+        "snapshot_mismatch",
+        "invalid_cursor",
+        "unsupported_cursor_version",
+        "cursor_prefix_mismatch",
+        "cursor_query_mismatch",
+        "cursor_plan_mismatch",
+        "search_deadline_exceeded",
+        "mount_search_catalog_unavailable",
+        "mount_search_catalog_unsupported",
+        "snapshot_revision_unavailable",
+        "relationship_origin_index_missing",
+        "history_repository_unavailable",
+        "history_repository_unsupported",
+        "history_object_missing",
+        "history_git_unsupported",
+        "mount_file_history_unavailable",
+        "mount_file_provenance_unavailable",
+        "mount_file_authorization_unavailable",
+        "mount_file_uncaptured",
+        "file_diff_unavailable",
+        "file_diff_repository_identity_mismatch",
+        "file_diff_unsupported_change",
+        "file_diff_non_text_blob",
+        "file_diff_input_too_large",
+        "file_history_pages_unavailable",
+        "invalid_page_token",
+        "file_history_page_unavailable",
+        "file_history_page_mismatch",
+        "file_history_page_conflict",
+        "file_history_pages_capacity_reached",
+        "directory_history_pages_unavailable",
+        "directory_history_page_unavailable",
+        "directory_history_page_mismatch",
+        "directory_history_page_conflict",
+        "directory_history_pages_capacity_reached",
+        "symbol_location_limit_exceeded",
+        "symbol_details_output_byte_budget_too_small",
+        "symbol_name_substring_unavailable",
+        "symbol_name_qualified_unavailable",
+        "tree_descendant_unavailable",
+        "refs_exact_path_unavailable",
+        "file_content_unavailable",
+        "response_too_large",
+        "request_too_large",
+        "unsupported_media_type",
+        "internal",
+        "busy"
+      ]
+    },
+    "retryable": { "type": "boolean" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "code": { "const": "busy" } },
+        "required": ["code"]
+      },
+      "then": {
+        "properties": { "retryable": { "const": true } }
+      },
+      "else": {
+        "properties": { "retryable": { "const": false } }
+      }
+    }
+  ]
+}

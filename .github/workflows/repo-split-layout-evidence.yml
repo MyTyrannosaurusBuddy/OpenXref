@@ -1,0 +1,198 @@
+name: repo-split-layout-evidence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  official-repo-split-layout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare runner evidence and require Git >= 2.45
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="/tmp/openxref-repo-split-evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          evidence="$RUNNER_TEMP/repo-split-evidence"
+          test ! -e "$stage"
+          mkdir -p "$stage" "$evidence"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "job=$GITHUB_JOB"
+            echo "runner=$RUNNER_NAME/$RUNNER_OS/$RUNNER_ARCH"
+            uname -a
+            python3 --version
+            rustc --version
+            cargo --version
+            git --version
+          } | tee "$evidence/runner-environment.txt"
+          git_version="$(git --version | awk '{print $3}')"
+          if ! python3 - "$git_version" <<'PY'
+          import sys
+          parts = sys.argv[1].split('.')
+          major, minor = int(parts[0]), int(parts[1])
+          sys.exit(0 if (major, minor) >= (2, 45) else 1)
+          PY
+          then
+            echo "system git $git_version < 2.45; building pinned Git 2.53.0 from kernel.org"
+            curl -fsSLo "$stage/git-2.53.0.tar.xz" https://www.kernel.org/pub/software/scm/git/git-2.53.0.tar.xz
+            echo "5818bd7d80b061bbbdfec8a433d609dc8818a05991f731ffc4a561e2ca18c653  $stage/git-2.53.0.tar.xz" | sha256sum -c -
+            tar -xJf "$stage/git-2.53.0.tar.xz" -C "$stage"
+            make -C "$stage/git-2.53.0" prefix="$stage/git-2.53" NO_TCLTK=1 NO_GETTEXT=1 -j"$(nproc)" all
+            make -C "$stage/git-2.53.0" prefix="$stage/git-2.53" NO_TCLTK=1 NO_GETTEXT=1 install
+            echo "$stage/git-2.53/bin" >> "$GITHUB_PATH"
+            export PATH="$stage/git-2.53/bin:$PATH"
+            git --version | tee -a "$evidence/runner-environment.txt"
+          fi
+
+      - name: Build release xref binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p xref-cli --bin xref
+          cp target/release/xref "$STAGE/xref"
+          sha256sum "$STAGE/xref" | tee "$EVIDENCE/xref-binary.sha256"
+
+      - name: Run pinned official git-repo v2.75 split-layout verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="$STAGE/workdir"
+          test ! -e "$workdir"
+          python3 tools/verify_repo_split_layout.py \
+            --xref "$STAGE/xref" \
+            --workdir "$workdir" \
+            --evidence-out "$EVIDENCE/evidence.json" \
+            | tee "$EVIDENCE/script-stdout.json"
+          cp "$workdir/commands.json" "$EVIDENCE/commands.json"
+          mkdir -p "$EVIDENCE/git-traces"
+          cp "$workdir"/logs/trace-*.log "$EVIDENCE/git-traces/"
+          sha256sum tools/verify_repo_split_layout.py | tee "$EVIDENCE/verify-script.sha256"
+
+      - name: Package downloadable fixture artifact and manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/package_repo_split_fixture.py \
+            --workdir "$STAGE/workdir" \
+            --evidence "$EVIDENCE/evidence.json" \
+            --artifact-out "$EVIDENCE/repo-split-fixture.tar.gz" \
+            --manifest-out "$EVIDENCE/repo-split-fixture-manifest.json" \
+            --metadata-out "$EVIDENCE/artifact-provenance.json" \
+            --file-list-out "$EVIDENCE/repo-split-fixture-file-list.txt" \
+            | tee "$EVIDENCE/package-summary.json"
+          (cd "$EVIDENCE" && sha256sum \
+            repo-split-fixture.tar.gz \
+            repo-split-fixture-manifest.json \
+            artifact-provenance.json \
+            repo-split-fixture-file-list.txt \
+            evidence.json commands.json > sha256sums.txt)
+
+      - name: Extract and verify fixture offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          extract="$STAGE/offline-extract"
+          mkdir -p "$extract"
+          tar -xzf "$EVIDENCE/repo-split-fixture.tar.gz" -C "$extract"
+          ws="$extract/repo-split-fixture/workspace"
+          test "$(readlink "$ws/mount-a/.git")" = "../.repo/projects/mount-a.git"
+          test "$(readlink "$ws/mount-a2/.git")" = "../.repo/projects/mount-a2.git"
+          test "$(readlink "$ws/mount-b/.git")" = "../.repo/projects/mount-b.git"
+          for link in \
+            "$ws/mount-a/.git" \
+            "$ws/mount-a2/.git" \
+            "$ws/mount-b/.git" \
+            "$ws/.repo/projects/mount-a.git/objects" \
+            "$ws/.repo/projects/mount-a2.git/objects" \
+            "$ws/.repo/projects/mount-b.git/objects" \
+            "$ws/.repo/manifests/.git"; do
+            test -L "$link"
+            case "$(readlink "$link")" in
+              /*) echo "absolute symlink in fixture: $link"; exit 1 ;;
+            esac
+          done
+          python3 - "$EVIDENCE/evidence.json" "$ws" > "$EVIDENCE/offline-fixture-check.json" <<'PY'
+          import hashlib
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          evidence = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          ws = Path(sys.argv[2])
+          commits = evidence["generations"]["a"]["commits"]
+          result = {"layout": {}, "commits": {}}
+          for mount in ("mount-a", "mount-a2", "mount-b"):
+              dot_git = ws / mount / ".git"
+              def git(*args):
+                  return subprocess.check_output(
+                      ["git", "-C", str(ws / mount), *args], text=True
+                  ).strip()
+              result["layout"][mount] = {
+                  "dot_git_is_symlink": dot_git.is_symlink(),
+                  "dot_git_target": str(dot_git.readlink()),
+                  "git_dir": git("rev-parse", "--git-dir"),
+                  "git_common_dir": git("rev-parse", "--git-common-dir"),
+                  "objects": git("rev-parse", "--path-format=absolute", "--git-path", "objects"),
+                  "is_shallow": git("rev-parse", "--is-shallow-repository"),
+              }
+              a_commit = commits[mount]
+              blob = git("show", f"{a_commit}:src/same.c")
+              result["commits"][mount] = {
+                  "a_commit": a_commit,
+                  "a_commit_type": git("cat-file", "-t", a_commit),
+                  "a_same_c_sha256": hashlib.sha256((blob + "\n").encode("utf-8")).hexdigest(),
+              }
+          print(json.dumps(result, indent=2, sort_keys=True))
+          PY
+          "$STAGE/xref" index "$ws" --out "$STAGE/offline-index" --json > "$EVIDENCE/offline-index-rebuild.json"
+
+      - name: Publish evidence summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Official Repo split-layout evidence (#268)"
+            echo ""
+            echo "- exact commit: \`$GITHUB_SHA\`"
+            echo "- run: $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
+            echo "- job: $GITHUB_JOB"
+            echo "- runner: $RUNNER_NAME"
+            echo ""
+            echo '```'
+            cat "$EVIDENCE/sha256sums.txt"
+            echo '```'
+            python3 - "$EVIDENCE/repo-split-fixture-manifest.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print("counts:", manifest["counts"])
+          print("symlinks:")
+          for item in manifest["symlinks"]:
+              print(f"  {item['path']} -> {item['target']}")
+          PY
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repo-split-layout-evidence
+          path: ${{ runner.temp }}/repo-split-evidence
+          if-no-files-found: error
+          retention-days: 30

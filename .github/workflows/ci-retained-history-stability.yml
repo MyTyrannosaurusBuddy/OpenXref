@@ -1,0 +1,140 @@
+name: ci-retained-history-stability
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Target repetitions of the delayed old-token history test per runner
+        required: false
+        default: "20"
+      full_repeat:
+        description: Repetitions of the concurrent full retained-history test file
+        required: false
+        default: "1"
+      cancel_repeat:
+        description: Target repetitions of the cancelled history cleanup test per runner (#211)
+        required: false
+        default: "20"
+      concurrent_repeat:
+        description: Target repetitions of the concurrent delivery-pending barrier test per runner (#211)
+        required: false
+        default: "20"
+      ownership_full_repeat:
+        description: Concurrent full retained_service_ownership test file repetitions per runner (#211)
+        required: false
+        default: "3"
+      prepoll_repeat:
+        description: Target repetitions of the pre-poll body RST cleanup test per runner (#221)
+        required: false
+        default: "20"
+      bounded_release_repeat:
+        description: Repetitions of the bounded release helper negative control per runner (#221)
+        required: false
+        default: "20"
+
+jobs:
+  retained-history-stability:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Repeat delayed-token test and full retained-history file
+        shell: bash
+        env:
+          REPEAT: ${{ inputs.repeat }}
+          FULL_REPEAT: ${{ inputs.full_repeat }}
+          CANCEL_REPEAT: ${{ inputs.cancel_repeat }}
+          CONCURRENT_REPEAT: ${{ inputs.concurrent_repeat }}
+          OWNERSHIP_FULL_REPEAT: ${{ inputs.ownership_full_repeat }}
+          PREPOLL_REPEAT: ${{ inputs.prepoll_repeat }}
+          BOUNDED_RELEASE_REPEAT: ${{ inputs.bounded_release_repeat }}
+          RUNNER_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          echo "runner=$RUNNER_OS targeted_repeat=$REPEAT full_repeat=$FULL_REPEAT cancel_repeat=$CANCEL_REPEAT concurrent_repeat=$CONCURRENT_REPEAT ownership_full_repeat=$OWNERSHIP_FULL_REPEAT prepoll_repeat=$PREPOLL_REPEAT bounded_release_repeat=$BOUNDED_RELEASE_REPEAT"
+          targeted_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-server --test retained_http_file_history_pages \
+              retained_http_history_delayed_old_token_request_conflicts_without_consuming_next_page \
+              -- --exact --test-threads=1
+            echo "targeted_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "targeted_repeat_times=${REPEAT} exit=0 total_s=$(( $(date +%s) - targeted_start ))"
+
+          cancel_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$CANCEL_REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-server --test retained_service_ownership \
+              cancelled_history_open_and_continuation_fail_closed_without_leaks \
+              -- --exact --test-threads=1
+            echo "cancel_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "cancel_repeat_times=${CANCEL_REPEAT} exit=0 total_s=$(( $(date +%s) - cancel_start ))"
+
+          concurrent_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$CONCURRENT_REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-server --test retained_service_ownership \
+              concurrent_continuation_while_delivery_pending_is_busy_and_fails_closed \
+              -- --exact --test-threads=1
+            echo "concurrent_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "concurrent_repeat_times=${CONCURRENT_REPEAT} exit=0 total_s=$(( $(date +%s) - concurrent_start ))"
+
+          ownership_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$OWNERSHIP_FULL_REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-server --test retained_service_ownership
+            echo "ownership_full_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "ownership_full_repeat_times=${OWNERSHIP_FULL_REPEAT} exit=0 total_s=$(( $(date +%s) - ownership_start ))"
+
+          prepoll_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$PREPOLL_REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-server --test retained_http_file_history_pages \
+              retained_http_history_prepoll_body_drop_cleans_nonterminal_session_and_release_lease \
+              -- --exact --test-threads=1
+            echo "prepoll_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "prepoll_repeat_times=${PREPOLL_REPEAT} exit=0 total_s=$(( $(date +%s) - prepoll_start ))"
+
+          bounded_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$BOUNDED_RELEASE_REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-server --test retained_http_file_history_pages \
+              retained_http_history_bounded_release_helper_negative_control \
+              -- --exact --test-threads=1
+            echo "bounded_release_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "bounded_release_repeat_times=${BOUNDED_RELEASE_REPEAT} exit=0 total_s=$(( $(date +%s) - bounded_start ))"
+
+          full_start="$(date +%s)"
+          i=1
+          while [ "$i" -le "$FULL_REPEAT" ]; do
+            run_start="$(date +%s)"
+            cargo test --locked -p xref-server --test retained_http_file_history_pages \
+              -- --test-threads=8
+            echo "full_run=$i exit=$? elapsed_s=$(( $(date +%s) - run_start ))"
+            i=$((i + 1))
+          done
+          echo "full_repeat_times=${FULL_REPEAT} exit=0 total_s=$(( $(date +%s) - full_start ))"

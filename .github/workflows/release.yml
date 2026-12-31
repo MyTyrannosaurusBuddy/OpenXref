@@ -1,0 +1,196 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry-run version label (no GitHub Release is published)'
+        required: true
+        default: v0.0.0-dryrun
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Version
+        shell: bash
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="$DISPATCH_VERSION"
+          fi
+          version="$(bash deploy/release/validate-version.sh "$version")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - working-directory: web
+        run: npm ci && npm run build
+      - name: Build CLI
+        run: cargo build --release --locked -p xref-cli
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash deploy/release/package.sh "${VERSION}" "${{ matrix.os }}" dist
+      - name: Verify archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(bash deploy/release/verify-archive.sh "dist/openxref-${VERSION}-${{ matrix.os }}.tar.gz" "$RUNNER_TEMP/archive")"
+          echo "ARCHIVE_ROOT=$root" >> "$GITHUB_ENV"
+      - name: Install smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash deploy/release/install-smoke.sh "$ARCHIVE_ROOT" 0 "$GITHUB_SHA"
+      - name: Record runner identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+          runner_info="dist/openxref-${VERSION}-${{ matrix.os }}-runner-info.txt"
+          {
+            echo "matrix_os=${{ matrix.os }}"
+            echo "github_sha=$GITHUB_SHA"
+            echo "version=$VERSION"
+            echo "runner_os=${RUNNER_OS:-unknown}"
+            echo "runner_arch=${RUNNER_ARCH:-unknown}"
+            echo "rustc_host=$host_triple"
+            echo "uname=$(uname -a 2>/dev/null || true)"
+            echo "python=$(python --version 2>&1 || true)"
+            echo "node=$(node --version 2>&1 || true)"
+          } > "$runner_info"
+          {
+            echo "## Package runner (${{ matrix.os }})"
+            echo '```'
+            cat "$runner_info"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openxref-${{ matrix.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*-runner-info.txt
+
+  manifest:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Resolve version
+        shell: bash
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="$DISPATCH_VERSION"
+          fi
+          version="$(bash deploy/release/validate-version.sh "$version")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create and verify external SHA-256 manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="dist/openxref-${VERSION}-external-sha256.json"
+          python3 deploy/release/external-manifest.py create \
+            --version "${VERSION}" \
+            --build-sha "$GITHUB_SHA" \
+            --out "$manifest" \
+            dist/openxref-${VERSION}-*.tar.gz
+          python3 deploy/release/external-manifest.py verify \
+            --manifest "$manifest" \
+            --artifacts-dir dist \
+            --expect-version "${VERSION}" \
+            --expect-build-sha "$GITHUB_SHA"
+      - name: Verify three-platform coverage and record dry-run evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="dist/openxref-${VERSION}-external-sha256.json"
+          python3 - "$manifest" "$VERSION" "$GITHUB_SHA" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          manifest_path, version, build_sha = sys.argv[1:]
+          data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+          expected_platforms = {"ubuntu-latest", "windows-latest", "macos-latest"}
+          artifacts = data.get("artifacts", [])
+          platforms = {entry.get("platform") for entry in artifacts}
+          if platforms != expected_platforms or len(artifacts) != 3:
+              raise SystemExit(
+                  f"expected exactly 3 platform artifacts {sorted(expected_platforms)}, "
+                  f"got {sorted(str(p) for p in platforms)} ({len(artifacts)} entries)"
+              )
+          if data.get("version") != version or data.get("build_sha") != build_sha:
+              raise SystemExit("manifest version/build_sha mismatch")
+          for entry in artifacts:
+              print(
+                  f"{entry['platform']}: {entry['filename']} "
+                  f"bytes={entry['bytes']} sha256={entry['sha256']}"
+              )
+          PY
+          {
+            echo "## Release candidate dry-run evidence"
+            echo "- version: \`${VERSION}\`"
+            echo "- build_sha: \`${GITHUB_SHA}\`"
+            echo "- manifest: \`${manifest}\`"
+            echo ""
+            echo '```json'
+            cat "$manifest"
+            echo '```'
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo ""
+              echo "publish job: **skipped** (workflow_dispatch dry-run; no tag or GitHub Release is created)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openxref-external-sha256
+          path: dist/openxref-*-external-sha256.json
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [package, manifest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/openxref-*-external-sha256.json \
+            --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag

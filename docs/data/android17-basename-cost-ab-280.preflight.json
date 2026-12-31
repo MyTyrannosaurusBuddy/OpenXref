@@ -1,0 +1,82 @@
+{
+  "schema": "openxref-android17-basename-cost-ab-preflight-v1",
+  "schema_version": 1,
+  "tool": "tools/bench-android17-basename-cost-ab.py",
+  "tool_sha256": "19671d39925e529e36eb6e18a91bd875dc828ae1b4145341ec623d30808b974c",
+  "meter_source_sha256": "5002281fd3013497886c99fbccad30d4d15980f60f79511bdf399d56612c4439",
+  "kind": "public-environment-preflight",
+  "issue": 280,
+  "parent_issue": 38,
+  "baseline_commit": "f5a7ebbc1470a1c96875d220c4167b64d894de9d",
+  "candidate_commit": "ef6fc9ad2625fa7683bac9f53893f736c8d6f211",
+  "required_index_format": 22,
+  "required_snapshot_aggregate": {
+    "files": 103033,
+    "symbols": 2866954,
+    "refs": 19139032,
+    "mounts": 3
+  },
+  "intended_launch_schedule": [
+    [
+      "baseline",
+      "candidate"
+    ],
+    [
+      "candidate",
+      "baseline"
+    ],
+    [
+      "baseline",
+      "candidate"
+    ]
+  ],
+  "intended_stage_order": [
+    "paired_unscoped_common",
+    "candidate_scoped_extra"
+  ],
+  "status": "blocked",
+  "blocker": "authorized_android17_artifact_unavailable",
+  "blocker_detail_code": "artifact_not_provided_or_not_found",
+  "artifact_checks": {
+    "artifact_root_provided": false,
+    "artifact_exists": false,
+    "readable": false,
+    "current_present": false,
+    "manifest_present": false,
+    "index_format_22": false,
+    "aggregate_scale_match": false,
+    "workspace_mount_catalog_supported": false,
+    "read_only_fingerprint_available": false,
+    "baseline_checkout_object_present": true,
+    "candidate_checkout_object_present": true
+  },
+  "headroom": {
+    "disk_free_bytes": 1099511627776,
+    "mem_available_bytes": 1073741824,
+    "min_disk_free_bytes": 1073741824,
+    "min_mem_available_bytes": 1073741824,
+    "headroom_ok": true,
+    "headroom_basis": "os_host_free_disk_and_available_memory_only_not_artifact_size"
+  },
+  "environment": {
+    "os_family": "Windows",
+    "os_arch": "AMD64",
+    "python": "0.0.0",
+    "cpu_logical": 1
+  },
+  "measurement_executed": false,
+  "index_rebuilt": false,
+  "capture_performed": false,
+  "private_environment_accessed": false,
+  "new_permissions_requested": false,
+  "artifact_fingerprint_checked": false,
+  "redaction": {
+    "self_check_ok": true,
+    "private_markers_checked": 3
+  },
+  "limitations": [
+    "Preflight only; no measurement was executed and no Android17 performance/memory claim is made.",
+    "Only local environment headroom and explicitly provided existing artifact paths were inspected read-only; no new private environment or permission was accessed.",
+    "If the existing authorized #146/#254 Android17 immutable artifact is unavailable locally, the real measurement remains blocked and no substitute corpus is used."
+  ]
+}

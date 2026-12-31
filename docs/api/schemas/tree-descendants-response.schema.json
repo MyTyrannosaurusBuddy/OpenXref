@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/tree-descendants-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot recursive descendant directory Top-K response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["snapshot_id", "directory", "limit", "entries", "truncated", "work"],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot id; non-empty opaque loaded identifier (no extra CR/LF restriction or regex pattern)."
+    },
+    "directory": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Canonical normalized queried directory produced by clean_rel_path, with \"\" for the snapshot root. Raw request input is bounded to at most 4096 UTF-8 bytes before canonicalization. A successfully canonicalized response directory contains no leading/trailing slash, empty segments, '.' or '..' segments or backslash; that canonicality is checked semantically rather than by a regex. No builder-only CR/LF restriction is added, and stored snapshot metadata directory names are not canonicalized."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective Top-K limit: omitted request limit defaults to 20, explicit request limit is strict ASCII decimal 1..=100 and is never clamped."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/entry" },
+      "description": "Returned descendant directories only: excludes the queried directory itself and every file, uses segment-boundary prefix matching (for example 'a/b' matches 'a/b/...' but never 'a/bc'), and is ordered strictly by canonical path UTF-8 bytes ascending. Duplicates are impossible from the unique snapshot directory-path key set. truncated=true requires exactly limit items; truncated=false has at most limit items. A K+1 lookahead only proves more descendants exist and never claims a total; there is no pagination cursor."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True only when at least one additional descendant directory exists beyond the returned K entries (proved by the K+1 lookahead). False covers an exact-K or empty result. The static schema only forces truncated=true to have non-empty entries; exact limit/entry-count and K+1 work coupling are checked by the semantic helper and require request/oracle context for exact directory membership and access counts."
+    },
+    "work": { "$ref": "#/$defs/work" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "properties": {
+          "entries": { "minItems": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "One canonical descendant directory path from the snapshot-shared sorted directory path list, encoded as an opaque non-empty string. Normal Git trees yield canonical repo-relative '/' paths; a loadable SQLite metadata boundary may expose unusual stored directory keys (for example repeated separators or dot/backslash segments) and is accepted verbatim without canonicalizing or adding a regex/CR-LF restriction. The queried directory itself, files and adjacent sibling-prefix directories are excluded by the endpoint semantics, not by a builder-only item pattern."
+        }
+      }
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "binary_search_probes",
+        "sequential_paths_checked",
+        "paths_accessed",
+        "entries_returned"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sorted_directory_paths_prefix_binary_search",
+          "description": "Fixed algorithm identifier: one lower-bound binary search over the snapshot-shared sorted directory path list followed by sequential path checks."
+        },
+        "binary_search_probes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Actual query-time directory-path lower-bound binary-search probe count (current 64-bit Rust usize). Probes may inspect unrelated paths; snapshot preprocessing is never included. Local invariant: positive sequential_paths_checked requires positive binary_search_probes; a complete (truncated=false) root-directory query has binary_search_probes == len(entries).bit_length() (0 for empty), while a truncated root query has at least bit_length(limit+1) probes. Exact non-root counts depend on the snapshot directory list length and requested prefix."
+        },
+        "sequential_paths_checked": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Actual query-time sequential path checks after the lower bound; each returned entry is checked sequentially plus at most one non-matching boundary check, so local invariants require len(entries) <= sequential_paths_checked <= len(entries)+1 and at most limit+1 overall. truncated=true requires exactly limit+1; a complete (truncated=false) root-directory query has no non-matching boundary and requires exactly len(entries). Empty/missing/end-of-list (e.g. beyond-tail missing seq=0) versus non-matching-boundary queries (e.g. leaf seq=1) can legitimately have different counts."
+        },
+        "paths_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Actual query-time total directory path accesses: binary_search_probes + sequential_paths_checked. It is not the snapshot's directory total, not preprocessing/index-build work and not a full scan count."
+        },
+        "entries_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Number of entries returned by this query; equals len(entries)."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,264 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is intentionally in ci-macos.yml: GitHub-hosted macOS runners
+        # have repeatedly queued/cancelled with empty steps, which must not turn
+        # the main Linux/Windows/web/package run into a false failure.
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - working-directory: web
+        run: npm ci
+      - working-directory: web
+        run: npx playwright install --with-deps chromium
+      - working-directory: web
+        run: npm run test:build-base
+      - working-directory: web
+        run: npm run test:ui
+
+  proxy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Download servlet API
+        run: bash deploy/tomcat-proxy/download-servlet-api.sh /tmp/servlet-api.jar
+      - name: Proxy routing smoke
+        run: pwsh -NoProfile -File deploy/tomcat-proxy/test.ps1 -ServletApi /tmp/servlet-api.jar
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - working-directory: web
+        run: npm ci && npm run build
+      - name: Build release CLI
+        run: cargo build --release --locked -p xref-cli
+      - name: Build release search phase probe example
+        run: cargo build --release --locked -p xref-index --example search_phase_probe
+      - name: Build release candidate order probe example
+        run: cargo build --release --locked -p xref-index --example candidate_order_probe
+      - name: Build release line table probe example
+        run: cargo build --release --locked -p xref-index --example line_table_probe
+      - name: Build release retained web fixture example
+        run: cargo build --release --locked -p xref-server --example retained_web_fixture
+      - name: Install Playwright Chromium for real-server UI gate
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Real-server file history Playwright gate
+        working-directory: web
+        env:
+          XREF_BIN: ${{ github.workspace }}/target/release/xref
+        run: npx playwright test -c playwright.real.config.ts
+      - name: Verify committed scip-java fixture
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-java/verify-committed.sh
+      - name: Verify committed fixture cleanup on failure
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-java/test-verify-cleanup.sh
+      - name: Verify committed scip-kotlin fixture
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-kotlin/verify-committed.sh
+      - name: Verify committed scip-kotlin fixture cleanup on failure
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" bash tools/scip-fixture-kotlin/test-verify-cleanup.sh
+      - name: Verify committed generated-header scip-clang fixture
+        shell: bash
+        run: python3 tools/scip-fixture-generated/verify-committed.py
+      - name: Benchmark harness tests and 50-file smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_scale.py -v
+      - name: Full-text search latency attribution harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_search_latency.py -v
+      - name: Full-text search latency attribution harness no-probe CLI fallback tests
+        shell: bash
+        run: XREF_DISABLE_PHASE_PROBE=1 XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_search_latency.py -q
+      - name: Candidate order reuse benchmark harness tests
+        shell: bash
+        run: python3 tools/test_bench_candidate_order.py -v
+      - name: Android17 fixed-snapshot search A/B harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_android17_search_ab.py -v
+      - name: Android17 fixed-snapshot search phase attribution harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" XREF_PROBE_BIN="$PWD/target/release/examples/search_phase_probe" python3 tools/test_bench_android17_search_phase.py -v
+      - name: Android17 line-table deferral fixed-snapshot A/B harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" XREF_BASELINE_PROBE_BIN="$PWD/target/release/examples/search_phase_probe" XREF_CANDIDATE_PROBE_BIN="$PWD/target/release/examples/line_table_probe" python3 tools/test_bench_android17_line_table_ab.py -v
+      - name: Android17 line-table mixed-read fixed-snapshot A/B harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_android17_line_table_mixed_ab.py -v
+      - name: Build exact-SHA basename cost measurement meters
+        shell: bash
+        run: |
+          if ! git cat-file -e 'f5a7ebbc1470a1c96875d220c4167b64d894de9d^{commit}' 2>/dev/null || \
+             ! git cat-file -e 'ef6fc9ad2625fa7683bac9f53893f736c8d6f211^{commit}' 2>/dev/null; then
+            echo "Skipping exact-SHA basename cost meters: pinned historical commits are not present in this repository."
+            exit 0
+          fi
+          python3 tools/bench-android17-basename-cost-ab.py --build-meters \
+            --baseline-sha f5a7ebbc1470a1c96875d220c4167b64d894de9d \
+            --candidate-sha ef6fc9ad2625fa7683bac9f53893f736c8d6f211 \
+            --out-dir "$RUNNER_TEMP/basename-cost-meters"
+      - name: Android17 basename cost A/B harness tests and synthetic controls
+        shell: bash
+        env:
+          XREF_BIN: ${{ github.workspace }}/target/release/xref
+          XREF_BASENAME_COST_METER_BASELINE: ${{ runner.temp }}/basename-cost-meters/baseline-meter
+          XREF_BASENAME_COST_METER_CANDIDATE: ${{ runner.temp }}/basename-cost-meters/candidate-meter
+        run: python3 tools/test_bench_android17_basename_cost_ab.py -v
+      - name: Fixed-snapshot file/directory navigation scale harness tests and smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_navigation_scale.py -v
+      - name: Fixed-snapshot symbol navigation scale/recall harness tests and smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_symbol_navigation_scale.py -v
+      - name: Fixed-snapshot file-path substring candidate offline benchmark tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_file_path_substring_candidates.py -v
+      - name: Reader pool ownership stress harness tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_reader_pool_ownership.py -v
+      - name: Line table deferral benchmark harness negative controls
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_line_table_deferral.py -v
+      - name: Incremental mutation semantics harness tests and smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_incremental_semantics.py -v
+      - name: Mixed workload harness tests and smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_mixed_workload.py -v
+      - name: Musl mixed read workload benchmark and verifier negative controls
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_musl_mixed_workload.py -v
+      - name: Frozen API workload harness tests and local smoke
+        shell: bash
+        run: python3 tools/test_bench_frozen_api.py -v
+      - name: MCP workflow benchmark harness tests and real-binary smoke
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_bench_mcp_workflow.py -v
+      - name: API v1 schema contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet jsonschema pyyaml
+          XREF_BIN="$PWD/target/release/xref" python3 tools/test_api_v1_schema.py -v
+      - name: Synthetic compile-database readiness method tests
+        shell: bash
+        run: python3 tools/test_verify_compdb_readiness.py -v
+      - name: Linux v6.12 sched navigation baseline regression tests
+        shell: bash
+        run: python3 tools/test_linux_sched_baseline.py -v
+      - name: XNU reading baseline harness tests
+        shell: bash
+        run: python3 tools/test_bench_xnu_baseline.py -v
+      - name: Web reading benchmark verifier and negative controls
+        shell: bash
+        run: python3 tools/test_bench_web_reading.py -v
+      - name: MCP real-project workflow benchmark verifier and negative controls
+        shell: bash
+        run: python3 tools/test_bench_mcp_real_project.py -v
+      - name: Adaptive agent workflow A/B verifier, harness and synthetic smoke tests
+        shell: bash
+        run: python3 tools/test_bench_agent_workflow_ab.py -v
+      - name: Agent context projection feasibility verifier and synthetic controls
+        shell: bash
+        run: python3 tools/test_agent_context_projection.py -v
+      - name: MCP fair.c file_find verifier cleanup regression tests
+        shell: bash
+        run: XREF_BIN="$PWD/target/release/xref" python3 tools/test_verify_mcp_file_find_linux_fair.py -v
+      - name: OpenGrok basic comparison benchmark verifier and negative controls
+        shell: bash
+        run: python3 tools/test_bench_opengrok_basic.py -v
+      - name: Symbol substring recall baseline harness negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_recall.py -v
+      - name: Symbol substring trigram prototype negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_trigram.py -v
+      - name: Symbol substring trigram Rust probe harness negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_trigram_rust.py -v
+      - name: Symbol substring trigram sidecar harness negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_trigram_sidecar.py -v
+      - name: Symbol substring offline short/long routing harness negative controls
+        shell: bash
+        run: python3 tools/test_bench_symbol_substring_trigram_routing.py -v
+      - name: Release gate unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash deploy/release/test-version.sh
+          bash deploy/release/test-verify-archive.sh
+          bash deploy/release/test-package-args.sh
+          bash deploy/release/test-package-provenance.sh
+          python3 deploy/release/test-external-manifest.py -v
+          python3 deploy/release/test-upgrade-rollback.py -v
+          python3 deploy/release/test-install-smoke.py -v
+          bash deploy/cloud/test-source-match.sh
+          python3 tools/test_compare_extractor_snapshots.py
+      - name: Package dry-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dist"
+          tarball="$(bash deploy/release/package.sh "ci-${GITHUB_SHA::7}" linux "$out")"
+          manifest="$out/openxref-ci-${GITHUB_SHA::7}-external-sha256.json"
+          python3 deploy/release/external-manifest.py create \
+            --version "ci-${GITHUB_SHA::7}" \
+            --build-sha "$GITHUB_SHA" \
+            --out "$manifest" \
+            "$tarball"
+          python3 deploy/release/external-manifest.py verify \
+            --manifest "$manifest" \
+            --artifacts-dir "$out" \
+            --expect-version "ci-${GITHUB_SHA::7}" \
+            --expect-build-sha "$GITHUB_SHA"
+          root="$(bash deploy/release/verify-archive.sh "$tarball" "$RUNNER_TEMP/archive")"
+          bash deploy/release/install-smoke.sh "$root" 0 "$GITHUB_SHA"

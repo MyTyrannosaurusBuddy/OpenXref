@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/symbols-response.schema.json",
+  "title": "OpenXref API v1 symbols response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["snapshot_id", "symbols", "next_offset", "complete"],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Loaded in-memory fixed snapshot generation; non-empty opaque loaded identifier (no additional CR/LF restriction beyond the real loader)."
+    },
+    "symbols": {
+      "type": "array",
+      "maxItems": 500,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/symbol" },
+      "description": "One representative location per symbol identity, ordered by exact-name-first, length(name), name, symbol id. Representative location is definition-first then location id (or the requested role filter's same rule); it is not all occurrences of the identity. Empty array is a valid no-hit result and requires complete=true and next_offset=null; complete=false/numeric next_offset require a non-empty page."
+    },
+    "next_offset": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "Numeric next page start offset only when has_more and returned>0 and offset+returned<=10000 (always at least the current returned symbol count; enforced by the semantic checker). Null when complete or when more candidates exist past the 10000 offset hard cap (complete may then be false)."
+    },
+    "complete": { "type": "boolean" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "complete": { "const": true } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": { "next_offset": { "const": null } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "complete": { "const": false } },
+        "required": ["complete"]
+      },
+      "then": {
+        "properties": { "symbols": { "minItems": 1 } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "symbols": { "maxItems": 0 } },
+        "required": ["symbols"]
+      },
+      "then": {
+        "properties": {
+          "complete": { "const": true },
+          "next_offset": { "const": null }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "next_offset": { "type": "integer" } },
+        "required": ["next_offset"]
+      },
+      "then": {
+        "properties": {
+          "complete": { "const": false },
+          "symbols": { "minItems": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "symbol": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol_id",
+        "name",
+        "kind",
+        "path",
+        "role",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character"
+      ],
+      "properties": {
+        "symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite i64 symbol row id, scoped to the loaded snapshot; the same integer is not a cross-snapshot identity."
+        },
+        "name": {
+          "type": "string",
+          "description": "Opaque stored symbol name (loader accepts arbitrary SQLite TEXT; no extra CR/LF or length restriction beyond the real store)."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Opaque stored symbol kind (no enum restriction beyond the real store)."
+        },
+        "path": {
+          "type": "string",
+          "description": "Stored representative location file path (opaque loader string, not a validated safe path in this response contract)."
+        },
+        "role": {
+          "type": "string",
+          "description": "Stored representative location role. Request role filter accepts only definition/declaration; response preserves the selected SQLite role string without adding a builder-only enum restriction."
+        },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based line index computed from raw file bytes by byte_to_utf16_position (u32 range)."
+        },
+        "start_character": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based UTF-16 code-unit column on start_line (u32 range)."
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "end_character": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    }
+  }
+}
