@@ -2029,7 +2029,11 @@ paths:
         non-blank raw pins are compared byte-literally with old/new direction
         (swapped, padded, unknown, wrong equal pins are 409 snapshot_mismatch;
         explicit configured A=A accepts only A/A as a normal fixed same-pair
-        diff with same_blob=true). No CURRENT/live HEAD/worktree fetch or
+        diff with same_blob=true). Only exact construction-time Arc pool
+        identity (never equal display-pin strings) reuses the already-acquired
+        serving reader when both ends are the same loaded pool; distinct old
+        pools with no idle reader map to typed retryable 503 busy. No
+        CURRENT/live HEAD/worktree fetch or
         fallback, no implicit generation loading, no cross-mount or full-tree
         diff and no request root override. The shared admission worker
         acquires both fixed pooled readers and delegates to #290 identity,

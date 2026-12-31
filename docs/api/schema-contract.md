@@ -3076,7 +3076,10 @@ with already-loaded immutable fixed old/new snapshot pools (each holding its
 reader lease) and one shared caller-authorized mount mapping; default/retained
 routers and other mount opt-ins never register or advertise it, and when a
 static dir is configured an unregistered path keeps the SPA HTML fallback.
-A=A is a legal fixed pair handled by the same dual-end preflight path.
+A=A is a legal fixed pair handled by the same dual-end preflight path; only
+exact construction-time Arc pool identity (never equal display-pin strings)
+reuses the already-acquired serving reader without a second checkout, while a
+distinct old pool with no idle reader maps to typed retryable 503 busy.
 
 Query is the strict three-required-parameter whitelist `old_snapshot_id`,
 `new_snapshot_id`, literal workspace `path` plus the three bounded #80

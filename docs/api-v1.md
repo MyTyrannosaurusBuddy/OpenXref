@@ -3386,7 +3386,10 @@ HTTP；默认 CLI/retained/Web/MCP/context/热切/跨挂载 diff/blame/全树/�
 workers, cors_origins, authorized_mount_roots)` 时注册；old/new 均为已加载
 不可变固定 pool（各自持有 reader lease），请求不可指定 root/mount/project/
 commit/revision/HEAD/CURRENT。A=A 为合法固定 pair，走同一双端 pin/授权/preflight
-路径，结果 `same_blob=true`。
+路径，结果 `same_blob=true`。同一 pool 仅按构造时 `Arc::ptr_eq` 身份复用当前
+serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请求均 200）；
+不同 capture 即使同 label 也独立获取，独立 old pool 暂忙时返回 typed 503
+`busy`（retryable=true、`Retry-After: 1`），释放后恢复 200。
 
 - **请求**：严格白名单必填 `old_snapshot_id`/`new_snapshot_id`/literal workspace
   `path`，可选 bounded #80 `max_output_bytes`（1..=1048576 default 262144）、
@@ -3427,7 +3430,8 @@ commit/revision/HEAD/CURRENT。A=A 为合法固定 pair，走同一双端 pin/�
   mount、固定 A/B、Unicode/CRLF/no-LF、same blob、mode-only、missing blob、
   错/交换 pin、未捕获/真正缺失、授权/alternate root、A=A、旧 pin/dirty live、
   raw Git/库 JSON oracle、真实 loopback TCP、`GIT_TRACE` 零 Git/只读命令与
-  双 pool 连接释放）及 `tools/test_api_v1_schema.py` 的
+  同容量 1 pool A=A、不同 pool A=A、old pool 暂忙 503/恢复、双 pool 连接释放）
+  及 `tools/test_api_v1_schema.py` 的
   `MountFileDiffSchemaContractTest`。详见 `docs/mount-file-diff-http.md`。
   明确限制：仅显式 embedder HTTP opt-in fixed pair；无 CLI/Web/MCP、retained
   自动路由、hot switch、跨 mount/全仓 diff、分页/cursor 或公开部署扩大。

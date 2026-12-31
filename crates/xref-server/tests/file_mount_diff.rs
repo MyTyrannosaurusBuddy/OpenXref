@@ -1307,6 +1307,100 @@ async fn mount_file_diff_http_matches_library_oracle_same_named_mounts_and_speci
         "A=A wrong pin must not run Git"
     );
 
+    // Legal A=A sharing ONE loaded capacity-1 reader pool: Arc identity at
+    // construction reuses the already-acquired serving Searcher for both ends
+    // (no second checkout), so sequential real TCP requests both return 200 and
+    // leave the single reader available.
+    let shared_aa_pool =
+        SearcherPool::open_generation_with_required_lease(&fx.index, &pin_a, 1).unwrap();
+    assert!(shared_aa_pool.has_reader_lease());
+    assert_eq!(shared_aa_pool.available_connections(), 1);
+    let shared_aa_server = TestServer::start(xref_server::router_with_workers_and_mount_file_diff(
+        std::sync::Arc::clone(&shared_aa_pool),
+        std::sync::Arc::clone(&shared_aa_pool),
+        None,
+        1,
+        Vec::new(),
+        auth.clone(),
+    ))
+    .await;
+    let (status, _, shared_caps) = get_json(shared_aa_server.port, "/api/v1/capabilities");
+    assert_eq!(status, 200);
+    assert_eq!(
+        shared_caps["mount_file_diff_pair"],
+        json!({"old_snapshot_id": pin_a, "new_snapshot_id": pin_a})
+    );
+    for attempt in 0..2 {
+        let (status, _, shared) = get_json(
+            shared_aa_server.port,
+            &mount_diff_uri(&pin_a, &pin_a, &workspace_one, ""),
+        );
+        assert_eq!(status, 200, "shared-pool A=A attempt {attempt}: {shared}");
+        assert_eq!(shared["old_snapshot_id"], pin_a.as_str());
+        assert_eq!(shared["new_snapshot_id"], pin_a.as_str());
+        assert_eq!(shared["old_commit"], shared["new_commit"]);
+        assert_eq!(shared["same_blob"], true);
+        assert_eq!(shared["hunks"], json!([]));
+        assert_eq!(shared["complete"], true);
+        assert_eq!(shared_aa_pool.available_connections(), 1);
+    }
+
+    // Distinct fixed old pool temporarily occupied: a legal request returns
+    // typed retryable 503 busy (not an internal 500), returns the serving
+    // connection, and succeeds as soon as the held old reader is released.
+    let busy_old_pool =
+        SearcherPool::open_generation_with_required_lease(&fx.index, &pin_a, 1).unwrap();
+    let busy_new_pool =
+        SearcherPool::open_generation_with_required_lease(&fx.index, &pin_a, 1).unwrap();
+    let busy_server = TestServer::start(xref_server::router_with_workers_and_mount_file_diff(
+        std::sync::Arc::clone(&busy_old_pool),
+        std::sync::Arc::clone(&busy_new_pool),
+        None,
+        1,
+        Vec::new(),
+        auth.clone(),
+    ))
+    .await;
+    let held_old_reader = busy_old_pool
+        .acquire()
+        .expect("hold the only old pool reader");
+    assert_eq!(busy_old_pool.available_connections(), 0);
+    let (status, headers, busy) = get_json(
+        busy_server.port,
+        &mount_diff_uri(&pin_a, &pin_a, &workspace_one, ""),
+    );
+    assert_eq!(status, 503, "{busy}");
+    assert_eq!(busy["code"], "busy");
+    assert_eq!(busy["retryable"], true);
+    assert_eq!(header_value(&headers, "retry-after"), Some("1"));
+    let busy_text = busy.to_string();
+    for forbidden in [
+        fx.root.to_string_lossy().as_ref(),
+        fx.mount_one.to_string_lossy().as_ref(),
+    ] {
+        assert!(
+            !busy_text.contains(forbidden),
+            "busy leaked {forbidden}: {busy_text}"
+        );
+    }
+    assert_eq!(busy_old_pool.available_connections(), 0);
+    assert_eq!(
+        busy_new_pool.available_connections(),
+        1,
+        "serving reader must return when the distinct old pool is busy"
+    );
+    drop(held_old_reader);
+    assert_eq!(busy_old_pool.available_connections(), 1);
+    let (status, _, after_busy) = get_json(
+        busy_server.port,
+        &mount_diff_uri(&pin_a, &pin_a, &workspace_one, ""),
+    );
+    assert_eq!(status, 200, "{after_busy}");
+    assert_eq!(after_busy["same_blob"], true);
+    assert_eq!(after_busy["hunks"], json!([]));
+    assert_eq!(busy_old_pool.available_connections(), 1);
+    assert_eq!(busy_new_pool.available_connections(), 1);
+
     // Explicit authorization root mismatch / missing/duplicate/alternate roots fail closed before Git.
     let trace_before_auth = trace_len(&trace_path);
     let wrong_root = vec![AuthorizedMountRoot {

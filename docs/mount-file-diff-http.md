@@ -26,12 +26,19 @@ pub fn router_with_workers_and_mount_file_diff(
   SPA static fallback（HTML，不是 mount-diff JSON）。
 - 构造时一次性捕获 `old_snapshot_id`/`new_snapshot_id`、两端 pool 与唯一共享
   `AuthorizedMountRoot` 列表；之后运行期移动 CURRENT、live HEAD/工作树和 dirty
-  worktree 都不影响固定 pair。A=A 是合法固定 pair（两端 pool 须分别已加载且
-  请求必须精确 old=A&new=A），走同一双端 preflight 路径，结果 `same_blob=true`，
-  不创建第二套隐式 loader。
+  worktree 都不影响固定 pair。A=A 是合法固定 pair（请求必须精确
+  old=A&new=A），结果 `same_blob=true`，不创建第二套隐式 loader。
+- 两端是否为同一已加载 pool 只按构造时实际 `Arc::ptr_eq` 身份判断（绝不以
+  相等显示 pin 字符串猜测）：同一 `Arc<SearcherPool>` 同时作为 old/new 时，
+  复用 `run()` 已取得的 serving Searcher 作为双端，不再对同一容量 1 pool 做
+  第二次 checkout；不同 capture 即使显示 generation label 相同也保持独立
+  reader 获取。
 - 每次请求经共享 admission + spawn_blocking：`run()` 先取得 new pooled
-  connection，再由 #290 检查并取得 old pooled connection；成功、失败、取消、
-  预检拒绝和 HEAD（不进入 worker）都会释放两端连接，不泄漏 reader lease。
+  connection；独立 old pool 再取得其 pooled connection（同一 pool A=A 复用）。
+  独立 old pool 暂无可 idle reader 时返回 typed 503 `busy`（retryable=true +
+  `Retry-After: 1`，不是 500 internal），释放占用后立即恢复 200。成功、失败、
+  取消、预检拒绝、503 busy 和 HEAD（不进入 worker）都会释放已取得连接，不泄漏
+  reader lease。
 
 ## 请求
 
@@ -118,11 +125,13 @@ pub fn router_with_workers_and_mount_file_diff(
   mount（`mount-one`/`mount-two`）固定 A/B、Unicode/空格/`+`/`%2B`、CRLF、无
   末尾 LF、unchanged、mode-only、binary/add/delete/rename、C/dirty live；真实
   loopback TCP 与 #290 库、raw `git diff`/blob oracle 对拍 26 字段；覆盖
-  options 默认/自定义/partial、A=A、capabilities、默认 router 无 route/claim、
-  错/交换/padded/未知 pin、严格 query/path/options、404 uncaptured/not_found、
-  provenance/authorization/alternate root、missing blob typed
-  `history_object_missing`、`GIT_TRACE` 零 Git 身份拒绝与正例只读命令、
-  双端 pool available connections 释放。
+  options 默认/自定义/partial、不同 pool A=A 与同一容量 1 pool A=A（连续两次
+  200、same_blob/空 hunk、reader 恢复可用）、不同 capture 同 label 独立 pool
+  的 old reader 暂被占用时 typed 503 busy 与释放后恢复 200、capabilities、
+  默认 router 无 route/claim、错/交换/padded/未知 pin、严格 query/path/options、
+  404 uncaptured/not_found、provenance/authorization/alternate root、missing
+  blob typed `history_object_missing`、`GIT_TRACE` 零 Git 身份拒绝与正例只读
+  命令、双端 pool available connections 释放。
 - `tools/test_api_v1_schema.py`：`MountFileDiffSchemaContractTest` 覆盖
   schema/OpenAPI/语义 checker 正负控与 capabilities 独立耦合；现有
   `check_file_diff_data_semantics` 改为参数化预算并被投影复用，旧 #81/#240/#283

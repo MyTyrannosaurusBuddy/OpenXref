@@ -697,6 +697,12 @@ struct MountFileDiffConfig {
     old_snapshot_id: String,
     new_snapshot_id: String,
     old_pool: Arc<SearcherPool>,
+    /// True only when the constructor received the exact same loaded pool Arc
+    /// for both ends (identity, never display-pin equality): the already
+    /// acquired serving Searcher is then reused for both ends instead of a
+    /// second checkout from the same pool. Distinct fixed pools with equal
+    /// generation labels stay independent and must each be acquired.
+    old_pool_is_serving_pool: bool,
     authorized_mount_roots: Vec<AuthorizedMountRoot>,
 }
 
@@ -2102,10 +2108,12 @@ fn router_with_workers_settings_with_mount_history(
     });
     let mount_file_diff_enabled = mount_file_diff.is_some();
     let mount_file_diff = mount_file_diff.map(|(old_pool, authorized_mount_roots)| {
+        let old_pool_is_serving_pool = Arc::ptr_eq(&old_pool, &pool);
         Arc::new(MountFileDiffConfig {
             old_snapshot_id: old_pool.snapshot_id().to_string(),
             new_snapshot_id: pool.snapshot_id().to_string(),
             old_pool,
+            old_pool_is_serving_pool,
             authorized_mount_roots,
         })
     });
@@ -5522,11 +5530,22 @@ fn v1_file_mount_diff_in(
             "serving snapshot does not match the configured new_snapshot_id for {MOUNT_FILE_DIFF_ENDPOINT}"
         )));
     }
-    let old_searcher = config.old_pool.acquire().ok_or_else(|| {
-        ApiError::internal("no idle connection for fixed old mount diff snapshot".to_string())
-    })?;
+    let old_searcher = if config.old_pool_is_serving_pool {
+        // Same loaded pool Arc at both ends (legal fixed A=A): reuse the
+        // already-acquired serving Searcher; never checkout the same pool a
+        // second time. Equal display pins on distinct pool captures stay
+        // independent because only Arc identity is recognized here.
+        None
+    } else {
+        Some(config.old_pool.acquire().ok_or_else(|| {
+            ApiError::busy(
+                "no idle reader for fixed old mount diff snapshot; retry after in-flight request completes"
+                    .to_string(),
+            )
+        })?)
+    };
     let result = pinned_mount_file_diff_for_snapshots(
-        &old_searcher,
+        old_searcher.as_deref().unwrap_or(searcher),
         old_snapshot_id,
         searcher,
         new_snapshot_id,
