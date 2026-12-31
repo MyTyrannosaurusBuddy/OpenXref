@@ -308,6 +308,12 @@ function buildFixture(binary: string): FixtureState {
     Array.from({ length: 1000 }, (_, i) => `line ${i} ${'B'.repeat(180)}`).join('\n') + '\n',
   )
   writeText(aDir, MISSING_OBJECT_PATH, 'int missing_object(void) { return 2; }\n')
+  if (process.platform !== 'win32') {
+    // Keep the worktree/index mode in sync on real-filemode platforms so
+    // generation B captures a clean mount; update-index alone leaves the
+    // worktree 100644 and makes B capture dirty on Linux/macOS.
+    fs.chmodSync(path.join(aDir, MODE_ONLY_PATH), 0o755)
+  }
   git(aDir, ['add', '-A'])
   git(aDir, ['update-index', '--chmod=+x', MODE_ONLY_PATH])
   git(aDir, ['commit', '-q', '-m', 'mount a B'])
