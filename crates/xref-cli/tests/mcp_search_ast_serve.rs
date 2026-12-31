@@ -111,9 +111,13 @@ fn raw_git_blobs(repo: &Path, commit: &str) -> BTreeMap<String, Vec<u8>> {
     blobs
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+fn free_port_pair() -> (u16, u16) {
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = first.local_addr().unwrap().port();
+    let b = second.local_addr().unwrap().port();
+    assert_ne!(a, b, "two simultaneously bound test ports must differ");
+    (a, b)
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1016,8 +1020,7 @@ fn mcp_stdio_search_ast_real_git_ab_oracle_overlap_unicode_and_keyset_paging() {
     let _serial = SERIAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let binary = env!("CARGO_BIN_EXE_xref");
-    let port_a = free_port();
-    let port_b = free_port();
+    let (port_a, port_b) = free_port_pair();
     let _serve_a = start_server(
         binary,
         &fx.index,
@@ -2207,8 +2210,7 @@ fn mcp_stdio_search_ast_real_emitted_cursor_plan_mismatch_and_recovery() {
     assert_eq!(snapshot, fx.gen_a);
     let low_pool = SearcherPool::open_generation(&fx.index, &fx.gen_a, 1).unwrap();
     assert_eq!(low_pool.snapshot_id(), snapshot);
-    let normal_port = free_port();
-    let low_port = free_port();
+    let (normal_port, low_port) = free_port_pair();
     let normal_app = xref_server::router_with_workers(normal_pool, None, 1, Vec::new());
     let low_app = xref_server::router_with_workers_and_ast_budget(
         low_pool,
