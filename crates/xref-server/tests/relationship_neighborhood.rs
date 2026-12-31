@@ -1315,8 +1315,9 @@ async fn relationship_neighborhood_http_real_git_scip_two_origins_ab_oracle_and_
         let (status, _, err) = get_json(server.port, &uri);
         assert_error(status, &err, 409, "snapshot_mismatch", &forbidden_refs);
     }
-    // Query whitelist/syntax rejects 400 before admission/pin; a valid
-    // whitelist with wrong pin wins 409 over missing/malformed other fields.
+    // Query syntax/whitelist errors reject 400 before admission; a valid
+    // whitelist with wrong pin wins 409 inside the admission worker over
+    // missing/malformed other fields.
     let (status, _, err) = get_json(
         server.port,
         &format!(
@@ -1568,36 +1569,55 @@ async fn relationship_neighborhood_http_real_git_scip_two_origins_ab_oracle_and_
     assert_eq!(status, 200, "{leading_zero}");
     assert_eq!(leading_zero["root_symbol_id"], fx.handles_b.root);
 
-    // HEAD/method behavior: HEAD 405 Allow GET empty body, no admission or DB
-    // work; arbitrary malformed query on HEAD is still 405 and zero work.
+    // Method behavior: every non-GET method returns 405 + Allow: GET + empty
+    // body with zero query extraction, admission or DB work, even with a
+    // malformed query string. Structural query syntax errors also reject 400
+    // before admission.
     let (status, _, health_before) = get_json(server.port, "/api/v1/health");
     assert_eq!(status, 200);
     let queue_before = health_before["admission"]["queue_entries_total"]
         .as_u64()
         .unwrap();
-    let (status, headers, body) = raw_http(
-        server.port,
-        "HEAD",
-        &neighborhood_uri(&pin_b, fx.handles_b.root, ORIGIN_A, "outgoing", "&depth=2"),
-    );
-    assert_eq!(status, 405);
-    assert_eq!(header_value(&headers, "allow"), Some("GET"));
-    assert!(body.is_empty());
-    let (status, headers, body) = raw_http(
-        server.port,
-        "HEAD",
-        &format!("{RELATIONSHIP_NEIGHBORHOOD_ENDPOINT}?depth=bad&%ZZ"),
-    );
-    assert_eq!(status, 405);
-    assert_eq!(header_value(&headers, "allow"), Some("GET"));
-    assert!(body.is_empty());
-    for method in ["POST", "PUT", "DELETE", "PATCH"] {
-        let (status, _, _body) = raw_http(
-            server.port,
-            method,
-            &neighborhood_uri(&pin_b, fx.handles_b.root, ORIGIN_A, "outgoing", ""),
-        );
-        assert_eq!(status, 405, "{method}");
+    for method in ["HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+        for extra in ["", "&depth=bad&%ZZ"] {
+            let uri = format!(
+                "{}?snapshot_id={}&symbol_id={}&origin={}&direction=outgoing{extra}",
+                RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+                query_encode(&pin_b),
+                fx.handles_b.root,
+                query_encode(ORIGIN_A)
+            );
+            let (status, headers, body) = raw_http(server.port, method, &uri);
+            assert_eq!(status, 405, "{method} {extra}");
+            assert_eq!(header_value(&headers, "allow"), Some("GET"), "{method}");
+            assert!(body.is_empty(), "{method} must return an empty body");
+        }
+    }
+    for uri in [
+        format!(
+            "{}?snapshot_id={}&unknown=1",
+            RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+            query_encode(&pin_b)
+        ),
+        format!(
+            "{}?snapshot_id={}&snapshot_id={}",
+            RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+            query_encode(&pin_b),
+            query_encode(&pin_b)
+        ),
+        format!(
+            "{}?snapshot_id={}&%ZZ=1",
+            RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+            query_encode(&pin_b)
+        ),
+        format!(
+            "{}?snapshot_id={}&depth=%ZZ",
+            RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+            query_encode(&pin_b)
+        ),
+    ] {
+        let (status, _, err) = get_json(server.port, &uri);
+        assert_error(status, &err, 400, "bad_request", &forbidden_refs);
     }
     let (status, _, health_after) = get_json(server.port, "/api/v1/health");
     assert_eq!(status, 200);
@@ -1606,10 +1626,52 @@ async fn relationship_neighborhood_http_real_git_scip_two_origins_ab_oracle_and_
             .as_u64()
             .unwrap(),
         queue_before,
-        "HEAD and query-400 validation must not enter admission queue"
+        "non-GET and structural query syntax errors must not enter admission queue"
     );
 
-    // Reader/pool lifecycle: every success/error/HEAD leaves both connections.
+    // Worker-side field/value validation runs after pin validation and each
+    // ordinary request consumes exactly one admission queue entry; wrong pin
+    // keeps 409 snapshot_mismatch priority over malformed selector/options.
+    let mut expected_queue = queue_before;
+    for extra in [
+        "&depth=",
+        "&depth=abc",
+        "&depth=0",
+        "&depth=999999999999999999999999",
+        "&max_nodes=0",
+        "&max_edges=1.5",
+        "&max_output_bytes=262145",
+    ] {
+        let uri = neighborhood_uri(&pin_b, fx.handles_b.root, ORIGIN_A, "outgoing", extra);
+        let (status, _, err) = get_json(server.port, &uri);
+        assert_error(status, &err, 400, "bad_request", &forbidden_refs);
+        expected_queue += 1;
+        let (status, _, health) = get_json(server.port, "/api/v1/health");
+        assert_eq!(status, 200);
+        assert_eq!(
+            health["admission"]["queue_entries_total"].as_u64().unwrap(),
+            expected_queue,
+            "worker-side semantic 400 must consume one admission entry: {extra}"
+        );
+    }
+    let (status, _, err) = get_json(
+        server.port,
+        &format!(
+            "{}?snapshot_id=wrong&symbol_id=0&origin=&direction=both&depth=9",
+            RELATIONSHIP_NEIGHBORHOOD_ENDPOINT
+        ),
+    );
+    assert_error(status, &err, 409, "snapshot_mismatch", &forbidden_refs);
+    expected_queue += 1;
+    let (status, _, health) = get_json(server.port, "/api/v1/health");
+    assert_eq!(status, 200);
+    assert_eq!(
+        health["admission"]["queue_entries_total"].as_u64().unwrap(),
+        expected_queue,
+        "wrong pin wins 409 after entering the shared admission worker"
+    );
+
+    // Reader/pool lifecycle: every success/error/non-GET leaves both connections.
     assert_eq!(pool_b.available_connections(), 2);
     for _ in 0..2 {
         let (status, _, _) = get_json(

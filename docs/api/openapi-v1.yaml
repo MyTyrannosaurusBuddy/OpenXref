@@ -3388,12 +3388,15 @@ paths:
         line-col, no L1 inferred calls, no cursor/session/automatic pagination
         and no CURRENT/other-generation fallback. Query parameters are only
         snapshot_id, symbol_id, origin, direction plus those four bounded
-        options decoded once; unknown/duplicate/malformed keys or values,
-        missing/empty values, invalid direction, empty/NUL origin, non-positive
-        or malformed symbol_id and out-of-range options are 400 bad_request.
-        Missing/empty snapshot_id is 400; a non-empty wrong/padded/old pin is
-        409 snapshot_mismatch before symbol_id/origin/direction/options
-        validation and never trimmed. Unknown symbol handle is 404 not_found;
+        options decoded once; unknown/duplicate/malformed percent-encoding or
+        invalid UTF-8 query keys/values are typed 400 bad_request before the
+        shared admission queue. Remaining field/value validation runs in the
+        shared admission worker after the exact pin check: missing/empty
+        snapshot_id is 400; a non-empty wrong/padded/old pin is 409
+        snapshot_mismatch before symbol_id/origin/direction/options validation
+        and never trimmed; missing/empty/invalid fields and out-of-range
+        options are 400 bad_request (ordinary requests consume one admission
+        queue entry). Unknown symbol handle is 404 not_found;
         a snapshot lacking the required outgoing/incoming composite origin
         index is 409 relationship_origin_index_missing with fresh-index and
         re-import recovery guidance instead of an empty success or slow scan;
@@ -3414,9 +3417,10 @@ paths:
         nodes, adjacency queries, candidate rows read/evaluated and SQLite VM
         steps). Unknown origin or a known handle with no matching origin edges
         returns a complete 200 root-only result (expanded_nodes=1, one
-        adjacency query), never a partial or absent result. Route is GET-only
-        with explicit HEAD 405 + Allow: GET + empty body and zero query/DB
-        work; retained routers do not mount it.
+        adjacency query), never a partial or absent result. Route admits GET
+        only: every non-GET method (including HEAD) is explicitly rejected
+        with 405 + Allow: GET + empty body and zero query extraction,
+        admission or database work; retained routers do not mount it.
       parameters:
         - name: snapshot_id
           in: query
@@ -3567,14 +3571,15 @@ paths:
           $ref: "#/components/responses/ServiceUnavailable"
     head:
       operationId: getRelationshipNeighborhoodHead
-      summary: Explicit HEAD rejection for GET-only relationship neighborhood route
+      summary: Unified non-GET rejection for GET-only relationship neighborhood route
       description: >-
-        Explicit HEAD handler returns 405 Method Not Allowed, Allow: GET and an
-        empty body with zero query extraction, database work or side effects;
-        other non-GET methods are also 405.
+        Unified non-GET handler returns 405 Method Not Allowed, Allow: GET and
+        an empty body for HEAD and every other non-GET method (POST, PUT,
+        DELETE, PATCH, OPTIONS), with zero query extraction, admission,
+        database work or side effects; GET is the only allowed method.
       responses:
         "405":
-          description: HEAD is explicitly not allowed; Allow GET and empty body.
+          description: Non-GET methods including HEAD are explicitly rejected; Allow GET and empty body.
           headers:
             Allow:
               schema:

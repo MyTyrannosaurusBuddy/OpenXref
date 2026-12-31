@@ -3144,8 +3144,9 @@ full-tree diff, pagination/cursor or authorization expansion.
 read-only `GET /api/v1/symbols/relationship-neighborhood` 200 response (#293),
 a thin HTTP adapter over #282 `Searcher::relationship_neighborhood` and not a
 change to #63 `GET /api/v1/relationships` or any retained/CLI/Web/MCP/context
-surface. OpenAPI path set grows from 37 to 38 with GET plus explicit HEAD 405
-`Allow: GET` empty body. It is a bounded raw SCIP relationship evidence
+surface. OpenAPI path set grows from 37 to 38 with GET plus explicit non-GET
+405 `Allow: GET` empty body for HEAD and every other non-GET method (zero query
+extraction, admission or DB work). It is a bounded raw SCIP relationship evidence
 neighborhood for one explicit non-empty origin and fixed incoming|outgoing
 direction, depth 1..=2 (default 1) and node/edge/compact-core byte budgets
 default/hard caps 64/100/262144; it is NOT a complete call graph and never
@@ -3155,11 +3156,14 @@ or adds cursor/session/pagination/generation selection.
 Strict query whitelist: required `snapshot_id`, `symbol_id`, `origin`,
 `direction` plus optional `depth`, `max_nodes`, `max_edges`,
 `max_output_bytes`, decoded once with form/percent decoding. Unknown/duplicate/
-malformed keys or values, empty/missing fields, invalid direction, empty/NUL
-origin, malformed/non-positive symbol_id and out-of-range options are 400
-without clamping; missing/empty snapshot_id is 400 and any non-empty wrong/
-padded/old pin is 409 `snapshot_mismatch` before other validation and without
-trimming. Unknown handle is 404 `not_found`; a legacy format-22 snapshot
+malformed percent-encoding or invalid UTF-8 query keys/values are typed 400
+before shared admission. Remaining field/value validation runs inside the
+shared admission worker after the exact pin check: missing/empty snapshot_id is
+400; any non-empty wrong/padded/old pin is 409 `snapshot_mismatch` before other
+field/selector/option validation and without trimming; invalid direction,
+empty/NUL origin, malformed/non-positive symbol_id and out-of-range options are
+400 without clamping and ordinary requests consume one admission queue entry.
+Unknown handle is 404 `not_found`; a legacy format-22 snapshot
 missing the outgoing/incoming composite origin index is 409
 `relationship_origin_index_missing` with fresh-index/original-origin re-import
 recovery; `max_output_bytes` below the required root-only projection is 400

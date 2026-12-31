@@ -81109,6 +81109,9 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
             "NOT a complete call graph",
             "never returns endpoint locations",
             "output_bytes",
+            "unknown/duplicate/malformed percent-encoding or invalid UTF-8 query keys/values are typed 400 before shared admission",
+            "remaining field/value validation runs in the shared admission worker after the exact pin check",
+            "every non-GET method (including HEAD) is explicitly rejected with 405 Allow GET",
         ):
             self.assertIn(needle, schema_text)
 
@@ -81171,9 +81174,19 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
             "NOT a complete call graph",
             "relationship-neighborhood-response.schema.json",
             "output_bytes",
-            "HEAD 405",
+            "shared admission worker",
+            "every non-GET method (including HEAD)",
+            "Allow: GET",
         ):
             self.assertIn(needle, desc)
+        head_desc = " ".join(head["description"].split())
+        for needle in (
+            "Unified non-GET handler",
+            "Allow: GET",
+            "zero query extraction, admission, database work",
+            "GET is the only allowed method",
+        ):
+            self.assertIn(needle, head_desc)
         info = " ".join(spec["info"]["description"].split())
         self.assertIn("#293", info)
         self.assertIn("relationship-neighborhood-response.schema.json", info)
@@ -81257,8 +81270,27 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
             "check_relationship_neighborhood_data_semantics",
             "relationship-neighborhood-response.schema.json",
             "#293",
+            "shared admission worker",
+            "所有非 GET 方法",
         ):
             self.assertIn(needle, docs_text)
+        route_doc = " ".join(
+            (ROOT / "docs" / "relationship-neighborhood-http.md")
+            .read_text(encoding="utf-8")
+            .split()
+        )
+        for needle in (
+            "所有非 GET 方法",
+            "shared admission",
+            "admission queue entry",
+            "Allow: GET",
+        ):
+            self.assertIn(needle, route_doc)
+        caps_schema_text = " ".join(
+            SCHEMAS["capabilities"]["description"].split()
+        )
+        self.assertIn("explicit non-GET 405 handler with Allow: GET", caps_schema_text)
+        self.assertNotIn("GET-only routes use axum default HEAD", caps_schema_text)
 
 
 if __name__ == "__main__":

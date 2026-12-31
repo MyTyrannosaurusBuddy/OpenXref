@@ -9,9 +9,10 @@
 
 ## 请求
 
-- 默认路由（所有 `router_with_workers*` 默认构造）注册 GET + 显式 HEAD；
-  HEAD 恒 `405 Method Not Allowed` + `Allow: GET` + 空 body，零 query/DB 工作；
-  其他非 GET 方法 405。retained router 不注册该路由（404 或 static SPA HTML）。
+- 默认路由（所有 `router_with_workers*` 默认构造）只允许 GET；所有非 GET 方法
+  （含 HEAD、POST、PUT、DELETE、PATCH、OPTIONS）统一显式 `405 Method Not Allowed`
+  + `Allow: GET` + 空 body，且零 query 提取/admission/DB 工作。retained router
+  不注册该路由（404 或 static SPA HTML）。
 - 严格 query 白名单（一次 form/percent decode，不写回、不二次 decode）：
 
 | 参数 | 必填 | 说明 |
@@ -25,9 +26,13 @@
 | `max_edges` | 否 | 默认/硬上限 100，允许 1..=100；不 clamp |
 | `max_output_bytes` | 否 | 默认/硬上限 262144（256 KiB），允许 1..=262144；不 clamp |
 
-未知参数（含编码 key）、重复 decoded key、畸形 percent/非法 UTF-8、空/符号/
-小数/空白/溢出 option 均 typed 400 `bad_request`，发生在 admission/worker/DB
-之前。`max_output_bytes` 小于 root-only 最小投影时返回 typed 400 `bad_request`
+未知参数（含编码 key）、重复 decoded key、畸形 percent/非法 UTF-8 的结构/编码
+错误在 shared admission/worker/DB 之前直接 typed 400 `bad_request`。其余字段语义
+（缺/空 `snapshot_id`、exact raw pin 409 `snapshot_mismatch`、`symbol_id`/
+`origin`/`direction` 与空/符号/小数/空白/溢出 option 数值校验）在 pin 校验后由
+shared admission worker 执行，pin mismatch 409 优先于其他字段校验；因此普通
+字段/数值 400 请求会消耗一条 admission queue entry（未知 key/编码错误不消耗）。
+`max_output_bytes` 小于 root-only 最小投影时由 worker 返回 typed 400 `bad_request`
 （`budget ... smaller than required root projection ... bytes`），不返回超预算或
 截断 payload。
 
@@ -74,8 +79,9 @@ provenance（真实测试用独立 raw SQLite/BFS oracle）。
 
 ## 错误映射（全部脱敏，无 SQL/路径/账号/机器配置）
 
-- 400 `bad_request`：query 白名单/编码/重复/缺失/空/非法 direction/空或 NUL
-  origin/非法 symbol_id/越界或过小 budget。
+- 400 `bad_request`：query 白名单/编码/重复（shared admission 前）；缺失/空/
+  非法 direction/空或 NUL origin/非法 symbol_id/越界或过小 budget（shared
+  admission worker 内、pin 校验后；普通请求消耗一条 admission queue entry）。
 - 404 `not_found`：未知正 `symbol_id` handle。
 - 409 `snapshot_mismatch`：非空 raw pin 与加载快照不符（含 padded/旧/空白）。
 - 409 `relationship_origin_index_missing`：旧 format-22 快照缺
@@ -102,7 +108,9 @@ feature（最多 38/36/76）；不暴露 roots/mappings/路径。
   #63 `relationships_one_hop` 对拍，depth2 与独立 raw SQLite/BFS oracle 对拍；
   真实 loopback TCP 与库 JSON/work/bytes 对拍；节点/边/bytes K/K+1 partial、
   未知 origin/handle、错/padded pin、旧 format-22 缺索引 typed 409、重复/
-  畸形 query/HEAD/typed 503/连接回收等负控；旧 #63/#189/其他 API 回归。
+  畸形 query、结构 400 零 admission 与 worker 字段/数值 400 单 admission、
+  wrong pin 优先级、所有非 GET 方法 405 `Allow: GET` 空 body 零 admission、
+  typed 503/连接回收等负控；旧 #63/#189/其他 API 回归。
 - `tools/test_api_v1_schema.py`：`RelationshipNeighborhoodSchemaContractTest`
   覆盖 closed schema 正负控、语义 helper 双侧界/正例自检、OpenAPI 与
   capabilities 契约。

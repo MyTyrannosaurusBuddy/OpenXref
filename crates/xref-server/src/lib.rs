@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use axum::{
     extract::{FromRequestParts, Query, RawQuery, State},
+    handler::Handler,
     http::header::{self, HeaderValue, CACHE_CONTROL},
     http::request::Parts,
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -2218,7 +2219,7 @@ fn router_with_workers_settings_with_mount_history(
         )
         .route(
             RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
-            get(v1_relationship_neighborhood).head(v1_relationship_neighborhood_head_not_allowed),
+            any(v1_relationship_neighborhood_any),
         )
         .route(
             SYMBOL_NAME_SUBSTRING_ENDPOINT,
@@ -9595,9 +9596,12 @@ struct V1RelationshipNeighborhood {
 /// Strict query whitelist and once-only form/percent decoding validation for
 /// the default read-only `GET /api/v1/symbols/relationship-neighborhood`
 /// (#293): only the four required identity/selector fields and four explicit
-/// bounded options are accepted. Unknown/duplicate/malformed keys or values
-/// are typed 400 before admission work; the generic extractor's single form
-/// decode remains authoritative and is never written back or decoded twice.
+/// bounded options are accepted. Unknown/duplicate keys and malformed
+/// percent-encoding or invalid UTF-8 in raw keys or values are typed 400
+/// before admission work; field/value semantics (exact pin, symbol_id, origin,
+/// direction and numeric budgets) are validated inside the shared admission
+/// worker with exact pin priority. The generic extractor's single form decode
+/// remains authoritative and is never written back or decoded twice.
 fn validate_relationship_neighborhood_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
     let Some(raw) = raw else {
         return Ok(());
@@ -9859,7 +9863,20 @@ async fn v1_relationship_neighborhood(
     run(&st, move |s| v1_relationship_neighborhood_in(s, p)).await
 }
 
-async fn v1_relationship_neighborhood_head_not_allowed() -> Response {
+/// Unified non-GET rejection for the relationship neighborhood route: every
+/// non-GET method (including HEAD) returns 405 + `Allow: GET` with an empty
+/// body before query extraction, admission or database work.
+async fn v1_relationship_neighborhood_any(
+    State(st): State<Shared>,
+    request: axum::extract::Request,
+) -> Response {
+    if request.method() != axum::http::Method::GET {
+        return relationship_neighborhood_method_not_allowed();
+    }
+    v1_relationship_neighborhood.call(request, st).await
+}
+
+fn relationship_neighborhood_method_not_allowed() -> Response {
     let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
     response
         .headers_mut()
@@ -15634,6 +15651,34 @@ mod tests {
         assert_eq!(st.admission_stats().executing_now, 0);
         assert_eq!(st.admission_stats().in_flight_now, 0);
         assert_eq!(st.admission_stats().queue_entries_total, 3);
+
+        // Worker-side value validation consumes one admission queue entry for
+        // each ordinary request; non-empty wrong pin still wins 409 over
+        // malformed selector/origin/direction/budget fields.
+        let mut expected_queue = st.admission_stats().queue_entries_total;
+        for bad_extra in [
+            "&depth=",
+            "&depth=abc",
+            "&depth=0",
+            "&depth=999999999999999999999999",
+            "&max_nodes=0",
+            "&max_edges=1.5",
+            "&max_output_bytes=262145",
+        ] {
+            let (status, body) = router_response(&app, &format!("{uri}{bad_extra}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_extra}: {body}");
+            assert_eq!(body["code"], "bad_request", "{bad_extra}: {body}");
+            expected_queue += 1;
+            assert_eq!(st.admission_stats().queue_entries_total, expected_queue);
+        }
+        let wrong_pin_uri = format!(
+            "{RELATIONSHIP_NEIGHBORHOOD_ENDPOINT}?snapshot_id=wrong&symbol_id=0&origin=&direction=both&depth=9"
+        );
+        let (status, body) = router_response(&app, &wrong_pin_uri).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "snapshot_mismatch", "{body}");
+        expected_queue += 1;
+        assert_eq!(st.admission_stats().queue_entries_total, expected_queue);
     }
 
     #[tokio::test]
@@ -15653,8 +15698,7 @@ mod tests {
         let app = Router::new()
             .route(
                 RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
-                get(v1_relationship_neighborhood)
-                    .head(v1_relationship_neighborhood_head_not_allowed),
+                any(v1_relationship_neighborhood_any),
             )
             .with_state(Arc::clone(&st));
 
@@ -15684,30 +15728,43 @@ mod tests {
         assert_eq!(st.admission_stats().executions_started_total, 1);
         assert_eq!(st.admission_stats().queue_entries_total, 2);
 
-        // Invalid strict-query and explicit HEAD are rejected before admission
-        // even while the sole worker is occupied.
-        let (status, body) = router_response(&app, &format!("{uri}&limit=1")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["code"], "bad_request");
-        assert_eq!(st.admission_stats().queue_entries_total, 2);
-        let head_response = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("HEAD")
-                    .uri(&uri)
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(head_response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(head_response.headers().get(header::ALLOW).unwrap(), "GET");
-        let head_bytes = axum::body::to_bytes(head_response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert!(head_bytes.is_empty());
-        assert_eq!(st.admission_stats().queue_entries_total, 2);
+        // Structural query errors and every non-GET method are rejected
+        // before admission even while the sole worker is occupied.
+        for bad_uri in [
+            format!("{uri}&limit=1"),
+            format!("{uri}&%ZZ=1"),
+            format!("{uri}&snapshot_id=again"),
+            format!("{uri}&depth=%ZZ"),
+        ] {
+            let (status, body) = router_response(&app, &bad_uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "bad_request");
+            assert_eq!(st.admission_stats().queue_entries_total, 2);
+        }
+        for method in ["HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(format!("{uri}&%ZZ"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method}"
+            );
+            assert_eq!(response.headers().get(header::ALLOW).unwrap(), "GET");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(bytes.is_empty(), "{method}");
+            assert_eq!(st.admission_stats().queue_entries_total, 2);
+        }
         assert_eq!(st.admission_stats().queue_timeouts_total, 1);
 
         release_tx.send(()).unwrap();

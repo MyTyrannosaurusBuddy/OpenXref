@@ -3458,9 +3458,12 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   `direction` 与可选 `depth`（default 1，1..=2）、`max_nodes`（default/max 64，
   1..=64，含 root）、`max_edges`（default/max 100，1..=100）、`max_output_bytes`
   （default/max 262144，1..=262144）。一次 form/percent decode；未知/重复/
-  畸形/非法 UTF-8 key 或 value typed 400；缺/空 `snapshot_id` 400，非空 raw pin
-  逐字节比较不 trim，错/padded/旧/`CURRENT` pin 409 `snapshot_mismatch` 优先于
-  symbol_id/origin/direction/options 校验。`symbol_id` 复用 #286 的严格正 ASCII
+  畸形/非法 UTF-8 key 或 value 的结构/编码错误在 shared admission 前直接
+  typed 400；其余字段语义由 shared admission worker 在 pin 校验后执行：缺/空
+  `snapshot_id` 400，非空 raw pin 逐字节比较不 trim，错/padded/旧/`CURRENT` pin
+  409 `snapshot_mismatch` 优先于 symbol_id/origin/direction/options 校验（普通
+  worker 内字段/数值 400 会消耗一条 admission queue entry）。`symbol_id` 复用
+  #286 的严格正 ASCII
   十进制 i64 解析（不经浮点/舍入，缺失/空/0/负号/小数/hex/空白/溢出 400）。
   `origin` 必填非空、原样透传不 trim/不归一化、NUL 400；未知非空 origin 是合法
   完整 root-only 200，不是错误。`direction` 只接受 `incoming`/`outgoing`（区分
@@ -3500,8 +3503,9 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   Outgoing `idx_relationships_source_origin` / Incoming
   `idx_relationships_target_origin` 时 fail-closed，保留 fresh index + 原 origin
   重导指引，不静默慢扫描或空成功）；500 sanitized `internal`；503 `busy`。
-  所有错误消息脱敏，不含 SQL、本机路径、账号、机器配置或原始库错误；HEAD 显式
-  405 `Allow: GET` 空 body，零 query 提取/DB 工作，其他非 GET 方法 405。
+  所有错误消息脱敏，不含 SQL、本机路径、账号、机器配置或原始库错误；所有非 GET
+  方法（含 HEAD/POST/PUT/DELETE/PATCH/OPTIONS）统一显式 405 `Allow: GET` 空
+  body，零 query 提取/admission/DB 工作。
 - **capabilities**：默认增加该 endpoint、`features.relationship_neighborhood=true`
   与 5 个编译期 limits（`relationship_neighborhood_depth_default=1`、
   `depth_max=2`、`nodes_max=64`、`edges_max=100`、
@@ -3512,8 +3516,10 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   diamond/cycle/self-loop/parallel flags、incoming/outgoing、depth1 与 #63
   `relationships_one_hop` 对拍、depth2 与独立 raw SQLite/BFS oracle 对拍、真实
   loopback TCP 与库 JSON/精确 bytes/work 对拍、K/K+1 节点/边/bytes partial、
-  未知 origin/handle、错/padded pin、旧 format-22 缺索引 typed 409、重复/畸形/
-  HEAD/typed 503/连接回收等负控）与 `tools/test_api_v1_schema.py` 的
+  未知 origin/handle、错/padded pin、旧 format-22 缺索引 typed 409、重复/畸形
+  query、结构 400 零 admission/worker 400 单 admission/wrong pin 优先、所有
+  非 GET 方法 405 `Allow: GET` 空 body 零 admission、typed 503/连接回收等负控）
+  与 `tools/test_api_v1_schema.py` 的
   `RelationshipNeighborhoodSchemaContractTest`。详见
   `docs/relationship-neighborhood-http.md`。
 
