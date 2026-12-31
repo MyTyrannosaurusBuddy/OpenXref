@@ -263,6 +263,45 @@ keep normal unscoped search without offering fake mount options. See
 UI over the existing #273 HTTP selector; MCP/CLI/context/other search modes/file
 or symbol repo filters/full-tree/remote/deployment/permissions are unchanged.
 
+Exact-filename explicit mount scope (#302): the existing `Exact filename`
+mode reuses the same pinned `GET /api/v1/workspace?snapshot_id=<pin>` catalog
+validation (canonical literal mounts, subset selection only from the captured
+`selection.selected_mounts`, same-name projects distinguished by
+`mount — name`, option value equal to the exact mount). Default `All mounts`
+keeps the original unscoped five-field `GET /api/v1/files/basename` request,
+rendering, URL/history and result-open behavior unchanged; only an explicit
+mount selection adds once-encoded raw `mount=<literal>` plus exact
+`snapshot_id` (no limit/offset/path/cursor/extra search, no frontend
+post-filter, no auto paging/retry/reorder, no new capability key). The scoped
+seven-field response is validated atomically before rendering: closed top
+fields and closed file rows, exact mount/pin/basename echoes, `limit=20`,
+strict full-path UTF-8 byte ordering, literal final basename segment, known
+catalog/selection longest-segment ownership, empty/truncated coupling, and the
+closed eight-field `work` contract including fixed
+`sorted_basename_mount_bucket_lookup`/lookup/ownership/path counters,
+`candidate_entries_accessed` K+1/len coupling, positive safe integer
+`selector_validation_probes` matching the independent catalog(+selection)
+binary-search probe oracle. Legacy servers returning 400 or the old unscoped
+five-field shape show an explicit `.basename-mount-error` (typed status/code,
+no rows, no fallback) until the user explicitly clears scope. Basename scope
+has its own four-state model fully independent of Full (#275): explicit All /
+synchronous pending established before first await / verified / unresolved
+literal intent; pending blocks Enter/draft/empty submits with zero requests;
+unresolved preserves the exact literal mount/pin/query/URL token and only an
+explicit `Search all mounts (unscoped)` clear or verified mount choice changes
+scope; late catalog/query/pin/mode/file responses never overwrite newer intent,
+and empty/welcome/unscoped branches clear stale intent. Scoped basename URLs
+add `mount=<literal>` with `snapshot_id=<pin>`, restore only after exact
+pin+catalog validation, render `.basename-scope` plus explicit empty/truncated
+states, and open rows only from the verified response pin; no scope leaks into
+Full, File, basename-prefix, path-prefix or symbol modes (other modes hide the
+selector and never send `mount`; basename verified scope persists in memory only
+for explicit return to basename mode while Full keeps its own separate scope).
+No whole-tree or Android17 performance claim is made. Covered by 10 hermetic
+tests in `web/tests/web-mount-basename.spec.ts` and 5 real Git A/B multi-mount
+actual TCP/Chromium tests in `web/tests/web-basename-mount-real.e2e.ts`; see
+[docs/api-v1.md](docs/api-v1.md) §8.2.
+
 Web fixed-snapshot mount file history (#279): the existing explicit opt-in
 `GET /api/v1/file/mount-history` route (CLI `xref serve --mount-history-root
 MOUNT=ABSOLUTE_LOCAL_ROOT` or embedder opt-in constructor) is discoverable in

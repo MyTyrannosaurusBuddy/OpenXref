@@ -84,6 +84,26 @@ interface FileBasenameResponse {
   files: FileHit[]
   truncated: boolean
 }
+/** One #300/#278 explicit-mount scoped exact-basename Top-K response. */
+interface FileBasenameMountWork {
+  algorithm: 'sorted_basename_mount_bucket_lookup'
+  selector_validation_probes: number
+  mount_scope_lookups: 1
+  bucket_lookups: 1
+  ownership_checks: 0
+  candidate_entries_accessed: number
+  path_comparisons: 0
+  entries_returned: number
+}
+interface FileBasenameMountResponse {
+  snapshot_id: string
+  mount: string
+  basename: string
+  limit: number
+  files: FileHit[]
+  truncated: boolean
+  work: FileBasenameMountWork
+}
 /** One #90 filename-prefix Top-K response; no total, cursor or work fields. */
 interface FileBasenamePrefixResponse {
   snapshot_id: string
@@ -2835,10 +2855,13 @@ async function runSearch(
 ) {
   mode = normalizeSearchMode(mode)
   const query = searchQueryForMode(q, mode)
-  if (!query) return
   const requestContainer = mode === 'symbol-qualified' ? qualifiedContainerInput.value : ''
-  if (mode === 'symbol-qualified' && requestContainer === '') return
-  const requestMount = mode === 'full' ? selectedMount : null
+  const requestMount =
+    mode === 'full'
+      ? selectedMount
+      : mode === 'basename'
+        ? selectedBasenameMount
+        : null
   if (mode === 'full' && pendingMountScope !== null) {
     // A scoped Full URL is still being verified against the pinned workspace
     // catalog. Full submit/Enter/retry/auto triggers must neither drop the
@@ -2853,6 +2876,21 @@ async function runSearch(
     preserveUnresolvedMountScopeOnFullAttempt()
     return
   }
+  if (mode === 'basename' && pendingBasenameMountScope !== null) {
+    // A scoped basename URL is still awaiting pinned catalog verification:
+    // Enter/submit/retry must preserve its literal intent and issue zero
+    // unscoped or extra basename requests.
+    preservePendingBasenameMountScopeOnBasenameAttempt()
+    return
+  }
+  if (mode === 'basename' && unresolvedBasenameMountScope !== null) {
+    // Unresolved is never explicit All mounts. Preserve the prompt/URL and
+    // issue zero basename requests until an explicit clear or mount choice.
+    preserveUnresolvedBasenameMountScopeOnBasenameAttempt()
+    return
+  }
+  if (!query) return
+  if (mode === 'symbol-qualified' && requestContainer === '') return
   if (isPinnedSearchMode(mode) && !viewPinnedSnapshotMatchesLoaded()) {
     // Pinned search modes (exact filename, filename prefix, raw path prefix)
     // must respect the current view's pinned snapshot. When history restored
@@ -2865,26 +2903,44 @@ async function runSearch(
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return
   }
-  if (mode === 'full' && requestMount !== null) {
+  if ((mode === 'full' || mode === 'basename') && requestMount !== null) {
     const catalog = mountCatalogForCurrentSnapshot()
     if (!catalog) {
       resetSearchRequestStateForScopeChange()
-      showMountScopeUnavailable({
-        q: query,
-        mount: requestMount,
-        pin: snapshotId,
-        reason: 'snapshot has no readable mount catalog; mount filtering is unavailable',
-      })
+      if (mode === 'full') {
+        showMountScopeUnavailable({
+          q: query,
+          mount: requestMount,
+          pin: snapshotId,
+          reason: 'snapshot has no readable mount catalog; mount filtering is unavailable',
+        })
+      } else {
+        showBasenameMountScopeUnavailable({
+          q: query,
+          mount: requestMount,
+          pin: snapshotId,
+          reason: 'snapshot has no readable mount catalog; mount filtering is unavailable',
+        })
+      }
       return
     }
     if (!catalog.mounts.some((option) => option.mount === requestMount)) {
       resetSearchRequestStateForScopeChange()
-      showMountScopeUnavailable({
-        q: query,
-        mount: requestMount,
-        pin: snapshotId,
-        reason: `mount ${JSON.stringify(requestMount)} is not in the captured workspace mount catalog (or captured selection) for this snapshot`,
-      })
+      if (mode === 'full') {
+        showMountScopeUnavailable({
+          q: query,
+          mount: requestMount,
+          pin: snapshotId,
+          reason: `mount ${JSON.stringify(requestMount)} is not in the captured workspace mount catalog (or captured selection) for this snapshot`,
+        })
+      } else {
+        showBasenameMountScopeUnavailable({
+          q: query,
+          mount: requestMount,
+          pin: snapshotId,
+          reason: `mount ${JSON.stringify(requestMount)} is not in the captured workspace mount catalog (or captured selection) for this snapshot`,
+        })
+      }
       return
     }
   }
@@ -2926,11 +2982,13 @@ async function runSearch(
     recordState(
       mode === 'symbol-qualified'
         ? { q: query, mode, container: requestContainer, snapshot: requestPin }
-        : isPinnedSearchMode(mode)
-          ? { q: query, mode, snapshot: requestPin }
-          : mode === 'full' && requestMount !== null
-            ? { q: query, mode, mount: requestMount, snapshot: requestPin }
-            : { q: query, mode },
+        : mode === 'basename' && requestMount !== null
+          ? { q: query, mode, mount: requestMount, snapshot: requestPin }
+          : isPinnedSearchMode(mode)
+            ? { q: query, mode, snapshot: requestPin }
+            : mode === 'full' && requestMount !== null
+              ? { q: query, mode, mount: requestMount, snapshot: requestPin }
+              : { q: query, mode },
       'push',
     )
   }
@@ -2963,6 +3021,11 @@ async function runSearch(
   if (mode === 'symbol-qualified' && !symbolNameQualifiedModeAvailable()) {
     showSymbolQualifiedModeUnavailable()
     return
+  }
+  if (mode === 'basename' && fileBasenameCapability) {
+    // Fire-and-forget pinned workspace discovery for All-mounts basename
+    // searches too; scoped searches already verified/require this catalog.
+    void ensureWorkspaceMountCatalog(requestPin)
   }
   const loadingPlaceholder = el('div', 'loading', 'Searching…')
   loadingPlaceholder.setAttribute('role', 'status')
@@ -3083,6 +3146,51 @@ async function runSearch(
       resultsEl.replaceChildren(el('div', 'error', String(e)))
       return
     }
+    if (mode === 'basename' && requestMount !== null) {
+      if (isSnapshotError(e)) {
+        if (isScopedBasenameMountSnapshotError(e)) {
+          setUnresolvedBasenameMountScope({
+            mount: requestMount,
+            pin: requestPin,
+            query,
+            reason: `scoped exact filename search failed: ${e instanceof Error ? e.message : String(e)}`,
+            urlState: {
+              q: query,
+              mode: 'basename',
+              mount: requestMount,
+              snapshot: requestPin,
+            },
+          })
+          resultsEl.replaceChildren(
+            makeScopedBasenameErrorBox(e, query, requestMount),
+          )
+          return
+        }
+        resultsEl.replaceChildren(
+          makeScopedBasenameErrorBox(e, query, requestMount),
+        )
+        showSnapshotError(e)
+        return
+      }
+      if (e instanceof ApiError && e.status === 404) {
+        setUnresolvedBasenameMountScope({
+          mount: requestMount,
+          pin: requestPin,
+          query,
+          reason: `scoped exact filename search failed: ${e.message}`,
+          urlState: {
+            q: query,
+            mode: 'basename',
+            mount: requestMount,
+            snapshot: requestPin,
+          },
+        })
+      }
+      resultsEl.replaceChildren(
+        makeScopedBasenameErrorBox(e, query, requestMount),
+      )
+      return
+    }
     if (mode === 'path-prefix') {
       renderPathPrefixModeError(e, requestPin)
       if (isSnapshotError(e)) showSnapshotError(e)
@@ -3149,6 +3257,7 @@ type SearchPage =
   | OffsetSearchPage
   | { kind: 'path-prefix'; res: FilePathPrefixResponse }
   | { kind: 'basename'; res: FileBasenameResponse }
+  | { kind: 'basename-mount'; res: FileBasenameMountResponse }
   | { kind: 'basename-prefix'; res: FileBasenamePrefixResponse }
   | { kind: 'symbol-prefix'; res: SymbolNamePrefixResponse }
   | { kind: 'symbol-substring'; res: SymbolNameSubstringResponse }
@@ -3196,6 +3305,9 @@ interface WorkspaceMountCatalogState {
   kind: MountCatalogKind
   mounts: MountOption[]
   repositories: MountCatalogRepository[]
+  /** Captured explicit selection mount list when the snapshot was indexed
+   * with an explicit subset, otherwise null. Strictly UTF-8 byte sorted. */
+  selectedMounts?: string[] | null
   reason: string
 }
 
@@ -3205,6 +3317,7 @@ type ParsedMountCatalog =
       kind: 'mounted'
       mounts: MountOption[]
       repositories: MountCatalogRepository[]
+      selectedMounts: string[] | null
       reason: ''
     }
   | {
@@ -3212,6 +3325,7 @@ type ParsedMountCatalog =
       kind: Exclude<MountCatalogKind, 'mounted'>
       mounts: []
       repositories: []
+      selectedMounts?: null
       reason: string
     }
 
@@ -3328,6 +3442,95 @@ function setUnresolvedMountScope(input: {
     urlState,
   }
   unresolvedMountScope = state
+  return state
+}
+
+/** Independent #302 exact-basename mount scope state. It never shares the
+ * Full-text selected/pending/unresolved variables so a basename scope cannot
+ * leak into Full/other modes and Full cannot leak into exact filename search.
+ * Same four states: explicit All mounts (null), pending catalog verification,
+ * verified catalog selection, and unresolved literal intent. */
+let selectedBasenameMount: string | null = null
+
+interface PendingBasenameMountScope {
+  token: number
+  mount: string
+  pin: string | null
+  query: string
+  urlState: UrlState
+  navigationEpoch: number
+}
+let pendingBasenameMountScope: PendingBasenameMountScope | null = null
+let pendingBasenameMountScopeToken = 0
+
+function invalidatePendingBasenameMountScope(): void {
+  pendingBasenameMountScopeToken += 1
+  pendingBasenameMountScope = null
+}
+
+function setPendingBasenameMountScope(input: {
+  mount: string
+  pin: string | null
+  query: string
+  urlState: UrlState
+  navigationEpoch: number
+}): PendingBasenameMountScope {
+  invalidateUnresolvedBasenameMountScope()
+  const token = ++pendingBasenameMountScopeToken
+  const state: PendingBasenameMountScope = {
+    token,
+    mount: input.mount,
+    pin: input.pin,
+    query: input.query,
+    urlState: input.urlState,
+    navigationEpoch: input.navigationEpoch,
+  }
+  pendingBasenameMountScope = state
+  syncMountSelectorUi()
+  return state
+}
+
+interface UnresolvedBasenameMountScope {
+  token: number
+  mount: string
+  pin: string | null
+  query: string
+  reason: string
+  urlState: UrlState
+}
+let unresolvedBasenameMountScope: UnresolvedBasenameMountScope | null = null
+let unresolvedBasenameMountScopeToken = 0
+
+function invalidateUnresolvedBasenameMountScope(): void {
+  unresolvedBasenameMountScopeToken += 1
+  unresolvedBasenameMountScope = null
+}
+
+function setUnresolvedBasenameMountScope(input: {
+  mount: string
+  pin: string | null
+  query: string
+  reason: string
+  urlState?: UrlState
+}): UnresolvedBasenameMountScope {
+  invalidatePendingBasenameMountScope()
+  const token = ++unresolvedBasenameMountScopeToken
+  const urlState: UrlState =
+    input.urlState ?? {
+      q: input.query,
+      mode: 'basename',
+      ...(input.pin !== null ? { snapshot: input.pin } : {}),
+      mount: input.mount,
+    }
+  const state: UnresolvedBasenameMountScope = {
+    token,
+    mount: input.mount,
+    pin: input.pin,
+    query: input.query,
+    reason: input.reason,
+    urlState,
+  }
+  unresolvedBasenameMountScope = state
   return state
 }
 
@@ -3575,6 +3778,7 @@ function parseWorkspaceMountCatalogResponse(
       kind: 'mounted',
       mounts: mounts.filter((option) => selectedSet.has(option.mount)),
       repositories: repositories.filter((entry) => selectedSet.has(entry.mount)),
+      selectedMounts: [...selectedMounts],
       reason: '',
     }
   }
@@ -3583,6 +3787,7 @@ function parseWorkspaceMountCatalogResponse(
     kind: 'mounted',
     mounts,
     repositories,
+    selectedMounts: null,
     reason: '',
   }
 }
@@ -3653,6 +3858,7 @@ function ensureWorkspaceMountCatalog(
         kind: parsed.kind,
         mounts: parsed.mounts,
         repositories: parsed.repositories,
+        selectedMounts: parsed.selectedMounts ?? null,
         reason: parsed.reason,
       }
     } catch (error) {
@@ -3708,6 +3914,14 @@ function mountCatalogForCurrentSnapshot(): WorkspaceMountCatalogState | null {
 function syncMountSelectorUi() {
   const catalog = mountCatalogForCurrentSnapshot()
   const mode = normalizeSearchMode(searchModeEl.value)
+  const modeAllowsMount =
+    mode === 'full' || (mode === 'basename' && fileBasenameCapability)
+  const pendingForMode =
+    mode === 'full'
+      ? pendingMountScope !== null
+      : mode === 'basename'
+        ? pendingBasenameMountScope !== null
+        : false
   const showingResultsOrWelcome =
     editorEl.hidden && (resultsEl.hidden ? !welcomeEl.hidden : true)
   const inDirectory =
@@ -3715,14 +3929,22 @@ function syncMountSelectorUi() {
     (!resultsEl.hidden && resultsEl.querySelector('.dirbar') !== null)
   const show =
     catalog !== null &&
-    mode === 'full' &&
+    modeAllowsMount &&
     showingResultsOrWelcome &&
     !inDirectory &&
     !viewPinnedSnapshotUnavailable &&
     !snapshotErrorShown &&
-    pendingMountScope === null
+    !pendingForMode
+  const selectedForMode =
+    mode === 'basename' ? selectedBasenameMount : selectedMount
   if (searchMountWrapEl) searchMountWrapEl.hidden = !show
   if (searchMountEl) {
+    searchMountEl.setAttribute(
+      'aria-label',
+      mode === 'basename'
+        ? 'Exact filename mount scope'
+        : 'Full-text mount scope',
+    )
     if (!catalog) {
       if (searchMountEl.dataset.catalogSignature !== undefined) {
         searchMountEl.replaceChildren()
@@ -3750,17 +3972,17 @@ function syncMountSelectorUi() {
         searchMountEl.dataset.catalogSignature = signature
       }
       const selectionValid =
-        selectedMount !== null &&
-        catalog.mounts.some((option) => option.mount === selectedMount)
-      searchMountEl.value = selectionValid ? (selectedMount ?? '') : ''
+        selectedForMode !== null &&
+        catalog.mounts.some((option) => option.mount === selectedForMode)
+      searchMountEl.value = selectionValid ? (selectedForMode ?? '') : ''
     }
     searchMountEl.hidden = !show
   }
   const clearVisible =
     show &&
     catalog !== null &&
-    selectedMount !== null &&
-    catalog.mounts.some((option) => option.mount === selectedMount)
+    selectedForMode !== null &&
+    catalog.mounts.some((option) => option.mount === selectedForMode)
   if (searchMountClearEl) searchMountClearEl.hidden = !clearVisible
 }
 
@@ -4135,6 +4357,729 @@ function appendMountModeIgnoredNote(mount: string, mode: SearchMode) {
     resultsEl.insertBefore(note, meta.nextSibling)
   } else {
     resultsEl.insertBefore(note, resultsEl.firstChild)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Exact-basename explicit mount scope (#302; thin UI over #300/#278)
+// ---------------------------------------------------------------------------
+
+const basenameMountTextEncoder = new TextEncoder()
+
+/** Reject lone surrogate code units; Python/SQLite/Rust text is valid UTF-8. */
+function isUtf8EncodableText(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const unit = value.charCodeAt(i)
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false
+      i += 1
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return false
+    }
+  }
+  return true
+}
+
+function compareUtf8Strings(a: string, b: string): number {
+  return compareUtf8Bytes(
+    basenameMountTextEncoder.encode(a),
+    basenameMountTextEncoder.encode(b),
+  )
+}
+
+function mountIdentityBinarySearchProbes(
+  sortedMounts: string[],
+  target: string,
+): number {
+  const targetBytes = basenameMountTextEncoder.encode(target)
+  let lo = 0
+  let hi = sortedMounts.length
+  let probes = 0
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2)
+    probes += 1
+    const currentBytes = basenameMountTextEncoder.encode(sortedMounts[mid])
+    const cmp = compareUtf8Bytes(currentBytes, targetBytes)
+    if (cmp < 0) lo = mid + 1
+    else if (cmp > 0) hi = mid
+    else return probes
+  }
+  return probes
+}
+
+function basenameMountResponseError(detail: string): ApiError {
+  return new ApiError(
+    `Explicit mount exact filename response is invalid/unavailable: ${detail}. ` +
+      'No unscoped fallback, fabricated rows, reorder or retry was performed.',
+    502,
+    'basename_mount_response_mismatch',
+  )
+}
+
+function basenameMountOwner(
+  path: string,
+  mounts: MountOption[],
+): string | null {
+  let owner: string | null = null
+  let ownerBytes = -1
+  for (const option of mounts) {
+    if (path !== option.mount && !path.startsWith(`${option.mount}/`)) continue
+    const size = basenameMountTextEncoder.encode(option.mount).length
+    if (size > ownerBytes) {
+      owner = option.mount
+      ownerBytes = size
+    }
+  }
+  return owner
+}
+
+function validateFileBasenameMountResponse(
+  payload: unknown,
+  ctx: {
+    requestPin: string
+    mount: string
+    basename: string
+    expectedLimit: number
+    catalog: WorkspaceMountCatalogState | null
+  },
+): FileBasenameMountResponse {
+  const fail = (detail: string): never => {
+    throw basenameMountResponseError(detail)
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    fail('response is not a JSON object')
+  }
+  const obj = payload as Record<string, unknown>
+  const topFields = [
+    'snapshot_id',
+    'mount',
+    'basename',
+    'limit',
+    'files',
+    'truncated',
+    'work',
+  ]
+  const topKeys = Object.keys(obj)
+  if (
+    topKeys.length !== topFields.length ||
+    topFields.some((key) => !Object.prototype.hasOwnProperty.call(obj, key))
+  ) {
+    fail(
+      'response does not have the closed seven-field explicit-mount shape; an unscoped five-field response is not accepted for an explicit mount request',
+    )
+  }
+  const snapshot = obj.snapshot_id
+  if (typeof snapshot !== 'string' || snapshot.length === 0) {
+    fail('snapshot_id is not a non-empty string')
+  }
+  if (!isUtf8EncodableText(snapshot as string)) {
+    fail('snapshot_id is not valid UTF-8 text')
+  }
+  if (
+    snapshot === '.' ||
+    snapshot === '..' ||
+    (snapshot as string).includes('/') ||
+    (snapshot as string).includes('\\') ||
+    (snapshot as string).includes(':') ||
+    (snapshot as string).includes('\0')
+  ) {
+    fail('snapshot_id is not a safe generation component')
+  }
+  if (snapshot !== ctx.requestPin) {
+    fail('snapshot_id echo does not equal the captured request pin')
+  }
+  const mount = obj.mount
+  if (typeof mount !== 'string') fail('mount echo is not a string')
+  if (!isUtf8EncodableText(mount as string)) {
+    fail('mount echo is not valid UTF-8 text')
+  }
+  const mountError = canonicalMountPathError(mount as string)
+  if (mountError !== null) {
+    fail(`mount echo is not a canonical literal mount (${mountError})`)
+  }
+  if (mount !== ctx.mount) {
+    fail('mount echo does not literally equal the requested mount')
+  }
+  const basename = obj.basename
+  if (typeof basename !== 'string' || basename.length === 0) {
+    fail('basename echo is not a non-empty string')
+  }
+  if (!isUtf8EncodableText(basename as string)) {
+    fail('basename echo is not valid UTF-8 text')
+  }
+  const basenameBytes = basenameMountTextEncoder.encode(basename as string)
+  if (basenameBytes.length > 4096) {
+    fail('basename echo exceeds 4096 UTF-8 bytes')
+  }
+  if (
+    (basename as string).includes('/') ||
+    (basename as string).includes('\\') ||
+    (basename as string).includes('\0')
+  ) {
+    fail('basename echo contains a path separator or NUL')
+  }
+  if (basename !== ctx.basename) {
+    fail('basename echo does not literally equal the requested basename')
+  }
+  const limit = obj.limit
+  if (
+    typeof limit !== 'number' ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 100 ||
+    limit !== ctx.expectedLimit
+  ) {
+    fail('limit is not the requested effective integer 1..100')
+  }
+  const catalog = ctx.catalog
+  if (
+    !catalog ||
+    catalog.status !== 'available' ||
+    catalog.pin !== ctx.requestPin
+  ) {
+    fail('no verified pinned workspace mount catalog is available for the response')
+  }
+  if (!catalog!.mounts.some((option) => option.mount === ctx.mount)) {
+    fail('requested mount is not in the verified workspace catalog/selection')
+  }
+  const rawFiles = obj.files
+  if (!Array.isArray(rawFiles)) fail('files is not an array')
+  const files = rawFiles as unknown[]
+  if (files.length > 100 || files.length > (limit as number)) {
+    fail('files length exceeds the requested limit')
+  }
+  const fileFields = ['path', 'lang', 'size', 'mtime']
+  const validatedFiles: FileHit[] = []
+  let previousPathBytes: Uint8Array | null = null
+  for (let index = 0; index < files.length; index += 1) {
+    const entry = files[index]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail(`files[${index}] is not an object`)
+    }
+    const row = entry as Record<string, unknown>
+    const keys = Object.keys(row)
+    if (
+      keys.length !== fileFields.length ||
+      fileFields.some((key) => !Object.prototype.hasOwnProperty.call(row, key))
+    ) {
+      fail(`files[${index}] does not have the closed path/lang/size/mtime fields`)
+    }
+    const pathValue = row.path
+    if (typeof pathValue !== 'string' || !isUtf8EncodableText(pathValue)) {
+      fail(`files[${index}].path is not UTF-8 text`)
+    }
+    const langValue = row.lang
+    if (typeof langValue !== 'string' || !isUtf8EncodableText(langValue)) {
+      fail(`files[${index}].lang is not a UTF-8 string`)
+    }
+    const pathBytes = basenameMountTextEncoder.encode(pathValue as string)
+    const finalSlash = pathBytes.lastIndexOf(0x2f)
+    const finalSegment =
+      finalSlash >= 0 ? pathBytes.slice(finalSlash + 1) : pathBytes
+    if (
+      finalSegment.length !== basenameBytes.length ||
+      compareUtf8Bytes(finalSegment, basenameBytes) !== 0
+    ) {
+      fail(
+        `files[${index}].path final segment does not literally equal the echoed basename`,
+      )
+    }
+    if (
+      previousPathBytes !== null &&
+      compareUtf8Bytes(previousPathBytes, pathBytes) > 0
+    ) {
+      fail(
+        `files[${index}] breaks nondecreasing full-path UTF-8 byte order`,
+      )
+    }
+    previousPathBytes = pathBytes
+    if (basenameMountOwner(pathValue as string, catalog!.mounts) !== ctx.mount) {
+      fail(
+        `files[${index}].path is not owned by the requested mount at a segment boundary`,
+      )
+    }
+    const size = row.size
+    if (
+      typeof size !== 'number' ||
+      !Number.isFinite(size) ||
+      !Number.isInteger(size) ||
+      size < 0
+    ) {
+      fail(`files[${index}].size is not a non-negative integer`)
+    }
+    const mtime = row.mtime
+    if (
+      typeof mtime !== 'number' ||
+      !Number.isFinite(mtime) ||
+      !Number.isInteger(mtime)
+    ) {
+      fail(`files[${index}].mtime is not an integer`)
+    }
+    validatedFiles.push({
+      path: pathValue as string,
+      lang: langValue as string,
+      size: size as number,
+      mtime: mtime as number,
+    })
+  }
+  const truncated = obj.truncated
+  if (typeof truncated !== 'boolean') fail('truncated is not boolean')
+  if (truncated && files.length !== limit) {
+    fail('truncated=true requires files length equal to limit')
+  }
+  const rawWork = obj.work
+  if (!rawWork || typeof rawWork !== 'object' || Array.isArray(rawWork)) {
+    fail('work is not an object')
+  }
+  const work = rawWork as Record<string, unknown>
+  const workFields = [
+    'algorithm',
+    'selector_validation_probes',
+    'mount_scope_lookups',
+    'bucket_lookups',
+    'ownership_checks',
+    'candidate_entries_accessed',
+    'path_comparisons',
+    'entries_returned',
+  ]
+  const workKeys = Object.keys(work)
+  if (
+    workKeys.length !== workFields.length ||
+    workFields.some((key) => !Object.prototype.hasOwnProperty.call(work, key))
+  ) {
+    fail('work does not have the closed eight-field shape')
+  }
+  if (work.algorithm !== 'sorted_basename_mount_bucket_lookup') {
+    fail('work.algorithm is not the fixed scoped basename algorithm')
+  }
+  if (work.mount_scope_lookups !== 1) {
+    fail('work.mount_scope_lookups must be 1')
+  }
+  if (work.bucket_lookups !== 1) {
+    fail('work.bucket_lookups must be 1')
+  }
+  if (work.ownership_checks !== 0) {
+    fail('work.ownership_checks must be 0')
+  }
+  if (work.path_comparisons !== 0) {
+    fail('work.path_comparisons must be 0')
+  }
+  const probes = work.selector_validation_probes
+  if (
+    typeof probes !== 'number' ||
+    !Number.isSafeInteger(probes) ||
+    probes < 1
+  ) {
+    fail('work.selector_validation_probes is not a positive safe integer')
+  }
+  const sortedCatalogMounts = catalog!.mounts
+    .map((option) => option.mount)
+    .sort(compareUtf8Strings)
+  const expectedProbes =
+    mountIdentityBinarySearchProbes(sortedCatalogMounts, ctx.mount) +
+    (catalog!.selectedMounts
+      ? mountIdentityBinarySearchProbes(
+          [...catalog!.selectedMounts],
+          ctx.mount,
+        )
+      : 0)
+  if (probes !== expectedProbes) {
+    fail(
+      `work.selector_validation_probes does not match the independent catalog/selection binary-search probe oracle (${String(expectedProbes)})`,
+    )
+  }
+  const candidate = work.candidate_entries_accessed
+  if (
+    typeof candidate !== 'number' ||
+    !Number.isSafeInteger(candidate) ||
+    candidate < 0 ||
+    candidate > (limit as number) + 1
+  ) {
+    fail('work.candidate_entries_accessed is not a bounded non-negative integer')
+  }
+  const expectedAccessed = truncated
+    ? (limit as number) + 1
+    : validatedFiles.length
+  if (candidate !== expectedAccessed) {
+    fail(
+      'work.candidate_entries_accessed is inconsistent with truncated/entries_returned',
+    )
+  }
+  const returned = work.entries_returned
+  if (
+    typeof returned !== 'number' ||
+    !Number.isSafeInteger(returned) ||
+    returned < 0 ||
+    returned !== validatedFiles.length
+  ) {
+    fail('work.entries_returned does not equal files length')
+  }
+  return {
+    snapshot_id: snapshot as string,
+    mount: mount as string,
+    basename: basename as string,
+    limit: limit as number,
+    files: validatedFiles,
+    truncated: truncated as boolean,
+    work: {
+      algorithm: 'sorted_basename_mount_bucket_lookup',
+      selector_validation_probes: probes as number,
+      mount_scope_lookups: 1,
+      bucket_lookups: 1,
+      ownership_checks: 0,
+      candidate_entries_accessed: candidate as number,
+      path_comparisons: 0,
+      entries_returned: returned as number,
+    },
+  }
+}
+
+function isScopedBasenameMountSnapshotError(error: unknown): boolean {
+  return (
+    error instanceof SnapshotError &&
+    (error.code === 'mount_search_catalog_unavailable' ||
+      error.code === 'mount_search_catalog_unsupported')
+  )
+}
+
+function makeScopedBasenameErrorBox(
+  error: unknown,
+  query: string,
+  mount: string,
+): HTMLElement {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const box = el('div', 'basename-mount-error error')
+  box.setAttribute('role', 'alert')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  box.dataset.requestedMount = mount
+  box.appendChild(
+    el(
+      'div',
+      'basename-mount-error-message',
+      code === 'basename_mount_response_mismatch'
+        ? `Scoped exact filename response for mount ${JSON.stringify(mount)} is unavailable/invalid (${status} ${code}): ${message} This server may not support explicit mount on GET /api/v1/files/basename. No unscoped fallback was performed and no row was rendered; clear the mount scope explicitly to search all mounts.`
+        : `Scoped exact filename search failed (${status || 'network'} ${code}): ${message}. No unscoped fallback was performed; clear the mount scope to search all mounts explicitly.`,
+    ),
+  )
+  const clear = el(
+    'button',
+    'file-link basename-mount-error-clear',
+    'Clear mount scope',
+  )
+  clear.type = 'button'
+  clear.onclick = () => {
+    invalidatePendingBasenameMountScope()
+    invalidateUnresolvedBasenameMountScope()
+    selectedBasenameMount = null
+    syncMountSelectorUi()
+    if (query) void runSearch(query, true, 'basename')
+  }
+  box.appendChild(clear)
+  return box
+}
+
+function prepareBasenameMountScopeUnavailableState(q: string) {
+  selectedBasenameMount = null
+  searchMode = 'basename'
+  searchModeEl.value = 'basename'
+  syncSymbolQualifiedContainerInput()
+  searchInput.value = q
+  searchQuery = q
+  searchContainer = ''
+  searchMount = null
+  searchPin = snapshotId
+  searchOffset = 0
+  searchShown = 0
+  searchPending = null
+  currentPath = null
+  viewPinnedSnapshotId = snapshotId || null
+  viewPinnedSnapshotUnavailable = false
+  restoreNormalStats()
+  clearXref()
+  clearSpanDecorations()
+  syncMountSelectorUi()
+}
+
+function showBasenameMountScopeUnavailable(options: {
+  q: string
+  mount: string
+  pin: string | null
+  reason: string
+  urlState?: UrlState
+}) {
+  const unresolved = setUnresolvedBasenameMountScope({
+    mount: options.mount,
+    pin: options.pin,
+    query: options.q,
+    reason: options.reason,
+    urlState: options.urlState,
+  })
+  prepareBasenameMountScopeUnavailableState(options.q)
+  show('results')
+  resultsEl.replaceChildren()
+  const box = el('div', 'basename-mount-unavailable')
+  box.setAttribute('role', 'alert')
+  box.dataset.requestedMount = options.mount
+  box.dataset.requestedPin = options.pin ?? ''
+  const pinLabel =
+    options.pin === null ? '(missing snapshot_id)' : options.pin
+  box.appendChild(
+    el(
+      'div',
+      'error',
+      `Exact filename mount scope ${JSON.stringify(options.mount)} cannot be restored for snapshot ${pinLabel}: ${options.reason}.`,
+    ),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'basename-mount-unavailable-note',
+      'No unscoped fallback was performed. Choose Search all mounts (unscoped) to run this exact filename query without a mount selector.',
+    ),
+  )
+  const clear = el(
+    'button',
+    'file-link basename-mount-unavailable-clear',
+    'Search all mounts (unscoped)',
+  )
+  clear.type = 'button'
+  clear.onclick = () => {
+    if (unresolvedBasenameMountScope?.token !== unresolved.token) return
+    invalidatePendingBasenameMountScope()
+    invalidateUnresolvedBasenameMountScope()
+    selectedBasenameMount = null
+    syncMountSelectorUi()
+    if (snapshotId) {
+      if (options.q) {
+        void runSearch(options.q, true, 'basename')
+      } else {
+        invalidateAllSearchUiForScopeChange()
+        recordState({}, 'push')
+        currentPath = null
+        clearXref()
+        clearSpanDecorations()
+        show('welcome')
+        resultsEl.replaceChildren()
+        syncMountSelectorUi()
+      }
+    } else {
+      const params = new URLSearchParams()
+      if (options.q) {
+        params.set('q', options.q)
+        params.set('mode', 'basename')
+      }
+      const suffix = params.toString()
+      location.assign(`${location.pathname}${suffix ? `?${suffix}` : ''}`)
+    }
+  }
+  box.appendChild(clear)
+  resultsEl.appendChild(box)
+}
+
+function showPendingBasenameMountScopePlaceholder() {
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  show('results')
+  const placeholder = el(
+    'div',
+    'loading search-mount-pending basename-mount-pending',
+    'Verifying mount scope…',
+  )
+  placeholder.setAttribute('role', 'status')
+  resultsEl.replaceChildren(placeholder)
+  syncMountSelectorUi()
+}
+
+async function completePendingBasenameMountScope(
+  pending: PendingBasenameMountScope,
+  opts: { restoreSearchFocus?: boolean } = {},
+) {
+  const catalog = await ensureWorkspaceMountCatalog(snapshotId)
+  if (
+    pending.navigationEpoch !== viewEpoch ||
+    pendingBasenameMountScope?.token !== pending.token
+  ) {
+    return
+  }
+  if (!fileBasenameCapability) {
+    invalidatePendingBasenameMountScope()
+    selectedBasenameMount = null
+    showBasenameModeUnavailable('basename')
+    return
+  }
+  if (pending.pin === null) {
+    showBasenameMountScopeUnavailable({
+      q: pending.query,
+      mount: pending.mount,
+      pin: null,
+      reason: 'scoped exact filename URL is missing the exact snapshot_id pin',
+      urlState: pending.urlState,
+    })
+    return
+  }
+  if (pending.pin !== snapshotId) {
+    showBasenameMountScopeUnavailable({
+      q: pending.query,
+      mount: pending.mount,
+      pin: pending.pin,
+      reason: `pinned snapshot ${pending.pin} does not match the loaded snapshot ${snapshotId || '(none)'}`,
+      urlState: pending.urlState,
+    })
+    return
+  }
+  if (catalog.status !== 'available') {
+    showBasenameMountScopeUnavailable({
+      q: pending.query,
+      mount: pending.mount,
+      pin: pending.pin,
+      reason:
+        catalog.reason ||
+        'snapshot has no mount catalog for this workspace; mount filtering is unavailable',
+      urlState: pending.urlState,
+    })
+    return
+  }
+  if (!catalog.mounts.some((option) => option.mount === pending.mount)) {
+    showBasenameMountScopeUnavailable({
+      q: pending.query,
+      mount: pending.mount,
+      pin: pending.pin,
+      reason: `mount ${JSON.stringify(pending.mount)} is not in the captured workspace mount catalog (or captured selection) for this snapshot`,
+      urlState: pending.urlState,
+    })
+    return
+  }
+  invalidatePendingBasenameMountScope()
+  selectedBasenameMount = pending.mount
+  syncMountSelectorUi()
+  if (!pending.query) {
+    currentPath = null
+    clearXref()
+    clearSpanDecorations()
+    show('welcome')
+    resultsEl.replaceChildren()
+    syncMountSelectorUi()
+    return
+  }
+  await runSearch(pending.query, false, 'basename', {
+    restoreSearchFocus: opts.restoreSearchFocus === true,
+  })
+}
+
+function preservePendingBasenameMountScopeOnBasenameAttempt() {
+  const pending = pendingBasenameMountScope
+  if (!pending) return
+  if (pending.navigationEpoch === viewEpoch) return
+  recordState(pending.urlState, 'push')
+  viewPinnedSnapshotId = snapshotId || null
+  viewPinnedSnapshotUnavailable = false
+  restoreNormalStats()
+  searchMode = 'basename'
+  searchModeEl.value = 'basename'
+  syncSymbolQualifiedContainerInput()
+  searchInput.value = pending.query
+  searchQuery = pending.query
+  searchContainer = ''
+  searchMount = null
+  searchPin = snapshotId
+  searchOffset = 0
+  searchShown = 0
+  searchPending = null
+  const resumed = setPendingBasenameMountScope({
+    mount: pending.mount,
+    pin: pending.pin,
+    query: pending.query,
+    urlState: pending.urlState,
+    navigationEpoch: viewEpoch,
+  })
+  showPendingBasenameMountScopePlaceholder()
+  void completePendingBasenameMountScope(resumed)
+}
+
+function preserveUnresolvedBasenameMountScopeOnBasenameAttempt() {
+  const unresolved = unresolvedBasenameMountScope
+  if (!unresolved) return
+  const promptAlreadyVisible =
+    !resultsEl.hidden &&
+    resultsEl.querySelector(
+      '.basename-mount-unavailable, .basename-mount-error',
+    ) !== null
+  if (promptAlreadyVisible) return
+  recordState(unresolved.urlState, 'push')
+  showBasenameMountScopeUnavailable({
+    q: unresolved.query,
+    mount: unresolved.mount,
+    pin: unresolved.pin,
+    reason: unresolved.reason,
+    urlState: unresolved.urlState,
+  })
+}
+
+function userSelectBasenameMount(next: string | null) {
+  const mode = normalizeSearchMode(searchModeEl.value)
+  if (mode !== 'basename') {
+    selectedBasenameMount = next
+    syncMountSelectorUi()
+    return
+  }
+  const catalog = mountCatalogForCurrentSnapshot()
+  if (
+    next !== null &&
+    (!catalog || !catalog.mounts.some((option) => option.mount === next))
+  ) {
+    syncMountSelectorUi()
+    return
+  }
+  const pendingBefore = pendingBasenameMountScope
+  const hadUnresolvedPrompt =
+    (pendingBefore !== null || unresolvedBasenameMountScope !== null) &&
+    resultsEl.querySelector(
+      '.basename-mount-unavailable, .basename-mount-error',
+    ) !== null
+  invalidatePendingBasenameMountScope()
+  invalidateUnresolvedBasenameMountScope()
+  selectedBasenameMount = next
+  syncMountSelectorUi()
+  const q =
+    pendingBefore?.query ?? (searchMode === 'basename' ? searchQuery : '')
+  if (q) {
+    void runSearch(q, true, 'basename')
+  } else {
+    invalidateAllSearchUiForScopeChange()
+    const currentParams = new URLSearchParams(location.search)
+    const clearingScopedUrl =
+      next === null &&
+      currentParams.has('mount') &&
+      normalizeSearchMode(currentParams.get('mode')) === 'basename'
+    // Empty-query verified scoped URLs hide/welcome results; clearing scope
+    // must still remove stale mount from the URL instead of leaving reload to
+    // resurrect the old scope. Unresolved empty-clears keep pure `/` welcome.
+    if (hadUnresolvedPrompt || clearingScopedUrl) {
+      recordState({}, 'push')
+      currentPath = null
+      clearXref()
+      clearSpanDecorations()
+      show('welcome')
+      resultsEl.replaceChildren()
+      syncMountSelectorUi()
+    } else if (!resultsEl.hidden && editorEl.hidden) {
+      resultsEl.replaceChildren()
+    }
   }
 }
 
@@ -4839,6 +5784,27 @@ async function fetchSearchPage(
   }
   if (mode === 'basename') {
     if (!requestPin) throw new SnapshotError('snapshot not initialized')
+    if (mount !== null) {
+      // #300 explicit optional selector on the existing #87 route: add ONLY
+      // raw once-encodeURIComponent mount plus the exact captured pin. No
+      // limit/offset/path/prefix/cursor/budget or extra search requests.
+      const catalog = mountCatalogForCurrentSnapshot()
+      // Validate the closed seven-field scoped payload (including literal
+      // snapshot_id echo == captured pin) atomically below instead of letting
+      // the generic response-pin check preempt scoped shape validation.
+      const raw = await api<unknown>(
+        `/api/v1/files/basename?snapshot_id=${qs(requestPin)}&basename=${qs(query)}&mount=${qs(mount)}`,
+        { requireSnapshot: false },
+      )
+      const res = validateFileBasenameMountResponse(raw, {
+        requestPin,
+        mount,
+        basename: query,
+        expectedLimit: 20,
+        catalog,
+      })
+      return { kind: 'basename-mount', res }
+    }
     // Exactly the two #87 whitelist parameters: no limit/offset/path/prefix/
     // cursor/budget fields; basename is encoded exactly once via qs().
     const res = await api<FileBasenameResponse>(
@@ -5155,12 +6121,17 @@ function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
     renderPathPrefixResults(page.res)
     return
   }
-  if (page.kind === 'basename' || page.kind === 'basename-prefix') {
+  if (
+    page.kind === 'basename' ||
+    page.kind === 'basename-mount' ||
+    page.kind === 'basename-prefix'
+  ) {
     if (!append) {
       resultFocusIndex = 0
       resultsEl.replaceChildren()
     }
     if (page.kind === 'basename') renderBasenameResults(page.res)
+    else if (page.kind === 'basename-mount') renderBasenameMountResults(page.res)
     else renderBasenamePrefixResults(page.res)
     return
   }
@@ -5491,6 +6462,76 @@ function renderBasenameResults(res: FileBasenameResponse) {
     resultsEl.appendChild(
       el('div', 'loading', 'No files with this exact filename.'),
     )
+  }
+}
+
+function renderBasenameMountResults(res: FileBasenameMountResponse) {
+  // Validated before this function is called: the closed seven-field response
+  // is bound to the requested exact mount, captured pin, literal basename,
+  // known catalog ownership boundary, strict UTF-8 path order and #278 work
+  // counters (including selector_validation_probes). Rows are rendered only
+  // from that verified payload; no local sort/filter/paging/fabrication.
+  searchShown = res.files.length
+  const verifiedPin = res.snapshot_id
+  const verifiedMount = res.mount
+  searchMeta(
+    `Exact filename · ${res.files.length} files` +
+      `${res.truncated ? ` · truncated at ${res.limit}` : ''}` +
+      ` · mount ${res.mount} · ${res.snapshot_id}`,
+    false,
+  )
+  const scope = el('div', 'basename-scope')
+  scope.setAttribute('role', 'status')
+  scope.dataset.mount = verifiedMount
+  scope.dataset.snapshot = verifiedPin
+  scope.textContent =
+    `Exact filename scope: ${verifiedMount} · only captured files owned by this exact mount were matched; no other mounts were queried or post-filtered.`
+  const meta = resultsEl.querySelector('.meta')
+  resultsEl.insertBefore(
+    scope,
+    meta && meta.parentElement === resultsEl ? meta.nextSibling : resultsEl.firstChild,
+  )
+  for (const file of res.files) {
+    const row = el('button', 'hit file-hit basename-hit basename-mount-hit')
+    row.dataset.mount = verifiedMount
+    row.dataset.snapshot = verifiedPin
+    row.append(
+      el('span', 'ln', file.lang ?? 'file'),
+      el('span', 'tx', file.path),
+    )
+    registerResultRow(row, `Open file ${file.path}`, (intent) => {
+      if (
+        searchMode !== 'basename' ||
+        searchMount !== verifiedMount ||
+        searchPin !== verifiedPin
+      ) {
+        return
+      }
+      return openFile(file.path, undefined, undefined, {
+        focusOnCommitted: intent,
+        // Open with the verified response pin/scope from this exact payload.
+        snapshot: verifiedPin,
+      })
+    })
+    resultsEl.appendChild(row)
+  }
+  if (res.truncated) {
+    const notice = el(
+      'div',
+      'basename-truncated basename-mount-truncated',
+      `Truncated: showing the first ${res.limit} exact matches in mount ${res.mount}. More files share this exact filename in this mount; this mode has no Load more or pagination.`,
+    )
+    notice.setAttribute('role', 'status')
+    resultsEl.appendChild(notice)
+  }
+  if (res.files.length === 0) {
+    const empty = el(
+      'div',
+      'loading basename-scope-empty basename-mount-empty',
+      `No files with this exact filename in mount ${res.mount}. This is not a complete workspace no-match; only mount ${res.mount} was searched and no fallback to All mounts was performed.`,
+    )
+    empty.setAttribute('role', 'status')
+    resultsEl.appendChild(empty)
   }
 }
 
@@ -22686,6 +23727,28 @@ async function applyUrlState(
     searchModeEl.value = mode
     syncSymbolQualifiedContainerInput()
   }
+  // A scoped exact-basename URL is its own navigation intent. Clear stale
+  // basename pending/unresolved tokens in every non-scoped-basename branch so
+  // an old intent cannot hang or revive through history/welcome navigation.
+  // In-memory verified basename scope survives other-mode navigation only for
+  // an explicit return to basename mode (unless this URL is unscoped basename
+  // or a pure welcome).
+  const scopedBasenameRestore =
+    mode === 'basename' && state.mount !== undefined
+  if (!scopedBasenameRestore) {
+    invalidatePendingBasenameMountScope()
+    invalidateUnresolvedBasenameMountScope()
+    if (
+      mode === 'basename' ||
+      (mode === 'full' &&
+        !state.path &&
+        state.dir === undefined &&
+        !q &&
+        state.mount === undefined)
+    ) {
+      selectedBasenameMount = null
+    }
+  }
   // A scoped Full-text URL (`mount` + exact `snapshot_id`) is restored only
   // after literal snapshot catalog validation. Missing pin, mismatched pin,
   // no/unsupported catalog, or a mount outside the captured selection renders
@@ -22746,6 +23809,75 @@ async function applyUrlState(
     })
     return
   }
+  // A scoped exact-basename URL (`mount` + exact `snapshot_id`) mirrors the
+  // #275 pending/unresolved lifecycle independently of Full: same literal
+  // pin/catalog/selection validation, synchronous pending intent before the
+  // first await, zero unscoped/extra requests while unresolved, explicit
+  // mount-clear action only.
+  if (mode === 'basename' && state.mount !== undefined) {
+    searchModeEl.value = 'basename'
+    invalidatePendingBasenameMountScope()
+    invalidateUnresolvedBasenameMountScope()
+    const requestedMount = state.mount
+    const scopedUrlState: UrlState = { ...state, mode: 'basename' }
+    if (!fileBasenameCapability) {
+      selectedBasenameMount = null
+      if (q) {
+        await runSearch(q, false, 'basename')
+      } else {
+        currentPath = null
+        clearXref()
+        clearSpanDecorations()
+        showBasenameModeUnavailable('basename')
+      }
+      return
+    }
+    if (state.snapshot && state.snapshot !== snapshotId) {
+      showBasenameMountScopeUnavailable({
+        q,
+        mount: requestedMount,
+        pin: state.snapshot,
+        reason: `pinned snapshot ${state.snapshot} does not match the loaded snapshot ${snapshotId || '(none)'}`,
+        urlState: scopedUrlState,
+      })
+      return
+    }
+    if (!state.snapshot) {
+      showBasenameMountScopeUnavailable({
+        q,
+        mount: requestedMount,
+        pin: null,
+        reason: 'scoped exact filename URL is missing the exact snapshot_id pin',
+        urlState: scopedUrlState,
+      })
+      return
+    }
+    if (!requestedMount) {
+      showBasenameMountScopeUnavailable({
+        q,
+        mount: requestedMount,
+        pin: state.snapshot,
+        reason: 'mount selector is empty',
+        urlState: scopedUrlState,
+      })
+      return
+    }
+    viewPinnedSnapshotId = state.snapshot
+    viewPinnedSnapshotUnavailable = false
+    restoreNormalStats()
+    const pending = setPendingBasenameMountScope({
+      mount: requestedMount,
+      pin: state.snapshot,
+      query: q,
+      urlState: scopedUrlState,
+      navigationEpoch,
+    })
+    showPendingBasenameMountScopePlaceholder()
+    await completePendingBasenameMountScope(pending, {
+      restoreSearchFocus: opts.restoreSearchFocus === true,
+    })
+    return
+  }
   // Explicit navigation to a pure Full welcome URL (no file/dir, no query,
   // no mount) ends any prior scoped intent: stale pending verification or
   // unresolved prompt must not revive an old mount scope on the next search.
@@ -22760,7 +23892,10 @@ async function applyUrlState(
   if (pureFullWelcome) {
     invalidatePendingMountScope()
     invalidateUnresolvedMountScope()
+    invalidatePendingBasenameMountScope()
+    invalidateUnresolvedBasenameMountScope()
     selectedMount = null
+    selectedBasenameMount = null
     searchQuery = ''
     searchContainer = ''
     searchMount = null
@@ -22795,14 +23930,27 @@ async function applyUrlState(
       syncMountSelectorUi()
       if (snapshotId) void ensureWorkspaceMountCatalog(snapshotId)
     }
+    if (mode === 'basename') {
+      // Explicit unscoped Exact filename URL = All mounts, never stale scope.
+      invalidatePendingBasenameMountScope()
+      invalidateUnresolvedBasenameMountScope()
+      selectedBasenameMount = null
+      syncMountSelectorUi()
+    }
+    const restoreEpochBeforeSearch = viewEpoch
     await runSearch(q, false, mode, {
       restoreSearchFocus: opts.restoreSearchFocus === true,
     })
-    if (navigationEpoch !== viewEpoch) return
+    // runSearch increments viewEpoch synchronously once for its intent; if a
+    // newer view intent superseded that restore, never annotate its results.
+    if (viewEpoch !== restoreEpochBeforeSearch + 1) return
     if (mode !== 'full' && state.mount !== undefined) {
       appendMountModeIgnoredNote(state.mount, mode)
     }
   } else {
+    invalidatePendingBasenameMountScope()
+    invalidateUnresolvedBasenameMountScope()
+    selectedBasenameMount = null
     if (mode === 'full') {
       invalidatePendingMountScope()
       invalidateUnresolvedMountScope()
@@ -23083,7 +24231,10 @@ searchModeEl.addEventListener('change', () => {
   // A pending scoped verification however must not overwrite the user's new
   // mode choice when it resolves late; invalidate its navigation epoch while
   // preserving the pending intent for an explicit return to Full.
-  if (mode !== 'full' && pendingMountScope !== null) {
+  if (
+    (mode !== 'full' && pendingMountScope !== null) ||
+    (mode !== 'basename' && pendingBasenameMountScope !== null)
+  ) {
     ++viewEpoch
     ++detailEpoch
   }
@@ -23101,7 +24252,22 @@ searchModeEl.addEventListener('change', () => {
     preserveUnresolvedMountScopeOnFullAttempt()
     return
   }
+  if (mode === 'basename' && pendingBasenameMountScope !== null) {
+    // Returning to Exact filename while a scoped URL is still pending keeps
+    // its literal mount/pin/URL intent with zero requests until verification.
+    preservePendingBasenameMountScopeOnBasenameAttempt()
+    return
+  }
+  if (mode === 'basename' && unresolvedBasenameMountScope !== null) {
+    // Returning to Exact filename must never degrade unresolved scope to All
+    // mounts; restore the prompt/URL with zero requests.
+    preserveUnresolvedBasenameMountScopeOnBasenameAttempt()
+    return
+  }
   if (mode === 'full' && snapshotId) {
+    void ensureWorkspaceMountCatalog(snapshotId)
+  }
+  if (mode === 'basename' && fileBasenameCapability && snapshotId) {
     void ensureWorkspaceMountCatalog(snapshotId)
   }
   syncMountSelectorUi()
@@ -23116,11 +24282,20 @@ searchModeEl.addEventListener('change', () => {
 
 searchMountEl?.addEventListener('change', () => {
   const value = searchMountEl.value
-  userSelectMount(value === '' ? null : value)
+  const next = value === '' ? null : value
+  if (normalizeSearchMode(searchModeEl.value) === 'basename') {
+    userSelectBasenameMount(next)
+  } else {
+    userSelectMount(next)
+  }
 })
 
 searchMountClearEl?.addEventListener('click', () => {
-  userSelectMount(null)
+  if (normalizeSearchMode(searchModeEl.value) === 'basename') {
+    userSelectBasenameMount(null)
+  } else {
+    userSelectMount(null)
+  }
 })
 
 async function bootstrap() {
@@ -23128,23 +24303,39 @@ async function bootstrap() {
   snapshotErrorShown = false
   snapshotCoverageOrigins = { snapshot: '', origins: [] }
   selectedMount = null
+  selectedBasenameMount = null
   invalidatePendingMountScope()
   invalidateUnresolvedMountScope()
+  invalidatePendingBasenameMountScope()
+  invalidateUnresolvedBasenameMountScope()
   resetWorkspaceMountDiscovery()
   statsEl.textContent = 'Loading index…'
   const initial = readUrlState()
   const initialMode = normalizeSearchMode(initial.mode)
   const initialShowsFileOrDir =
     Boolean(initial.path) || initial.dir !== undefined
-  // Establish the requested scoped Full intent synchronously before the first
-  // await (stats/tree/workspace); an early Full submit must never become an
-  // unscoped request while the fixed snapshot is still loading/verifying.
+  // Establish the requested scoped Full/Exact-filename intent synchronously
+  // before the first await (stats/tree/workspace); an early submit must never
+  // become an unscoped request while the fixed snapshot is still loading.
   if (initialMode === 'full' && initial.mount !== undefined) {
     setPendingMountScope({
       mount: initial.mount,
       pin: initial.snapshot ?? null,
       query: searchQueryForMode(initial.q ?? '', 'full'),
       urlState: { ...initial, mode: 'full' },
+      navigationEpoch: viewEpoch,
+    })
+  }
+  if (initialMode === 'basename' && initial.mount !== undefined) {
+    // Expose the URL's requested mode before stats/tree awaits so an early
+    // Enter uses Exact filename and is gated by the pending basename intent
+    // rather than falling through to Full.
+    searchModeEl.value = 'basename'
+    setPendingBasenameMountScope({
+      mount: initial.mount,
+      pin: initial.snapshot ?? null,
+      query: searchQueryForMode(initial.q ?? '', 'basename'),
+      urlState: { ...initial, mode: 'basename' },
       navigationEpoch: viewEpoch,
     })
   }
@@ -23177,6 +24368,24 @@ async function bootstrap() {
             current ? ` (currently serving ${current})` : ''
           }`,
           urlState: { ...initial, mode: 'full' },
+        })
+        return
+      }
+      if (
+        initial.mount !== undefined &&
+        normalizeSearchMode(initial.mode) === 'basename'
+      ) {
+        statsEl.textContent = current
+          ? `Pinned snapshot unavailable · server currently serves ${current}`
+          : 'Pinned snapshot unavailable · no fallback to the loaded snapshot'
+        showBasenameMountScopeUnavailable({
+          q: searchQueryForMode(initial.q ?? '', 'basename'),
+          mount: initial.mount,
+          pin: initial.snapshot,
+          reason: `pinned snapshot ${initial.snapshot} is unavailable on this loaded server${
+            current ? ` (currently serving ${current})` : ''
+          }`,
+          urlState: { ...initial, mode: 'basename' },
         })
         return
       }
@@ -23229,6 +24438,24 @@ async function bootstrap() {
         })
         return
       }
+      if (
+        initial.mount !== undefined &&
+        normalizeSearchMode(initial.mode) === 'basename'
+      ) {
+        statsEl.textContent = current
+          ? `Pinned snapshot unavailable · server currently serves ${current}`
+          : 'Pinned snapshot unavailable · no fallback to the loaded snapshot'
+        showBasenameMountScopeUnavailable({
+          q: searchQueryForMode(initial.q ?? '', 'basename'),
+          mount: initial.mount,
+          pin: initial.snapshot,
+          reason: `pinned snapshot ${initial.snapshot} is unavailable on this loaded server${
+            current ? ` (currently serving ${current})` : ''
+          }`,
+          urlState: { ...initial, mode: 'basename' },
+        })
+        return
+      }
       showPinnedSnapshotUnavailable(initial.snapshot, current)
       return
     }
@@ -23264,6 +24491,14 @@ async function bootstrap() {
     void ensureWorkspaceMountCatalog(snapshotId)
   }
   await loadDirectoryPaginationCapability()
+  if (
+    !initialShowsFileOrDir &&
+    initialMode === 'basename' &&
+    fileBasenameCapability &&
+    snapshotId
+  ) {
+    void ensureWorkspaceMountCatalog(snapshotId)
+  }
   let text = `${stats.indexed_files} files · ${stats.symbols} symbols · ${stats.refs} refs · ${stats.generation}`
   if (stats.coverage) {
     const covered = stats.coverage.by_origin
@@ -23286,15 +24521,19 @@ async function bootstrap() {
     initial.q ||
     initial.path ||
     initial.dir !== undefined ||
-    (initialMode === 'full' && initial.mount !== undefined)
+    (initialMode === 'full' && initial.mount !== undefined) ||
+    (initialMode === 'basename' && initial.mount !== undefined)
   ) {
-    // Scoped Full URLs enter synchronous validation/pending completion even
-    // when q is empty; never clear the URL while leaving an orphan pending.
+    // Scoped Full/Exact-filename URLs enter synchronous validation/pending
+    // completion even when q is empty; never clear the URL meanwhile.
     await applyUrlState(initial)
   } else {
     invalidatePendingMountScope()
     invalidateUnresolvedMountScope()
+    invalidatePendingBasenameMountScope()
+    invalidateUnresolvedBasenameMountScope()
     selectedMount = null
+    selectedBasenameMount = null
     searchQuery = ''
     searchContainer = ''
     searchMount = null

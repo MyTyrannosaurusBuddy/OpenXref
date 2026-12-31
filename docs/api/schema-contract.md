@@ -2946,7 +2946,9 @@ full bucket scan, source/Git/worktree read, disk-format change or index rebuild)
   `mount_scope_lookups=1`, `bucket_lookups=1`, `ownership_checks=0`,
   `path_comparisons=0`, real selector probes, global K filled by other mount).
   No Android17 performance result is claimed; real Android17 #280 remains
-  blocked.
+  blocked. The #302 Web exact-filename mount selector is only a thin consumer
+  that validates this same closed seven-field/work/ownership/probe contract
+  before rendering; it adds no HTTP schema or capability key.
 
 ## Default fixed-snapshot selected symbol details contract (#286)
 

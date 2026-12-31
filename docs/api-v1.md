@@ -5161,6 +5161,87 @@ pin；其他模式（Full/File 等）的 URL 记录语义保持既有行为不�
 不返回 B 的行**，绝不回落 CURRENT。不新增自动补全或每键请求。默认 Full 与
 File path（substring + limit/offset 分页）行为、请求与兼容性不变。
 
+**Web 精确文件名的显式 mount selector（#302，`web/src/main.ts` / `style.css` / 测试）**：
+仅复用既有 `capabilities.features.file_basename_top_k === true` 与 pinned
+`GET /api/v1/workspace?snapshot_id=<pin>` catalog discovery（literal
+`snapshot_id`/`generation`、规范非空 literal mount、subset 只取实际捕获
+`selection.selected_mounts`、同名 project 显示为 `mount — name` 且 option value
+为精确 mount），不新增 capability/key、不猜项目名或路径、不在前端 post-filter
+或额外 search。默认 `All mounts` 继续原五字段 unscoped 请求、渲染、URL/history
+与结果打开行为不变。只有用户显式选择才在既有 `GET /api/v1/files/basename`
+上增加 raw `mount=<literal once encodeURIComponent>` 与 exact `snapshot_id`
+（仍无 limit/path/prefix/offset/cursor/预算字段，无自动续页/重试/重排）。
+显式 scoped 请求的 7 字段响应在渲染前原子校验：闭合 7 顶层字段
+`snapshot_id/mount/basename/limit/files/truncated/work`；exact mount/pin/basename
+echo；`limit=20`（1..100 有效值）；闭合 4 字段 files rows
+`path/lang/size/mtime`；严格全文路径 UTF-8 字节非降序、末段 literal basename、
+最长段边界已知 catalog/selection ownership、空/truncated/K+1 耦合；闭合 8 字段
+work 固定 `algorithm="sorted_basename_mount_bucket_lookup"`、
+`mount_scope_lookups=1`、`bucket_lookups=1`、`ownership_checks=0`、
+`path_comparisons=0`、`candidate_entries_accessed <= limit+1` 且
+`truncated ? limit+1 : len(files)`、`entries_returned=len(files)`，并保留真实
+positive safe integer `selector_validation_probes` 与独立 binary-search probe
+oracle（按已知排序 catalog，subset 时叠加一次 selected_mounts search，与
+#300 Python helper 同口径；非零/篡改/错误边界均拒绝）。任何 malformed/旧
+server 返回的 unscoped 5 字段 shape 或旧 server 400 拒绝 mount 参数都显示明确
+`.basename-mount-error`（typed status/code，502 或 400）并保持用户 scope/URL，
+**绝不**静默回落 unscoped 或渲染伪造行；只有显式 clear 才发一次 unscoped 请求。
+
+生命周期与 Full #275 独立且四态：显式 All mounts（`selectedBasenameMount=null`）、
+同步 pending（bootstrap/`applyUrlState` 在首个 await 前建立独立
+`pendingBasenameMountScope` 并按 token/navigation epoch 绑定 literal mount/pin/
+query/URL）、已验证 scoped、以及 unresolved（literal mount/pin/query/reason/
+urlState/token 保留）。pending 期间 `.basename-mount-pending` 占位且 Enter/草稿
+提交/空查询提交均零请求，catalog 完成后原子转 verified（原 query 恰发一次
+scoped 请求）或 unresolved；迟到的 catalog/旧查询/旧 pin/模式/文件切换按
+token/epoch 丢弃，不覆盖新意图。缺失/错误/未捕获/empty mount、无 catalog、
+unsupported catalog、旧 pin 或 uncaptured subset 显示 role=alert
+`.basename-mount-unavailable`，保留 URL/输入/原 query 且零请求；unresolved 下
+Enter/草稿提交保留 prompt 且零请求，只有显式
+`.basename-mount-unavailable-clear` `Search all mounts (unscoped)` 或选择
+已验证 captured mount 才改变 scope（前者恰发一次 unscoped 请求）。scoped URL
+记录 `?q=<literal>&mode=basename&mount=<literal>&snapshot_id=<pin>`，reload/
+直接链接/Back/Forward 先验证 pin+catalog/selection；打开结果仅使用已验证响应
+pin/scope（`.basename-scope`/`data-mount`，无 Load more），空/截断分别为
+`.basename-mount-empty`/`.basename-truncated`。scoped 404/catalog 409 等运行期
+错误显示 `.basename-mount-error` 及显式 clear；400/502 错误保持 scope/URL 且
+Enter 只重试同一 scoped 请求。纯 welcome/无 q/显式 unscoped basename URL 对称
+清理 basename pending/unresolved（并清显式 All 状态），旧 intent 不会悬挂或
+复活；empty-query scoped 合法 URL 经 pending 验证后保留 URL，首个有效查询走
+scoped。其他模式（basename-prefix、Full、File、path-prefix、symbol
+prefix/substring/qualified）隐藏 selector、从不发送 `mount`、不显示 scope；
+basename 已验证 scope 仅作为内存状态保留供显式返回 basename 模式（Full 另有
+独立 scope），`mode!=basename&mount=...` 不携带/不泄漏 scope（Full 以外的
+crafted mount URL 保持既有 `.search-mount-mode-note` 提示）。旧 server 无 mount
+支持时的 400 或 5 字段 shape 均明确不可用/typed error，不静默 fallback。
+不声称任何全树或 Android17 性能结论（#280 真实原产物测量仍阻断）。
+
+测试：`web/tests/web-mount-basename.spec.ts` 10 项 hermetic（pinned workspace
+mount 发现/All 五字段不变/显式 mount once 编码+URL/history/键盘点击打开；
+同步 pending 前 Enter/草稿/切 File/迟到 catalog 与显式返回恢复；pending 未知
+mount 变 unresolved 后 Enter 零请求与显式 clear 一次 unscoped；unknown/empty/
+missing pin 零请求、模式历史保留与有效 mount 替换；plain catalog、uncaptured
+subset、subset 双 probe oracle 正负控；旧 server 5 字段 shape/400、malformed
+echo/pin/limit/path 顺序/归段/ownership/lang/truncation/work/probe 全矩阵拒绝与
+有效截断/空正控；跨 Full/File/basename-prefix/path-prefix/symbol 各模式零泄漏与
+Full 独立恢复；scoped URL 新提交/打开/Back 与换 pin reload 零请求；empty-query
+scoped 验证与 Back 到纯 welcome 清 pending；延迟旧 query/mount/模式/文件响应
+不覆盖新意图）。`web/tests/web-basename-mount-real.e2e.ts` 5 项真实 Git A/B
+多 mount（同名 project、父 `a`/嵌套 `a/tools`/近邻 `a2`/非 Git 空格+`+`+`%`
+mount、Unicode/空格/`+`/字面 `%2B`、NFC/NFD、BMP `z\uE000`+补充平面
+`z\u{10000}` subset、脏工作树）+ 实际 TCP `xref serve` + Chromium：global
+unscoped K=20 全落 `a` 但 scoped 目标仍返回真实 K，逐条对拍固定 HTTP 7 字段
+JSON 与 raw `git ls-tree` 路径/size oracle（含 K-1/K/K+1/no-hit 与 work
+`selector_validation_probes`），literal basename/mount once 编码，点击/键盘/
+URL/Back、A/B 旧 pin 与脏工作树零泄漏；subset/Unicode subset/plain/unsupported
+server 校验与显式 lifecycle；真实 workspace 延迟门控 pending 与真实 scoped
+响应延迟竞态（控制延迟包装真实 TCP 响应）；明确标注的受控 old-server wrapper
+（仅拦截 scoped 请求模拟旧 400 与真实 unscoped 5 字段 shape）零 fallback；
+既有 unscoped exact basename、Full 独立 mount scope、basename-prefix/
+path-prefix/File substring 回归。复现：`cd web && npm run test:ui` 与
+`cd web && XREF_BIN=... npx playwright test -c playwright.real.config.ts
+web-basename-mount-real.e2e.ts`。
+
 测试：`web/tests/xref-nav.spec.ts` 新增 8 项 hermetic（严格 2 参数请求与一次
 编码/完整路径/无 trim/大小写/Unicode/`%_*`、截断无 Load more/空/400/409/
 错 pin、能力关闭直接链接零请求、响应 pin 打开与 Arrow/Tab/Enter/点击/Back/
@@ -9154,10 +9235,12 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
 - 全文搜索的分页范围是有限枚举：`limit<=200`、`offset<=10000`，每个
   pattern 每文件最多 500 条；`complete=false && next_offset=null` 时必须显示
   硬上限，不得伪装成“已全部枚举”。symbols/files/refs 的 `complete` 同理。
-- Web 精确 mount selector 仅在 Full 全文搜索提供（#275）；需要固定快照具有合法
-  显式 `workspace_repositories` mount catalog（普通单仓/legacy/unknown/畸形/不支持
-  catalog 不提供筛选且不误称可筛选）。其它搜索模式、MCP、CLI、context、file/symbol/
-  refs repo 过滤、全树、远程/部署/权限均不在该能力范围。
+- Web 精确 mount selector 仅在 Full 全文搜索（#275）和「精确文件名」模式（#302）
+  提供，二者 scope 状态独立；需要固定快照具有合法显式 `workspace_repositories`
+  mount catalog（普通单仓/legacy/unknown/畸形/不支持 catalog 不提供筛选且不误称
+  可筛选）。其它搜索模式（含 basename-prefix/path-prefix/symbol
+  prefix/substring/qualified）、MCP、CLI、context、file/symbol/refs repo 过滤、
+  全树、远程/部署/权限均不在该能力范围。
 
 ## 8.10 `GET /api/v1/symbols/name-qualified`（#119 固定快照全限定符号精确 Top-K，显式 opt-in）
 

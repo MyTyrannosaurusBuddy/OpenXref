@@ -9,6 +9,7 @@ export default defineConfig({
     '**/file-blame-real.e2e.ts',
     '**/file-diff-real.e2e.ts',
     '**/file-basename-real.e2e.ts',
+    '**/web-basename-mount-real.e2e.ts',
     '**/file-basename-prefix-real.e2e.ts',
     '**/file-basename-prefix-suggestions-real.e2e.ts',
     '**/file-path-prefix-real.e2e.ts',

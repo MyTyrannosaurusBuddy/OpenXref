@@ -2114,7 +2114,8 @@ body.xref-resizing {
   margin-bottom: 8px;
 }
 
-.search-scope {
+.search-scope,
+.basename-scope {
   margin: 0 0 8px;
   padding: 6px 8px;
   border: 1px solid var(--border);
@@ -2140,7 +2141,8 @@ body.xref-resizing {
   overflow-wrap: anywhere;
 }
 
-.search-scope-empty {
+.search-scope-empty,
+.basename-scope-empty {
   color: var(--muted);
   padding: 8px 2px;
   font-family: var(--mono);
@@ -2149,7 +2151,9 @@ body.xref-resizing {
 }
 
 .search-mount-unavailable,
-.search-mount-error {
+.search-mount-error,
+.basename-mount-unavailable,
+.basename-mount-error {
   margin: 10px 0;
   padding: 8px 10px;
   border: 1px solid #cf222e;
@@ -2162,13 +2166,16 @@ body.xref-resizing {
   overflow-wrap: anywhere;
 }
 
-.search-mount-unavailable .search-mount-unavailable-note {
+.search-mount-unavailable .search-mount-unavailable-note,
+.basename-mount-unavailable .basename-mount-unavailable-note {
   margin-top: 6px;
   color: var(--muted);
 }
 
 .search-mount-unavailable-clear,
-.search-mount-error-clear {
+.search-mount-error-clear,
+.basename-mount-unavailable-clear,
+.basename-mount-error-clear {
   display: inline-block;
   width: auto;
   margin-top: 8px;
