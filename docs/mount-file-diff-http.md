@@ -174,8 +174,9 @@ xref serve -i <index> --bind 127.0.0.1 --snapshot <NEW_GENERATION> \
   mode-only/missing-blob/same-blob/partial、A=A 连续请求、错/交换 pin、无旗标默认
   404/不 advertise、缺失伙伴旗标/未知 generation/非 loopback/relative/duplicate/
   malformed mapping 在 index load/bind 前失败、`GIT_TRACE` 授权前置零 Git、
-  组合 opt-in 独立授权不借用、`--root`+单仓 `--file-diff-old-snapshot`+
-  `--mount-diff-*` 组合在 index load 前拒绝、26 字段与 #292 库/raw Git oracle 对拍及
+  组合 opt-in 独立授权双向不借用、`--root` 组合共存、`--file-diff-old-snapshot`+
+  `--mount-diff-*` 组合在 index load 前拒绝、两端 required reader lease 持有与进程
+  退出释放（stale lease 不活跃）、26 字段与 #292 库/raw Git oracle 对拍及
   CURRENT/index/repo 指纹不变。
 - `tools/test_api_v1_schema.py`：`MountFileDiffSchemaContractTest` 覆盖
   schema/OpenAPI/语义 checker 正负控与 capabilities 独立耦合；现有

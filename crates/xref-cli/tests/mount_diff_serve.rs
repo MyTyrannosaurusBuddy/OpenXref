@@ -361,6 +361,43 @@ fn tree_fingerprint(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
+fn active_reader_lease_files(index: &Path) -> (usize, usize) {
+    fn walk(dir: &Path, active: &mut usize, stale: &mut usize) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("read_dir {}: {error}", dir.display()),
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                walk(&path, active, stale);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("lease") {
+                continue;
+            }
+            let file = fs::File::open(&path).unwrap();
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    *stale += 1;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => *active += 1,
+                Err(std::fs::TryLockError::Error(error)) => {
+                    panic!("probe reader lease {}: {error}", path.display())
+                }
+            }
+        }
+    }
+    let mut active = 0;
+    let mut stale = 0;
+    walk(&index.join(".reader-leases"), &mut active, &mut stale);
+    (active, stale)
+}
+
 fn oracle_git_diff(repo: &Path, old_commit: &str, new_commit: &str, path: &str) -> Vec<u8> {
     git_output(
         repo,
@@ -1470,4 +1507,64 @@ fn cli_serve_mount_diff_rejects_single_repo_file_diff_combination_before_index()
     ];
     let stderr = wait_cli_failure(binary, &args, &["--file-diff-old-snapshot", "--mount-diff"]);
     assert!(!stderr.contains("is the index built"), "{stderr}");
+}
+
+#[test]
+fn cli_serve_mount_diff_required_leases_release_on_process_exit() {
+    let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let fx = fixture();
+    let current_before = fs::read(fx.index.join("CURRENT")).unwrap();
+    let index_fp = tree_fingerprint(&fx.index);
+    let repo_fp = tree_fingerprint(&fx.root);
+    assert_eq!(
+        active_reader_lease_files(&fx.index),
+        (0, 0),
+        "fixture starts with no active or stale reader leases"
+    );
+    let port = free_port();
+    let args = vec![
+        "serve".to_string(),
+        "-i".to_string(),
+        fx.index.to_string_lossy().into_owned(),
+        "--snapshot".to_string(),
+        fx.gen_b.clone(),
+        "--mount-diff-old-snapshot".to_string(),
+        fx.gen_a.clone(),
+        "--mount-diff-root".to_string(),
+        format!("{MOUNT_ONE}={}", fx.mount_one.to_string_lossy()),
+        "--mount-diff-root".to_string(),
+        format!("{MOUNT_TWO}={}", fx.mount_two.to_string_lossy()),
+    ];
+    let (server, _) = start_server(binary, &args, port, None);
+    let (status, _, health) = get_json(port, "/api/v1/health");
+    assert_eq!(status, 200, "{health}");
+    let (active_running, _) = active_reader_lease_files(&fx.index);
+    assert_eq!(
+        active_running, 2,
+        "fixed A/B mount-diff must hold one required reader lease per end"
+    );
+    let (status, _, body) = get_json(
+        port,
+        &mount_diff_uri(
+            &fx.gen_a,
+            &fx.gen_b,
+            &format!("{MOUNT_ONE}/{SAME_PATH}"),
+            "",
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    drop(server);
+    let (active_after, stale_after) = active_reader_lease_files(&fx.index);
+    assert_eq!(
+        active_after, 0,
+        "process exit must release both required reader lease locks"
+    );
+    assert!(
+        stale_after >= 2,
+        "killed process leaves unlocked stale lease files that are not active: {stale_after}"
+    );
+    assert_eq!(fs::read(fx.index.join("CURRENT")).unwrap(), current_before);
+    assert_eq!(tree_fingerprint(&fx.index), index_fp);
+    assert_eq!(tree_fingerprint(&fx.root), repo_fp);
 }
