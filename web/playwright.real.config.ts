@@ -34,6 +34,7 @@ export default defineConfig({
     '**/web-mount-blame-real.e2e.ts',
     '**/web-mount-diff-real.e2e.ts',
     '**/web-symbol-details-real.e2e.ts',
+    '**/relationship-neighborhood-real.e2e.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },

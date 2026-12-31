@@ -3186,6 +3186,320 @@ body.xref-resizing {
   font-weight: 600;
 }
 
+/* #297 bounded raw SCIP relationship neighborhood panel. */
+.xref-neighborhood-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+.xref-neighborhood-title,
+.xref-neighborhood-panel-title {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-note,
+.xref-neighborhood-meta,
+.xref-neighborhood-origin-note,
+.xref-neighborhood-inference-note,
+.xref-neighborhood-work-note {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.xref-neighborhood-direction-label,
+.xref-neighborhood-depth-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.xref-neighborhood-origin-label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--muted);
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.xref-neighborhood-direction,
+.xref-neighborhood-depth {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 2px 4px;
+}
+
+.xref-neighborhood-origin-input {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 2px 4px;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.xref-neighborhood-unavailable,
+.xref-neighborhood-invalid-symbol,
+.xref-neighborhood-input-error {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+.xref-neighborhood-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.xref-neighborhood-close,
+.xref-neighborhood-retry {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  border-radius: 3px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.xref-neighborhood-close:hover,
+.xref-neighborhood-retry:hover {
+  background: var(--hover);
+}
+
+.xref-neighborhood-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.xref-neighborhood-summary,
+.xref-neighborhood-budgets {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-empty,
+.xref-neighborhood-complete {
+  color: var(--muted);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-complete {
+  color: #116329;
+  background: #dafbe1;
+  border-color: #4ac26b;
+}
+
+.xref-neighborhood-partial {
+  color: #9a6700;
+  background: #fff8c5;
+  border: 1px solid #d4a72c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.xref-neighborhood-partial-title {
+  font-weight: 600;
+}
+
+.xref-neighborhood-partial-detail,
+.xref-neighborhood-partial-counters,
+.xref-neighborhood-root-only-partial {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-root-only-partial {
+  font-weight: 600;
+}
+
+.xref-neighborhood-nodes-section,
+.xref-neighborhood-edges-section,
+.xref-neighborhood-work {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.xref-neighborhood-nodes-heading,
+.xref-neighborhood-edges-heading,
+.xref-neighborhood-work-heading {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-nodes {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-node {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-node[data-root='true'] {
+  font-weight: 600;
+}
+
+.xref-neighborhood-edges {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.xref-neighborhood-edge {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  background: var(--panel-2);
+  font-size: 11.5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-edge-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  color: var(--text);
+}
+
+.xref-neighborhood-edge-origin {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.xref-neighborhood-edge-source,
+.xref-neighborhood-edge-target {
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-edge-orientation,
+.xref-neighborhood-edge-meta,
+.xref-neighborhood-flag {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.xref-neighborhood-edges-empty {
+  color: var(--muted);
+  font-size: 11.5px;
+  padding: 4px 2px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-edges-empty-partial {
+  color: #9a6700;
+}
+
+.xref-neighborhood-work-field {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-error {
+  color: var(--error);
+  background: #ffebe9;
+  border: 1px solid #ff8182;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.xref-neighborhood-snapshot-mismatch,
+.xref-neighborhood-not-found,
+.xref-neighborhood-origin-index-missing,
+.xref-neighborhood-response-mismatch,
+.xref-neighborhood-non-json,
+.xref-neighborhood-html-fallback,
+.xref-neighborhood-busy {
+  font-weight: 600;
+}
+
 .xref-ref-preview-panel,
 .xref-location-preview-panel {
   display: flex;

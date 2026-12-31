@@ -8,6 +8,18 @@ import { python } from '@codemirror/lang-python'
 import { javascript } from '@codemirror/lang-javascript'
 import { rust } from '@codemirror/lang-rust'
 import type { Extension } from '@codemirror/state'
+import {
+  RELATIONSHIP_NEIGHBORHOOD_DEFAULT_DEPTH,
+  RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
+  RELATIONSHIP_NEIGHBORHOOD_MAX_DEPTH,
+  RELATIONSHIP_NEIGHBORHOOD_MAX_EDGES,
+  RELATIONSHIP_NEIGHBORHOOD_MAX_NODES,
+  RELATIONSHIP_NEIGHBORHOOD_MAX_OUTPUT_BYTES,
+  RelationshipNeighborhoodResponseError,
+  validateRelationshipNeighborhoodResponse,
+  type RelationshipNeighborhoodEdge,
+  type RelationshipNeighborhoodResponse,
+} from './relationshipNeighborhood'
 import './style.css'
 
 // ---------------------------------------------------------------------------
@@ -736,6 +748,11 @@ interface CapabilitiesResponse {
     blame_max_lines?: number
     blame_max_output_bytes?: number
     blame_timeout_ms?: number
+    relationship_neighborhood_depth_default?: number
+    relationship_neighborhood_depth_max?: number
+    relationship_neighborhood_nodes_max?: number
+    relationship_neighborhood_edges_max?: number
+    relationship_neighborhood_output_bytes_max?: number
   }
   features?: {
     tree_direct_children_pagination?: boolean
@@ -752,6 +769,8 @@ interface CapabilitiesResponse {
     directory_history_pages?: boolean
     /** #129 stored SCIP single-hop relationship browsing capability. */
     relationships?: boolean
+    /** #297 bounded raw SCIP relationship neighborhood capability. */
+    relationship_neighborhood?: boolean
     file_blame?: boolean
     file_diff?: boolean
     file_basename_top_k?: boolean
@@ -1457,6 +1476,30 @@ interface RelationshipsPanelState {
   panel: HTMLElement
 }
 let relationshipsPanel: RelationshipsPanelState | null = null
+/** Independent #297 bounded one-origin two-hop raw relationship neighborhood
+ * capability/request ownership. It is deliberately separate from #129
+ * relationshipsCapability/relationshipsToken: the single-hop panel keeps its
+ * own behavior, while open panels remain mutually exclusive in #xref. */
+let relationshipNeighborhoodCapability = false
+let relationshipNeighborhoodCapabilityIssue: string | null =
+  'capabilities_unavailable'
+let relationshipNeighborhoodToken = 0
+type RelationshipNeighborhoodDirection = 'incoming' | 'outgoing'
+interface RelationshipNeighborhoodPanelState {
+  token: number
+  symbolId: number
+  snapshot: string
+  origin: string
+  direction: RelationshipNeighborhoodDirection
+  depth: 1 | 2
+  epoch: number
+  detail: number
+  path: string
+  entry: HTMLButtonElement
+  panel: HTMLElement
+}
+let relationshipNeighborhoodPanel: RelationshipNeighborhoodPanelState | null =
+  null
 /** Independent #130/#134 source preview ownership for reference rows and
  * concrete xref locations. One shared state/token guarantees definition and
  * reference previews are mutually exclusive; it never reuses or changes
@@ -1884,7 +1927,81 @@ function parseMountFileDiffCapability(caps: CapabilitiesResponse): {
   }
 }
 
+/** #297 independent capability gate: feature, exact default route and all five
+ * supported compile-time bounded limits must agree. Nothing falls back to
+ * features.relationships or guesses limits/defaults. */
+function parseRelationshipNeighborhoodCapability(caps: CapabilitiesResponse): {
+  available: boolean
+  issue: string | null
+} {
+  if (caps.features?.relationship_neighborhood !== true) {
+    return {
+      available: false,
+      issue: 'features.relationship_neighborhood_not_advertised',
+    }
+  }
+  if (
+    !Array.isArray(caps.endpoints) ||
+    !caps.endpoints.includes(RELATIONSHIP_NEIGHBORHOOD_ENDPOINT)
+  ) {
+    return {
+      available: false,
+      issue: 'endpoints_missing_relationship_neighborhood',
+    }
+  }
+  const rawLimits: unknown = caps.limits
+  if (
+    !rawLimits ||
+    typeof rawLimits !== 'object' ||
+    Array.isArray(rawLimits)
+  ) {
+    return {
+      available: false,
+      issue: 'relationship_neighborhood_limits_invalid',
+    }
+  }
+  const limits = rawLimits as Record<string, unknown>
+  const expectedLimits: Array<[string, number]> = [
+    [
+      'relationship_neighborhood_depth_default',
+      RELATIONSHIP_NEIGHBORHOOD_DEFAULT_DEPTH,
+    ],
+    ['relationship_neighborhood_depth_max', RELATIONSHIP_NEIGHBORHOOD_MAX_DEPTH],
+    ['relationship_neighborhood_nodes_max', RELATIONSHIP_NEIGHBORHOOD_MAX_NODES],
+    ['relationship_neighborhood_edges_max', RELATIONSHIP_NEIGHBORHOOD_MAX_EDGES],
+    [
+      'relationship_neighborhood_output_bytes_max',
+      RELATIONSHIP_NEIGHBORHOOD_MAX_OUTPUT_BYTES,
+    ],
+  ]
+  for (const [key] of expectedLimits) {
+    const value = limits[key]
+    if (
+      typeof value !== 'number' ||
+      !Number.isSafeInteger(value) ||
+      value < 1
+    ) {
+      return {
+        available: false,
+        issue: 'relationship_neighborhood_limits_invalid',
+      }
+    }
+  }
+  for (const [key, expected] of expectedLimits) {
+    if (limits[key] !== expected) {
+      return {
+        available: false,
+        issue: 'relationship_neighborhood_limits_unsupported',
+      }
+    }
+  }
+  return { available: true, issue: null }
+}
+
 async function loadDirectoryPaginationCapability() {
+  // Capability rediscovery invalidates any open/in-flight #297 panel so a
+  // changed capability set can never leave stale loading/result DOM behind.
+  invalidateRelationshipNeighborhoodPanel()
   directoryPaginationMode = 'unknown'
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
   directoryCapabilityError = null
@@ -1901,6 +2018,8 @@ async function loadDirectoryPaginationCapability() {
   directoryHistoryPagesCapability = false
   treeDescendantCapability = false
   relationshipsCapability = false
+  relationshipNeighborhoodCapability = false
+  relationshipNeighborhoodCapabilityIssue = 'capabilities_unavailable'
   fileBasenameCapability = false
   fileBasenamePrefixCapability = false
   filePathPrefixCapability = false
@@ -1949,6 +2068,11 @@ async function loadDirectoryPaginationCapability() {
     treeDescendantCapability =
       caps.features?.tree_descendant_top_k === true
     relationshipsCapability = caps.features?.relationships === true
+    const relationshipNeighborhoodCap =
+      parseRelationshipNeighborhoodCapability(caps)
+    relationshipNeighborhoodCapability =
+      relationshipNeighborhoodCap.available
+    relationshipNeighborhoodCapabilityIssue = relationshipNeighborhoodCap.issue
     fileBasenameCapability = caps.features?.file_basename_top_k === true
     fileBasenamePrefixCapability = caps.features?.file_basename_prefix_top_k === true
     filePathPrefixCapability =
@@ -1980,6 +2104,7 @@ async function loadDirectoryPaginationCapability() {
       // no-limit path, but the directory view marks it as possibly incomplete.
       directoryPaginationMode = 'legacy'
     }
+    syncRelationshipNeighborhoodEntryCapability()
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
       fileHistoryCapability = false
@@ -1995,6 +2120,8 @@ async function loadDirectoryPaginationCapability() {
       directoryHistoryPagesCapability = false
       treeDescendantCapability = false
       relationshipsCapability = false
+      relationshipNeighborhoodCapability = false
+      relationshipNeighborhoodCapabilityIssue = 'capabilities_unavailable'
       fileBasenameCapability = false
       fileBasenamePrefixCapability = false
       filePathPrefixCapability = false
@@ -2010,6 +2137,7 @@ async function loadDirectoryPaginationCapability() {
       fileFindCapability = false
       directoryPaginationMode = 'legacy'
       syncBasenameModeOptions()
+      syncRelationshipNeighborhoodEntryCapability()
       return
     }
     // Transient failure (5xx/network/parse): never silently downgrade to the
@@ -2026,6 +2154,8 @@ async function loadDirectoryPaginationCapability() {
     directoryHistoryPagesCapability = false
     treeDescendantCapability = false
     relationshipsCapability = false
+    relationshipNeighborhoodCapability = false
+    relationshipNeighborhoodCapabilityIssue = 'capabilities_unavailable'
     fileBasenameCapability = false
     fileBasenamePrefixCapability = false
     filePathPrefixCapability = false
@@ -2042,6 +2172,7 @@ async function loadDirectoryPaginationCapability() {
     directoryCapabilityError = String(e)
     syncBasenameModeOptions()
   }
+  syncRelationshipNeighborhoodEntryCapability()
 }
 
 /** Expose Exact filename / Filename prefix mode entries only when their own
@@ -9871,6 +10002,9 @@ function invalidateRelationshipsPanel() {
   relationshipsPanel = null
   const panel = xrefEl.querySelector<HTMLElement>('.xref-relationships-panel')
   if (panel) panel.remove()
+  // Navigation/panel swaps that close single-hop evidence also close the
+  // independent #297 neighborhood panel; each keeps its own token/state.
+  invalidateRelationshipNeighborhoodPanel()
 }
 
 /** A discarded relationship response must release the local panel identity
@@ -9882,6 +10016,31 @@ function clearStaleRelationshipsRequest(state: RelationshipsPanelState) {
   ) {
     relationshipsToken += 1
     relationshipsPanel = null
+  }
+}
+
+/** Independent #297 panel invalidation. It never mutates #129 state or the
+ * rendered file/symbol head and does not increment view/detail epochs. */
+function invalidateRelationshipNeighborhoodPanel() {
+  relationshipNeighborhoodToken += 1
+  relationshipNeighborhoodPanel = null
+  const panel = xrefEl.querySelector<HTMLElement>(
+    '.xref-neighborhood-panel',
+  )
+  if (panel) panel.remove()
+}
+
+/** A discarded neighborhood response must release its local panel identity
+ * even if the DOM was detached without an explicit invalidation path. */
+function clearStaleRelationshipNeighborhoodRequest(
+  state: RelationshipNeighborhoodPanelState,
+) {
+  if (
+    relationshipNeighborhoodPanel?.token === state.token &&
+    relationshipNeighborhoodPanel.panel === state.panel
+  ) {
+    relationshipNeighborhoodToken += 1
+    relationshipNeighborhoodPanel = null
   }
 }
 
@@ -18114,6 +18273,7 @@ async function openRelationshipsPanel(
     return
   }
   invalidateRefPreviewPanel()
+  invalidateRelationshipNeighborhoodPanel()
   const snapshot = snapshotId
   const path = currentPath
   const epoch = viewEpoch
@@ -18176,6 +18336,1012 @@ async function openRelationshipsPanel(
   )
   xrefEl.appendChild(panel)
   await requestRelationshipsPanel(state)
+}
+
+// ---------------------------------------------------------------------------
+// #297 Bounded raw SCIP relationship neighborhood (independent from #129)
+// ---------------------------------------------------------------------------
+
+let relationshipNeighborhoodOriginListSeq = 0
+
+class RelationshipNeighborhoodRequestError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly retryable: boolean
+  readonly kind: 'http' | 'network' | 'non_json' | 'response_mismatch'
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    retryable: boolean,
+    kind: 'http' | 'network' | 'non_json' | 'response_mismatch',
+  ) {
+    super(message)
+    this.name = 'RelationshipNeighborhoodRequestError'
+    this.status = status
+    this.code = code
+    this.retryable = retryable
+    this.kind = kind
+  }
+}
+
+function buildRelationshipNeighborhoodEntry(
+  symbolId: number,
+  detail: number,
+): HTMLElement {
+  const entry = el('div', 'xref-neighborhood-entry')
+  entry.dataset.symbolId = String(symbolId)
+  if (relationshipNeighborhoodCapability !== true) {
+    const issue =
+      relationshipNeighborhoodCapabilityIssue ?? 'capabilities_unavailable'
+    const unavailable = el(
+      'div',
+      'xref-neighborhood-unavailable',
+      `Bounded raw SCIP relationship neighborhood is unavailable on this server (${issue}): the independent features.relationship_neighborhood capability, endpoint and bounded limits were not all verified; no request was sent and no fallback to single-hop relationships or another origin was performed.`,
+    )
+    unavailable.dataset.capabilityIssue = issue
+    unavailable.setAttribute('role', 'status')
+    entry.appendChild(unavailable)
+    return entry
+  }
+  entry.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-title',
+      'Bounded raw SCIP relationship neighborhood',
+    ),
+  )
+  entry.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-note',
+      'Bounded raw stored SCIP producer evidence in one explicit origin; not a complete call graph and not inferred callers/callees/transitive edges. Nodes are shown in BFS discovery order and raw edges keep their stored source→target orientation.',
+    ),
+  )
+  if (!Number.isSafeInteger(symbolId) || symbolId <= 0) {
+    const invalid = el(
+      'div',
+      'xref-neighborhood-invalid-symbol',
+      `Relationship neighborhood unavailable (invalid_symbol_id): the selected symbol id (${String(symbolId)}) is not an exactly representable positive JavaScript safe integer, so a strict positive i64 request cannot be formed. No request was sent, no rounded handle was substituted, and no snapshot/origin fallback was performed.`,
+    )
+    invalid.dataset.errorCode = 'invalid_symbol_id'
+    invalid.setAttribute('role', 'alert')
+    entry.appendChild(invalid)
+    return entry
+  }
+
+  const knownOrigins = knownOriginsForSnapshot(snapshotId || '')
+  const controls = el('div', 'xref-neighborhood-controls')
+  const directionLabel = el('label', 'xref-neighborhood-direction-label')
+  directionLabel.appendChild(
+    document.createTextNode('Direction '),
+  )
+  const directionSelect = document.createElement('select')
+  directionSelect.className = 'xref-neighborhood-direction'
+  directionSelect.setAttribute('aria-label', 'Relationship neighborhood direction')
+  for (const direction of ['outgoing', 'incoming'] as const) {
+    const option = document.createElement('option')
+    option.value = direction
+    option.textContent = direction === 'outgoing' ? 'Outgoing' : 'Incoming'
+    option.selected = direction === 'outgoing'
+    directionSelect.appendChild(option)
+  }
+  directionLabel.appendChild(directionSelect)
+  controls.appendChild(directionLabel)
+
+  const depthLabel = el('label', 'xref-neighborhood-depth-label')
+  depthLabel.appendChild(document.createTextNode('Depth '))
+  const depthSelect = document.createElement('select')
+  depthSelect.className = 'xref-neighborhood-depth'
+  depthSelect.setAttribute('aria-label', 'Relationship neighborhood depth')
+  for (const depth of [1, 2] as const) {
+    const option = document.createElement('option')
+    option.value = String(depth)
+    option.textContent = `Depth ${depth}`
+    option.selected = depth === RELATIONSHIP_NEIGHBORHOOD_DEFAULT_DEPTH
+    depthSelect.appendChild(option)
+  }
+  depthLabel.appendChild(depthSelect)
+  controls.appendChild(depthLabel)
+  entry.appendChild(controls)
+
+  const originLabel = el('label', 'xref-neighborhood-origin-label')
+  originLabel.appendChild(document.createTextNode('Origin (raw, required) '))
+  const originListId = `xref-neighborhood-origin-list-${++relationshipNeighborhoodOriginListSeq}`
+  const originInput = document.createElement('input')
+  originInput.type = 'text'
+  originInput.className = 'xref-neighborhood-origin-input'
+  originInput.setAttribute('aria-label', 'Explicit raw relationship neighborhood origin')
+  originInput.placeholder = 'explicit origin (not all/default; raw)'
+  originInput.autocomplete = 'off'
+  originInput.spellcheck = false
+  originInput.setAttribute('list', originListId)
+  originInput.value = knownOrigins[0] ?? 'l1'
+  originLabel.appendChild(originInput)
+  const originList = document.createElement('datalist')
+  originList.id = originListId
+  originList.className = 'xref-neighborhood-origin-list'
+  for (const origin of knownOrigins) {
+    const option = document.createElement('option')
+    option.value = origin
+    option.textContent = origin === 'l1' ? 'l1 (baseline L1)' : origin
+    originList.appendChild(option)
+  }
+  entry.appendChild(originLabel)
+  entry.appendChild(originList)
+  entry.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-origin-note',
+      'Known origins come from the verified pinned snapshot stats coverage plus baseline l1; a different literal origin may be entered as raw text. The origin is sent once encoded without trimming, all-origin merging, or substitution; empty/NUL origins are rejected locally with zero requests.',
+    ),
+  )
+
+  let inputError: HTMLElement | null = null
+  const clearInputError = () => {
+    if (inputError) {
+      inputError.remove()
+      inputError = null
+    }
+  }
+  const showInputError = (code: string, message: string) => {
+    clearInputError()
+    inputError = el('div', 'xref-neighborhood-input-error', message)
+    inputError.dataset.errorCode = code
+    inputError.setAttribute('role', 'alert')
+    entry.appendChild(inputError)
+  }
+  const invalidateOwnedPanelOnControlChange = () => {
+    clearInputError()
+    if (entry.isConnected && relationshipNeighborhoodPanel !== null) {
+      invalidateRelationshipNeighborhoodPanel()
+    }
+  }
+  directionSelect.addEventListener('change', invalidateOwnedPanelOnControlChange)
+  depthSelect.addEventListener('change', invalidateOwnedPanelOnControlChange)
+  originInput.addEventListener('input', invalidateOwnedPanelOnControlChange)
+  originInput.addEventListener('change', invalidateOwnedPanelOnControlChange)
+
+  const open = el(
+    'button',
+    'file-link xref-neighborhood-open',
+    'Relationship neighborhood',
+  )
+  open.type = 'button'
+  open.dataset.symbolId = String(symbolId)
+  open.title =
+    'Show a bounded raw stored SCIP relationship neighborhood in one explicit origin at the pinned snapshot'
+  open.setAttribute(
+    'aria-label',
+    `Bounded raw SCIP relationship neighborhood for symbol ${symbolId}`,
+  )
+  open.onclick = () => {
+    if (
+      detail !== detailEpoch ||
+      currentPath === null ||
+      !snapshotId ||
+      !entry.isConnected ||
+      relationshipNeighborhoodCapability !== true
+    ) {
+      return
+    }
+    const direction: RelationshipNeighborhoodDirection =
+      directionSelect.value === 'incoming' ? 'incoming' : 'outgoing'
+    const depth: 1 | 2 = depthSelect.value === '2' ? 2 : 1
+    const rawOrigin = originInput.value
+    if (rawOrigin.length === 0) {
+      if (relationshipNeighborhoodPanel !== null) {
+        invalidateRelationshipNeighborhoodPanel()
+      }
+      showInputError(
+        'invalid_origin',
+        'Explicit origin is required and must be non-empty raw text; no all/default origin was substituted and no request was sent.',
+      )
+      return
+    }
+    if (rawOrigin.includes('\0')) {
+      if (relationshipNeighborhoodPanel !== null) {
+        invalidateRelationshipNeighborhoodPanel()
+      }
+      showInputError(
+        'invalid_origin',
+        'Explicit origin must be NUL-free raw text; no origin substitution was performed and no request was sent.',
+      )
+      return
+    }
+    clearInputError()
+    void openRelationshipNeighborhoodPanel(
+      symbolId,
+      direction,
+      rawOrigin,
+      depth,
+      open,
+      detail,
+    )
+  }
+  controls.appendChild(open)
+  entry.appendChild(controls)
+  return entry
+}
+
+function appendRelationshipNeighborhoodEntry(
+  container: HTMLElement,
+  symbolId: number,
+  detail: number,
+) {
+  container.appendChild(buildRelationshipNeighborhoodEntry(symbolId, detail))
+}
+
+/** Capability rediscovery can change availability while an xref entry is still
+ * visible (e.g. sidebar capability retry). Rebuild the entry in place so loss
+ * renders explicit unavailable with no actionable button and recovery restores
+ * explicit controls, without reviving any open panel or issuing requests. */
+function syncRelationshipNeighborhoodEntryCapability() {
+  for (const entry of Array.from(
+    xrefEl.querySelectorAll<HTMLElement>('.xref-neighborhood-entry'),
+  )) {
+    if (!entry.isConnected || !entry.parentElement) continue
+    const symbolId = Number(entry.dataset.symbolId)
+    entry.replaceWith(buildRelationshipNeighborhoodEntry(symbolId, detailEpoch))
+  }
+}
+
+function renderRelationshipNeighborhoodEdge(
+  edge: RelationshipNeighborhoodEdge,
+  response: RelationshipNeighborhoodResponse,
+): HTMLElement {
+  const row = el('div', 'xref-neighborhood-edge')
+  row.dataset.relationshipId = String(edge.relationship_id)
+  row.dataset.origin = edge.origin
+  row.dataset.sourceSymbol = edge.source_symbol
+  row.dataset.targetSymbol = edge.target_symbol
+  row.dataset.sourceSymbolId = String(edge.source_symbol_id)
+  row.dataset.targetSymbolId = String(edge.target_symbol_id)
+  row.dataset.sourceFileId = String(edge.source_file_id)
+  row.dataset.sourceFile = edge.source_file ?? ''
+  row.dataset.isReference = String(edge.is_reference)
+  row.dataset.isImplementation = String(edge.is_implementation)
+  row.dataset.isTypeDefinition = String(edge.is_type_definition)
+  row.dataset.isDefinition = String(edge.is_definition)
+  row.dataset.rawDirection = 'source->target'
+  row.dataset.queryDirection = response.direction
+  const main = el('div', 'xref-neighborhood-edge-main')
+  main.appendChild(
+    el('span', 'xref-neighborhood-edge-origin', `origin ${edge.origin}`),
+  )
+  main.appendChild(
+    el('span', 'xref-neighborhood-edge-source', edge.source_symbol),
+  )
+  main.appendChild(el('span', 'xref-neighborhood-edge-arrow', '→'))
+  main.appendChild(
+    el('span', 'xref-neighborhood-edge-target', edge.target_symbol),
+  )
+  row.appendChild(main)
+  row.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-edge-orientation',
+      `raw stored edge orientation: source → target (unchanged by ${response.direction} query)`,
+    ),
+  )
+  row.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-edge-meta',
+      `relationship_id: ${edge.relationship_id} · origin: ${edge.origin} · source_symbol_id: ${edge.source_symbol_id} · target_symbol_id: ${edge.target_symbol_id} · source_file_id: ${edge.source_file_id} · source_file: ${edge.source_file === null ? 'null' : edge.source_file}`,
+    ),
+  )
+  const flags = el('div', 'xref-neighborhood-flags')
+  for (const [name, value] of [
+    ['is_reference', edge.is_reference],
+    ['is_implementation', edge.is_implementation],
+    ['is_type_definition', edge.is_type_definition],
+    ['is_definition', edge.is_definition],
+  ] as const) {
+    const flag = el(
+      'span',
+      'xref-neighborhood-flag',
+      `${name}: ${String(value)}`,
+    )
+    flag.dataset.flag = name
+    flag.dataset.value = String(value)
+    flags.appendChild(flag)
+  }
+  row.appendChild(flags)
+  return row
+}
+
+function relationshipNeighborhoodPartialDetail(
+  response: RelationshipNeighborhoodResponse,
+): string {
+  const partial = response.partial
+  if (partial === null) return ''
+  if (partial.reason === 'node_budget') {
+    return `Node budget max_nodes=${response.max_nodes} reached before adding the next candidate node. Returned ${response.nodes.length} node(s) / ${response.edges.length} raw edge(s) are a bounded prefix; unreturned relationships are unknown and are not claimed absent.`
+  }
+  if (partial.reason === 'edge_budget') {
+    return `Edge budget max_edges=${response.max_edges} reached after returning ${response.edges.length} raw edge(s), with one unevaluated lookahead row. Returned edges are a bounded prefix; unreturned relationships are unknown and are not claimed absent.`
+  }
+  return `Output byte budget max_output_bytes=${response.max_output_bytes} reached at ${response.output_bytes} core byte(s) before adding the next candidate edge. Returned data is a bounded prefix; unreturned relationships are unknown and are not claimed absent.`
+}
+
+function renderRelationshipNeighborhoodResult(
+  panel: HTMLElement,
+  response: RelationshipNeighborhoodResponse,
+) {
+  const meta = panel.querySelector<HTMLElement>('.xref-neighborhood-meta')
+  if (meta) {
+    meta.textContent =
+      `Pinned snapshot ${response.snapshot_id} · root symbol ${response.root_symbol_id} · origin ${response.origin} · direction ${response.direction} · depth ${response.depth} · max_nodes ${response.max_nodes} · max_edges ${response.max_edges} · max_output_bytes ${response.max_output_bytes}`
+  }
+  const body = el('div', 'xref-neighborhood-result')
+  body.dataset.state = 'success'
+  body.dataset.snapshotId = response.snapshot_id
+  body.dataset.rootSymbolId = String(response.root_symbol_id)
+  body.dataset.origin = response.origin
+  body.dataset.direction = response.direction
+  body.dataset.depth = String(response.depth)
+  body.dataset.maxNodes = String(response.max_nodes)
+  body.dataset.maxEdges = String(response.max_edges)
+  body.dataset.maxOutputBytes = String(response.max_output_bytes)
+  body.dataset.outputBytes = String(response.output_bytes)
+  body.dataset.nodeCount = String(response.nodes.length)
+  body.dataset.edgeCount = String(response.edges.length)
+  body.dataset.partial = response.partial === null ? 'false' : 'true'
+  body.dataset.partialReason = response.partial?.reason ?? 'none'
+  body.dataset.complete = response.partial === null ? 'true' : 'false'
+  body.dataset.rootOnly = String(
+    response.nodes.length === 1 &&
+      response.nodes[0].symbol_id === response.root_symbol_id &&
+      response.nodes[0].depth === 0 &&
+      response.edges.length === 0,
+  )
+
+  body.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-summary',
+      `Bounded raw SCIP relationship evidence · snapshot ${response.snapshot_id} · root ${response.root_symbol_id} at depth 0 · origin ${response.origin} · direction ${response.direction} · depth ${response.depth} · ${response.nodes.length} node(s) · ${response.edges.length} raw edge(s) · ${response.partial === null ? 'complete' : `partial (${response.partial.reason})`} · output_bytes ${response.output_bytes} / max_output_bytes ${response.max_output_bytes}`,
+    ),
+  )
+  body.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-inference-note',
+      'This is raw stored SCIP producer evidence only, not a complete call graph and not inferred callers/callees/transitive edges. No source location, span, source jump, or cross-origin merge is claimed or rendered.',
+    ),
+  )
+
+  if (response.partial === null && response.edges.length === 0) {
+    const empty = el(
+      'div',
+      'xref-neighborhood-empty',
+      response.nodes.length === 1
+        ? `Complete zero-edge result: no stored ${response.direction} SCIP relationships for root symbol ${response.root_symbol_id} in origin ${response.origin} (root-only node at depth 0, 0 raw edges). An unknown origin or an origin with no stored edges also returns this complete root-only result; it is not a budget partial and not an error.`
+        : `Complete zero-edge result in origin ${response.origin}: no raw edges were returned (${response.nodes.length} node(s)). This is not a budget partial.`,
+    )
+    empty.dataset.state = 'complete_zero_edges'
+    empty.setAttribute('role', 'status')
+    body.appendChild(empty)
+  }
+
+  if (response.partial !== null) {
+    const partial = el('section', 'xref-neighborhood-partial')
+    partial.dataset.state = 'bounded_partial'
+    partial.dataset.reason = response.partial.reason
+    partial.dataset.expandedNodes = String(response.partial.expanded_nodes)
+    partial.dataset.unexpandedNodes = String(response.partial.unexpanded_nodes)
+    partial.setAttribute('role', 'status')
+    partial.appendChild(
+      el(
+        'div',
+        'xref-neighborhood-partial-title',
+        `Bounded partial (${response.partial.reason}) — not a complete result`,
+      ),
+    )
+    partial.appendChild(
+      el(
+        'div',
+        'xref-neighborhood-partial-detail',
+        relationshipNeighborhoodPartialDetail(response),
+      ),
+    )
+    partial.appendChild(
+      el(
+        'div',
+        'xref-neighborhood-partial-counters',
+        `partial.expanded_nodes: ${response.partial.expanded_nodes} · partial.unexpanded_nodes: ${response.partial.unexpanded_nodes} · work.expanded_nodes: ${response.work.expanded_nodes} · work.unexpanded_nodes: ${response.work.unexpanded_nodes}`,
+      ),
+    )
+    if (
+      response.nodes.length === 1 &&
+      response.edges.length === 0
+    ) {
+      const rootOnly = el(
+        'div',
+        'xref-neighborhood-root-only-partial',
+        `Bounded root-only partial: only root symbol ${response.root_symbol_id} at depth 0 is returned and ${response.partial.reason} stopped expansion (0 raw edges returned). This is NOT a complete zero-edge result and is distinct from an unknown-origin complete root-only result.`,
+      )
+      rootOnly.dataset.reason = response.partial.reason
+      partial.appendChild(rootOnly)
+    }
+    body.appendChild(partial)
+  } else {
+    const complete = el(
+      'div',
+      'xref-neighborhood-complete',
+      response.edges.length === 0
+        ? `Complete bounded search for the requested scope (origin ${response.origin}, direction ${response.direction}, depth ${response.depth}) with zero raw edges; still not a complete call graph.`
+        : `Complete bounded search for the requested scope (origin ${response.origin}, direction ${response.direction}, depth ${response.depth}) with ${response.nodes.length} node(s) and ${response.edges.length} raw edge(s); still not a complete call graph.`,
+    )
+    complete.dataset.state = 'complete'
+    complete.setAttribute('role', 'status')
+    body.appendChild(complete)
+  }
+
+  const nodesSection = el('section', 'xref-neighborhood-nodes-section')
+  nodesSection.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-nodes-heading',
+      `Nodes (${response.nodes.length}) · BFS discovery order · root first at depth 0`,
+    ),
+  )
+  const nodeList = el('ol', 'xref-neighborhood-nodes')
+  response.nodes.forEach((node, index) => {
+    const isRoot =
+      index === 0 &&
+      node.symbol_id === response.root_symbol_id &&
+      node.depth === 0
+    const row = el('li', 'xref-neighborhood-node')
+    row.dataset.symbolId = String(node.symbol_id)
+    row.dataset.depth = String(node.depth)
+    row.dataset.root = String(isRoot)
+    row.textContent = isRoot
+      ? `root · symbol ${node.symbol_id} · depth ${node.depth}`
+      : `symbol ${node.symbol_id} · depth ${node.depth}`
+    nodeList.appendChild(row)
+  })
+  nodesSection.appendChild(nodeList)
+  body.appendChild(nodesSection)
+
+  const edgesSection = el('section', 'xref-neighborhood-edges-section')
+  edgesSection.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-edges-heading',
+      `Raw edges (${response.edges.length}) · original source→target orientation preserved · ${response.direction} query`,
+    ),
+  )
+  if (response.edges.length === 0) {
+    const edgeEmpty = el(
+      'div',
+      response.partial === null
+        ? 'xref-neighborhood-edges-empty'
+        : 'xref-neighborhood-edges-empty xref-neighborhood-edges-empty-partial',
+      response.partial === null
+        ? 'No raw edges returned for this complete zero-edge result.'
+        : 'No raw edges were returned before the budget partial; this empty prefix does not claim relationships are absent.',
+    )
+    edgeEmpty.dataset.partial = String(response.partial !== null)
+    edgesSection.appendChild(edgeEmpty)
+  } else {
+    const edgeList = el('div', 'xref-neighborhood-edges')
+    for (const edge of response.edges) {
+      edgeList.appendChild(
+        renderRelationshipNeighborhoodEdge(edge, response),
+      )
+    }
+    edgesSection.appendChild(edgeList)
+  }
+  body.appendChild(edgesSection)
+
+  const workSection = el('section', 'xref-neighborhood-work')
+  workSection.dataset.algorithm = response.work.algorithm
+  workSection.appendChild(
+    el('div', 'xref-neighborhood-work-heading', 'Measured BFS work'),
+  )
+  const workFields: Array<
+    [keyof RelationshipNeighborhoodResponse['work'], string | number]
+  > = [
+    ['algorithm', response.work.algorithm],
+    ['expanded_nodes', response.work.expanded_nodes],
+    ['unexpanded_nodes', response.work.unexpanded_nodes],
+    ['adjacency_queries', response.work.adjacency_queries],
+    ['candidate_rows_read', response.work.candidate_rows_read],
+    ['candidate_rows_evaluated', response.work.candidate_rows_evaluated],
+    ['sqlite_vm_steps', response.work.sqlite_vm_steps],
+  ]
+  for (const [field, value] of workFields) {
+    const row = el(
+      'div',
+      `xref-neighborhood-work-field xref-neighborhood-work-${field}`,
+      `${field}: ${value}`,
+    )
+    row.dataset.field = field
+    row.dataset.value = String(value)
+    workSection.appendChild(row)
+  }
+  workSection.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-work-note',
+      'work.expanded_nodes/unexpanded_nodes echo the partial counters when partial is present; adjacency_queries, candidate_rows_read/evaluated and sqlite_vm_steps are measured BFS/SQLite work. Counts are bounded observations, not a total, and partial/work fields are rendered separately from the edge list.',
+    ),
+  )
+  body.appendChild(workSection)
+
+  const budgets = el(
+    'section',
+    'xref-neighborhood-budgets',
+    `output_bytes: ${response.output_bytes} · max_output_bytes: ${response.max_output_bytes} · max_nodes: ${response.max_nodes} · max_edges: ${response.max_edges}`,
+  )
+  budgets.dataset.outputBytes = String(response.output_bytes)
+  budgets.dataset.maxOutputBytes = String(response.max_output_bytes)
+  budgets.dataset.maxNodes = String(response.max_nodes)
+  budgets.dataset.maxEdges = String(response.max_edges)
+  body.appendChild(budgets)
+
+  panel.appendChild(body)
+}
+
+function renderRelationshipNeighborhoodError(
+  panel: HTMLElement,
+  error: unknown,
+  state: RelationshipNeighborhoodPanelState,
+) {
+  let status = 0
+  let code = 'request_failed'
+  let retryable = false
+  let kind: RelationshipNeighborhoodRequestError['kind'] = 'network'
+  let message = error instanceof Error ? error.message : String(error)
+  if (error instanceof RelationshipNeighborhoodRequestError) {
+    status = error.status
+    code = error.code
+    retryable = error.retryable
+    kind = error.kind
+    message = error.message
+  }
+  let title = 'Relationship neighborhood request failed'
+  let detail = 'No fallback, re-pin, or automatic retry was performed; the current file and symbol view are preserved.'
+  const classes = ['xref-neighborhood-error']
+  if (kind === 'non_json') {
+    const htmlFallback = code === 'relationship_neighborhood_html_fallback'
+    code = code || 'relationship_neighborhood_non_json'
+    title = htmlFallback
+      ? 'HTML fallback rejected'
+      : 'Non-JSON response rejected'
+    detail =
+      'Nothing was rendered as success; no fallback, re-pin, or cross-origin substitution was performed and the current file and symbol view are preserved.'
+    classes.push(
+      htmlFallback
+        ? 'xref-neighborhood-html-fallback'
+        : 'xref-neighborhood-non-json',
+    )
+  } else if (kind === 'response_mismatch') {
+    code = code || 'relationship_neighborhood_response_mismatch'
+    title = 'Response rejected'
+    detail =
+      'The response violated the closed 13-field/semantic contract; nothing was rendered as success, no edge/node was invented or dropped, and the current file and symbol view are preserved.'
+    classes.push('xref-neighborhood-response-mismatch')
+  } else if (code === 'snapshot_mismatch') {
+    status = 409
+    title = 'Snapshot mismatch'
+    detail = `No fallback to the current snapshot was performed (requested pin ${state.snapshot}); the current file and symbol view are preserved.`
+    classes.push('xref-neighborhood-snapshot-mismatch')
+  } else if (code === 'relationship_origin_index_missing') {
+    status = 409
+    title = 'Relationship origin index unavailable'
+    detail =
+      'The pinned snapshot lacks the required origin index; no slow scan, empty success, or fallback to another origin/snapshot was performed. The current file and symbol view are preserved.'
+    classes.push('xref-neighborhood-origin-index-missing')
+  } else if (status === 404 && code === 'not_found') {
+    title = 'Unknown symbol handle'
+    detail = `The handle is unknown in snapshot ${state.snapshot}; no name/current-snapshot fallback was performed and the current file and symbol view are preserved.`
+    classes.push('xref-neighborhood-not-found')
+  } else if (status === 400) {
+    title = 'Request rejected'
+    detail =
+      'The typed request was rejected without clamping or substitution; the current file and symbol view are preserved.'
+    classes.push('xref-neighborhood-bad-request')
+  } else if (status === 503 || code === 'busy') {
+    title = 'Server busy'
+    detail =
+      'The server is temporarily busy (retryable=true); this is not an empty or complete result. The current file and symbol view are preserved.'
+    classes.push('xref-neighborhood-busy')
+  } else if (status >= 500) {
+    classes.push('xref-neighborhood-typed-error')
+  } else if (kind === 'network') {
+    title = 'Relationship neighborhood network error'
+    classes.push('xref-neighborhood-network-error')
+  }
+  const body = el('div', 'xref-neighborhood-result')
+  body.dataset.state = 'error'
+  body.dataset.snapshotId = state.snapshot
+  body.dataset.symbolId = String(state.symbolId)
+  body.dataset.origin = state.origin
+  body.dataset.direction = state.direction
+  body.dataset.depth = String(state.depth)
+  body.dataset.errorCode = code
+  const box = el(
+    'div',
+    classes.join(' '),
+    `${title} (${status || 'network'} ${code}): ${message}. ${detail}`,
+  )
+  box.dataset.errorCode = code
+  box.dataset.httpStatus = String(status)
+  box.dataset.retryable = String(retryable)
+  box.dataset.symbolId = String(state.symbolId)
+  box.dataset.snapshotId = state.snapshot
+  box.dataset.origin = state.origin
+  box.dataset.direction = state.direction
+  box.dataset.depth = String(state.depth)
+  box.setAttribute('role', 'alert')
+  body.appendChild(box)
+  const retry = el(
+    'button',
+    'file-link xref-neighborhood-retry',
+    'Retry',
+  )
+  retry.type = 'button'
+  retry.setAttribute(
+    'aria-label',
+    'Retry bounded relationship neighborhood with the same pin, symbol, origin, direction and depth',
+  )
+  retry.onclick = () => {
+    if (
+      relationshipNeighborhoodPanel?.token !== state.token ||
+      relationshipNeighborhoodPanel.panel !== state.panel ||
+      !state.panel.isConnected ||
+      relationshipNeighborhoodCapability !== true ||
+      state.detail !== detailEpoch ||
+      state.epoch !== viewEpoch ||
+      snapshotId !== state.snapshot ||
+      currentPath !== state.path ||
+      relationshipNeighborhoodPanel.symbolId !== state.symbolId ||
+      relationshipNeighborhoodPanel.origin !== state.origin ||
+      relationshipNeighborhoodPanel.direction !== state.direction ||
+      relationshipNeighborhoodPanel.depth !== state.depth
+    ) {
+      return
+    }
+    void requestRelationshipNeighborhoodPanel(state)
+  }
+  body.appendChild(retry)
+  panel.appendChild(body)
+}
+
+interface RelationshipNeighborhoodFetchResult {
+  status: number
+  contentType: string
+  body: unknown
+  jsonParsed: boolean
+  htmlLike: boolean
+  parseError: string | null
+}
+
+async function fetchRelationshipNeighborhoodResponse(
+  url: string,
+): Promise<RelationshipNeighborhoodFetchResult> {
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}${url}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    })
+  } catch (error) {
+    throw new RelationshipNeighborhoodRequestError(
+      0,
+      'network_error',
+      error instanceof Error ? error.message : String(error),
+      false,
+      'network',
+    )
+  }
+  const text = await response.text()
+  const contentType = response.headers.get('content-type') ?? ''
+  let body: unknown = null
+  let jsonParsed = false
+  let parseError: string | null = null
+  if (text.trim().length > 0) {
+    try {
+      body = JSON.parse(text) as unknown
+      jsonParsed = true
+    } catch (error) {
+      parseError = error instanceof Error ? error.message : String(error)
+    }
+  } else {
+    parseError = 'empty response body'
+  }
+  const trimmed = text.trimStart().toLowerCase()
+  const htmlLike =
+    contentType.toLowerCase().includes('text/html') ||
+    trimmed.startsWith('<!doctype html') ||
+    trimmed.startsWith('<html')
+  return {
+    status: response.status,
+    contentType,
+    body,
+    jsonParsed,
+    htmlLike,
+    parseError,
+  }
+}
+
+async function requestRelationshipNeighborhoodPanel(
+  state: RelationshipNeighborhoodPanelState,
+) {
+  const {
+    token,
+    panel,
+    symbolId,
+    snapshot,
+    origin,
+    direction,
+    depth,
+    epoch,
+    detail,
+    path,
+  } = state
+  const isCurrent = () =>
+    relationshipNeighborhoodToken === token &&
+    relationshipNeighborhoodPanel?.token === token &&
+    relationshipNeighborhoodPanel.panel === panel &&
+    relationshipNeighborhoodPanel.symbolId === symbolId &&
+    relationshipNeighborhoodPanel.origin === origin &&
+    relationshipNeighborhoodPanel.direction === direction &&
+    relationshipNeighborhoodPanel.depth === depth &&
+    epoch === viewEpoch &&
+    detail === detailEpoch &&
+    snapshotId === snapshot &&
+    currentPath === path &&
+    relationshipNeighborhoodCapability === true &&
+    panel.isConnected
+  panel.querySelector('.xref-neighborhood-result')?.remove()
+  const oldLoading = panel.querySelector('.xref-neighborhood-loading')
+  if (oldLoading) oldLoading.remove()
+  const loading = el(
+    'div',
+    'loading xref-neighborhood-loading',
+    'Loading bounded relationship neighborhood…',
+  )
+  panel.appendChild(loading)
+  try {
+    const url =
+      `/api/v1/symbols/relationship-neighborhood?snapshot_id=${qs(snapshot)}` +
+      `&symbol_id=${String(symbolId)}&origin=${qs(origin)}` +
+      `&direction=${qs(direction)}&depth=${String(depth)}`
+    const fetched = await fetchRelationshipNeighborhoodResponse(url)
+    if (!isCurrent()) {
+      clearStaleRelationshipNeighborhoodRequest(state)
+      return
+    }
+    loading.remove()
+    if (!fetched.jsonParsed) {
+      const nonJsonCode = fetched.htmlLike
+        ? 'relationship_neighborhood_html_fallback'
+        : fetched.status >= 200 && fetched.status < 300
+          ? 'relationship_neighborhood_non_json'
+          : `http_${fetched.status}`
+      renderRelationshipNeighborhoodError(
+        panel,
+        new RelationshipNeighborhoodRequestError(
+          fetched.status,
+          nonJsonCode,
+          fetched.htmlLike
+            ? `expected JSON but received HTML (HTTP ${fetched.status}, ${fetched.contentType || 'unknown content type'})`
+            : `expected JSON response (HTTP ${fetched.status}, ${fetched.parseError ?? 'invalid JSON'})`,
+          false,
+          'non_json',
+        ),
+        state,
+      )
+      return
+    }
+    if (fetched.status < 200 || fetched.status >= 300) {
+      const errorBody =
+        fetched.body !== null &&
+        typeof fetched.body === 'object' &&
+        !Array.isArray(fetched.body)
+          ? (fetched.body as Record<string, unknown>)
+          : null
+      const responseCode =
+        errorBody && typeof errorBody.code === 'string' && errorBody.code.length > 0
+          ? errorBody.code
+          : `http_${fetched.status}`
+      const responseMessage =
+        errorBody && typeof errorBody.error === 'string' && errorBody.error.length > 0
+          ? errorBody.error
+          : `HTTP ${fetched.status}`
+      const responseRetryable =
+        errorBody && typeof errorBody.retryable === 'boolean'
+          ? errorBody.retryable
+          : fetched.status === 503
+      renderRelationshipNeighborhoodError(
+        panel,
+        new RelationshipNeighborhoodRequestError(
+          fetched.status,
+          responseCode,
+          responseMessage,
+          responseRetryable,
+          'http',
+        ),
+        state,
+      )
+      return
+    }
+    try {
+      const validated = validateRelationshipNeighborhoodResponse(fetched.body, {
+        snapshotId: snapshot,
+        symbolId,
+        origin,
+        direction,
+        depth,
+        maxNodes: RELATIONSHIP_NEIGHBORHOOD_MAX_NODES,
+        maxEdges: RELATIONSHIP_NEIGHBORHOOD_MAX_EDGES,
+        maxOutputBytes: RELATIONSHIP_NEIGHBORHOOD_MAX_OUTPUT_BYTES,
+      })
+      if (!isCurrent()) {
+        clearStaleRelationshipNeighborhoodRequest(state)
+        return
+      }
+      renderRelationshipNeighborhoodResult(panel, validated)
+    } catch (error) {
+      if (!isCurrent()) {
+        clearStaleRelationshipNeighborhoodRequest(state)
+        return
+      }
+      if (error instanceof RelationshipNeighborhoodResponseError) {
+        const mismatchCode =
+          error.code === 'snapshot_mismatch'
+            ? 'snapshot_mismatch'
+            : 'relationship_neighborhood_response_mismatch'
+        renderRelationshipNeighborhoodError(
+          panel,
+          new RelationshipNeighborhoodRequestError(
+            error.code === 'snapshot_mismatch' ? 409 : 502,
+            mismatchCode,
+            error.message,
+            false,
+            error.code === 'snapshot_mismatch' ? 'http' : 'response_mismatch',
+          ),
+          state,
+        )
+      } else {
+        renderRelationshipNeighborhoodError(
+          panel,
+          new RelationshipNeighborhoodRequestError(
+            502,
+            'relationship_neighborhood_response_mismatch',
+            error instanceof Error ? error.message : String(error),
+            false,
+            'response_mismatch',
+          ),
+          state,
+        )
+      }
+    }
+  } catch (error) {
+    if (!isCurrent()) {
+      clearStaleRelationshipNeighborhoodRequest(state)
+      return
+    }
+    loading.remove()
+    renderRelationshipNeighborhoodError(panel, error, state)
+  }
+}
+
+async function openRelationshipNeighborhoodPanel(
+  symbolId: number,
+  direction: RelationshipNeighborhoodDirection,
+  origin: string,
+  depth: 1 | 2,
+  entryButton: HTMLButtonElement,
+  detail: number,
+) {
+  if (
+    relationshipNeighborhoodCapability !== true ||
+    !Number.isSafeInteger(symbolId) ||
+    symbolId <= 0 ||
+    !snapshotId ||
+    currentPath === null ||
+    origin.length === 0 ||
+    origin.includes('\0') ||
+    (direction !== 'incoming' && direction !== 'outgoing') ||
+    (depth !== 1 && depth !== 2) ||
+    detail !== detailEpoch
+  ) {
+    return
+  }
+  // Duplicate explicit clicks for the same still-connected panel identity are
+  // deduped: one panel consumes exactly one GET. Changing a control, closing,
+  // or navigating away invalidates the panel, so a later explicit open gets a
+  // fresh identity/token and exactly one new request.
+  if (
+    relationshipNeighborhoodPanel &&
+    relationshipNeighborhoodPanel.panel.isConnected &&
+    relationshipNeighborhoodPanel.symbolId === symbolId &&
+    relationshipNeighborhoodPanel.snapshot === snapshotId &&
+    relationshipNeighborhoodPanel.origin === origin &&
+    relationshipNeighborhoodPanel.direction === direction &&
+    relationshipNeighborhoodPanel.depth === depth &&
+    relationshipNeighborhoodPanel.epoch === viewEpoch &&
+    relationshipNeighborhoodPanel.detail === detail &&
+    relationshipNeighborhoodPanel.path === currentPath
+  ) {
+    return
+  }
+  // Opening this panel supersedes single-hop/other previews; both relationship
+  // panels remain mutually exclusive while preserving independent ownership.
+  invalidateRefPreviewPanel()
+  invalidateRelationshipsPanel()
+  const snapshot = snapshotId
+  const path = currentPath
+  const epoch = viewEpoch
+  const token = ++relationshipNeighborhoodToken
+  xrefEl.querySelector('.xref-neighborhood-panel')?.remove()
+  const panel = el('div', 'xref-neighborhood-panel')
+  panel.dataset.symbolId = String(symbolId)
+  panel.dataset.snapshotId = snapshot
+  panel.dataset.origin = origin
+  panel.dataset.direction = direction
+  panel.dataset.depth = String(depth)
+  panel.setAttribute('role', 'region')
+  panel.setAttribute('aria-label', 'Bounded raw SCIP relationship neighborhood')
+  const state: RelationshipNeighborhoodPanelState = {
+    token,
+    symbolId,
+    snapshot,
+    origin,
+    direction,
+    depth,
+    epoch,
+    detail,
+    path,
+    entry: entryButton,
+    panel,
+  }
+  relationshipNeighborhoodPanel = state
+  const head = el('div', 'xref-neighborhood-head')
+  head.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-panel-title',
+      `Bounded raw SCIP relationship neighborhood · ${direction} · depth ${depth}`,
+    ),
+  )
+  const closeButton = el('button', 'xref-neighborhood-close', 'Close')
+  closeButton.type = 'button'
+  closeButton.setAttribute(
+    'aria-label',
+    'Close bounded relationship neighborhood panel',
+  )
+  closeButton.onclick = () => {
+    if (relationshipNeighborhoodPanel?.token !== token) return
+    relationshipNeighborhoodToken += 1
+    relationshipNeighborhoodPanel = null
+    panel.remove()
+    if (epoch === viewEpoch && entryButton.isConnected) entryButton.focus()
+  }
+  head.appendChild(closeButton)
+  panel.appendChild(head)
+  panel.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-note',
+      'Bounded raw stored SCIP producer evidence in one explicit origin; not a complete call graph and not inferred callers/callees/transitive edges. Edges keep stored source→target orientation and no nodes/edges are invented or dropped.',
+    ),
+  )
+  panel.appendChild(
+    el(
+      'div',
+      'xref-neighborhood-meta',
+      `Pinned snapshot ${snapshot} · root symbol ${symbolId} · origin ${origin} · direction ${direction} · depth ${depth} · max_nodes ${RELATIONSHIP_NEIGHBORHOOD_MAX_NODES} · max_edges ${RELATIONSHIP_NEIGHBORHOOD_MAX_EDGES} · max_output_bytes ${RELATIONSHIP_NEIGHBORHOOD_MAX_OUTPUT_BYTES}`,
+    ),
+  )
+  xrefEl.appendChild(panel)
+  await requestRelationshipNeighborhoodPanel(state)
 }
 
 function makeRefPreviewRetry(state: RefPreviewState): HTMLButtonElement {
@@ -19014,6 +20180,7 @@ function renderLocationHead(
     head.appendChild(searchAll)
   }
   appendRelationshipsEntry(head, target.symbol_id, detail)
+  appendRelationshipNeighborhoodEntry(head, target.symbol_id, detail)
   xrefEl.appendChild(head)
 }
 
@@ -19089,6 +20256,7 @@ function renderDefinitionChoices(target: Target, title: string, detail: number) 
     head.appendChild(row)
   }
   appendRelationshipsEntry(head, target.symbol_id, detail)
+  appendRelationshipNeighborhoodEntry(head, target.symbol_id, detail)
   xrefEl.appendChild(head)
 }
 
@@ -19189,6 +20357,7 @@ function renderXref(res: XrefResponse, detail: number) {
           invalidateRefPreviewPanel()
           xrefEl.replaceChildren()
           appendRelationshipsEntry(xrefEl, t.symbol_id, detail)
+          appendRelationshipNeighborhoodEntry(xrefEl, t.symbol_id, detail)
           void loadRefs(t.symbol_id, label, detail)
         }
       }
@@ -19265,6 +20434,7 @@ function renderXref(res: XrefResponse, detail: number) {
     head.appendChild(el('div', 'xref-target-loc', `external · ${t.scheme}:${t.raw_symbol}`))
   }
   appendRelationshipsEntry(head, t.symbol_id, detail)
+  appendRelationshipNeighborhoodEntry(head, t.symbol_id, detail)
   xrefEl.appendChild(head)
   if (res.refs_for != null) void loadRefs(res.refs_for, '', detail)
 }

@@ -3530,7 +3530,12 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   `RelationshipNeighborhoodSchemaContractTest`。MCP 薄适配
   `openxref_relationship_neighborhood`（#296）见 MCP 章节及
   `docs/relationship-neighborhood-http.md` 的 MCP sibling 一节，不改变本 HTTP 路由。
-  详见 `docs/relationship-neighborhood-http.md`。
+  Web 独立只读面板（#297）消费同一路由，`features.relationship_neighborhood` +
+  对应 endpoint + 5 个固定 bounded limits 三重门禁，显式 raw origin/direction/
+  depth 一次编码，闭集 13 字段与语义严格验证后 text-only 渲染 raw metadata/
+  partial/work，与 #129 单跳独立互斥；详见
+  `docs/web-relationship-neighborhood.md`。详见
+  `docs/relationship-neighborhood-http.md`。
 
 ## 5. `GET /api/v1/xref/spans`
 
