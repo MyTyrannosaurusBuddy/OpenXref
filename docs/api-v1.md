@@ -5002,16 +5002,19 @@ prefix（#91）或 #97 输入建议；无后端/新 API、自动补全、自动�
 Unicode 归一化，也不新增全表扫描、重排、SQL 元数据读取或磁盘索引。
 
 **请求**：必填 `snapshot_id`（必须等于当前已加载快照）与 `basename`（最后
-一个路径段的字面文件名），可选 `limit`（默认 20，上限 100）。
+一个路径段的字面文件名），可选 `limit`（默认 20，上限 100），#300 起可选
+显式 `mount` selector（缺省保持原未筛选路径与响应不变）。
 
-- **严格 query 白名单与一次编码**：只放行 `snapshot_id`、`basename`、`limit`；
-  key 与 value 都严格 percent-decode + 有效 UTF-8 校验，且只判定不写回
-  （由通用 extractor 对 `basename` 做唯一一次 URL 解码，不二次解码）。
-  未知/预算参数（含 percent-encoded key，如 `offset`、`cursor`、`prefix`、
-  `path`、`max_limit`）、重复 decoded key（含编码变体）、畸形 `%` 与非法 UTF-8
-  一律 typed `400 bad_request`。中文、空格、字面 `%`、`_`、`*` 由客户端编码
-  一次后按字面值匹配（例如字面 `%` 编为 `%25`，字面 `_` 可为 `_` 或 `%5F`，
-  `*` 不是通配符）；`basename` 中 `+` 经 form 解码为空格，字面 `+` 需 `%2B`。
+- **严格 query 白名单与一次编码**：只放行 `snapshot_id`、`basename`、`limit`
+  与显式可选 `mount`；key 与 value 都严格 percent-decode + 有效 UTF-8 校验，
+  且只判定不写回（由通用 extractor 对 `basename`/`mount` 做唯一一次 URL 解码，
+  不二次解码）。未知/预算参数（含 percent-encoded key，如 `offset`、`cursor`、
+  `prefix`、`path`、`max_limit`）、重复 decoded key（含编码变体）、畸形 `%` 与
+  非法 UTF-8 一律 typed `400 bad_request`。中文、空格、字面 `%`、`_`、`*` 由
+  客户端编码一次后按字面值匹配（例如字面 `%` 编为 `%25`，字面 `_` 可为 `_`
+  或 `%5F`，`*` 不是通配符）；`basename` 中 `+` 经 form 解码为空格，字面 `+`
+  需 `%2B`；`mount` 同样 raw `+`→空格、`%2B`→字面 `+`、`%25`→字面 `%`、
+  Unicode 百分号编码一次，无二次解码。
 - **必填/非法 basename 与 pin**：缺或空 `snapshot_id` 为 `400 bad_request`；
   `snapshot_id` 与当前已加载快照不一致（含旧 pin）为 `409 snapshot_mismatch`，
   绝不打开/切换 index、不回落 CURRENT 或请求 pin 指定代；请求不使用
@@ -5023,17 +5026,81 @@ Unicode 归一化，也不新增全表扫描、重排、SQL 元数据读取或�
   缺省为 `20`，`0`、`101`、非数字、空、`+1`（含 `%2B1`）、小数、负数、溢出
   和重复 key 都是 `400 bad_request`，**绝不 clamp**。
 
-**返回（200）**：仅以下 5 个顶层字段：
+**显式可选 `mount` selector（#300，仅 HTTP）**：
 
-- `snapshot_id`：实际已加载快照 pin；
-- `basename`：回显请求的字面 basename；
-- `limit`：生效 limit（默认 20 或请求值）；
-- `files[]`：按完整规范化路径字节序升序的精确同名条目，字段为
-  `{path, lang, size, mtime}`（与 `/api/v1/files`、`/api/v1/files/prefix`
-  条目形状一致，不暴露内部 `file_id`）；
-- `truncated`：当且仅当还存在至少第 K+1 个精确同名候选时为 `true`（#86 的
-  一次 lookahead 决定）；不返回 total、续页 cursor、complete 或内部诊断字段
-  `work`（`bucket_lookups`/`candidate_entries_accessed`/`path_comparisons`）。
+- `mount` 参数出现（包括空值、编码变体 `m%6Funt`）时，必须字面非空、是固定快照
+  `workspace_repositories.repositories[].mount` 中一个规范相对 mount 的精确身份；
+  仅一次 form/percent decode（`+`→空格、`%2B`→字面 `+`、`%25`→字面 `%`、
+  Unicode 百分号编码），不 trim、不做 Unicode 规范化或大小写重写、不解析
+  project name/glob/regex/子目录。合法空格、Unicode、NFC/NFD、`+`、字面 `%`
+  均可精确选择。
+- 现有 required exact `snapshot_id` 语义不变：缺/空 `snapshot_id` 仍为 400
+  `bad_request`；任何非空 wrong/padded/`CURRENT`/旧代 pin 为既有 409
+  `snapshot_mismatch`，且错 pin 优先于 mount selector 语义（即使 mount 为空、
+  非法、未知或 limit/basename 也非法）；不读 `CURRENT`、不跨代 fallback、不
+  静默忽略 `mount`、绝不把 scoped 请求降级为 unscoped。
+- 共享 HTTP core 直接调用 #278 `Searcher::file_basename_top_k_in_mount(
+  snapshot_id, mount, basename, Some(limit))`（非 HTTP 全局 Top-K 后置过滤），
+  不重排、不扫描全 bucket、不读源文件/Git/工作树、不新增磁盘格式或源内容读取。
+  校验顺序沿 #278：显式 pin → selector/catalog/selection → limit → basename；
+  空/非规范 mount、未知/未捕获 mount 与 catalog 错误先于 limit/basename 校验
+  （HTTP 原始 query 结构/重复/畸形编码错误仍按既有路由约定最先返回 400）。
+- typed 错误映射沿 #273 闭合 error envelope 与固定安全 message（不回显
+  selector、宿主路径或 manifest metadata 内部内容）：
+
+| 条件 | HTTP status | code |
+|---|---|---|
+| 未知/重复 decoded key（含编码变体）、畸形 percent/UTF-8、空/非规范 mount、缺/空 pin、limit/basename 非法 | 400 | `bad_request` |
+| 未知 mount 或 mount 不在捕获的 `selected_mounts` 内 | 404 | `not_found` |
+| 快照无显式 workspace mount catalog（普通单仓/legacy/unknown） | 409 | `mount_search_catalog_unavailable` |
+| catalog/selection 元数据畸形/不支持/无法安全判断归属 | 409 | `mount_search_catalog_unsupported` |
+| 显式 `snapshot_id` 非空但不精确匹配（含 `CURRENT`/旧代/padded） | 409 | `snapshot_mismatch` |
+
+  空/非规范 mount 的固定 message 为 `mount selector must be a non-empty
+  normalized workspace-relative mount identity`；catalog unavailable/unsupported
+  的固定 message/status/code 与 `GET /api/v1/search?mount=` 相同（#273 口径）；
+  catalog 不可用/不支持/未知/未捕获的 typed 错误只携带实际 selector binary
+  search probe 计数（在库层 typed error/内部字段，不写入 HTTP error envelope）。
+- 默认 router 与既有 opt-in retained 固定代 adapter 共用同一
+  `V1FilesBasename`/`validate_files_basename_query_parameters`/
+  `v1_files_basename_in` 与共享固定读者/lease/admission/error/status 语义；
+  retained 仍只选择驻留固定 generation（错误 pin 409 `snapshot_mismatch` 在
+  admission 前拒绝，不冷加载/不回落 default/不读 `CURRENT`）。未启用/旧服务
+  不新增 capability 位：`features.file_basename_top_k=true`、
+  `basename_limit_default/max`、默认 35 endpoints / 33 features / 76 limits
+  保持不变；旧 server 不支持 `mount` 时仍按严格白名单拒绝，客户端应按该能力/
+  接口契约使用，不假定旧进程支持。
+
+**返回（200）**：
+
+- **未带 `mount`（默认路径，schema 完全不变）**：仅以下 5 个顶层字段：
+  - `snapshot_id`：实际已加载快照 pin；
+  - `basename`：回显请求的字面 basename；
+  - `limit`：生效 limit（默认 20 或请求值）；
+  - `files[]`：按完整规范化路径字节序升序的精确同名条目，字段为
+    `{path, lang, size, mtime}`（与 `/api/v1/files`、`/api/v1/files/prefix`
+    条目形状一致，不暴露内部 `file_id`）；
+  - `truncated`：当且仅当还存在至少第 K+1 个精确同名候选时为 `true`（#86 的
+    一次 lookahead 决定）；不返回 total、续页 cursor、complete 或内部诊断字段
+    `work`（`bucket_lookups`/`candidate_entries_accessed`/`path_comparisons`）。
+- **显式 `mount`（#300 opt-in 契约）**：闭合 7 顶层字段
+  `snapshot_id`、`mount`、`basename`、`limit`、`files`、`truncated`、`work`：
+  - `snapshot_id`、`basename`、`limit`、`files[]`、`truncated` 语义同上（仅
+    mount-owned 候选；`truncated` 由单个 scoped K+1 lookahead 决定）；
+  - `mount`：回显请求的精确 canonical mount 字面值（不 trim/不归一化）；
+  - `work`：直接透传 #278 `BasenameMountTopKWork` 的闭合 8 字段（HTTP 不重新
+    计算）：`algorithm="sorted_basename_mount_bucket_lookup"`、
+    `selector_validation_probes`（真实 mount identity binary-search 比较次数，
+    成功查询 >=1；full catalog 至多 `floor(log2 M)+1`，显式 capture selection
+    为 selected+catalog 两次搜索之和）、`mount_scope_lookups=1`（含 no-hit）、
+    `bucket_lookups=1`（含 no-hit）、`ownership_checks=0`（ownership 在加载期
+    一次性解析）、`candidate_entries_accessed`（实际读取 scoped 行数，含单个
+    K+1 lookahead，恒 `<= limit+1`；`truncated=true` 时恰为 `limit+1`，
+    `truncated=false` 时等于 `entries_returned`）、`path_comparisons=0`（scoped
+    bucket 加载期预排序）、`entries_returned=len(files)`。不返回 `file_id`、
+    total、cursor/next_cursor、complete；即使 global unscoped Top-K 全被其他
+    mount 占满，scoped 仍返回该 mount 的真实 Top-K。
+  - 不宣称 Android17 性能结论：真实 Android17 #280 原产物测量仍阻断。
 
 **HTTP 方法语义**：本路由只接受 `GET`；`HEAD` 被显式拒绝为
 `405 Method Not Allowed` + `Allow: GET`，且响应体为空、不执行 query 参数
@@ -5042,7 +5109,8 @@ Unicode 归一化，也不新增全表扫描、重排、SQL 元数据读取或�
 
 **Capabilities**：`endpoints` 包含 `/api/v1/files/basename`，
 `features.file_basename_top_k=true`，`limits.basename_limit_default=20`、
-`limits.basename_limit_max=100`。
+`limits.basename_limit_max=100`；#300 不新增 capability feature/limit key，
+默认 35 endpoints / 33 features / 76 limits 不变，旧 HTTP 能力保持诚实。
 
 **Web 显式「精确文件名」模式（#88，`web/src/main.ts` / `style.css` / `index.html`）**：
 仅在 `capabilities.features.file_basename_top_k === true` 时启用并显示下拉选项；
@@ -5114,6 +5182,40 @@ Full/File path `page_file_` 105 文件 offset=100 分页回归；真实 pinned �
   `cargo test -p xref-server --test file_basename -- --nocapture` 与
   `cargo test -p xref-cli --test file_basename_serve -- --nocapture`。
 
+**显式 mount 测试（#300）**：`crates/xref-server/tests/file_basename_mount.rs`
+3 项：
+- 真实 `.repo` 多 mount Git A/B 固定 SHA（同名 project、父 `a`/嵌套 `a/tools`/
+  近邻 `a2`/NFC `z café+100% 空格`/NFD `z cafe\u{0301}+50% 空格`）实际 TCP
+  default router + 独立 raw `git ls-tree -r --long --full-tree` 路径/size
+  oracle + #278 `BasenameMountTopKWork` 逐字段 oracle/独立 binary-search probe
+  上界，覆盖 global unscoped K=20 全在 `a` 而 scoped 目标 K 正确、default/1/20/
+  100 与恰 K/K+1/no-hit/leading zeros、每 mount 隔离、case/NFC/NFD/空格/`+`/
+  `%`/`_`/`*` 字面 basename、一次解码 raw form/encoded key/双编码负控、A/B pin
+  隔离与 `CURRENT` tombstone/脏工作树不漂移、subset 选中/未选/未知/unsupported/
+  plain catalog 的 404/409 固定安全错误、错 pin 409 优先于 selector 与 limit/
+  basename、重复/畸形/非法参数 400、HEAD 405+Allow GET 空 body/其它方法 405、
+  legacy files/prefix/basename-prefix/capabilities 回归；响应闭集 7 字段与
+  未 scope 5 字段 schema 不变。
+- default/opt-in retained 固定代 adapter 同代逐字节 parity（A/B、mount、K 与
+  basename）与负控（缺/空/dup/畸形 query 在 retained admission 前 400/409 零
+  execution/queue；驻留 invalid/unknown mount 与 default 同 body parity；plain
+  retained catalog unavailable 409；HEAD 405 零 admission；history sessions=0）。
+- 合成 10,000 与 100,000 metadata（明确 synthetic SQLite rows 非真实 Git 全树）
+  高重名 `shared.c`（其他 mount 预先填满 global K）实际 TCP query work 证明
+  10k/100k 的 `candidate_entries_accessed` 对 K=1/20/100 恒为 `2/21/101`
+  （`<= K+1`）、`mount_scope_lookups=1`、`bucket_lookups=1`、`ownership_checks=0`、
+  `path_comparisons=0`、`entries_returned=K`、真实 `selector_validation_probes=1`
+  且两规模 work 完全相同；不声称也不外推 Android17 #280 性能（真实原产物阻断
+  不变）。复现：`cargo test -p xref-server --test file_basename_mount -- --nocapture`。
+- `tools/test_api_v1_schema.py` 新增 `FileBasenameMountSchemaContractTest`（新
+  Draft 2020-12 schema/helper 正负控/OpenAPI 契约，无 binary 可跑）与
+  `FileBasenameMountHttpSchemaTest`（真实 `.repo` 多 mount + 实际 `xref serve`
+  TCP A/B/subset/plain/unsupported、SQLite files-row + raw Git path/size +
+  独立 binary-search probe oracle、独立 `check_file_basename_mount_data_semantics`
+  正负控、global K 负控、一次性编码/错误/pin 优先级/legacy/capabilities 回归）。
+  复现：`XREF_BIN=... python tools/test_api_v1_schema.py
+  FileBasenameMountSchemaContractTest FileBasenameMountHttpSchemaTest -v`。
+
 **机器可验契约（#229）**：既有 `GET /api/v1/files/basename` 的已实现行为
 formalize 于 `docs/api/openapi-v1.yaml`（`operationId=getFilesBasename`，
 OpenAPI 路径集 25→26，仅补既有路径，不改默认 HTTP 语义/生产 Rust/CLI/MCP/Web/
@@ -5175,6 +5277,23 @@ pin 200、空格包裹/纯空白 pin 409、空 pin 400、双重编码 literal `%
 docs/schema/Python tests，无生产行为变化。复现：
 `XREF_BIN=target/release/xref python3 tools/test_api_v1_schema.py
 FileBasenameContractHttpSchemaTest -v`。
+
+**显式 mount 机器可验契约（#300）**：未 scope 成功响应仍由
+`docs/api/schemas/file-basename-response.schema.json`（闭集 5 字段）验证；显式
+`mount` 成功响应由新 `docs/api/schemas/file-basename-mount-response.schema.json`
+（闭集 7 字段 `snapshot_id,mount,basename,limit,files,truncated,work`，`work`
+闭集 8 字段直接透传 #278）验证；`docs/api/openapi-v1.yaml` 的
+`GET /api/v1/files/basename` 200 为上述两 schema 的 `oneOf`，参数新增可选
+`mount`（`type:string,minLength:1`），404 `not_found` 与 409
+`snapshot_mismatch/mount_search_catalog_unavailable/mount_search_catalog_unsupported`
+沿 #273 固定安全 envelope；不新增 capability feature/limit key（仍 35 endpoints/
+33 features/76 limits）。`tools/test_api_v1_schema.py` 的
+`check_file_basename_mount_data_semantics` 独立验证 mount 路径/UTF-8 字节/
+字面回显/owner、闭集 7/8 字段、`candidate_entries_accessed` 恰 K+1/len 关系、
+独立 binary-search `selector_validation_probes` oracle 与可选 catalog/selection
+所有权；无 oracle 时不认证 SQLite/Git provenance。`FileBasenameMountSchemaContractTest`
+与 `FileBasenameMountHttpSchemaTest` 及 Rust `file_basename_mount.rs` 的覆盖见
+上文测试段；不宣称 Android17 #280 性能结论。
 
 ## 8.3 `GET /api/v1/files/basename-prefix`（#90 basename 前缀 Top-K）
 

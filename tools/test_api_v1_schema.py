@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 import urllib.error
 import urllib.parse
@@ -95,6 +96,7 @@ SCHEMAS = {
     "symbol_details": load_schema("symbol-details-response.schema.json"),
     "relationship_neighborhood": load_schema("relationship-neighborhood-response.schema.json"),
     "file_basename": load_schema("file-basename-response.schema.json"),
+    "file_basename_mount": load_schema("file-basename-mount-response.schema.json"),
     "file_basename_prefix": load_schema("file-basename-prefix-response.schema.json"),
     "file_diff": load_schema("file-diff-response.schema.json"),
     "mount_file_diff": load_schema("mount-file-diff-response.schema.json"),
@@ -51307,6 +51309,228 @@ def check_file_basename_data_semantics(
         )
 
 
+FILE_BASENAME_MOUNT_CONTRACT_FIELDS = frozenset(
+    {"snapshot_id", "mount", "basename", "limit", "files", "truncated", "work"}
+)
+FILE_BASENAME_MOUNT_WORK_FIELDS = frozenset(
+    {
+        "algorithm",
+        "selector_validation_probes",
+        "mount_scope_lookups",
+        "bucket_lookups",
+        "ownership_checks",
+        "candidate_entries_accessed",
+        "path_comparisons",
+        "entries_returned",
+    }
+)
+FILE_BASENAME_MOUNT_WORK_FIXED = {
+    "algorithm": "sorted_basename_mount_bucket_lookup",
+    "mount_scope_lookups": 1,
+    "bucket_lookups": 1,
+    "ownership_checks": 0,
+    "path_comparisons": 0,
+}
+
+
+def _file_basename_mount_is_valid(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if len(encoded) > FILE_BASENAME_CONTRACT_MAX_BYTES:
+        return False
+    if ":" in value or "\\" in value or value.startswith("/"):
+        return False
+    if any(unicodedata.category(ch) == "Cc" for ch in value):
+        return False
+    parts = value.split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _file_basename_mount_owner(path: str, sorted_mounts: list[str]) -> str | None:
+    best: str | None = None
+    best_len = -1
+    for mount in sorted_mounts:
+        if path == mount or path.startswith(mount + "/"):
+            size = len(mount.encode("utf-8"))
+            if size > best_len:
+                best = mount
+                best_len = size
+    return best
+
+
+def _mount_identity_binary_search_probes(sorted_mounts: list[str], target: str) -> tuple[bool, int]:
+    lo = 0
+    hi = len(sorted_mounts)
+    probes = 0
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        probes += 1
+        current = sorted_mounts[mid]
+        if current < target:
+            lo = mid + 1
+        elif current > target:
+            hi = mid
+        else:
+            return True, probes
+    return False, probes
+
+
+def check_file_basename_mount_data_semantics(
+    payload: object,
+    *,
+    expected_snapshot_id: str | None = None,
+    requested_snapshot_id: object = FILE_BASENAME_CONTRACT_UNSET,
+    expected_mount: object = FILE_BASENAME_CONTRACT_UNSET,
+    requested_mount: object = FILE_BASENAME_CONTRACT_UNSET,
+    expected_basename: object = FILE_BASENAME_CONTRACT_UNSET,
+    requested_basename: object = FILE_BASENAME_CONTRACT_UNSET,
+    expected_limit: int | None = None,
+    expected_files: list | None = None,
+    expected_truncated: bool | None = None,
+    catalog_mounts: list[str] | None = None,
+    selected_mounts: list[str] | None = None,
+    expected_work: dict | None = None,
+) -> None:
+    """Independent semantic checker for explicit-mount GET files/basename (#300)."""
+    if not isinstance(payload, dict):
+        raise AssertionError("file basename mount payload must be an object")
+    if set(payload) != FILE_BASENAME_MOUNT_CONTRACT_FIELDS:
+        raise AssertionError(
+            f"file basename mount top-level fields mismatch: missing={sorted(FILE_BASENAME_MOUNT_CONTRACT_FIELDS - set(payload))} extra={sorted(set(payload) - FILE_BASENAME_MOUNT_CONTRACT_FIELDS)}"
+        )
+    mount = payload["mount"]
+    if not isinstance(mount, str):
+        raise AssertionError(f"file basename mount must be a string: {mount!r}")
+    try:
+        mount_bytes = mount.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise AssertionError(
+            f"file basename mount must be valid UTF-8 encodable text: {mount!r}"
+        ) from exc
+    if not _file_basename_mount_is_valid(mount):
+        raise AssertionError(
+            f"file basename mount must be a non-empty normalized workspace-relative mount identity (no leading/trailing/empty/. /.. segments, backslash, colon, NUL/control, <=4096 UTF-8 bytes): {mount!r}"
+        )
+    if len(mount_bytes) > FILE_BASENAME_CONTRACT_MAX_BYTES:
+        raise AssertionError(
+            f"file basename mount exceeds {FILE_BASENAME_CONTRACT_MAX_BYTES} UTF-8 bytes"
+        )
+    if expected_mount is not FILE_BASENAME_CONTRACT_UNSET:
+        if not isinstance(expected_mount, str) or mount != expected_mount:
+            raise AssertionError(
+                f"file basename mount {mount!r} != expected {expected_mount!r}"
+            )
+    if requested_mount is not FILE_BASENAME_CONTRACT_UNSET:
+        if not isinstance(requested_mount, str) or not requested_mount:
+            raise AssertionError(
+                f"requested file basename mount must be a non-empty string: {requested_mount!r}"
+            )
+        if mount != requested_mount:
+            raise AssertionError(
+                f"file basename mount echo {mount!r} != raw requested mount {requested_mount!r} (byte-literal, no trim/case/normalization)"
+            )
+    unscoped = {key: payload[key] for key in FILE_BASENAME_CONTRACT_FIELDS}
+    check_file_basename_data_semantics(
+        unscoped,
+        expected_snapshot_id=expected_snapshot_id,
+        requested_snapshot_id=requested_snapshot_id,
+        expected_basename=expected_basename,
+        requested_basename=requested_basename,
+        expected_limit=expected_limit,
+        expected_files=expected_files,
+        expected_truncated=expected_truncated,
+    )
+    limit = payload["limit"]
+    files = payload["files"]
+    truncated = payload["truncated"]
+    work = payload["work"]
+    if not isinstance(work, dict) or set(work) != FILE_BASENAME_MOUNT_WORK_FIELDS:
+        raise AssertionError(
+            f"file basename mount work must be a closed eight-field object: {work!r}"
+        )
+    for key, expected in FILE_BASENAME_MOUNT_WORK_FIXED.items():
+        if work[key] != expected:
+            raise AssertionError(
+                f"file basename mount work.{key} must be {expected!r}: {work[key]!r}"
+            )
+    for key in (
+        "selector_validation_probes",
+        "candidate_entries_accessed",
+        "entries_returned",
+    ):
+        value = work[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise AssertionError(
+                f"file basename mount work.{key} must be a non-negative integer: {value!r}"
+            )
+    if work["selector_validation_probes"] < 1:
+        raise AssertionError(
+            "file basename mount work.selector_validation_probes must be a real positive probe count on success"
+        )
+    if work["entries_returned"] != len(files):
+        raise AssertionError(
+            f"file basename mount work.entries_returned {work['entries_returned']} != len(files) {len(files)}"
+        )
+    expected_accessed = limit + 1 if truncated else len(files)
+    if work["candidate_entries_accessed"] != expected_accessed:
+        raise AssertionError(
+            f"file basename mount work.candidate_entries_accessed {work['candidate_entries_accessed']} != {expected_accessed} (truncated={truncated}, len(files)={len(files)}, limit={limit})"
+        )
+    if work["candidate_entries_accessed"] > limit + 1:
+        raise AssertionError(
+            f"file basename mount work.candidate_entries_accessed exceeds limit+1: {work['candidate_entries_accessed']} > {limit + 1}"
+        )
+    if expected_work is not None:
+        for key, expected in expected_work.items():
+            if key not in work or work[key] != expected:
+                raise AssertionError(
+                    f"file basename mount work.{key} {work.get(key)!r} != expected {expected!r}"
+                )
+    if catalog_mounts is not None:
+        sorted_catalog = sorted(catalog_mounts)
+        if mount not in sorted_catalog:
+            raise AssertionError(
+                f"file basename mount {mount!r} not in catalog {sorted_catalog!r}"
+            )
+        probes = 0
+        if selected_mounts is not None:
+            found, count = _mount_identity_binary_search_probes(
+                sorted(selected_mounts), mount
+            )
+            if not found:
+                raise AssertionError(
+                    f"file basename mount {mount!r} not in captured selection {selected_mounts!r}"
+                )
+            probes += count
+        found, count = _mount_identity_binary_search_probes(sorted_catalog, mount)
+        if not found:
+            raise AssertionError(
+                f"file basename mount {mount!r} not in catalog {sorted_catalog!r}"
+            )
+        probes += count
+        if work["selector_validation_probes"] != probes:
+            raise AssertionError(
+                f"file basename mount selector_validation_probes {work['selector_validation_probes']} != independent binary-search oracle {probes}"
+            )
+        for index, entry in enumerate(files):
+            owner = _file_basename_mount_owner(entry["path"], sorted_catalog)
+            if owner != mount:
+                raise AssertionError(
+                    f"file basename mount files[{index}].path {entry['path']!r} owner {owner!r} != echoed mount {mount!r}"
+                )
+    else:
+        for index, entry in enumerate(files):
+            path = entry["path"]
+            if path != mount and not path.startswith(mount + "/"):
+                raise AssertionError(
+                    f"file basename mount files[{index}].path {path!r} is not under echoed mount {mount!r} at a segment boundary"
+                )
+
+
 FILE_BASENAME_PREFIX_CONTRACT_FIELDS = frozenset(
     {"snapshot_id", "prefix", "limit", "files", "truncated"}
 )
@@ -53289,6 +53513,314 @@ def check_relationship_neighborhood_data_semantics(
                 raise AssertionError(
                     f"relationship neighborhood work.{key} {work.get(key)!r} != expected {expected!r}"
                 )
+
+
+class FileBasenameMountSchemaContractTest(unittest.TestCase):
+    """Schema/helper/OpenAPI contract for explicit-mount GET files/basename (#300)."""
+
+    @staticmethod
+    def _sample() -> dict:
+        return {
+            "snapshot_id": "gen-a",
+            "mount": "z café+100% 空格",
+            "basename": "dup.c",
+            "limit": 20,
+            "files": [
+                {
+                    "path": "z café+100% 空格/src/dup.c",
+                    "lang": "c",
+                    "size": 5,
+                    "mtime": 1700000000000,
+                }
+            ],
+            "truncated": False,
+            "work": {
+                "algorithm": "sorted_basename_mount_bucket_lookup",
+                "selector_validation_probes": 1,
+                "mount_scope_lookups": 1,
+                "bucket_lookups": 1,
+                "ownership_checks": 0,
+                "candidate_entries_accessed": 1,
+                "path_comparisons": 0,
+                "entries_returned": 1,
+            },
+        }
+
+    def test_file_basename_mount_schema_positive_and_negative_controls(self) -> None:
+        schema = SCHEMAS["file_basename_mount"]
+        self.assertEqual(
+            schema["$id"],
+            "https://openxref.local/api/v1/file-basename-mount-response.schema.json",
+        )
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(
+            set(schema["required"]), set(FILE_BASENAME_MOUNT_CONTRACT_FIELDS)
+        )
+        self.assertEqual(set(schema["properties"]), set(FILE_BASENAME_MOUNT_CONTRACT_FIELDS))
+        work_schema = schema["properties"]["work"]
+        self.assertFalse(work_schema["additionalProperties"])
+        self.assertEqual(
+            set(work_schema["required"]), set(FILE_BASENAME_MOUNT_WORK_FIELDS)
+        )
+        self.assertEqual(
+            work_schema["properties"]["algorithm"]["const"],
+            "sorted_basename_mount_bucket_lookup",
+        )
+        self.assertEqual(work_schema["properties"]["mount_scope_lookups"]["const"], 1)
+        self.assertEqual(work_schema["properties"]["bucket_lookups"]["const"], 1)
+        self.assertEqual(work_schema["properties"]["ownership_checks"]["const"], 0)
+        self.assertEqual(work_schema["properties"]["path_comparisons"]["const"], 0)
+        self.assertEqual(
+            work_schema["properties"]["selector_validation_probes"]["minimum"], 1
+        )
+        mount_pattern = re.compile(schema["properties"]["mount"]["pattern"])
+        for valid in (
+            "a",
+            "a/tools",
+            "a2",
+            "z café+100% 空格",
+            "z cafe\u0301+50% 空格",
+            "vendor dir+50% 空格",
+            " leading-space",
+            ".hidden/x",
+        ):
+            self.assertIsNotNone(mount_pattern.search(valid), valid)
+        for invalid in (
+            "",
+            "/a",
+            "a/",
+            "a//tools",
+            "./a",
+            "a/../b",
+            "a/..",
+            "a\\tools",
+            "a:b",
+            "a\x00b",
+            "a\nb",
+            "a\x7fb",
+            "a\u0085b",
+        ):
+            self.assertIsNone(mount_pattern.search(invalid), invalid)
+        sample = self._sample()
+        validate("file_basename_mount", sample)
+        validate("file_basename", {
+            key: sample[key]
+            for key in ("snapshot_id", "basename", "limit", "files", "truncated")
+        })
+        self.assertTrue(
+            list(VALIDATORS["file_basename"].iter_errors(sample)),
+            "unscoped schema must reject explicit-mount mount/work fields",
+        )
+        unscoped = {
+            key: sample[key]
+            for key in ("snapshot_id", "basename", "limit", "files", "truncated")
+        }
+        self.assertTrue(
+            list(VALIDATORS["file_basename_mount"].iter_errors(unscoped)),
+            "mount schema must reject unscoped five-field responses",
+        )
+
+        wrong_const = self._sample()
+        wrong_const["work"]["algorithm"] = "sorted_basename_bucket_lookup"
+        self.assertTrue(
+            list(VALIDATORS["file_basename_mount"].iter_errors(wrong_const))
+        )
+        for mutate in (
+            lambda p: p.update({"mount": ""}),
+            lambda p: p.update({"mount": "/a"}),
+            lambda p: p.update({"mount": "a/"}),
+            lambda p: p.update({"mount": "a//tools"}),
+            lambda p: p.update({"mount": "./a"}),
+            lambda p: p.update({"mount": "a/../b"}),
+            lambda p: p.update({"mount": "a\\tools"}),
+            lambda p: p.update({"mount": "a:b"}),
+            lambda p: p.update({"mount": "a\nb"}),
+            lambda p: p.update({"extra": 1}),
+            lambda p: p["work"].update({"extra": 1}),
+            lambda p: p["work"].update({"selector_validation_probes": 0}),
+            lambda p: p["work"].update({"mount_scope_lookups": 0}),
+            lambda p: p["work"].update({"bucket_lookups": 2}),
+            lambda p: p["work"].update({"ownership_checks": 1}),
+            lambda p: p["work"].update({"path_comparisons": 1}),
+        ):
+            bad = copy.deepcopy(self._sample())
+            mutate(bad)
+            with self.subTest(bad=bad):
+                self.assertTrue(list(VALIDATORS["file_basename_mount"].iter_errors(bad)))
+
+        catalog = ["a", "z café+100% 空格"]
+        check_file_basename_mount_data_semantics(
+            sample,
+            expected_snapshot_id="gen-a",
+            requested_snapshot_id="gen-a",
+            expected_mount="z café+100% 空格",
+            requested_mount="z café+100% 空格",
+            expected_basename="dup.c",
+            requested_basename="dup.c",
+            expected_limit=20,
+            expected_files=sample["files"],
+            expected_truncated=False,
+            catalog_mounts=catalog,
+        )
+        # Each helper rejection below is a schema-legal payload.
+        for label, mutate in (
+            ("missing work", lambda p: p.pop("work")),
+            ("extra top field", lambda p: p.update({"extra": 1})),
+            ("extra work field", lambda p: p["work"].update({"extra": 1})),
+            ("empty mount", lambda p: p.update({"mount": ""})),
+            ("absolute mount", lambda p: p.update({"mount": "/a"})),
+            ("trailing slash mount", lambda p: p.update({"mount": "a/"})),
+            ("dot segment mount", lambda p: p.update({"mount": "./a"})),
+            ("colon mount", lambda p: p.update({"mount": "a:b"})),
+            ("backslash mount", lambda p: p.update({"mount": "a\\b"})),
+            ("control mount", lambda p: p.update({"mount": "a\nb"})),
+            (
+                "oversized mount utf8 bytes",
+                lambda p: p.update({"mount": "\u4e2d" * 1366}),
+            ),
+            ("mount expected mismatch", lambda p: p.update({"mount": "a"})),
+            (
+                "requested mount mismatch",
+                lambda p: p.update({"mount": "a"}),
+            ),
+            ("algorithm", lambda p: p["work"].update({"algorithm": "x"})),
+            ("mount scope lookups", lambda p: p["work"].update({"mount_scope_lookups": 0})),
+            ("bucket lookups", lambda p: p["work"].update({"bucket_lookups": 0})),
+            ("ownership checks", lambda p: p["work"].update({"ownership_checks": 1})),
+            ("path comparisons", lambda p: p["work"].update({"path_comparisons": 1})),
+            ("probe zero", lambda p: p["work"].update({"selector_validation_probes": 0})),
+            ("probe mismatch", lambda p: p["work"].update({"selector_validation_probes": 2})),
+            (
+                "entries returned mismatch",
+                lambda p: p["work"].update({"entries_returned": 0}),
+            ),
+            (
+                "candidate access too high",
+                lambda p: p["work"].update({"candidate_entries_accessed": 22}),
+            ),
+            (
+                "candidate access mismatch exact K",
+                lambda p: p["work"].update({"candidate_entries_accessed": 0}),
+            ),
+            (
+                "file outside mount",
+                lambda p: p["files"][0].update(
+                    {"path": "a/src/dup.c"}
+                ),
+            ),
+            (
+                "truncated candidate lookahead mismatch",
+                lambda p: p.update(
+                    {
+                        "truncated": True,
+                        "limit": 1,
+                        "work": {
+                            **p["work"],
+                            "candidate_entries_accessed": 1,
+                            "entries_returned": 1,
+                        },
+                    }
+                ),
+            ),
+        ):
+            bad = copy.deepcopy(sample)
+            mutate(bad)
+            kwargs = {
+                "catalog_mounts": catalog,
+            }
+            if label == "requested mount mismatch":
+                kwargs["requested_mount"] = "z café+100% 空格"
+            if label == "mount expected mismatch":
+                kwargs["expected_mount"] = "z café+100% 空格"
+            with self.subTest(helper_negative=label):
+                with self.assertRaises(AssertionError):
+                    check_file_basename_mount_data_semantics(bad, **kwargs)
+        # Nested catalog owner is longest-segment-boundary ownership.
+        nested = copy.deepcopy(sample)
+        nested["mount"] = "a"
+        nested["work"]["selector_validation_probes"] = 1
+        nested["files"][0]["path"] = "a/tools/src/dup.c"
+        with self.assertRaises(AssertionError):
+            check_file_basename_mount_data_semantics(
+                nested,
+                expected_files=nested["files"],
+                expected_truncated=False,
+                catalog_mounts=["a", "a/tools"],
+            )
+        # Positive nested-owned response and explicit selection probe oracle.
+        selected = copy.deepcopy(sample)
+        selected["mount"] = "a/tools"
+        selected["work"]["selector_validation_probes"] = 2
+        selected["files"][0]["path"] = "a/tools/src/dup.c"
+        check_file_basename_mount_data_semantics(
+            selected,
+            expected_files=selected["files"],
+            expected_truncated=False,
+            catalog_mounts=["a", "a/tools"],
+            selected_mounts=["a", "a/tools"],
+        )
+
+    def test_file_basename_mount_openapi_contract(self) -> None:
+        op = openapi_spec()["paths"]["/api/v1/files/basename"]["get"]
+        self.assertEqual(
+            op["responses"]["200"]["content"]["application/json"]["schema"],
+            {
+                "oneOf": [
+                    {"$ref": "./schemas/file-basename-response.schema.json"},
+                    {
+                        "$ref": "./schemas/file-basename-mount-response.schema.json"
+                    },
+                ]
+            },
+        )
+        params = {p["name"]: p for p in op["parameters"]}
+        self.assertEqual(
+            set(params), {"snapshot_id", "basename", "limit", "mount"}
+        )
+        self.assertIs(params["mount"].get("required", False), False)
+        self.assertEqual(
+            params["mount"]["schema"], {"type": "string", "minLength": 1}
+        )
+        self.assertEqual(
+            set(op["responses"]), {"200", "400", "404", "409", "500", "503"}
+        )
+        self.assertEqual(
+            op["responses"]["404"]["content"]["application/json"]["schema"][
+                "allOf"
+            ][1]["properties"]["code"]["const"],
+            "not_found",
+        )
+        self.assertEqual(
+            set(
+                op["responses"]["409"]["content"]["application/json"]["schema"][
+                    "allOf"
+                ][1]["properties"]["code"]["enum"]
+            ),
+            {
+                "snapshot_mismatch",
+                "mount_search_catalog_unavailable",
+                "mount_search_catalog_unsupported",
+            },
+        )
+        for code in (
+            "mount_search_catalog_unavailable",
+            "mount_search_catalog_unsupported",
+        ):
+            self.assertIn(code, SCHEMAS["error"]["properties"]["code"]["enum"])
+        normalized_desc = " ".join(op["description"].split())
+        for needle in (
+            "Explicit optional `mount` selector (#300, opt-in mount scope)",
+            "mount selector must be a non-empty normalized workspace-relative mount identity",
+            "Searcher::file_basename_top_k_in_mount(snapshot_id, mount, basename, Some(limit))",
+            "sorted_basename_mount_bucket_lookup",
+            "selector_validation_probes",
+            "candidate_entries_accessed <= limit+1",
+            "ownership_checks=0",
+            "path_comparisons=0",
+            "no new capability feature or limit keys",
+            "No Android17 performance result is claimed",
+        ):
+            self.assertIn(needle, normalized_desc, needle)
 
 
 @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
@@ -55330,21 +55862,29 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
         op = path["get"]
         self.assertEqual(op["operationId"], "getFilesBasename")
         self.assertEqual(
-            set(op["responses"]), {"200", "400", "409", "500", "503"}
+            set(op["responses"]), {"200", "400", "404", "409", "500", "503"}
         )
+        response_schema = op["responses"]["200"]["content"]["application/json"][
+            "schema"
+        ]
         self.assertEqual(
-            op["responses"]["200"]["content"]["application/json"]["schema"][
-                "$ref"
-            ],
-            "./schemas/file-basename-response.schema.json",
+            response_schema,
+            {
+                "oneOf": [
+                    {"$ref": "./schemas/file-basename-response.schema.json"},
+                    {
+                        "$ref": "./schemas/file-basename-mount-response.schema.json"
+                    },
+                ]
+            },
         )
         params = op["parameters"]
         self.assertEqual(
             [p["name"] for p in params],
-            ["snapshot_id", "basename", "limit"],
+            ["snapshot_id", "basename", "limit", "mount"],
         )
         self.assertEqual(
-            [p["required"] for p in params], [True, True, False]
+            [p["required"] for p in params], [True, True, False, False]
         )
         self.assertTrue(all(p["in"] == "query" for p in params))
         self.assertEqual(params[0]["schema"]["type"], "string")
@@ -55371,6 +55911,36 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
         self.assertEqual(limit_schema["minimum"], 1)
         self.assertEqual(limit_schema["maximum"], 100)
         self.assertEqual(limit_schema["default"], 20)
+        mount_schema = params[3]["schema"]
+        self.assertEqual(mount_schema, {"type": "string", "minLength": 1})
+        mount_param_desc = " ".join(params[3]["description"].split())
+        for needle in (
+            "Explicit optional fixed-snapshot mount-owned exact-basename Top-K selector (#300)",
+            "literal non-empty normalized workspace-relative mount identity",
+            "decoded once as form/percent",
+            "no second decode",
+            "never trimmed/normalized/case-folded",
+            "wrong/padded/CURRENT/old-generation pin is 409 snapshot_mismatch before selector semantics",
+            "409 snapshot_mismatch",
+            "mount_search_catalog_unavailable",
+            "mount_search_catalog_unsupported",
+            "file-basename-mount-response.schema.json",
+            "direct #278 work counters",
+            "absent mount keeps the unchanged five-field file-basename-response.schema.json object",
+        ):
+            self.assertIn(needle, mount_param_desc, needle)
+        not_found = op["responses"]["404"]["content"]["application/json"][
+            "schema"
+        ]
+        self.assertEqual(
+            not_found["allOf"][0]["$ref"], "./schemas/error.schema.json"
+        )
+        self.assertEqual(
+            not_found["allOf"][1]["properties"]["code"]["const"], "not_found"
+        )
+        self.assertIs(
+            not_found["allOf"][1]["properties"]["retryable"]["const"], False
+        )
         conflict = op["responses"]["409"]["content"]["application/json"][
             "schema"
         ]
@@ -55379,7 +55949,12 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
         )
         conflict_props = conflict["allOf"][1]["properties"]
         self.assertEqual(
-            conflict_props["code"]["const"], "snapshot_mismatch"
+            set(conflict_props["code"]["enum"]),
+            {
+                "snapshot_mismatch",
+                "mount_search_catalog_unavailable",
+                "mount_search_catalog_unsupported",
+            },
         )
         self.assertEqual(conflict_props["retryable"]["const"], False)
         internal = op["responses"]["500"]["content"]["application/json"][
@@ -55392,8 +55967,8 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "no production behavior change",
             "Searcher::file_basename_top_k(basename, Some(limit))",
             "independent from the opt-in retained #222 adapter",
-            "strict three-parameter whitelist validate_files_basename_query_parameters",
-            "only snapshot_id, basename and limit are accepted",
+            "strict whitelist validate_files_basename_query_parameters",
+            "only snapshot_id, basename, limit and the explicit optional #300 mount selector are accepted",
             "duplicate decoded keys",
             "malformed percent escapes and invalid UTF-8 keys/values",
             "validated once without writeback or double decoding",
@@ -55435,7 +56010,20 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "Route library validation errors map to typed 400 bad_request",
             "unreproducible 500 states are not fabricated",
             "HEAD 405 + Allow: GET + empty body",
-            "400 bad_request, 409 snapshot_mismatch, 500 internal (sanitized), 503 busy",
+            "400 bad_request, 404 not_found (unknown/not-selected mount), 409 snapshot_mismatch / mount_search_catalog_unavailable / mount_search_catalog_unsupported, 500 internal (sanitized), 503 busy",
+            "Explicit optional `mount` selector (#300, opt-in mount scope)",
+            "mount selector must be a non-empty normalized workspace-relative mount identity",
+            "Searcher::file_basename_top_k_in_mount(snapshot_id, mount, basename, Some(limit))",
+            "no global Top-K post-filtering, re-sorting or full bucket scan",
+            "file-basename-mount-response.schema.json",
+            "sorted_basename_mount_bucket_lookup",
+            "selector_validation_probes",
+            "mount_scope_lookups=1, bucket_lookups=1, ownership_checks=0",
+            "candidate_entries_accessed <= limit+1",
+            "path_comparisons=0",
+            "entries_returned=len(files)",
+            "no new capability feature or limit keys",
+            "No Android17 performance result is claimed",
         ):
             self.assertIn(needle, normalized_desc, needle)
         normalized_info = " ".join(spec["info"]["description"].split())
@@ -55560,6 +56148,1085 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
                     walk(item)
 
         walk(spec)
+
+
+@unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+class FileBasenameMountHttpSchemaTest(unittest.TestCase):
+    """Real Git/.repo + real TCP GET /api/v1/files/basename explicit mount (#300)."""
+
+    ROUTE = "/api/v1/files/basename"
+    MOUNT_PARENT = "a"
+    MOUNT_NESTED = "a/tools"
+    MOUNT_SIBLING = "a2"
+    MOUNT_NFD = "z cafe\u0301+50% 空格"
+    MOUNT_NFC = "z caf\u00e9+100% 空格"
+    MOUNTS = [
+        MOUNT_PARENT,
+        MOUNT_NESTED,
+        MOUNT_SIBLING,
+        MOUNT_NFD,
+        MOUNT_NFC,
+    ]
+    UNSET = object()
+
+    @classmethod
+    def _owner(cls, path: str, mounts: list[str]) -> str | None:
+        best = None
+        best_len = -1
+        for mount in mounts:
+            if path == mount or path.startswith(mount + "/"):
+                size = len(mount.encode("utf-8"))
+                if size > best_len:
+                    best = mount
+                    best_len = size
+        return best
+
+    @staticmethod
+    def _file_bytes(content: str) -> bytes:
+        return content.encode("utf-8")
+
+    @classmethod
+    def _init_mount(
+        cls, workspace: Path, mount: str, branch: str, files: list[tuple[str, str]]
+    ) -> str:
+        mount_dir = workspace / mount
+        for rel, content in files:
+            write_repo_file(mount_dir, rel, content)
+        init_git_repo(mount_dir)
+        for key, value in (
+            ("core.quotepath", "false"),
+            ("core.precomposeunicode", "false"),
+            ("core.ignorecase", "false"),
+        ):
+            git_run(mount_dir, "config", key, value)
+        git_run(mount_dir, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        git_run(mount_dir, "add", "-A")
+        git_run(mount_dir, "commit", "-q", "-m", f"initial {mount}")
+        return git_run(mount_dir, "rev-parse", "HEAD").lower()
+
+    @staticmethod
+    def _git_sizes(mount_dir: Path, commit: str) -> dict[str, int]:
+        result = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "--literal-pathspecs",
+                "-c",
+                "core.quotepath=false",
+                "ls-tree",
+                "-r",
+                "-l",
+                "-z",
+                commit,
+            ],
+            cwd=mount_dir,
+            capture_output=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"git ls-tree failed in {mount_dir}: {result.stderr.decode('utf-8', 'replace')}"
+            )
+        sizes: dict[str, int] = {}
+        for record in result.stdout.split(b"\x00"):
+            if not record:
+                continue
+            meta, sep, raw_path = record.partition(b"\t")
+            if not sep:
+                raise AssertionError(f"bad ls-tree record: {record!r}")
+            parts = meta.split()
+            if len(parts) != 4:
+                raise AssertionError(f"bad ls-tree metadata: {meta!r}")
+            if parts[1] != b"blob":
+                continue  # nested mount gitlink, not a file row
+            sizes[raw_path.decode("utf-8")] = int(parts[3])
+        return sizes
+
+    @classmethod
+    def _target_a_files(cls) -> list[tuple[str, str]]:
+        files: list[tuple[str, str]] = []
+        for index in range(25):
+            files.append(
+                (
+                    f"shared/{index:03}/shared.c",
+                    f"int target_shared_{index}(void) {{ return {index}; }}\n",
+                )
+            )
+        for rel, content in (
+            ("case/Upper.c", "int upper_a(void) { return 1; }\n"),
+            ("case2/upper.c", "int lower_a(void) { return 2; }\n"),
+            ("uni/caf\u00e9.c", "int nfc_a(void) { return 3; }\n"),
+            ("uni2/cafe\u0301.c", "int nfd_a(void) { return 4; }\n"),
+            ("lit/space name.c", "int space_a(void) { return 5; }\n"),
+            ("lit/plus+name.c", "int plus_a(void) { return 6; }\n"),
+            ("lit/pct%name.c", "int pct_a(void) { return 7; }\n"),
+            ("lit/pctXname.c", "int pctx_a(void) { return 8; }\n"),
+            ("lit/under_score.c", "int under_a(void) { return 9; }\n"),
+            ("lit/underXscore.c", "int underx_a(void) { return 10; }\n"),
+            ("lit/starXname.c", "int starx_a(void) { return 11; }\n"),
+            ("lit/\u4e2d\u6587_\U0001f600.c", "int cjk_a(void) { return 12; }\n"),
+            ("src/same_rel.c", "int target_same_a(void) { return 13; }\n"),
+            ("src/target_only.c", "int target_only_a(void) { return 14; }\n"),
+        ):
+            files.append((rel, content))
+        return files
+
+    @classmethod
+    def _manifest_catalog(
+        cls, index: Path, generation: str
+    ) -> tuple[list[str], list[str] | None]:
+        manifest = workspace_manifest(index, generation)
+        block = manifest["workspace_repositories"]
+        mounts = [repo["mount"] for repo in block["repositories"]]
+        selection = block.get("selection")
+        if selection is None:
+            return mounts, None
+        if not isinstance(selection, dict):
+            raise AssertionError(f"bad selection block: {selection!r}")
+        return mounts, list(selection["selected_mounts"])
+
+    @classmethod
+    def _sqlite_rows(cls, index: Path, gen: str) -> list[dict]:
+        db = index / "generations" / gen / "index.sqlite"
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT id, path, lang, size, mtime FROM files"
+            ).fetchall()
+        finally:
+            con.close()
+        return [
+            {
+                "id": row_id,
+                "path": path,
+                "lang": lang,
+                "size": size & 0xFFFFFFFFFFFFFFFF,
+                "mtime": mtime,
+            }
+            for row_id, path, lang, size, mtime in rows
+        ]
+
+    @staticmethod
+    def _binary_search_probes(sorted_mounts: list[str], target: str) -> tuple[bool, int]:
+        lo = 0
+        hi = len(sorted_mounts)
+        probes = 0
+        while lo < hi:
+            mid = lo + (hi - lo) // 2
+            probes += 1
+            current = sorted_mounts[mid]
+            if current < target:
+                lo = mid + 1
+            elif current > target:
+                hi = mid
+            else:
+                return True, probes
+        return False, probes
+
+    @classmethod
+    def _expected_probes(
+        cls,
+        mounts: list[str],
+        selected_mounts: list[str] | None,
+        mount: str,
+    ) -> int:
+        probes = 0
+        if selected_mounts is not None:
+            found, count = cls._binary_search_probes(sorted(selected_mounts), mount)
+            if not found:
+                raise AssertionError(f"mount {mount!r} not selected")
+            probes += count
+        found, count = cls._binary_search_probes(sorted(mounts), mount)
+        if not found:
+            raise AssertionError(f"mount {mount!r} not in catalog")
+        return probes + count
+
+    @classmethod
+    def _oracle(
+        cls,
+        index: Path,
+        gen: str,
+        mounts: list[str],
+        selected_mounts: list[str] | None,
+        mount: str,
+        basename: str,
+        limit: int = 20,
+    ) -> dict:
+        rows = [
+            row
+            for row in cls._sqlite_rows(index, gen)
+            if cls._owner(row["path"], mounts) == mount
+            and row["path"].rsplit("/", 1)[-1] == basename
+        ]
+        rows.sort(key=lambda row: (row["path"].encode("utf-8"), row["id"]))
+        files = [
+            {
+                "path": row["path"],
+                "lang": row["lang"],
+                "size": row["size"],
+                "mtime": row["mtime"],
+            }
+            for row in rows[:limit]
+        ]
+        truncated = len(rows) > limit
+        accessed = limit + 1 if truncated else len(files)
+        return {
+            "snapshot_id": gen,
+            "mount": mount,
+            "basename": basename,
+            "limit": limit,
+            "files": files,
+            "truncated": truncated,
+            "work": {
+                "algorithm": "sorted_basename_mount_bucket_lookup",
+                "selector_validation_probes": cls._expected_probes(
+                    mounts, selected_mounts, mount
+                ),
+                "mount_scope_lookups": 1,
+                "bucket_lookups": 1,
+                "ownership_checks": 0,
+                "candidate_entries_accessed": accessed,
+                "path_comparisons": 0,
+                "entries_returned": len(files),
+            },
+        }
+
+    @classmethod
+    def _json_bytes(cls, payload: dict) -> bytes:
+        return json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+
+    @classmethod
+    def _url(
+        cls,
+        snapshot_id: object = UNSET,
+        basename: object = UNSET,
+        limit: object = UNSET,
+        mount: object = UNSET,
+    ) -> str:
+        unset = cls.UNSET
+        parts: list[str] = []
+        if snapshot_id is not unset:
+            parts.append(f"snapshot_id={query_encode(str(snapshot_id))}")
+        if basename is not unset:
+            parts.append(f"basename={query_encode(str(basename))}")
+        if limit is not unset:
+            parts.append(f"limit={query_encode(str(limit))}")
+        if mount is not unset:
+            parts.append(f"mount={query_encode(str(mount))}")
+        return cls.ROUTE + ("?" + "&".join(parts) if parts else "")
+
+    def _assert_scoped_page(
+        self,
+        server: XrefServe,
+        url: str,
+        *,
+        index: Path,
+        gen: str,
+        mounts: list[str],
+        selected_mounts: list[str] | None,
+        mount: str,
+        basename: str,
+        limit: int,
+        requested_mount: str,
+        commits: dict[str, str],
+    ) -> dict:
+        status, headers, body = server.raw("GET", url)
+        self.assertEqual(status, 200, (url, body[:500]))
+        self.assertEqual(headers.get("content-type"), "application/json")
+        self.assertEqual(headers.get("content-length"), str(len(body)), url)
+        payload = json.loads(body)
+        validate("file_basename_mount", payload)
+        oracle = self._oracle(
+            index, gen, mounts, selected_mounts, mount, basename, limit
+        )
+        check_file_basename_mount_data_semantics(
+            payload,
+            expected_snapshot_id=gen,
+            requested_snapshot_id=gen,
+            expected_mount=mount,
+            requested_mount=requested_mount,
+            expected_basename=basename,
+            requested_basename=basename,
+            expected_limit=limit,
+            expected_files=oracle["files"],
+            expected_truncated=oracle["truncated"],
+            catalog_mounts=mounts,
+            selected_mounts=selected_mounts,
+            expected_work=oracle["work"],
+        )
+        self.assertEqual(payload, oracle, url)
+        self.assertEqual(body, self._json_bytes(oracle), url)
+        sizes = self.git_sizes_by_gen[gen][mount]
+        for item in payload["files"]:
+            path = item["path"]
+            self.assertTrue(
+                path == mount or path.startswith(mount + "/"),
+                (url, path, mount),
+            )
+            rel = path[len(mount) + 1 :] if path.startswith(mount + "/") else path
+            self.assertIn(rel, sizes, (url, path))
+            self.assertEqual(item["size"], sizes[rel], (url, path))
+        return payload
+
+    @staticmethod
+    def _assert_error(
+        server: XrefServe,
+        target: str,
+        expected_status: int,
+        expected_code: str,
+        *,
+        forbidden: tuple[str, ...] = (),
+    ) -> dict:
+        status, headers, body = server.raw("GET", target)
+        assert status == expected_status, (target, status, body[:500])
+        assert headers.get("content-type") == "application/json", (target, headers)
+        error = json.loads(body)
+        validate("error", error)
+        assert set(error) == {"error", "code", "retryable"}, (target, error)
+        assert error["code"] == expected_code, (target, error)
+        assert error["retryable"] is False, (target, error)
+        assert isinstance(error["error"], str) and error["error"], (target, error)
+        assert "files" not in error and "work" not in error and "mount" not in error
+        for needle in forbidden:
+            assert needle not in json.dumps(error, ensure_ascii=False), (
+                target,
+                error,
+                needle,
+            )
+        return error
+
+    def test_file_basename_mount_schema_positive_and_negative_controls_http(self) -> None:
+        with XrefServe(
+            self.index, self.workspace, ("--snapshot", self.snap_a)
+        ) as server_a, XrefServe(self.index, self.workspace) as server_b:
+            mounts_b, selected_b = self._manifest_catalog(self.index, self.snap_b)
+            self.assertIsNone(selected_b)
+            self.assertEqual(sorted(mounts_b), sorted(self.MOUNTS))
+            commits_b = self.commits_b
+            # Global unscoped K negative control: 20 returned rows all belong to
+            # another mount (`a`), while scoped target still returns its own K.
+            status, _headers, global_payload = server_b.get(
+                self._url(snapshot_id=self.snap_b, basename="shared.c", limit=20)
+            )
+            self.assertEqual(status, 200, global_payload)
+            validate("file_basename", global_payload)
+            self.assertEqual(
+                set(global_payload),
+                {"snapshot_id", "basename", "limit", "files", "truncated"},
+            )
+            self.assertEqual(len(global_payload["files"]), 20)
+            self.assertEqual(global_payload["truncated"], True)
+            self.assertTrue(
+                all(
+                    item["path"].startswith(self.MOUNT_PARENT + "/")
+                    for item in global_payload["files"]
+                ),
+                global_payload,
+            )
+            self.assertNotIn("work", global_payload)
+            self.assertNotIn("mount", global_payload)
+
+            # Default/min/max K, exact K/K+1/no-hit scoped responses and direct
+            # #278 work pass-through with independent selector probe oracle.
+            for basename, limit_param, effective_limit, entries, truncated, accessed in (
+                ("shared.c", None, 20, 20, True, 21),
+                ("shared.c", "1", 1, 1, True, 2),
+                ("shared.c", "100", 100, 26, False, 26),
+                ("shared.c", "24", 24, 24, True, 25),
+                ("shared.c", "25", 25, 25, True, 26),
+                ("shared.c", "26", 26, 26, False, 26),
+                ("missing.c", "20", 20, 0, False, 0),
+            ):
+                params = {"snapshot_id": self.snap_b, "basename": basename}
+                if limit_param is not None:
+                    params["limit"] = limit_param
+                params["mount"] = self.MOUNT_NFC
+                page = self._assert_scoped_page(
+                    server_b,
+                    self._url(**params),
+                    index=self.index,
+                    gen=self.snap_b,
+                    mounts=mounts_b,
+                    selected_mounts=selected_b,
+                    mount=self.MOUNT_NFC,
+                    basename=basename,
+                    limit=effective_limit,
+                    requested_mount=self.MOUNT_NFC,
+                    commits=commits_b,
+                )
+                self.assertEqual(len(page["files"]), entries, params)
+                self.assertEqual(page["truncated"], truncated, params)
+                self.assertEqual(
+                    page["work"]["candidate_entries_accessed"], accessed, params
+                )
+                self.assertLessEqual(
+                    page["work"]["candidate_entries_accessed"], effective_limit + 1
+                )
+                self.assertGreater(page["work"]["selector_validation_probes"], 0)
+                self.assertEqual(page["work"]["mount_scope_lookups"], 1)
+                self.assertEqual(page["work"]["bucket_lookups"], 1)
+                self.assertEqual(page["work"]["ownership_checks"], 0)
+                self.assertEqual(page["work"]["path_comparisons"], 0)
+                self.assertEqual(page["work"]["entries_returned"], len(page["files"]))
+                self.assertEqual(
+                    page["work"]["algorithm"], "sorted_basename_mount_bucket_lookup"
+                )
+
+            # Every mount isolates exact longest-boundary ownership, including
+            # nested/sibling/NFC/NFD/space/+/% mounts.
+            for mount in self.MOUNTS:
+                page = self._assert_scoped_page(
+                    server_b,
+                    self._url(
+                        snapshot_id=self.snap_b,
+                        basename="shared.c",
+                        limit=100,
+                        mount=mount,
+                    ),
+                    index=self.index,
+                    gen=self.snap_b,
+                    mounts=mounts_b,
+                    selected_mounts=selected_b,
+                    mount=mount,
+                    basename="shared.c",
+                    limit=100,
+                    requested_mount=mount,
+                    commits=commits_b,
+                )
+                self.assertTrue(page["files"], mount)
+                self.assertTrue(
+                    all(
+                        self._owner(item["path"], mounts_b) == mount
+                        for item in page["files"]
+                    ),
+                    (mount, page),
+                )
+            # Literal basename matching: case/NFC/NFD/space/+/%/underscore/star.
+            for basename, expected_paths in (
+                ("Upper.c", ["case/Upper.c"]),
+                ("upper.c", ["case2/upper.c"]),
+                ("caf\u00e9.c", ["uni/caf\u00e9.c"]),
+                ("cafe\u0301.c", ["uni2/cafe\u0301.c"]),
+                ("cafe.c", []),
+                ("space name.c", ["lit/space name.c"]),
+                ("plus+name.c", ["lit/plus+name.c"]),
+                ("pct%name.c", ["lit/pct%name.c"]),
+                ("pctXname.c", ["lit/pctXname.c"]),
+                ("under_score.c", ["lit/under_score.c"]),
+                ("underXscore.c", ["lit/underXscore.c"]),
+                ("starXname.c", ["lit/starXname.c"]),
+                ("star*.c", []),
+                ("\u4e2d\u6587_\U0001f600.c", ["lit/\u4e2d\u6587_\U0001f600.c"]),
+            ):
+                page = self._assert_scoped_page(
+                    server_b,
+                    self._url(
+                        snapshot_id=self.snap_b,
+                        basename=basename,
+                        limit=10,
+                        mount=self.MOUNT_NFC,
+                    ),
+                    index=self.index,
+                    gen=self.snap_b,
+                    mounts=mounts_b,
+                    selected_mounts=selected_b,
+                    mount=self.MOUNT_NFC,
+                    basename=basename,
+                    limit=10,
+                    requested_mount=self.MOUNT_NFC,
+                    commits=commits_b,
+                )
+                self.assertEqual(
+                    [item["path"] for item in page["files"]],
+                    [self.MOUNT_NFC + "/" + rel for rel in expected_paths],
+                    basename,
+                )
+
+            # Raw form/percent once decoding for legal spaces/Unicode/+/% mounts;
+            # encoded key variant accepted; double-encoded selector is unknown.
+            target_form = (
+                f"{self.ROUTE}?snapshot_id={query_encode(self.snap_b)}"
+                "&basename=shared.c&limit=20"
+                "&mount=z+caf%C3%A9%2B100%25+%E7%A9%BA%E6%A0%BC"
+            )
+            self._assert_scoped_page(
+                server_b,
+                target_form,
+                index=self.index,
+                gen=self.snap_b,
+                mounts=mounts_b,
+                selected_mounts=selected_b,
+                mount=self.MOUNT_NFC,
+                basename="shared.c",
+                limit=20,
+                requested_mount=self.MOUNT_NFC,
+                commits=commits_b,
+            )
+            encoded_key = (
+                f"{self.ROUTE}?snapshot_id={query_encode(self.snap_b)}"
+                "&basename=shared.c&limit=20"
+                "&m%6Funt=z+caf%C3%A9%2B100%25+%E7%A9%BA%E6%A0%BC"
+            )
+            self._assert_scoped_page(
+                server_b,
+                encoded_key,
+                index=self.index,
+                gen=self.snap_b,
+                mounts=mounts_b,
+                selected_mounts=selected_b,
+                mount=self.MOUNT_NFC,
+                basename="shared.c",
+                limit=20,
+                requested_mount=self.MOUNT_NFC,
+                commits=commits_b,
+            )
+            self._assert_error(
+                server_b,
+                f"{self.ROUTE}?snapshot_id={query_encode(self.snap_b)}"
+                "&basename=shared.c&mount=z%20caf%C3%A9%252B100%25%20%E7%A9%BA%E6%A0%BC",
+                404,
+                "not_found",
+            )
+            # NFC/NFD mount spelling is literal: no normalization/case-folding.
+            self._assert_scoped_page(
+                server_b,
+                self._url(
+                    snapshot_id=self.snap_b,
+                    basename="shared.c",
+                    limit=20,
+                    mount=self.MOUNT_NFD,
+                ),
+                index=self.index,
+                gen=self.snap_b,
+                mounts=mounts_b,
+                selected_mounts=selected_b,
+                mount=self.MOUNT_NFD,
+                basename="shared.c",
+                limit=20,
+                requested_mount=self.MOUNT_NFD,
+                commits=commits_b,
+            )
+
+            # A/B pinned isolation and cross-generation pin rejection.
+            mounts_a, selected_a = self._manifest_catalog(self.index, self.snap_a)
+            self.assertEqual(sorted(mounts_a), sorted(self.MOUNTS))
+            self.assertIsNone(selected_a)
+            page_a = self._assert_scoped_page(
+                server_a,
+                self._url(
+                    snapshot_id=self.snap_a,
+                    basename="shared.c",
+                    limit=20,
+                    mount=self.MOUNT_NFC,
+                ),
+                index=self.index,
+                gen=self.snap_a,
+                mounts=mounts_a,
+                selected_mounts=selected_a,
+                mount=self.MOUNT_NFC,
+                basename="shared.c",
+                limit=20,
+                requested_mount=self.MOUNT_NFC,
+                commits=self.commits_a,
+            )
+            self.assertEqual(len(page_a["files"]), 20)
+            self.assertNotIn("b_only/b_only.c", [f["path"] for f in page_a["files"]])
+            for server, pin in ((server_b, self.snap_a), (server_a, self.snap_b)):
+                error = self._assert_error(
+                    server,
+                    self._url(
+                        snapshot_id=pin,
+                        basename="shared.c",
+                        limit=20,
+                        mount=self.MOUNT_NFC,
+                    ),
+                    409,
+                    "snapshot_mismatch",
+                )
+                self.assertNotIn("mount", error)
+            # Dirty worktree/untracked same-basename file never appears.
+            target_dir = self.workspace / self.MOUNT_NFC
+            write_repo_file(target_dir, "dirty/000/shared.c", "int dirty(void) { return 0; }\n")
+            write_repo_file(
+                target_dir, "src/target_only.c", "int dirty_target_only_longer(void) { return 1; }\n"
+            )
+            dirty_page = self._assert_scoped_page(
+                server_b,
+                self._url(
+                    snapshot_id=self.snap_b,
+                    basename="shared.c",
+                    limit=100,
+                    mount=self.MOUNT_NFC,
+                ),
+                index=self.index,
+                gen=self.snap_b,
+                mounts=mounts_b,
+                selected_mounts=selected_b,
+                mount=self.MOUNT_NFC,
+                basename="shared.c",
+                limit=100,
+                requested_mount=self.MOUNT_NFC,
+                commits=self.commits_b,
+            )
+            self.assertEqual(len(dirty_page["files"]), 26)
+            self.assertNotIn(
+                self.MOUNT_NFC + "/dirty/000/shared.c",
+                [f["path"] for f in dirty_page["files"]],
+            )
+
+            # Strict query validation / error encoding / pin priority matrix.
+            base = self.snap_b
+            valid = query_encode(self.MOUNT_NFC)
+            for uri, expected_status, expected_code in (
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount=", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount={valid}&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount={valid}&m%6Funt={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&snapshot_id={base}&basename=shared.c&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&snapshot%5Fid={base}&basename=shared.c&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&basename=x&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=1&limit=2&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=1&%6Cimit=2&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount={valid}&offset=1", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount={valid}&cursor=x", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount={valid}&prefix=shared", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount={valid}&path=x", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount=%ZZ", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&mount=%FF", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id=%FF&basename=shared.c&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id=%ZZ&basename=shared.c&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=%FF&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=%ZZ&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?basename=shared.c&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id=&basename=shared.c&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id=wrong&basename=shared.c&mount={valid}", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id=%20{query_encode(base)}%20&basename=shared.c&mount={valid}", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id=CURRENT&basename=shared.c&mount={valid}", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id={self.snap_a}&basename=shared.c&mount={valid}", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id=wrong&basename=shared.c&mount=", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id=wrong&basename=shared.c&mount=missing", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id=wrong&basename=bad%2Fname&limit=0&mount={valid}", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id=wrong&basename=shared.c&mount=a%2F", 409, "snapshot_mismatch"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=0&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=101&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=abc&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=%2B1&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=a%2Fshared.c&mount={valid}", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=0&mount=missing", 404, "not_found"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=bad%2Fname&mount=missing", 404, "not_found"),
+                (f"{self.ROUTE}?snapshot_id={base}&basename=shared.c&limit=0&mount=a%2F", 400, "bad_request"),
+            ):
+                self._assert_error(server_b, uri, expected_status, expected_code)
+            fixed_bad_mount = "mount selector must be a non-empty normalized workspace-relative mount identity"
+            for mount in (
+                "a/",
+                "./a",
+                "a//tools",
+                "a/../b",
+                "/a",
+                "a\\tools",
+                "a:b",
+                "a\nb",
+            ):
+                error = self._assert_error(
+                    server_b,
+                    self._url(
+                        snapshot_id=base,
+                        basename="shared.c",
+                        limit=0,
+                        mount=mount,
+                    ),
+                    400,
+                    "bad_request",
+                )
+                self.assertEqual(error["error"], fixed_bad_mount)
+                self.assertNotIn(mount.strip("\n"), json.dumps(error, ensure_ascii=False))
+            for mount in (
+                "shared/project",
+                "A",
+                "a ",
+                "a/src/same.c",
+                "a2/extra",
+                "missing",
+                "z cafe\u0301+100% 空格",
+            ):
+                self._assert_error(
+                    server_b,
+                    self._url(
+                        snapshot_id=base,
+                        basename="shared.c",
+                        limit=20,
+                        mount=mount,
+                    ),
+                    404,
+                    "not_found",
+                )
+
+            # HEAD explicit 405 + Allow GET empty body; other methods 405.
+            scoped_url = self._url(
+                snapshot_id=base,
+                basename="shared.c",
+                limit=1,
+                mount=self.MOUNT_NFC,
+            )
+            head_status, head_headers, head_body = server_b.raw("HEAD", scoped_url)
+            self.assertEqual(head_status, 405)
+            self.assertEqual(head_headers.get("allow"), "GET")
+            self.assertEqual(head_body, b"")
+            for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+                status, _headers, _body = server_b.raw(method, scoped_url)
+                self.assertEqual(status, 405, (method, scoped_url))
+            # Following GET still works.
+            self._assert_scoped_page(
+                server_b,
+                scoped_url,
+                index=self.index,
+                gen=self.snap_b,
+                mounts=mounts_b,
+                selected_mounts=selected_b,
+                mount=self.MOUNT_NFC,
+                basename="shared.c",
+                limit=1,
+                requested_mount=self.MOUNT_NFC,
+                commits=self.commits_b,
+            )
+
+            # Legacy files/prefix/basename-prefix and capabilities unchanged.
+            status, _headers, legacy = server_b.get(
+                f"/api/v1/files?path=shared.c&snapshot_id={query_encode(base)}"
+            )
+            self.assertEqual(status, 200, legacy)
+            self.assertTrue(
+                any(item["path"].startswith("a/shared/") for item in legacy["files"])
+            )
+            self.assertNotIn("work", legacy)
+            status, _headers, prefix = server_b.get(
+                f"/api/v1/files/prefix?prefix={query_encode('a/shared/')}"
+                f"&snapshot_id={query_encode(base)}&limit=10"
+            )
+            self.assertEqual(status, 200, prefix)
+            self.assertEqual(prefix["prefix"], "a/shared/")
+            status, _headers, basename_prefix = server_b.get(
+                f"/api/v1/files/basename-prefix?snapshot_id={query_encode(base)}"
+                "&prefix=shared&limit=10"
+            )
+            self.assertEqual(status, 200, basename_prefix)
+            self.assertEqual(
+                basename_prefix["prefix"], "shared"
+            )
+            status, _headers, caps = server_b.get("/api/v1/capabilities")
+            self.assertEqual(status, 200, caps)
+            validate("capabilities", caps)
+            check_capabilities_data_semantics(caps)
+            self.assertEqual(len(caps["endpoints"]), 35)
+            self.assertEqual(len(caps["features"]), 33)
+            self.assertEqual(len(caps["limits"]), 76)
+            self.assertIs(caps["features"]["file_basename_top_k"], True)
+            self.assertIn("/api/v1/files/basename", caps["endpoints"])
+            self.assertNotIn("file_basename_mount_top_k", caps["features"])
+            self.assertEqual(
+                (self.index / "CURRENT").read_text(encoding="utf-8").strip(),
+                self.snap_b,
+            )
+
+    def test_file_basename_mount_subset_unsupported_and_legacy_catalog_errors(self) -> None:
+        with XrefServe(self.subset_index, self.workspace) as subset_server:
+            subset_gen = (self.subset_index / "CURRENT").read_text(
+                encoding="utf-8"
+            ).strip()
+            mounts, selected = self._manifest_catalog(self.subset_index, subset_gen)
+            self.assertEqual(mounts, [self.MOUNT_NESTED, self.MOUNT_NFC])
+            self.assertEqual(selected, [self.MOUNT_NESTED, self.MOUNT_NFC])
+            for mount in mounts:
+                page = self._assert_scoped_page(
+                    subset_server,
+                    self._url(
+                        snapshot_id=subset_gen,
+                        basename="shared.c",
+                        limit=20,
+                        mount=mount,
+                    ),
+                    index=self.subset_index,
+                    gen=subset_gen,
+                    mounts=mounts,
+                    selected_mounts=selected,
+                    mount=mount,
+                    basename="shared.c",
+                    limit=20,
+                    requested_mount=mount,
+                    commits=self.commits_b,
+                )
+                self.assertEqual(
+                    page["work"]["selector_validation_probes"],
+                    self._expected_probes(mounts, selected, mount),
+                )
+            for mount in (self.MOUNT_PARENT, self.MOUNT_SIBLING, "missing"):
+                self._assert_error(
+                    subset_server,
+                    self._url(
+                        snapshot_id=subset_gen,
+                        basename="shared.c",
+                        limit=20,
+                        mount=mount,
+                    ),
+                    404,
+                    "not_found",
+                )
+            status, _headers, unscoped = subset_server.get(
+                self._url(snapshot_id=subset_gen, basename="shared.c", limit=20)
+            )
+            self.assertEqual(status, 200, unscoped)
+            validate("file_basename", unscoped)
+            self.assertNotIn("work", unscoped)
+        with XrefServe(self.unsupported_index, self.workspace) as unsupported_server:
+            error = self._assert_error(
+                unsupported_server,
+                self._url(
+                    snapshot_id=self.snap_b,
+                    basename="shared.c",
+                    limit=20,
+                    mount=self.MOUNT_NFC,
+                ),
+                409,
+                "mount_search_catalog_unsupported",
+                forbidden=(
+                    str(self.tmp.name),
+                    "workspace_repositories",
+                    "unexpected_internal_field",
+                ),
+            )
+            self.assertEqual(
+                error["error"],
+                "this snapshot's workspace mount catalog is unsupported; mount-scoped search is unavailable",
+            )
+            status, _headers, unscoped = unsupported_server.get(
+                self._url(snapshot_id=self.snap_b, basename="shared.c", limit=20)
+            )
+            self.assertEqual(status, 200, unscoped)
+            validate("file_basename", unscoped)
+            self.assertNotIn("work", unscoped)
+        with XrefServe(self.plain_index, self.plain_repo) as plain_server:
+            error = self._assert_error(
+                plain_server,
+                self._url(
+                    snapshot_id=self.plain_snap,
+                    basename="main.c",
+                    limit=20,
+                    mount="src",
+                ),
+                409,
+                "mount_search_catalog_unavailable",
+                forbidden=(str(self.tmp.name), "workspace_repositories", "legacy"),
+            )
+            self.assertEqual(
+                error["error"],
+                "this snapshot has no explicit workspace mount catalog; mount-scoped search is unavailable",
+            )
+            self._assert_error(
+                plain_server,
+                self._url(
+                    snapshot_id="wrong-pin",
+                    basename="main.c",
+                    limit=0,
+                    mount="missing",
+                ),
+                409,
+                "snapshot_mismatch",
+            )
+            status, _headers, unscoped = plain_server.get(
+                self._url(snapshot_id=self.plain_snap, basename="main.c", limit=20)
+            )
+            self.assertEqual(status, 200, unscoped)
+            validate("file_basename", unscoped)
+            self.assertEqual(len(unscoped["files"]), 1)
+            self.assertNotIn("work", unscoped)
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        root = Path(cls.tmp.name)
+        cls.workspace = root / "workspace"
+        cls.index = root / "index"
+        cls.subset_index = root / "index-subset"
+        cls.unsupported_index = root / "index-unsupported"
+        cls.plain_repo = root / "plain-repo"
+        cls.plain_index = root / "plain-index"
+        cls.workspace.mkdir()
+
+        manifest = ["<manifest>"]
+        for mount in cls.MOUNTS:
+            manifest.append(
+                f'  <project name="shared/project" path="{mount}" revision="declared/{mount}"/>'
+            )
+        manifest.append("</manifest>")
+        write_repo_file(
+            cls.workspace, ".repo/manifest.xml", "\n".join(manifest) + "\n"
+        )
+
+        parent_files = [
+            (
+                f"shared/{index:03}/shared.c",
+                f"int parent_shared_{index}(void) {{ return {index}; }}\n",
+            )
+            for index in range(30)
+        ]
+        parent_files.append(("src/same_rel.c", "int parent_same(void) { return 1; }\n"))
+        cls.commit_parent = cls._init_mount(
+            cls.workspace, cls.MOUNT_PARENT, "actual-a", parent_files
+        )
+        cls.commit_nested = cls._init_mount(
+            cls.workspace,
+            cls.MOUNT_NESTED,
+            "actual-tools",
+            [
+                ("src/shared.c", "int nested_shared(void) { return 1; }\n"),
+                ("src/same_rel.c", "int nested_same(void) { return 2; }\n"),
+            ],
+        )
+        git_run(cls.workspace / cls.MOUNT_PARENT, "add", "tools")
+        git_run(
+            cls.workspace / cls.MOUNT_PARENT,
+            "commit",
+            "-q",
+            "-m",
+            "record nested gitlink",
+        )
+        cls.commit_parent = git_run(
+            cls.workspace / cls.MOUNT_PARENT, "rev-parse", "HEAD"
+        ).lower()
+        assert git_run(cls.workspace / cls.MOUNT_PARENT, "status", "--porcelain") == ""
+        cls.commit_sibling = cls._init_mount(
+            cls.workspace,
+            cls.MOUNT_SIBLING,
+            "actual-a2",
+            [
+                ("src/shared.c", "int sibling_shared(void) { return 1; }\n"),
+                ("src/same_rel.c", "int sibling_same(void) { return 2; }\n"),
+            ],
+        )
+        cls.commit_nfd = cls._init_mount(
+            cls.workspace,
+            cls.MOUNT_NFD,
+            "actual-nfd",
+            [
+                ("src/shared.c", "int nfd_shared(void) { return 1; }\n"),
+                ("src/same_rel.c", "int nfd_same(void) { return 2; }\n"),
+                ("src/nfd_only.c", "int nfd_only(void) { return 3; }\n"),
+            ],
+        )
+        cls.commit_nfc_a = cls._init_mount(
+            cls.workspace,
+            cls.MOUNT_NFC,
+            "actual-nfc",
+            cls._target_a_files(),
+        )
+        cls.snap_a = build_xref_index(cls.workspace, cls.index, timeout=180)
+        cls.commits_a = {
+            cls.MOUNT_PARENT: cls.commit_parent,
+            cls.MOUNT_NESTED: cls.commit_nested,
+            cls.MOUNT_SIBLING: cls.commit_sibling,
+            cls.MOUNT_NFD: cls.commit_nfd,
+            cls.MOUNT_NFC: cls.commit_nfc_a,
+        }
+
+        target_dir = cls.workspace / cls.MOUNT_NFC
+        write_repo_file(
+            target_dir,
+            "shared/025/shared.c",
+            "int target_shared_25(void) { return 25; }\n",
+        )
+        write_repo_file(
+            target_dir, "b_only/b_only.c", "int target_b_only(void) { return 26; }\n"
+        )
+        write_repo_file(
+            target_dir,
+            "src/target_only.c",
+            "int target_only_b_changed_longer(void) { return 27; }\n",
+        )
+        git_run(target_dir, "add", "-A")
+        git_run(target_dir, "commit", "-q", "-m", "target B")
+        cls.commit_nfc_b = git_run(target_dir, "rev-parse", "HEAD").lower()
+        time.sleep(0.02)
+        cls.snap_b = build_xref_index(cls.workspace, cls.index, timeout=180)
+        assert cls.snap_a != cls.snap_b
+        cls.commits_b = {
+            **cls.commits_a,
+            cls.MOUNT_NFC: cls.commit_nfc_b,
+        }
+        manifest_b = workspace_manifest(cls.index, cls.snap_b)
+        repos_b = {
+            repo["mount"]: repo
+            for repo in manifest_b["workspace_repositories"]["repositories"]
+        }
+        assert set(repos_b) == set(cls.MOUNTS)
+        assert repos_b[cls.MOUNT_NFC]["source_revision"]["commit"] == cls.commit_nfc_b
+        assert repos_b[cls.MOUNT_NFC]["files"] == len(cls._target_a_files()) + 2
+        assert repos_b[cls.MOUNT_PARENT]["files"] == 31
+
+        cls.subset_snap = build_xref_index_with_args(
+            cls.workspace,
+            cls.subset_index,
+            ("--mount", cls.MOUNT_NESTED, "--mount", cls.MOUNT_NFC),
+        )
+        subset_manifest = workspace_manifest(cls.subset_index, cls.subset_snap)
+        assert [
+            repo["mount"]
+            for repo in subset_manifest["workspace_repositories"]["repositories"]
+        ] == [cls.MOUNT_NESTED, cls.MOUNT_NFC]
+
+        copy_index_tree(cls.index, cls.unsupported_index)
+        manifest_path = (
+            cls.unsupported_index / "generations" / cls.snap_b / "manifest.json"
+        )
+        mutated = json.loads(manifest_path.read_text(encoding="utf-8"))
+        mutated["workspace_repositories"]["unexpected_internal_field"] = True
+        manifest_path.write_text(
+            json.dumps(mutated, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        init_git_repo(cls.plain_repo)
+        write_repo_file(
+            cls.plain_repo, "src/main.c", "int plain_helper(void) { return 1; }\n"
+        )
+        git_run(cls.plain_repo, "add", "-A")
+        git_run(cls.plain_repo, "commit", "-q", "-m", "plain")
+        cls.plain_snap = build_xref_index(cls.plain_repo, cls.plain_index)
+
+        # Raw Git path/size oracle for every real mount commit.
+        cls.git_sizes_by_commit: dict[tuple[str, str], dict[str, int]] = {}
+        for mount, commits in (
+            (cls.MOUNT_PARENT, {cls.commit_parent}),
+            (cls.MOUNT_NESTED, {cls.commit_nested}),
+            (cls.MOUNT_SIBLING, {cls.commit_sibling}),
+            (cls.MOUNT_NFD, {cls.commit_nfd}),
+            (cls.MOUNT_NFC, {cls.commit_nfc_a, cls.commit_nfc_b}),
+        ):
+            for commit in commits:
+                cls.git_sizes_by_commit[(mount, commit)] = cls._git_sizes(
+                    cls.workspace / mount, commit
+                )
+        cls.git_sizes_by_gen = {
+            cls.snap_a: {
+                mount: cls.git_sizes_by_commit[(mount, commit)]
+                for mount, commit in cls.commits_a.items()
+            },
+            cls.snap_b: {
+                mount: cls.git_sizes_by_commit[(mount, commit)]
+                for mount, commit in cls.commits_b.items()
+            },
+        }
+        # Subset generation uses the same B commits for its selected mounts.
+        cls.git_sizes_by_gen[cls.subset_snap] = {
+            mount: cls.git_sizes_by_commit[(mount, cls.commits_b[mount])]
+            for mount in (cls.MOUNT_NESTED, cls.MOUNT_NFC)
+        }
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "tmp"):
+            cls.tmp.cleanup()
 
 
 @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")

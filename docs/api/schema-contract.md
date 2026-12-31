@@ -159,7 +159,10 @@ a change to any response:
   no uniqueItems), path final segment byte-literal equals basename, files<=limit,
   truncated=>len==limit / len<limit=>truncated=false exact-K vs K+1 lookahead,
   no file_id/total/cursor/complete/work; independent SQLite files rows + raw Git
-  ls-tree/blob oracle)
+  ls-tree/blob oracle); explicit optional `mount` requests use
+  `file-basename-mount-response.schema.json` (#300; closed seven-field opt-in
+  response adding literal mount echo and direct #278 BasenameMountTopKWork work,
+  unscoped five-field schema unchanged)
 - `GET /api/v1/xref` → `xref-response.schema.json` (#186; also shared
   verbatim by `POST /api/v1/context` kind=xref success item data)
 - `GET /api/v1/refs` → `refs-response.schema.json` (#187; shared closed
@@ -1325,7 +1328,11 @@ kind=relationships), the #263 shared search success data contract (GET search
 and context kind=search), the #273 explicit `GET /api/v1/search` `mount`
 selector request/typed-error contract (unchanged response schema, new
 `mount_search_catalog_unavailable`/`mount_search_catalog_unsupported` 409
-codes, no context/MCP/CLI/Web extension), the #190 workspace identity/captured-provenance contract
+codes, no context/MCP/CLI/Web extension), the #300 explicit
+`GET /api/v1/files/basename` `mount` selector contract (unchanged unscoped
+five-field schema, opt-in closed seven-field response schema with direct #278
+`work`, #273 fixed 404/409 codes and pin priority, no capability feature/limit
+change, no context/MCP/CLI/Web extension), the #190 workspace identity/captured-provenance contract
 (`GET /api/v1/workspace`), and the #180 shared closed paged-history model/
 query oneOf/route error contract.
 
@@ -2793,8 +2800,8 @@ semantics or endpoint field is changed. Authoritative behavior is in
   stat). No file_id/total/cursor/next_cursor/complete/work/filter field exists.
 - **Request, pin, limit and methods**: existing `ApiQuery<V1FilesBasename>`,
   `validate_files_basename_query_parameters`, `parse_basename_limit` and
-  `v1_files_basename_in` strict three-parameter whitelist (`snapshot_id`,
-  `basename`, `limit`), keys/values percent-decoded and UTF-8 validated once
+  `v1_files_basename_in` strict whitelist (`snapshot_id`, `basename`, `limit`;
+  #300 adds optional `mount`, see next section), keys/values percent-decoded and UTF-8 validated once
   without writeback/second decode; unknown/encoded/duplicate decoded keys and
   malformed percent/UTF-8 are 400 at extraction before pin comparison.
   Missing/empty snapshot_id is 400; any non-empty raw pin (including
@@ -2855,6 +2862,91 @@ semantics or endpoint field is changed. Authoritative behavior is in
   worker/internal failures map to the sanitized closed 500 internal envelope
   (unreproducible 500 states are not fabricated). OpenAPI path-set expectation
   is 26.
+
+## Explicit-mount exact file basename Top-K HTTP contract (#300)
+
+`file-basename-mount-response.schema.json` documents the opt-in success
+response when the explicit optional `mount` query parameter is present on the
+existing `GET /api/v1/files/basename` route. Absent `mount` keeps the original
+closed five-field `file-basename-response.schema.json` response, request
+defaults, ordering, errors and work byte-for-byte unchanged. The route remains
+a thin read-only adapter: with explicit `mount` the shared
+`v1_files_basename_in` core directly calls #278
+`Searcher::file_basename_top_k_in_mount(snapshot_id, mount, basename,
+Some(limit))` (no global Top-K post-filtering, HTTP recomputation, re-sorting,
+full bucket scan, source/Git/worktree read, disk-format change or index rebuild).
+
+- **Request/validation**: the strict once-decoded query whitelist now accepts
+  `snapshot_id`, `basename`, `limit` and optional `mount`; unknown keys,
+  duplicate decoded keys (including percent-encoded variants), malformed
+  percent/UTF-8 and empty/overlong/invalid selectors are typed 400
+  `bad_request`; raw query structure errors remain before pin checks. `mount`
+  is decoded exactly once as form/percent (`+`→space, `%2B`→literal `+`,
+  `%25`→literal `%`, Unicode escapes once; no second decode), must be a literal
+  non-empty normalized workspace-relative mount identity from the fixed
+  snapshot's `workspace_repositories` catalog, and is never trimmed,
+  Unicode-normalized, case-folded or treated as project name/glob/regex/
+  subdirectory; legal spaces, Unicode, NFC/NFD spellings, `+` and literal `%`
+  are preserved. Existing required exact `snapshot_id` semantics are unchanged:
+  missing/empty pin is 400; any non-empty wrong/padded/`CURRENT`/old-generation
+  pin is 409 `snapshot_mismatch` before selector semantics and before
+  limit/basename validation (including wrong pin with empty/invalid/unknown
+  mount or bad limit/basename). On the explicit-mount path #278 validation
+  order is preserved: pin → selector/catalog/selection → limit → basename, so
+  unknown/invalid selector errors win over invalid limit/basename.
+- **Typed errors**: fixed safe #273 codes/messages without selector, host path
+  or manifest-metadata echo: 400 `bad_request` (`mount selector must be a
+  non-empty normalized workspace-relative mount identity` for empty/invalid
+  mount); 404 `not_found` for unknown mount or mount outside captured
+  `selected_mounts`; 409 `mount_search_catalog_unavailable` for snapshots
+  without an explicit workspace mount catalog (legacy/single-repo/unknown);
+  409 `mount_search_catalog_unsupported` for malformed/unsupported catalog/
+  selection metadata; 409 `snapshot_mismatch`; 500 sanitized `internal` for
+  missing indexed metadata or generic worker failures; no silent unscoped
+  fallback or automatic generation selection. Default and opt-in retained
+  fixed-generation adapters share `V1FilesBasename`,
+  `validate_files_basename_query_parameters`, `v1_files_basename_in` and the
+  same reader/lease/admission/error/status behavior; no new capability feature
+  or limit keys are added (`file_basename_top_k=true`, default 35 endpoints /
+  33 features / 76 limits unchanged; old servers that do not accept `mount`
+  remain honest via their existing strict whitelist/capability contract).
+- **Closed response (explicit mount only)**: seven top-level fields
+  `snapshot_id`, `mount`, `basename`, `limit`, `files`, `truncated`, `work`;
+  `mount` is the canonical exact literal echo; `files` rows remain the closed
+  four-field `{path, lang, size, mtime}` subset with identical path order and
+  final-segment literal basename equality; `truncated` is the single scoped
+  K+1 lookahead; `work` is the closed eight-field direct pass-through of #278
+  `BasenameMountTopKWork`: `algorithm="sorted_basename_mount_bucket_lookup"`,
+  positive real `selector_validation_probes` (binary-search identity
+  comparisons over sorted catalog mounts plus selected_mounts when captured),
+  `mount_scope_lookups=1`, `bucket_lookups=1`, `ownership_checks=0`,
+  `candidate_entries_accessed` (scoped candidate rows including single K+1
+  lookahead: `<= limit+1`, exactly `limit+1` iff `truncated=true`, otherwise
+  `entries_returned`), `path_comparisons=0`, and `entries_returned=len(files)`.
+  No `file_id`, totals, cursor/next_cursor or `complete` is exposed.
+- **Schema/helper/tests**: OpenAPI 200 response is `oneOf` the unchanged
+  five-field `file-basename-response.schema.json` and the new seven-field
+  `file-basename-mount-response.schema.json`; the mount path parameter is
+  optional (`type: string`, `minLength: 1`), and typed 404/409 responses
+  document `not_found`, `snapshot_mismatch`,
+  `mount_search_catalog_unavailable` and `mount_search_catalog_unsupported`.
+  `check_file_basename_mount_data_semantics` independently validates closed
+  shapes, mount path/UTF-8 byte rules, literal echo/context, base file-row
+  invariants, work counters/relations, `candidate_entries_accessed` exact
+  K+1/len relation, independent binary-search selector probe oracle and
+  longest-segment-boundary file ownership when catalog/selection lists are
+  supplied; SQLite row provenance and raw Git tree/blob path/size checks remain
+  oracle-only (`FileBasenameMountHttpSchemaTest` explicitly separates real
+  Git/.repo A/B multi-mount fixtures from synthetic injected metadata scale).
+  `FileBasenameMountSchemaContractTest` covers schema/helper/OpenAPI positives
+  and negatives without a binary. Rust `crates/xref-server/tests/
+  file_basename_mount.rs` covers real Git A/B multi-mount default and retained
+  actual TCP HTTP parity/errors and synthetic 10k/100k high-duplicate bounded
+  evaluator work (`candidate_entries_accessed=2/21/101` for K=1/20/100,
+  `mount_scope_lookups=1`, `bucket_lookups=1`, `ownership_checks=0`,
+  `path_comparisons=0`, real selector probes, global K filled by other mount).
+  No Android17 performance result is claimed; real Android17 #280 remains
+  blocked.
 
 ## Default fixed-snapshot selected symbol details contract (#286)
 

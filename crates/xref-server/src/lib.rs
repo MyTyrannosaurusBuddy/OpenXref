@@ -59,19 +59,19 @@ use xref_index::relationship_neighborhood::{
 };
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, validate_full_text_query, AstPlannerBudget,
-    BasenamePrefixQueryError, DirectoryDescendantQueryError, FileLiteralOutcome,
-    FileLiteralQueryError, MountOwnedSearchError, QueryError, SearchDeadlineExceeded,
-    SearchReadBudget, SearchReadBudgetError, Searcher, SearcherPool, SymbolLocationQueryError,
-    SymbolLocationResolution, SymbolPrefixQueryError, SymbolQualifiedOutcome,
-    SymbolQualifiedQueryError, SymbolSubstringOutcome, SymbolSubstringQueryError, TreeEntry,
-    TreePageCursor, DEFAULT_AST_PLANNER_BUDGET, DEFAULT_BASENAME_LIMIT,
-    DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_FILE_LITERAL_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
-    DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
-    MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT, MAX_DIRECTORY_DESCENDANT_PATH_BYTES,
-    MAX_FILE_LITERAL_LIMIT, MAX_FILE_LITERAL_NEEDLE_BYTES, MAX_FILE_LITERAL_SCAN_BYTES,
-    MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_QUALIFIED_BYTES,
-    MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS, MAX_SYMBOL_SUBSTRING_BYTES,
-    MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
+    BasenameMountQueryError, BasenamePrefixQueryError, DirectoryDescendantQueryError,
+    FileLiteralOutcome, FileLiteralQueryError, MountOwnedSearchError, QueryError,
+    SearchDeadlineExceeded, SearchReadBudget, SearchReadBudgetError, Searcher, SearcherPool,
+    SymbolLocationQueryError, SymbolLocationResolution, SymbolPrefixQueryError,
+    SymbolQualifiedOutcome, SymbolQualifiedQueryError, SymbolSubstringOutcome,
+    SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
+    DEFAULT_BASENAME_LIMIT, DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_FILE_LITERAL_LIMIT,
+    DEFAULT_PATH_PREFIX_LIMIT, DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT,
+    DEFAULT_SYMBOL_SUBSTRING_LIMIT, MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT,
+    MAX_DIRECTORY_DESCENDANT_PATH_BYTES, MAX_FILE_LITERAL_LIMIT, MAX_FILE_LITERAL_NEEDLE_BYTES,
+    MAX_FILE_LITERAL_SCAN_BYTES, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT,
+    MAX_SYMBOL_QUALIFIED_BYTES, MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
+    MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
 use xref_index::store::{
     FileMeta, RefPathCursor, RefPathPage, RefPathQueryError, RelationshipDirection,
@@ -8327,15 +8327,18 @@ struct V1FilesBasename {
     snapshot_id: Option<String>,
     basename: Option<String>,
     limit: Option<String>,
+    /// Explicit optional fixed-snapshot mount selector (#300). Absent keeps the
+    /// original unscoped request, response and work behavior unchanged.
+    mount: Option<String>,
 }
 
 /// Strict query whitelist and encoding check for
-/// `GET /api/v1/files/basename`: only `snapshot_id`, `basename` and `limit`
-/// are accepted; keys and values must each decode once as valid UTF-8 with
-/// valid percent escapes. Validation never writes the decoded value back, so
-/// the generic extractor's single form decoding remains untouched and there
-/// is no second decode. Unknown, duplicate and malformed parameters are typed
-/// 400.
+/// `GET /api/v1/files/basename`: only `snapshot_id`, `basename`, `limit` and
+/// the explicit optional `mount` selector (#300) are accepted; keys and values
+/// must each decode once as valid UTF-8 with valid percent escapes. Validation
+/// never writes the decoded value back, so the generic extractor's single form
+/// decoding remains untouched and there is no second decode. Unknown, duplicate
+/// and malformed parameters are typed 400.
 fn validate_files_basename_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
     let Some(raw) = raw else {
         return Ok(());
@@ -8352,9 +8355,9 @@ fn validate_files_basename_query_parameters(raw: Option<&str>) -> Result<(), Api
                     .to_string(),
             )
         })?;
-        if !matches!(key.as_str(), "snapshot_id" | "basename" | "limit") {
+        if !matches!(key.as_str(), "snapshot_id" | "basename" | "limit" | "mount") {
             return Err(ApiError::bad_request(format!(
-                "query parameter {key:?} is not accepted by /api/v1/files/basename; only snapshot_id, basename and limit are supported"
+                "query parameter {key:?} is not accepted by /api/v1/files/basename; only snapshot_id, basename, limit and mount are supported"
             )));
         }
         if !seen.insert(key.clone()) {
@@ -8412,6 +8415,13 @@ async fn v1_files_basename(
 /// basename validation stays in the library (#86 criteria) and maps to typed
 /// 400; an explicit pin that differs from the loaded snapshot is 409 and is
 /// never redirected to CURRENT or another generation.
+///
+/// When the explicit optional #300 `mount` selector is present, the adapter
+/// instead calls the accepted #278 `Searcher::file_basename_top_k_in_mount`
+/// library entry directly (no global Top-K post-filtering, re-sorting or full
+/// bucket scan). Unscoped requests keep the original five-field response and
+/// behavior byte-for-byte unchanged; scoped requests return the additional
+/// opt-in `mount` echo and complete `BasenameMountTopKWork` `work` object.
 fn v1_files_basename_in(searcher: &Searcher, p: V1FilesBasename) -> Result<Json<Value>, ApiError> {
     let snapshot_id = p.snapshot_id.as_deref().unwrap_or("");
     if snapshot_id.is_empty() {
@@ -8420,6 +8430,15 @@ fn v1_files_basename_in(searcher: &Searcher, p: V1FilesBasename) -> Result<Json<
         ));
     }
     check_snapshot(searcher, Some(snapshot_id))?;
+    if let Some(mount) = p.mount.as_deref() {
+        return v1_files_basename_in_mount(
+            searcher,
+            snapshot_id,
+            mount,
+            p.basename.as_deref().unwrap_or(""),
+            p.limit.as_deref(),
+        );
+    }
     let limit = parse_basename_limit(p.limit.as_deref())?;
     let basename = p.basename.as_deref().unwrap_or("");
     let page = searcher
@@ -8444,6 +8463,103 @@ fn v1_files_basename_in(searcher: &Searcher, p: V1FilesBasename) -> Result<Json<
         "files": files,
         "truncated": page.truncated,
     })))
+}
+
+/// Opt-in explicit-mount exact-basename Top-K HTTP path (#300), sharing the
+/// exact pin-before-selector priority and #278 `file_basename_top_k_in_mount`
+/// evaluator. Selector/catalog/selection errors use the same fixed safe codes
+/// and messages as #273; no request mount, host path or metadata internals are
+/// echoed. Work counters are forwarded directly from `BasenameMountTopKWork`
+/// without recomputation.
+fn v1_files_basename_in_mount(
+    searcher: &Searcher,
+    snapshot_id: &str,
+    mount: &str,
+    basename: &str,
+    raw_limit: Option<&str>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = match parse_basename_limit(raw_limit) {
+        Ok(limit) => limit,
+        Err(error) => {
+            // #278 validation order is explicit pin -> selector/catalog/selection
+            // -> limit -> basename. Only on the invalid-raw-limit error path,
+            // check the selector first so typed selector errors keep that
+            // priority without duplicating selector validation on success.
+            searcher
+                .validate_mount_search_selector(mount)
+                .map_err(mount_search_http_error)?;
+            return Err(error);
+        }
+    };
+    let page = searcher
+        .file_basename_top_k_in_mount(snapshot_id, mount, basename, Some(limit))
+        .map_err(basename_mount_api_error)?;
+    let files: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": &entry.path,
+                "lang": &entry.lang,
+                "size": entry.size,
+                "mtime": entry.mtime,
+            })
+        })
+        .collect();
+    let work = &page.work;
+    Ok(Json(json!({
+        "snapshot_id": &page.snapshot_id,
+        "mount": &page.mount,
+        "basename": &page.basename,
+        "limit": page.limit,
+        "files": files,
+        "truncated": page.truncated,
+        "work": {
+            "algorithm": work.algorithm,
+            "selector_validation_probes": work.selector_validation_probes,
+            "mount_scope_lookups": work.mount_scope_lookups,
+            "bucket_lookups": work.bucket_lookups,
+            "ownership_checks": work.ownership_checks,
+            "candidate_entries_accessed": work.candidate_entries_accessed,
+            "path_comparisons": work.path_comparisons,
+            "entries_returned": work.entries_returned,
+        },
+    })))
+}
+
+/// Fixed safe HTTP mapping for #300 mount-scoped basename library errors.
+/// Selector/catalog/selection errors match #273 codes/messages exactly and
+/// never echo the request mount, host paths or manifest metadata internals.
+fn basename_mount_api_error(error: BasenameMountQueryError) -> ApiError {
+    match &error {
+        BasenameMountQueryError::SnapshotMismatch { .. } => ApiError::conflict(error.to_string()),
+        BasenameMountQueryError::EmptyMountSelector
+        | BasenameMountQueryError::InvalidMountSelector { .. } => ApiError::bad_request(
+            "mount selector must be a non-empty normalized workspace-relative mount identity"
+                .to_string(),
+        ),
+        BasenameMountQueryError::WorkspaceMountCatalogUnavailable { .. } => ApiError {
+            status: StatusCode::CONFLICT,
+            code: "mount_search_catalog_unavailable",
+            message: "this snapshot has no explicit workspace mount catalog; mount-scoped search is unavailable".to_string(),
+        },
+        BasenameMountQueryError::UnsupportedWorkspaceMountCatalog { .. } => ApiError {
+            status: StatusCode::CONFLICT,
+            code: "mount_search_catalog_unsupported",
+            message: "this snapshot's workspace mount catalog is unsupported; mount-scoped search is unavailable".to_string(),
+        },
+        BasenameMountQueryError::UnknownMount { .. } => ApiError::not_found(
+            "mount selector is not present in this snapshot's workspace mount catalog".to_string(),
+        ),
+        BasenameMountQueryError::MountNotInCapturedSelection { .. } => ApiError::not_found(
+            "mount selector is not in this snapshot's captured mount selection".to_string(),
+        ),
+        BasenameMountQueryError::InvalidLimit { .. }
+        | BasenameMountQueryError::InvalidBasename { .. } => {
+            ApiError::bad_request(error.to_string())
+        }
+        BasenameMountQueryError::MissingMetadata { .. } => ApiError::internal(error.to_string()),
+    }
 }
 
 #[derive(Deserialize)]

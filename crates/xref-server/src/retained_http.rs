@@ -2941,6 +2941,16 @@ fn query_error_response(_status: u16, code: String, message: String) -> Response
             "relationship_origin_index_missing",
             message,
         ),
+        "mount_search_catalog_unavailable" => error_json_response(
+            StatusCode::CONFLICT,
+            "mount_search_catalog_unavailable",
+            message,
+        ),
+        "mount_search_catalog_unsupported" => error_json_response(
+            StatusCode::CONFLICT,
+            "mount_search_catalog_unsupported",
+            message,
+        ),
         "snapshot_revision_unavailable" => error_json_response(
             StatusCode::CONFLICT,
             "snapshot_revision_unavailable",

@@ -20,12 +20,15 @@
 既有二十六个构造器（#191 file/xref 至 #219 files/prefix 的各默认/显式
 deadline 构造器）保持原路径集不变（`files/basename` 仍 404），默认/显式
 search deadline 语义兼容；不修改默认 `serve()`、`AppState`、默认 Router、
-`/api/v1/context` 接入、CLI/MCP/Web、OpenAPI/公开 schema、索引格式、搜索
-deadline、管理/GC/部署、`validate_files_basename_query_parameters`/
-`V1FilesBasename`/`v1_files_basename_in`/`Searcher::file_basename_top_k`
-语义，也不扩展 #74 `files/prefix` 或 #90 `files/basename-prefix`，不新增
-其他路由。新 retained constructor 是显式嵌入 opt-in，不改变 standalone
-默认 serve/CLI/MCP/Web 政策。
+`/api/v1/context` 接入、CLI/MCP/Web、索引格式、搜索 deadline、管理/GC/部署、
+`validate_files_basename_query_parameters`/`V1FilesBasename`/
+`v1_files_basename_in`/`Searcher::file_basename_top_k` 的未 scope 语义，也不
+扩展 #74 `files/prefix` 或 #90 `files/basename-prefix`，不新增其他路由。
+#300 显式可选 `mount` selector 由默认与 retained 共享的同一
+`V1FilesBasename`/`v1_files_basename_in`/#278 `file_basename_top_k_in_mount`
+路径提供（OpenAPI/公开 schema 为该显式 opt-in 增加单独闭集变体，未 scope
+schema/行为不变）；新 retained constructor 是显式嵌入 opt-in，不改变
+standalone 默认 serve/CLI/MCP/Web 政策。
 
 ## 选择、固定代与语义复用
 
@@ -36,10 +39,16 @@ deadline、管理/GC/部署、`validate_files_basename_query_parameters`/
   admission 前捕获固定 generation pool ownership，单次 `execute_prepared`
   执行，`RetainedResponse` ownership guard 沿响应 body stream 完整生命
   周期。
-- **Query 严格三参数白名单**：仅 `snapshot_id`、`basename`、`limit`；一次
-  form decode，不写回二次 decode；未知 key、重复 decoded key（含 urlencoded
-  等价拼写）、畸形 percent-encoding、非法 UTF-8 均先于 selector 400
-  `bad_request`。未知参数不忽略（与 #219 prefix 的忽略语义不同）。
+- **Query 严格白名单**：`snapshot_id`、`basename`、`limit` 及 #300 显式可选
+  `mount` selector；一次 form decode，不写回二次 decode；未知 key、重复
+  decoded key（含 urlencoded 等价拼写）、畸形 percent-encoding、非法 UTF-8 均
+  先于 selector 400 `bad_request`。未知参数不忽略（与 #219 prefix 的忽略语义
+  不同）。`mount` 缺省保持原闭集五字段未 scope 语义/响应不变；显式 `mount`
+  复用同一共享 `v1_files_basename_in`/#278 `file_basename_top_k_in_mount`，
+  返回 opt-in 闭集七字段（加 `mount` 回显与 `work`），selector/catalog 错误沿
+  #273 固定安全 400/404/409 口径，绝不静默降级 unscoped；retained 固定代
+  选择/ownership/admission/error/status 兼容不变（wrong pin 仍在 admission 前
+  409 `snapshot_mismatch`，驻留后 selector/limit/basename 与默认同 body parity）。
 - **raw pin 必填非空不 trim**：`snapshot_id` 缺失或显式空字符串在
   admission 前 400 `bad_request`，不选择 `Default`、不冷加载、不排队/执行。
   非空 raw pin 按原始字节字面 `Pinned` 选择：纯空白、前后空白/padded、
@@ -57,12 +66,14 @@ deadline、管理/GC/部署、`validate_files_basename_query_parameters`/
   库语义，不做 Unicode 归一化或 glob/regex 解释。`basename` 与 #74
   `files/prefix`、#90 `files/basename-prefix` 语义互不混淆，后两者未挂载到
   新构造器（404）。
-- **成功响应闭集**：恰好五个顶层字段 `snapshot_id`、`basename`、`limit`、
-  `files`、`truncated`；`files` 每项恰好四个字段 `path`、`lang`、`size`、
-  `mtime`（来自 immutable snapshot 捕获元数据，不是 live worktree 大小/
-  mtime），按完整路径 UTF-8 字节严格升序；同名不同目录是不同完整路径。
-  `truncated` 当且仅当存在第 `K+1` 个 exact-name candidate；不增加
-  `cursor`/`total`/`complete`/`work`。与同代启用默认 HTTP server 的
+- **成功响应闭集**：未带 `mount` 时恰好五个顶层字段 `snapshot_id`、
+  `basename`、`limit`、`files`、`truncated`；显式 `mount` 时 #300 opt-in 闭集
+  七字段增加 `mount` 回显与 #278 `work`（8 字段直接透传）；`files` 每项恰好
+  四个字段 `path`、`lang`、`size`、`mtime`（来自 immutable snapshot 捕获元数据，
+  不是 live worktree 大小/mtime），按完整路径 UTF-8 字节严格升序；同名不同
+  目录是不同完整路径。`truncated` 当且仅当存在第 `K+1` 个 exact-name candidate
+  （显式 mount 仅在该 mount-owned 候选内）；不增加 `cursor`/`total`/`complete`
+  （显式 mount 仅 opt-in 增加 `mount`/`work`）。与同代启用默认 HTTP server 的
   `GET /api/v1/files/basename` 成功 payload 及同代业务/query 错误 payload
   逐字节一致；非驻留/错 pin 使用 retained service 既有 typed 409
   `snapshot_mismatch` envelope（status/code 相同，message 为 service 兼容

@@ -112,7 +112,15 @@ info:
     evaluator in the shared HTTP search core; unchanged closed
     search-response.schema.json shape and no scope echo, no context field,
     MCP tool, CLI, Web UI, query-language repo:, federation, deployment/GC or
-    permission extension).
+    permission extension). #300 documents the explicit optional `mount`
+    selector on the existing GET /api/v1/files/basename route (reusing the #278
+    fixed-snapshot mount-owned exact-basename Top-K evaluator directly in the
+    shared HTTP core; unscoped five-field response schema is unchanged and
+    explicit-mount opt-in success uses the new closed seven-field
+    file-basename-mount-response.schema.json with mount echo and direct
+    BasenameMountTopKWork work counters; default/retained fixed-generation
+    ownership semantics are unchanged, no new capability feature/limit keys,
+    and no CLI/MCP/Web/context or index-format change).
     Request bounds are separated from
     effective server clamps: search limit and spans cap accept any non-negative
     integer and clamp it; spans byte budgets return 200 with truncated flags
@@ -2337,12 +2345,13 @@ paths:
         worktree or add fields.
 
         Query validation uses ApiQuery<V1FilesBasename> plus the strict
-        three-parameter whitelist validate_files_basename_query_parameters:
-        only snapshot_id, basename and limit are accepted; unknown parameters
-        (offset, cursor, path, prefix, max_limit and percent-encoded names such
-        as %70ath), duplicate decoded keys (including encoded variants),
-        malformed percent escapes and invalid UTF-8 keys/values are typed 400
-        bad_request at extraction before pin comparison. Keys and values are
+        whitelist validate_files_basename_query_parameters: only snapshot_id,
+        basename, limit and the explicit optional #300 mount selector are
+        accepted; unknown parameters (offset, cursor, path, prefix, max_limit
+        and percent-encoded names such as %70ath), duplicate decoded keys
+        (including encoded variants), malformed percent escapes and invalid
+        UTF-8 keys/values are typed 400 bad_request at extraction before pin
+        comparison. Keys and values are
         validated once without writeback or double decoding; standard form
         once-decoding is preserved (+ decodes to space, literal + requires
         %2B, literal % requires %25, literal _ and * are ordinary characters
@@ -2367,11 +2376,11 @@ paths:
         bad_request; valid 4096-byte ASCII or multibyte basenames are legal and
         may return an empty 200 files array.
 
-        Successful 200 responses are the closed five-field object modeled by
-        file-basename-response.schema.json: snapshot_id (actual loaded pin),
-        basename (literal decoded echo), limit (effective numeric K), files and
-        truncated. Each files row is a closed four-field stored row: path,
-        lang, size, mtime. path is the stored repo-relative SQLite files.path
+        Unscoped successful 200 responses (mount absent) are the unchanged
+        closed five-field object modeled by file-basename-response.schema.json:
+        snapshot_id (actual loaded pin), basename (literal decoded echo), limit
+        (effective numeric K), files and truncated. Each files row is a closed
+        four-field stored row: path, lang, size, mtime. path is the stored repo-relative SQLite files.path
         verbatim (TEXT NOT NULL; opaque string, no invented length/CR/LF/NUL
         restriction) whose final '/' segment byte-literally equals the echoed
         basename; lang is SQLite files.lang TEXT NOT NULL opaque string (empty/
@@ -2389,11 +2398,57 @@ paths:
         doc_id are unique, and Store::all_files does not deduplicate paths).
         Every path's final segment equals the echoed basename, and no
         file_id/total/cursor/next_cursor/complete/work or filter field is
-        exposed. truncated is true iff a K+1 lookahead matching row exists
+        exposed in an unscoped response. truncated is true iff a K+1 lookahead
+        matching row exists
         beyond the returned K rows: truncated=true implies len(files)==limit
         and non-empty files, len(files)<limit implies truncated=false, and
         exact len==limit accepts either truncated=false (exact K with no K+1)
         or truncated=true (real K+1).
+
+        Explicit optional `mount` selector (#300, opt-in mount scope): when
+        `mount` is present (including an empty value) it must be a literal
+        non-empty normalized workspace-relative mount identity from the fixed
+        snapshot's workspace_repositories catalog, decoded exactly once as
+        form/percent (raw + becomes space, %2B becomes literal +, %25 becomes
+        literal %, Unicode escapes decode once; no second decode), never
+        trimmed, Unicode-normalized, case-folded, or interpreted as project
+        name/glob/regex/subdirectory; legal spaces, Unicode, NFC/NFD spellings,
+        + and literal % are preserved. Raw query structure errors (unknown
+        keys, duplicate decoded keys including encoded variants, malformed
+        percent escapes or invalid UTF-8) remain typed 400 bad_request before
+        pin checks. Missing/empty snapshot_id is the existing 400 bad_request;
+        any non-empty wrong/padded/CURRENT/old-generation pin is 409
+        snapshot_mismatch before mount selector semantics; wrong pin has
+        priority even when the mount value is empty/invalid/unknown. Selector
+        and catalog errors use the same fixed safe #273 codes/messages as
+        GET /api/v1/search?mount= and never echo the selector, host paths or
+        manifest metadata internals: empty/non-normalized/invalid mount is 400
+        bad_request with message 'mount selector must be a non-empty normalized
+        workspace-relative mount identity'; unknown mount or mount outside the
+        captured selected_mounts is 404 not_found; snapshot without explicit
+        workspace mount catalog is 409 mount_search_catalog_unavailable;
+        malformed/unsupported catalog is 409 mount_search_catalog_unsupported.
+        No silent fallback to unscoped results or automatic generation
+        selection occurs. The shared HTTP core calls #278
+        Searcher::file_basename_top_k_in_mount(snapshot_id, mount, basename,
+        Some(limit)) directly (no global Top-K post-filtering, re-sorting or
+        full bucket scan; no disk format or source content reads). Scoped
+        success responses are the closed seven-field opt-in object modeled by
+        file-basename-mount-response.schema.json: the same snapshot_id,
+        basename, limit, files, truncated plus literal `mount` echo and direct
+        #278 `work` pass-through with algorithm
+        'sorted_basename_mount_bucket_lookup', selector_validation_probes
+        (real mount identity binary-search comparisons >=1 on success; no HTTP
+        recomputation), mount_scope_lookups=1, bucket_lookups=1,
+        ownership_checks=0, candidate_entries_accessed <= limit+1 (exactly
+        limit+1 when truncated else len(files)), path_comparisons=0 and
+        entries_returned=len(files). Unscoped success responses remain exactly
+        the five fields with no mount/work. Default and opt-in retained
+        fixed-generation adapters share V1FilesBasename/
+        validate_files_basename_query_parameters/v1_files_basename_in and the
+        same reader/lease/admission/error/status behavior (no new capability
+        feature or limit keys; file_basename_top_k remains true). No Android17
+        performance result is claimed; real Android17 #280 remains blocked.
 
         Local invariants enforced by schema plus independent
         check_file_basename_data_semantics: closed shapes, safe generation
@@ -2424,8 +2479,10 @@ paths:
         Route is GET-only with explicit HEAD 405 + Allow: GET + empty body and
         zero query extraction/database work (listed query/malformed requests
         are also 405); other methods 405. Errors use the closed error envelope:
-        400 bad_request, 409 snapshot_mismatch, 500 internal (sanitized), 503
-        busy (retryable=true with Retry-After: 1).
+        400 bad_request, 404 not_found (unknown/not-selected mount), 409
+        snapshot_mismatch / mount_search_catalog_unavailable /
+        mount_search_catalog_unsupported, 500 internal (sanitized), 503 busy
+        (retryable=true with Retry-After: 1).
       parameters:
         - name: snapshot_id
           in: query
@@ -2468,23 +2525,57 @@ paths:
             minimum: 1
             maximum: 100
             default: 20
+        - name: mount
+          in: query
+          required: false
+          description: >-
+            Explicit optional fixed-snapshot mount-owned exact-basename Top-K
+            selector (#300). Must be a literal non-empty normalized
+            workspace-relative mount identity from the snapshot's
+            workspace_repositories catalog, decoded once as form/percent (no
+            second decode), never trimmed/normalized/case-folded, no
+            glob/regex/project-name/subdirectory matching; legal spaces,
+            Unicode, NFC/NFD spellings, + and literal % are preserved.
+            Missing/empty snapshot_id is 400 bad_request; any non-empty
+            wrong/padded/CURRENT/old-generation pin is 409 snapshot_mismatch
+            before selector semantics. Invalid/empty/non-normalized mount or
+            duplicate decoded/malformed query encoding is 400 bad_request;
+            unknown/not-selected mount is 404 not_found; snapshots without an
+            explicit workspace mount catalog are 409
+            mount_search_catalog_unavailable and malformed/unsupported
+            catalogs are 409 mount_search_catalog_unsupported (same fixed safe
+            #273 codes/messages; never falls back to unscoped). When present,
+            success returns the closed seven-field
+            file-basename-mount-response.schema.json object with mount echo and
+            direct #278 work counters; absent mount keeps the unchanged
+            five-field file-basename-response.schema.json object.
+          schema:
+            type: string
+            minLength: 1
       responses:
         "200":
           description: >-
-            Closed five-field exact final-segment basename Top-K file metadata
-            response modeled by file-basename-response.schema.json; no
-            file_id/total/cursor/complete/work.
+            Unscoped (mount absent) returns the unchanged closed five-field
+            exact final-segment basename Top-K object modeled by
+            file-basename-response.schema.json (no file_id/total/cursor/
+            complete/work). Explicit mount returns the opt-in closed
+            seven-field object modeled by file-basename-mount-response.schema.json
+            (adds literal mount echo and direct #278 BasenameMountTopKWork work
+            counters; no file_id/total/cursor/complete/next_cursor).
           content:
             application/json:
               schema:
-                $ref: "./schemas/file-basename-response.schema.json"
+                oneOf:
+                  - $ref: "./schemas/file-basename-response.schema.json"
+                  - $ref: "./schemas/file-basename-mount-response.schema.json"
         "400":
           $ref: "#/components/responses/BadRequest"
-        "409":
+        "404":
           description: >-
-            Typed 409 snapshot_mismatch (retryable=false) when a present
-            non-empty raw snapshot_id differs byte-literally from the loaded
-            snapshot; no trim, fallback or CURRENT read.
+            Typed 404 not_found (retryable=false) for an explicit mount selector
+            that is unknown in this snapshot's workspace mount catalog or is not
+            in its captured mount selection. Fixed safe message; no selector or
+            host path echo.
           content:
             application/json:
               schema:
@@ -2492,15 +2583,38 @@ paths:
                   - $ref: "./schemas/error.schema.json"
                   - properties:
                       code:
-                        const: snapshot_mismatch
+                        const: not_found
+                      retryable:
+                        const: false
+        "409":
+          description: >-
+            Typed 409 conflicts (retryable=false): snapshot_mismatch when a
+            present non-empty raw snapshot_id differs byte-literally from the
+            loaded snapshot (checked before mount selector semantics and never
+            trimmed/fallback/CURRENT), or
+            mount_search_catalog_unavailable / mount_search_catalog_unsupported
+            when an explicit mount selector cannot use the snapshot's fixed
+            workspace mount catalog. Fixed safe messages; no host paths or
+            metadata internals.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - snapshot_mismatch
+                          - mount_search_catalog_unavailable
+                          - mount_search_catalog_unsupported
                       retryable:
                         const: false
         "500":
           description: >-
             Sanitized generic internal error (no SQL/source/local paths) for
-            generic worker/internal failures; the route maps library validation
-            errors to typed 400 bad_request and unreproducible 500 states are
-            not fabricated.
+            generic worker/internal failures and missing indexed snapshot
+            metadata; the route maps library validation errors to typed 400
+            bad_request and unreproducible 500 states are not fabricated.
           content:
             application/json:
               schema:

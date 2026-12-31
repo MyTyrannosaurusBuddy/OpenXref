@@ -1,0 +1,183 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/file-basename-mount-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot explicit-mount exact file basename Top-K response",
+  "description": "Closed opt-in seven-field response for GET /api/v1/files/basename when the explicit optional `mount` query selector is present (#300; thin HTTP adapter over the #278 Searcher::file_basename_top_k_in_mount library entry). Absent `mount` keeps the original closed five-field unscoped schema (file-basename-response.schema.json) byte-for-byte unchanged. Top-level fields are snapshot_id (actual loaded pin / #278 BasenameMountTopKPage.snapshot_id), mount (canonical exact literal mount selector echo from BasenameMountTopKPage.mount, non-empty normalized workspace-relative path with no leading/trailing/empty component, no backslash/colon/NUL/control characters; spaces, Unicode, NFC/NFD spelling, '+' and literal '%' are preserved, never trimmed/normalized/case-folded), basename (literal decoded basename echo), limit (effective requested K 1..=100 default 20), files (closed four-field stored file rows in nondecreasing full stored path UTF-8 byte order, equal paths in internal file-id order not exposed: path, lang, size, mtime), truncated (single scoped K+1 lookahead: true iff another mount-owned matching row exists beyond K; exact K may be false or true, len<K must be false) and work (closed eight-field direct pass-through of #278 BasenameMountTopKWork: algorithm const 'sorted_basename_mount_bucket_lookup', selector_validation_probes real mount-identity binary-search comparison count >=1 for successful queries, mount_scope_lookups const 1, bucket_lookups const 1, ownership_checks const 0, candidate_entries_accessed scoped row reads <= limit+1, path_comparisons const 0, entries_returned == len(files)). The response is not global Top-K post-filtered and never exposes file_id, totals, cursors, complete or next_cursor. snapshot_id/basename/files field constraints, opaque path/lang, u64 size and signed i64 mtime match file-basename-response.schema.json. Request context and cross-field/work invariants (echo context, mount path/bytes, files<=limit, truncated coupling, candidate_entries_accessed <= limit+1 and exact K+1/len relation, selector probes positive and within independent catalog probe oracle, entries_returned==len(files), mount_scope_lookups==1, bucket_lookups==1, ownership_checks==0, path_comparisons==0) are enforced independently by check_file_basename_mount_data_semantics in tools/test_api_v1_schema.py; SQLite files-row and raw Git ls-tree/blob provenance plus scoped ownership oracle remain oracle-only, and synthetic injected metadata rows are explicitly distinguished from real Git source files. Typed errors use the closed error envelope: 400 bad_request for empty/invalid mount selector, malformed/duplicate query encoding or invalid limit/basename; 404 not_found for unknown mount or mount outside captured selection; 409 snapshot_mismatch for wrong explicit pin before selector semantics; 409 mount_search_catalog_unavailable / mount_search_catalog_unsupported for legacy/malformed catalogs; 500 internal sanitized for missing metadata or generic worker failures. Fixed safe selector messages never echo the request mount, host paths or manifest internals.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "mount",
+    "basename",
+    "limit",
+    "files",
+    "truncated",
+    "work"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed by the server from BasenameMountTopKPage.snapshot_id; non-empty loaded safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash, backslash, colon or NUL), while legal loaded LF/CR/whitespace generation ids are allowed and never trimmed."
+    },
+    "mount": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*[\\\\:\\u0000-\\u001F\\u007F-\\u009F])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Canonical exact literal mount selector echo from BasenameMountTopKPage.mount. Non-empty normalized workspace-relative mount identity from the snapshot's workspace_repositories catalog (not absolute; no leading/trailing slash and no empty, '.' or '..' components; no backslash, colon, NUL or Unicode control characters; at most 4096 UTF-8 bytes enforced by the semantic helper while schema maxLength bounds code points). Literal spaces, Unicode, NFC/NFD spellings, '+' and '%' are preserved: once form/percent decoded, never trimmed, case-folded, Unicode-normalized or treated as glob/regex/project name/subdirectory."
+    },
+    "basename": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?![\\s\\S]*[/\\\\\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Literal decoded final path segment echo. Non-empty, no NUL or '/' or '\\\\', at most 4096 UTF-8 bytes (schema maxLength bounds code points; helper enforces bytes). No trim, case folding, Unicode normalization or glob/regex interpretation; literal %/_/*/+ and whitespace are ordinary characters (form decoding maps raw + to space; literal + requires %2B)."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective requested exact-basename Top-K limit 1..=100 default 20; strict ASCII decimal leading zeros parse numerically, never clamped."
+    },
+    "files": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Mount-owned exact literal-basename matching rows ordered nondecreasingly by full stored path UTF-8 bytes ascending, with equal full paths ordered by internal file id (not exposed). Duplicate path rows and identical JSON row objects are legal loadable metadata because files.path_key/doc_id, not files.path, are unique; no uniqueItems rule. Empty array is a valid no-hit result and requires truncated=false; truncated=true requires at least one entry and len(files)==limit. No file_id/total/cursor/complete fields."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "Single scoped K+1 lookahead: true iff at least one additional mount-owned matching path exists beyond the returned K entries; true requires len(files)==limit (non-empty), len(files)<limit requires false, and exact len==limit permits either false (exact K with no K+1) or true (real K+1)."
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "selector_validation_probes",
+        "mount_scope_lookups",
+        "bucket_lookups",
+        "ownership_checks",
+        "candidate_entries_accessed",
+        "path_comparisons",
+        "entries_returned"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sorted_basename_mount_bucket_lookup"
+        },
+        "selector_validation_probes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Actual mount identity comparisons performed by #278 selector validation over the sorted catalog mounts (and selected_mounts when an explicit capture selection exists). Every successful scoped query reports at least one real probe; not recomputed by HTTP."
+        },
+        "mount_scope_lookups": {
+          "const": 1,
+          "description": "One outer mount-scope map lookup per valid scoped query (including no-hit)."
+        },
+        "bucket_lookups": {
+          "const": 1,
+          "description": "One scoped exact-basename bucket lookup per valid scoped query (including no-hit)."
+        },
+        "ownership_checks": {
+          "const": 0,
+          "description": "Longest segment-boundary ownership is resolved once when the immutable mount-owned index is built, so query-time ownership checks are 0."
+        },
+        "candidate_entries_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 101,
+          "description": "Scoped candidate file-id rows read including at most one K+1 lookahead row; always <= limit+1, equals limit+1 when truncated=true and equals entries_returned when truncated=false."
+        },
+        "path_comparisons": {
+          "const": 0,
+          "description": "Scoped buckets are pre-sorted by full normalized path at snapshot load, so query-time full-path comparisons are 0."
+        },
+        "entries_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Number of returned scoped rows; equals len(files)."
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "files": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "files": {
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "files"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "lang",
+        "size",
+        "mtime"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Stored repo-relative path from SQLite files.path (TEXT NOT NULL), verbatim with '/' separators and original spelling; opaque stored text with no invented length/CR/LF/NUL restriction. Its final '/' segment must byte-literally equal the echoed basename and its longest segment-boundary owner must equal the echoed mount. Semantic helper requires UTF-8 encodability (rejects lone surrogates only)."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Stored SQLite files.lang TEXT NOT NULL language string; opaque text including empty/control/CR/LF/NUL permitted (null is not loadable and rejected). Semantic helper requires UTF-8 encodability (rejects lone surrogates only); no builder-only enum or length restriction."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "BasenameEntry.size u64 from FileMeta.size: Store::all_files reads SQLite files.size INTEGER as i64 and casts it to u64, so the full u64 range 0..=2^64-1 is representable (like tree-response file size, unlike the signed i64 FileSearchRow size used by the separate /api/v1/files route)."
+        },
+        "mtime": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "Captured SQLite files.mtime read as signed i64 (Unix milliseconds at index time, 0 when unavailable/pre-epoch; not Git commit time and not current stat); full SQLite i64 range permitted with no DDL CHECK."
+        }
+      }
+    }
+  }
+}
