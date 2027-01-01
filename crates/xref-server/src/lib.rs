@@ -7281,6 +7281,20 @@ impl ContextJsonField {
     }
 }
 
+/// Present-only optional unsigned integer for #304 relationship_neighborhood
+/// item options. Unlike the legacy `Option<usize>` fields (which accept JSON
+/// null as absent), these options are either omitted (default) or a strict JSON
+/// unsigned integer; explicit null/negative/float/string/out-of-usize values
+/// are request-level 400 before item work.
+fn deserialize_context_present_option_usize<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    usize::deserialize(deserializer).map(Some)
+}
+
 /// Legacy context refs `limit` keeps the old `Option<usize>` schema:
 /// absent/null => default clamp, and invalid JSON values reject the whole
 /// request before any item work.
@@ -7420,6 +7434,34 @@ enum ContextItem {
     /// final status (a scanned invalid candidate resolving to
     /// `no_readable_location` still charges actual bytes).
     SymbolLocation { symbol_id: i64 },
+    /// Fixed-snapshot bounded single-origin raw SCIP relationship neighborhood
+    /// (#304). Reuses the accepted #282 `Searcher::relationship_neighborhood`
+    /// evaluator and #293 closed 13-field GET response projection verbatim;
+    /// reads no source-file content (zero source work) and inherits the batch
+    /// top-level exact snapshot pin. Required strict JSON i64 `symbol_id`
+    /// (positive after wire parse; <=0 is item-local bad_request), required raw
+    /// non-empty `origin` (unknown is a complete root-only success, NUL is
+    /// item-local bad_request), required `direction` string
+    /// incoming|outgoing, and optional strict JSON integers `depth` (1..=2
+    /// default 1), `max_nodes` (1..=64 default 64), `max_edges` (1..=100
+    /// default 100) and `max_output_bytes` (1..=262144 default 262144).
+    /// Omitted options use library defaults; explicit null/wrong-type/negative/
+    /// float/out-of-usize values and missing/unknown fields reject the request
+    /// before item work; in-range wire integers outside the allowed ranges are
+    /// item-local typed bad_request preserving siblings.
+    RelationshipNeighborhood {
+        symbol_id: i64,
+        origin: String,
+        direction: String,
+        #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
+        depth: Option<usize>,
+        #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
+        max_nodes: Option<usize>,
+        #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
+        max_edges: Option<usize>,
+        #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
+        max_output_bytes: Option<usize>,
+    },
 }
 
 fn context_error_item(index: usize, kind: &str, error: &ApiError) -> Value {
@@ -7661,6 +7703,7 @@ pub(crate) fn v1_context_in_with_deadline(
     let mut relationships_ok = 0usize;
     let mut search_ok = 0usize;
     let mut symbol_location_ok = 0usize;
+    let mut relationship_neighborhood_ok = 0usize;
     let mut work_budget = ContextWorkBudget::with_deadline(deadline);
     let mut used_items: usize = 0;
     let mut limit_hit = false;
@@ -7676,6 +7719,7 @@ pub(crate) fn v1_context_in_with_deadline(
             ContextItem::Relationships { .. } => "relationships",
             ContextItem::Search { .. } => "search",
             ContextItem::SymbolLocation { .. } => "symbol_location",
+            ContextItem::RelationshipNeighborhood { .. } => "relationship_neighborhood",
         };
         if limit_hit {
             skipped_items += 1;
@@ -7809,6 +7853,26 @@ pub(crate) fn v1_context_in_with_deadline(
                 *symbol_id,
                 &mut work_budget,
             ),
+            ContextItem::RelationshipNeighborhood {
+                symbol_id,
+                origin,
+                direction,
+                depth,
+                max_nodes,
+                max_edges,
+                max_output_bytes,
+            } => context_relationship_neighborhood_item_json(
+                searcher,
+                &p.snapshot_id,
+                *symbol_id,
+                origin,
+                direction,
+                *depth,
+                *max_nodes,
+                *max_edges,
+                *max_output_bytes,
+                &mut work_budget,
+            ),
         };
         match outcome {
             Ok(data) => {
@@ -7850,6 +7914,7 @@ pub(crate) fn v1_context_in_with_deadline(
                     "relationships" => relationships_ok += 1,
                     "search" => search_ok += 1,
                     "symbol_location" => symbol_location_ok += 1,
+                    "relationship_neighborhood" => relationship_neighborhood_ok += 1,
                     _ => {}
                 }
                 results.push(item_value);
@@ -8018,6 +8083,7 @@ pub(crate) fn v1_context_in_with_deadline(
             "relationships_items_ok": relationships_ok,
             "search_items_ok": search_ok,
             "symbol_location_items_ok": symbol_location_ok,
+            "relationship_neighborhood_items_ok": relationship_neighborhood_ok,
             "file_bytes_read": work_budget.used,
             "budget": {
                 "items": MAX_CONTEXT_ITEMS,
@@ -10925,6 +10991,92 @@ fn context_relationships_item_json(
         .map_err(|error| SourceReadError::Api(relationship_query_api_error(error)))?;
     budget.check_deadline()?;
     Ok(relationship_page_json(&page))
+}
+
+/// Context `relationship_neighborhood` item (#304): bounded fixed-snapshot
+/// single-origin raw SCIP relationship neighborhood for the batch's
+/// already-validated pinned snapshot. Reuses the exact #282
+/// `Searcher::relationship_neighborhood` evaluator (no second BFS or graph
+/// traversal) and the #293 `relationship_neighborhood_json` 13-field
+/// projection, so success data is field-equal to the same-pin
+/// `GET /api/v1/symbols/relationship-neighborhood` response. Reads no source
+/// file content (zero batch source-work bytes; only the batch deadline is
+/// checked on entry/exit), maps every #293 typed error to an isolated item
+/// error without origin/CURRENT fallback, and leaves response-budget accounting
+/// to the shared batch loop.
+#[allow(clippy::too_many_arguments)]
+fn context_relationship_neighborhood_item_json(
+    searcher: &Searcher,
+    snapshot_id: &str,
+    symbol_id: i64,
+    origin: &str,
+    direction: &str,
+    depth: Option<usize>,
+    max_nodes: Option<usize>,
+    max_edges: Option<usize>,
+    max_output_bytes: Option<usize>,
+    budget: &mut ContextWorkBudget,
+) -> Result<Value, SourceReadError> {
+    budget.check_deadline()?;
+    if symbol_id <= 0 {
+        return Err(SourceReadError::Api(ApiError::bad_request(format!(
+            "invalid symbol_id {symbol_id}: expected a positive decimal integer"
+        ))));
+    }
+    if origin.is_empty() {
+        return Err(SourceReadError::Api(ApiError::bad_request(format!(
+            "origin is required for {RELATIONSHIP_NEIGHBORHOOD_ENDPOINT} and must be non-empty"
+        ))));
+    }
+    if origin.contains('\0') {
+        return Err(SourceReadError::Api(ApiError::bad_request(
+            "invalid origin: origin must not contain NUL".to_string(),
+        )));
+    }
+    let direction =
+        parse_relationship_neighborhood_direction(Some(direction)).map_err(SourceReadError::Api)?;
+    let parse_option = |value: Option<usize>, name: &str, default: usize, max: usize| match value {
+        None => Ok(default),
+        Some(value) => {
+            let raw = value.to_string();
+            parse_relationship_neighborhood_budget(Some(&raw), name, default, max)
+                .map_err(SourceReadError::Api)
+        }
+    };
+    let options = RelationshipNeighborhoodOptions {
+        depth: parse_option(
+            depth,
+            "depth",
+            DEFAULT_RELATIONSHIP_NEIGHBORHOOD_DEPTH,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_DEPTH,
+        )?,
+        max_nodes: parse_option(
+            max_nodes,
+            "max_nodes",
+            MAX_RELATIONSHIP_NEIGHBORHOOD_NODES,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_NODES,
+        )?,
+        max_edges: parse_option(
+            max_edges,
+            "max_edges",
+            MAX_RELATIONSHIP_NEIGHBORHOOD_EDGES,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_EDGES,
+        )?,
+        max_output_bytes: parse_option(
+            max_output_bytes,
+            "max_output_bytes",
+            MAX_RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES,
+            MAX_RELATIONSHIP_NEIGHBORHOOD_OUTPUT_BYTES,
+        )?,
+    };
+    // The batch top-level exact pin was already checked before any item work;
+    // the library still enforces its own pin check (snapshot_mismatch maps to
+    // an item-local typed 409 rather than a CURRENT fallback).
+    let result = searcher
+        .relationship_neighborhood(snapshot_id, symbol_id, origin, direction, options)
+        .map_err(|error| SourceReadError::Api(relationship_neighborhood_api_error(error)))?;
+    budget.check_deadline()?;
+    Ok(relationship_neighborhood_json(&result))
 }
 
 pub(crate) async fn v1_refs_head_not_allowed() -> Response {
@@ -15359,6 +15511,356 @@ mod tests {
                 assert_eq!(budget.used, MAX_CONTEXT_WORK_FILE_BYTES);
             }
             other => panic!("expected not_found, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_relationship_neighborhood_deadline_options_and_zero_source_work() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        // A large source file proves raw neighborhood metadata never charges
+        // source read bytes or opens the worktree content.
+        std::fs::write(
+            root.path().join("a.c"),
+            format!("int a(void) {{ return 1; }}\n{}", "// pad\n".repeat(1024)),
+        )
+        .unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(Path::new(""), idx.path()).unwrap();
+
+        // Expired batch deadline skips the item before any metadata query or
+        // source read and never fabricates data/bytes.
+        let p = V1ContextRequest {
+            snapshot_id: searcher.snapshot_id().to_string(),
+            items: vec![ContextItem::RelationshipNeighborhood {
+                symbol_id: 1,
+                origin: "origin-a".into(),
+                direction: "outgoing".into(),
+                depth: None,
+                max_nodes: None,
+                max_edges: None,
+                max_output_bytes: None,
+            }],
+        };
+        let Json(v) =
+            v1_context_in_with_deadline(&searcher, p, Instant::now() - Duration::from_millis(1))
+                .unwrap();
+        assert_eq!(v["complete"], false, "{v}");
+        assert_eq!(v["limit_status"]["kind"], "deadline", "{v}");
+        assert_eq!(v["work"]["relationship_neighborhood_items_ok"], 0, "{v}");
+        assert_eq!(v["work"]["file_bytes_read"], 0, "{v}");
+        assert_eq!(v["work"]["items_processed"], 0, "{v}");
+        assert_eq!(v["work"]["skipped_items"], 1, "{v}");
+        assert_eq!(
+            v["items"][0]["error"]["code"], "batch_deadline_exceeded",
+            "{v}"
+        );
+        assert_eq!(v["items"][0]["error"]["retryable"], true, "{v}");
+        assert!(v["items"][0].get("data").is_none(), "{v}");
+        assert_eq!(
+            v["response_bytes"].as_u64().unwrap() as usize,
+            json_size(&v),
+            "{v}"
+        );
+
+        // Direct item entry checks deadline before validation/library work.
+        let expired = Instant::now() - Duration::from_millis(1);
+        let mut budget = ContextWorkBudget::with_deadline(expired);
+        let err = context_relationship_neighborhood_item_json(
+            &searcher,
+            searcher.snapshot_id(),
+            1,
+            "origin-a",
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+            &mut budget,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SourceReadError::DeadlineExceeded));
+        assert_eq!(budget.used, 0);
+
+        let future = Instant::now() + Duration::from_secs(60);
+        // Item-local typed semantic validation errors never charge source work.
+        for (symbol, origin, direction, depth, max_nodes, max_edges, max_output, code) in [
+            (
+                0i64,
+                "origin-a",
+                "outgoing",
+                None,
+                None,
+                None,
+                None,
+                "bad_request",
+            ),
+            (
+                -1,
+                "origin-a",
+                "outgoing",
+                None,
+                None,
+                None,
+                None,
+                "bad_request",
+            ),
+            (1, "", "outgoing", None, None, None, None, "bad_request"),
+            (
+                1,
+                "origin\0a",
+                "outgoing",
+                None,
+                None,
+                None,
+                None,
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "sideways",
+                None,
+                None,
+                None,
+                None,
+                "bad_request",
+            ),
+            (1, "origin-a", "", None, None, None, None, "bad_request"),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                Some(0),
+                None,
+                None,
+                None,
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                Some(3),
+                None,
+                None,
+                None,
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                None,
+                Some(0),
+                None,
+                None,
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                None,
+                Some(65),
+                None,
+                None,
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                None,
+                None,
+                Some(0),
+                None,
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                None,
+                None,
+                Some(101),
+                None,
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                None,
+                None,
+                None,
+                Some(0),
+                "bad_request",
+            ),
+            (
+                1,
+                "origin-a",
+                "outgoing",
+                None,
+                None,
+                None,
+                Some(262_145),
+                "bad_request",
+            ),
+        ] {
+            let mut budget = ContextWorkBudget::with_deadline(future);
+            let err = context_relationship_neighborhood_item_json(
+                &searcher,
+                searcher.snapshot_id(),
+                symbol,
+                origin,
+                direction,
+                depth,
+                max_nodes,
+                max_edges,
+                max_output,
+                &mut budget,
+            )
+            .unwrap_err();
+            match err {
+                SourceReadError::Api(error) => {
+                    assert_eq!(
+                        error.code, code,
+                        "{symbol} {origin:?} {direction:?}: {error:?}"
+                    );
+                    assert_eq!(budget.used, 0);
+                }
+                other => panic!("expected typed Api error, got {other:?}"),
+            }
+        }
+        // Unknown positive identity is item-local 404 and also charges no
+        // source-file work (metadata-only query).
+        let mut budget = ContextWorkBudget::with_deadline(future);
+        let err = context_relationship_neighborhood_item_json(
+            &searcher,
+            searcher.snapshot_id(),
+            i64::MAX,
+            "origin-a",
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+            &mut budget,
+        )
+        .unwrap_err();
+        match err {
+            SourceReadError::Api(error) => {
+                assert_eq!(error.code, "not_found", "{error:?}");
+                assert_eq!(error.status, StatusCode::NOT_FOUND);
+                assert_eq!(budget.used, 0);
+            }
+            other => panic!("expected not_found, got {other:?}"),
+        }
+
+        // Structural parsing: omitted options default to None; explicit null,
+        // negative, float, string, out-of-usize and unknown item fields are
+        // request-level parse errors (more than 64 bits not representable as
+        // u64, and unknown pin/root controls included).
+        let parse = |item: Value| -> Result<V1ContextRequest, serde_json::Error> {
+            serde_json::from_value(json!({
+                "snapshot_id": "gen-a",
+                "items": [item]
+            }))
+        };
+        let ok = parse(json!({
+            "kind": "relationship_neighborhood",
+            "symbol_id": 9223372036854775807i64,
+            "origin": " origin raw ",
+            "direction": "sideways",
+            "depth": 0,
+            "max_nodes": 18446744073709551615u64,
+            "max_edges": 18446744073709551615u64,
+            "max_output_bytes": 18446744073709551615u64
+        }))
+        .unwrap();
+        match &ok.items[0] {
+            ContextItem::RelationshipNeighborhood {
+                symbol_id,
+                origin,
+                direction,
+                depth,
+                max_nodes,
+                max_edges,
+                max_output_bytes,
+            } => {
+                assert_eq!(*symbol_id, i64::MAX);
+                assert_eq!(origin, " origin raw ");
+                assert_eq!(direction, "sideways");
+                assert_eq!(*depth, Some(0));
+                assert_eq!(*max_nodes, Some(usize::MAX));
+                assert_eq!(*max_edges, Some(usize::MAX));
+                assert_eq!(*max_output_bytes, Some(usize::MAX));
+            }
+            _ => panic!("unexpected item"),
+        }
+        let omitted = parse(json!({
+            "kind": "relationship_neighborhood",
+            "symbol_id": 1,
+            "origin": "o",
+            "direction": "outgoing"
+        }))
+        .unwrap();
+        match &omitted.items[0] {
+            ContextItem::RelationshipNeighborhood {
+                depth,
+                max_nodes,
+                max_edges,
+                max_output_bytes,
+                ..
+            } => {
+                assert_eq!(*depth, None);
+                assert_eq!(*max_nodes, None);
+                assert_eq!(*max_edges, None);
+                assert_eq!(*max_output_bytes, None);
+            }
+            _ => panic!("unexpected item"),
+        }
+        for field in ["depth", "max_nodes", "max_edges", "max_output_bytes"] {
+            for bad in [
+                json!(null),
+                json!(-1),
+                json!(1.5),
+                json!("1"),
+                json!(true),
+                json!([1]),
+                json!({"v": 1}),
+            ] {
+                let mut item = json!({
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": 1,
+                    "origin": "o",
+                    "direction": "outgoing"
+                });
+                item[field] = bad.clone();
+                assert!(parse(item).is_err(), "{field}={bad}");
+            }
+        }
+        for bad in [
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "direction": "outgoing"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": 1, "direction": "outgoing"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": null, "direction": "outgoing"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": 1}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1.0, "origin": "o", "direction": "outgoing"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": "1", "origin": "o", "direction": "outgoing"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": null, "origin": "o", "direction": "outgoing"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 9223372036854775808u64, "origin": "o", "direction": "outgoing"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "snapshot_id": "gen-a"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "root": "/tmp"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "cursor": "x"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "pin": "gen-a"}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "graph": {}}),
+            json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "extra": 1}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
         }
     }
 

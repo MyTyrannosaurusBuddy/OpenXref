@@ -1748,3 +1748,1400 @@ async fn relationship_neighborhood_http_real_git_scip_two_origins_ab_oracle_and_
     assert_eq!(fingerprint_tree(&fx.index), index_before);
     assert_eq!(fingerprint_tree(&fx.repo), repo_before);
 }
+
+fn post_raw(port: u16, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let header_end = find_subsequence(&raw, b"\r\n\r\n").expect("HTTP headers");
+    let headers_text = std::str::from_utf8(&raw[..header_end]).unwrap();
+    let status = headers_text
+        .split("\r\n")
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("HTTP status");
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in headers_text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            if name == "content-length" {
+                content_length = value.parse::<usize>().ok();
+            }
+        }
+    }
+    let mut out = raw[header_end + 4..].to_vec();
+    if chunked {
+        out = decode_chunked(&out);
+    } else if let Some(length) = content_length {
+        out.truncate(length.min(out.len()));
+    }
+    (status, out)
+}
+
+fn post_context_tcp(port: u16, snapshot: &str, items: &[Value]) -> (u16, Vec<u8>, Value) {
+    let payload = json!({"snapshot_id": snapshot, "items": items});
+    let body = serde_json::to_vec(&payload).unwrap();
+    let (status, raw) = post_raw(port, "/api/v1/context", &body);
+    let value = if raw.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON ({e}): {}", String::from_utf8_lossy(&raw)))
+    };
+    (status, raw, value)
+}
+
+fn neighborhood_item(
+    symbol_id: i64,
+    origin: &str,
+    direction: &str,
+    depth: Option<usize>,
+    max_nodes: Option<usize>,
+    max_edges: Option<usize>,
+    max_output_bytes: Option<usize>,
+) -> Value {
+    let mut item = json!({
+        "kind": "relationship_neighborhood",
+        "symbol_id": symbol_id,
+        "origin": origin,
+        "direction": direction,
+    });
+    if let Some(depth) = depth {
+        item["depth"] = json!(depth);
+    }
+    if let Some(max_nodes) = max_nodes {
+        item["max_nodes"] = json!(max_nodes);
+    }
+    if let Some(max_edges) = max_edges {
+        item["max_edges"] = json!(max_edges);
+    }
+    if let Some(max_output_bytes) = max_output_bytes {
+        item["max_output_bytes"] = json!(max_output_bytes);
+    }
+    item
+}
+
+#[allow(clippy::too_many_arguments)]
+fn direct_neighborhood(
+    port: u16,
+    pin: &str,
+    symbol_id: i64,
+    origin: &str,
+    direction: &str,
+    depth: Option<usize>,
+    max_nodes: Option<usize>,
+    max_edges: Option<usize>,
+    max_output_bytes: Option<usize>,
+) -> Value {
+    let mut extra = String::new();
+    if let Some(depth) = depth {
+        extra.push_str(&format!("&depth={depth}"));
+    }
+    if let Some(max_nodes) = max_nodes {
+        extra.push_str(&format!("&max_nodes={max_nodes}"));
+    }
+    if let Some(max_edges) = max_edges {
+        extra.push_str(&format!("&max_edges={max_edges}"));
+    }
+    if let Some(max_output_bytes) = max_output_bytes {
+        extra.push_str(&format!("&max_output_bytes={max_output_bytes}"));
+    }
+    let (status, _, body) = get_json(
+        port,
+        &neighborhood_uri(pin, symbol_id, origin, direction, &extra),
+    );
+    assert_eq!(status, 200, "direct neighborhood: {body}");
+    body
+}
+
+fn assert_batch_envelope(port_bytes: &[u8], batch: &Value, pin: &str) {
+    assert_eq!(batch["schema_version"], 1, "{batch}");
+    assert_eq!(batch["snapshot_id"], pin, "{batch}");
+    assert_eq!(
+        batch["response_bytes"].as_u64().unwrap() as usize,
+        port_bytes.len(),
+        "{batch}"
+    );
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(
+        batch["work"]["items_requested"].as_u64().unwrap() as usize,
+        items.len()
+    );
+    let work = &batch["work"];
+    let partition = work["successful_items"].as_u64().unwrap()
+        + work["failed_items"].as_u64().unwrap()
+        + work["skipped_items"].as_u64().unwrap();
+    assert_eq!(partition, items.len() as u64, "{batch}");
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item["index"], index as u64, "{batch}");
+        if item["ok"] == true {
+            assert!(item.get("data").is_some(), "{batch}");
+            assert!(item.get("error").is_none(), "{batch}");
+        } else {
+            assert!(item.get("data").is_none(), "{batch}");
+            assert_eq!(item["error"]["retryable"], false, "{batch}");
+        }
+    }
+}
+
+fn assert_item_error(item: &Value, code: &str) {
+    assert_eq!(item["ok"], false, "{item}");
+    assert!(item.get("data").is_none(), "{item}");
+    assert_eq!(item["error"]["code"], code, "{item}");
+    assert_eq!(item["error"]["retryable"], false, "{item}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_relationship_neighborhood_real_git_scip_parity_oracle_errors_work() {
+    let fx = build_fixture();
+    let pin_b = fx.gen_b.clone();
+    let pin_a = fx.gen_a.clone();
+    let searcher_b = Searcher::open_generation(&fx.repo, &fx.index, &pin_b).unwrap();
+    let pool_b = SearcherPool::open_generation(&fx.index, &pin_b, 4).unwrap();
+    let app_b =
+        xref_server::router_with_workers(std::sync::Arc::clone(&pool_b), None, 4, Vec::new());
+    let server_b = TestServer::start(app_b).await;
+    let port = server_b.port;
+    let forbidden_paths = [
+        fx._tmp.path().to_string_lossy().into_owned(),
+        fx.repo.to_string_lossy().into_owned(),
+        fx.index.to_string_lossy().into_owned(),
+    ];
+    let forbidden_refs: Vec<&str> = forbidden_paths.iter().map(String::as_str).collect();
+
+    // Independent raw SQLite/BFS oracle and #282 library parity for the full
+    // depth-2 root neighborhood used by K/K+1 adjacent bounds below.
+    let full = library_json(
+        &searcher_b,
+        &pin_b,
+        fx.handles_b.root,
+        ORIGIN_A,
+        RelationshipDirection::Outgoing,
+        RelationshipNeighborhoodOptions {
+            depth: 2,
+            ..Default::default()
+        },
+    );
+    let full_nodes = full["nodes"].as_array().unwrap().len();
+    let full_edges = full["edges"].as_array().unwrap().len();
+    let full_bytes = full["output_bytes"].as_u64().unwrap() as usize;
+    let (oracle_nodes, oracle_edges) = oracle_bfs(
+        &fx.rows_b,
+        fx.handles_b.root,
+        ORIGIN_A,
+        RelationshipDirection::Outgoing,
+        2,
+    );
+    assert_eq!(full_nodes, oracle_nodes.len(), "{full}");
+    assert_eq!(full_edges, oracle_edges.len(), "{full}");
+    assert!(full_bytes > 0);
+    assert_eq!(full_bytes, json_core_bytes(&full));
+    assert!(full_nodes > 2 && full_edges > 2);
+    let root_only_bytes = core_projection_bytes(fx.handles_b.root, &[(fx.handles_b.root, 0)], &[]);
+
+    // Mixed batch within the fixed 16-item cap: file + xref + refs +
+    // relationships + valid neighborhood parity (incoming/outgoing, depth 1/2,
+    // both origins/roots, external handle, unknown origin root-only, and
+    // K-1 partial controls). Successful data must equal the same-pin direct
+    // GET route field-for-field and the library/oracle projections.
+    let mixed_items = vec![
+        json!({"kind": "file", "path": GRAPH_PATH, "start_line": 0, "end_line": 2}),
+        json!({"kind": "xref", "path": GRAPH_PATH, "line": 0, "character": 4}),
+        json!({"kind": "refs", "symbol_id": fx.handles_b.root, "limit": 20}),
+        json!({
+            "kind": "relationships",
+            "symbol_id": fx.handles_b.root,
+            "direction": "outgoing",
+            "origin": ORIGIN_A,
+            "limit": 100
+        }),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "incoming",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_B,
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.m1,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.m1,
+            ORIGIN_A,
+            "incoming",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.target,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.external,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            UNKNOWN_ORIGIN,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            Some(full_nodes - 1),
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            Some(full_edges - 1),
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.target,
+            ORIGIN_A,
+            "incoming",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+    ];
+    assert_eq!(mixed_items.len(), 16);
+    let (status, raw, batch) = post_context_tcp(port, &pin_b, &mixed_items);
+    assert_eq!(status, 200, "{batch}");
+    assert_batch_envelope(&raw, &batch, &pin_b);
+    assert_eq!(batch["complete"], true, "{batch}");
+    assert_eq!(batch["limit_status"]["hit"], false, "{batch}");
+    let out = batch["items"].as_array().unwrap();
+    // Non-neighborhood pre-existing kinds still match their direct routes.
+    let (_, _, direct_file) = get_json(
+        port,
+        &format!(
+            "/api/v1/file?path={}&start_line=0&end_line=2&snapshot_id={}",
+            query_encode(GRAPH_PATH),
+            query_encode(&pin_b)
+        ),
+    );
+    let (_, _, direct_xref) = get_json(
+        port,
+        &format!(
+            "/api/v1/xref?path={}&line=0&character=4&snapshot_id={}",
+            query_encode(GRAPH_PATH),
+            query_encode(&pin_b)
+        ),
+    );
+    let (_, _, direct_refs) = get_json(
+        port,
+        &format!(
+            "/api/v1/refs?symbol_id={}&limit=20&snapshot_id={}",
+            fx.handles_b.root,
+            query_encode(&pin_b)
+        ),
+    );
+    let (_, _, direct_rel) = get_json(
+        port,
+        &format!(
+            "/api/v1/relationships?symbol_id={}&direction=outgoing&origin={}&limit=100&snapshot_id={}",
+            fx.handles_b.root,
+            query_encode(ORIGIN_A),
+            query_encode(&pin_b)
+        ),
+    );
+    assert_eq!(out[0]["data"], direct_file, "{batch}");
+    assert_eq!(out[1]["data"], direct_xref, "{batch}");
+    assert_eq!(out[2]["data"], direct_refs, "{batch}");
+    assert_eq!(out[3]["data"], direct_rel, "{batch}");
+    let neighborhood_cases = [
+        (
+            "root/out/A/default",
+            4usize,
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "root/out/A/d2",
+            5,
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        (
+            "root/in/A/d2",
+            6,
+            fx.handles_b.root,
+            ORIGIN_A,
+            "incoming",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        (
+            "root/out/B/d1",
+            7,
+            fx.handles_b.root,
+            ORIGIN_B,
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "m1/out/A/d2",
+            8,
+            fx.handles_b.m1,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        (
+            "m1/in/A/d2",
+            9,
+            fx.handles_b.m1,
+            ORIGIN_A,
+            "incoming",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        (
+            "target/out/A/d2",
+            10,
+            fx.handles_b.target,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        (
+            "external/out/A/d2",
+            11,
+            fx.handles_b.external,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        (
+            "unknown-origin complete root-only",
+            12,
+            fx.handles_b.root,
+            UNKNOWN_ORIGIN,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+        (
+            "node K-1 partial",
+            13,
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            Some(full_nodes - 1),
+            None,
+            None,
+        ),
+        (
+            "edge K-1 partial",
+            14,
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            Some(full_edges - 1),
+            None,
+        ),
+        (
+            "target/in/A/d2",
+            15,
+            fx.handles_b.target,
+            ORIGIN_A,
+            "incoming",
+            Some(2),
+            None,
+            None,
+            None,
+        ),
+    ];
+    for (label, index, symbol, origin, direction, depth, nodes, edges, bytes) in neighborhood_cases
+    {
+        let item = &out[index];
+        assert_eq!(item["kind"], "relationship_neighborhood", "{label}: {item}");
+        assert_eq!(item["ok"], true, "{label}: {item}");
+        let direct = direct_neighborhood(
+            port, &pin_b, symbol, origin, direction, depth, nodes, edges, bytes,
+        );
+        assert_eq!(item["data"], direct, "{label}: context vs direct GET");
+        assert_eq!(
+            item["data"].as_object().unwrap().len(),
+            13,
+            "{label}: {item}"
+        );
+        let lib = library_json(
+            &searcher_b,
+            &pin_b,
+            symbol,
+            origin,
+            if direction == "incoming" {
+                RelationshipDirection::Incoming
+            } else {
+                RelationshipDirection::Outgoing
+            },
+            RelationshipNeighborhoodOptions {
+                depth: depth.unwrap_or(1),
+                max_nodes: nodes.unwrap_or(64),
+                max_edges: edges.unwrap_or(100),
+                max_output_bytes: bytes.unwrap_or(262_144),
+            },
+        );
+        assert_eq!(item["data"], lib, "{label}: context vs library");
+        if !origin.is_empty()
+            && origin == ORIGIN_A
+            && nodes.is_none()
+            && edges.is_none()
+            && bytes.is_none()
+        {
+            let (oracle_nodes, oracle_edges) = oracle_bfs(
+                &fx.rows_b,
+                symbol,
+                origin,
+                if direction == "incoming" {
+                    RelationshipDirection::Incoming
+                } else {
+                    RelationshipDirection::Outgoing
+                },
+                depth.unwrap_or(1),
+            );
+            let got_nodes: Vec<(i64, usize)> = item["data"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|node| {
+                    (
+                        node["symbol_id"].as_i64().unwrap(),
+                        node["depth"].as_u64().unwrap() as usize,
+                    )
+                })
+                .collect();
+            assert_eq!(got_nodes, oracle_nodes, "{label}: raw SQLite BFS oracle");
+            assert_eq!(
+                item["data"]["edges"],
+                json!(oracle_edges.iter().map(edge_json).collect::<Vec<_>>()),
+                "{label}: raw edge oracle"
+            );
+        }
+        if label == "unknown-origin complete root-only" {
+            assert_eq!(
+                item["data"]["nodes"],
+                json!([{"symbol_id": fx.handles_b.root, "depth": 0}])
+            );
+            assert_eq!(item["data"]["edges"], json!([]));
+            assert_eq!(item["data"]["partial"], Value::Null);
+            assert_eq!(item["data"]["origin"], UNKNOWN_ORIGIN);
+        }
+    }
+    let work = &batch["work"];
+    assert_eq!(work["file_items_ok"], 1, "{work}");
+    assert_eq!(work["xref_items_ok"], 1, "{work}");
+    assert_eq!(work["refs_items_ok"], 1, "{work}");
+    assert_eq!(work["relationships_items_ok"], 1, "{work}");
+    assert_eq!(work["relationship_neighborhood_items_ok"], 12, "{work}");
+    assert_eq!(work["successful_items"], 16, "{work}");
+    assert_eq!(work["failed_items"], 0, "{work}");
+    // Neighborhood metadata reads zero source bytes; mixed batch source work
+    // comes only from file/xref/refs (still non-zero here).
+    assert!(work["file_bytes_read"].as_u64().unwrap() > 0, "{work}");
+
+    // Neighborhood-only batch: zero source-work bytes and additive per-kind
+    // success counter, including an exact raw whitespace/Unicode unknown
+    // origin echoed byte-literally without trimming.
+    let raw_origin = "  origin raw + 中文@1  ";
+    let (status, raw, batch) = post_context_tcp(
+        port,
+        &pin_b,
+        &[
+            neighborhood_item(
+                fx.handles_b.root,
+                ORIGIN_A,
+                "outgoing",
+                Some(2),
+                None,
+                None,
+                None,
+            ),
+            neighborhood_item(
+                fx.handles_b.root,
+                ORIGIN_A,
+                "incoming",
+                Some(2),
+                None,
+                None,
+                None,
+            ),
+            neighborhood_item(
+                fx.handles_b.root,
+                raw_origin,
+                "outgoing",
+                Some(2),
+                None,
+                None,
+                None,
+            ),
+        ],
+    );
+    assert_eq!(status, 200, "{batch}");
+    assert_batch_envelope(&raw, &batch, &pin_b);
+    assert_eq!(batch["complete"], true, "{batch}");
+    assert_eq!(
+        batch["work"]["relationship_neighborhood_items_ok"], 3,
+        "{batch}"
+    );
+    assert_eq!(batch["work"]["file_bytes_read"], 0, "{batch}");
+    assert_eq!(batch["work"]["successful_items"], 3, "{batch}");
+    assert_eq!(batch["items"][2]["data"]["origin"], raw_origin, "{batch}");
+    assert_eq!(
+        batch["items"][2]["data"]["nodes"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(batch["items"][2]["data"]["partial"], Value::Null);
+
+    // Exact K/K+1 node/edge/byte adjacent valid/partial controls plus
+    // root-projection-too-small and typed item-local semantic error isolation
+    // with valid siblings before and after.
+    let root_item = neighborhood_item(
+        fx.handles_b.root,
+        ORIGIN_A,
+        "outgoing",
+        Some(2),
+        Some(full_nodes),
+        None,
+        None,
+    );
+    let k_items = vec![
+        root_item.clone(),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            Some(full_nodes - 1),
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            Some(full_edges),
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            Some(full_edges - 1),
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            Some(full_bytes),
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            Some(full_bytes - 1),
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(1),
+            None,
+            None,
+            Some(root_only_bytes - 1),
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(1),
+            None,
+            None,
+            Some(root_only_bytes),
+        ),
+        neighborhood_item(0, ORIGIN_A, "outgoing", None, None, None, None),
+        neighborhood_item(-1, ORIGIN_A, "outgoing", None, None, None, None),
+        neighborhood_item(i64::MIN, ORIGIN_A, "outgoing", None, None, None, None),
+        neighborhood_item(i64::MAX, ORIGIN_A, "outgoing", None, None, None, None),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "sideways",
+            None,
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(fx.handles_b.root, ORIGIN_A, "", None, None, None, None),
+        neighborhood_item(fx.handles_b.root, "", "outgoing", None, None, None, None),
+        neighborhood_item(
+            fx.handles_b.root,
+            "bad\0origin",
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+        ),
+    ];
+    assert_eq!(k_items.len(), 16);
+    let (status, raw, batch) = post_context_tcp(port, &pin_b, &k_items);
+    assert_eq!(status, 200, "{batch}");
+    assert_batch_envelope(&raw, &batch, &pin_b);
+    assert_eq!(batch["complete"], true, "{batch}");
+    let out = batch["items"].as_array().unwrap();
+    for index in [0usize, 1, 2, 3, 4, 5, 7] {
+        assert_eq!(out[index]["ok"], true, "index {index}: {}", out[index]);
+        let direct = direct_neighborhood(
+            port,
+            &pin_b,
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            if index == 7 { Some(1) } else { Some(2) },
+            match index {
+                0 => Some(full_nodes),
+                1 => Some(full_nodes - 1),
+                _ => None,
+            },
+            match index {
+                2 => Some(full_edges),
+                3 => Some(full_edges - 1),
+                _ => None,
+            },
+            match index {
+                4 => Some(full_bytes),
+                5 => Some(full_bytes - 1),
+                6 => Some(root_only_bytes - 1),
+                7 => Some(root_only_bytes),
+                _ => None,
+            },
+        );
+        assert_eq!(out[index]["data"], direct, "index {index}");
+    }
+    assert_eq!(out[1]["data"]["partial"]["reason"], "node_budget");
+    assert_eq!(out[3]["data"]["partial"]["reason"], "edge_budget");
+    assert_eq!(out[5]["data"]["partial"]["reason"], "output_byte_budget");
+    assert_eq!(out[7]["data"]["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(out[7]["data"]["edges"], json!([]));
+    let too_small = &out[6];
+    assert_item_error(too_small, "bad_request");
+    assert!(too_small["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("smaller than the required root projection"));
+    for item in &out[8..11] {
+        assert_item_error(item, "bad_request");
+    }
+    assert_item_error(&out[11], "not_found");
+    for item in &out[12..16] {
+        assert_item_error(item, "bad_request");
+    }
+    assert_eq!(
+        batch["work"]["relationship_neighborhood_items_ok"], 7,
+        "{batch}"
+    );
+    assert_eq!(batch["work"]["successful_items"], 7, "{batch}");
+    assert_eq!(batch["work"]["failed_items"], 9, "{batch}");
+    assert_eq!(batch["work"]["file_bytes_read"], 0, "{batch}");
+
+    // Option range strictness: valid/partial boundaries and item-local
+    // 0/>max rejections preserving a valid sibling; depth 1/2 both work.
+    let option_items = vec![
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(262_144),
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            Some(64),
+            Some(100),
+            Some(262_144),
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(0),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(3),
+            None,
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            Some(0),
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            Some(65),
+            None,
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            Some(0),
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            Some(101),
+            None,
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            None,
+            Some(0),
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            None,
+            Some(262_145),
+        ),
+        neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(1),
+            None,
+            None,
+            None,
+        ),
+    ];
+    let (status, raw, batch) = post_context_tcp(port, &pin_b, &option_items);
+    assert_eq!(status, 200, "{batch}");
+    assert_batch_envelope(&raw, &batch, &pin_b);
+    assert_eq!(batch["complete"], true, "{batch}");
+    let out = batch["items"].as_array().unwrap();
+    assert_eq!(out[0]["ok"], true, "{out:?}");
+    assert_eq!(out[0]["data"]["depth"], 1);
+    assert_eq!(out[0]["data"]["max_nodes"], 1);
+    assert_eq!(out[0]["data"]["max_edges"], 1);
+    assert_eq!(out[0]["data"]["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(out[0]["data"]["partial"]["reason"], "node_budget");
+    assert_eq!(out[1]["ok"], true, "{out:?}");
+    assert_eq!(out[1]["data"]["depth"], 2);
+    assert_eq!(out[1]["data"]["max_nodes"], 64);
+    assert_eq!(out[1]["data"]["max_edges"], 100);
+    assert_eq!(out[1]["data"]["max_output_bytes"], 262_144);
+    for item in &out[2..10] {
+        assert_item_error(item, "bad_request");
+    }
+    assert_eq!(out[10]["ok"], true, "{out:?}");
+    assert_eq!(out[10]["data"]["depth"], 1);
+    assert_eq!(out[10]["data"]["max_nodes"], 64);
+    assert_eq!(out[10]["data"]["max_edges"], 100);
+    assert_eq!(out[10]["data"]["max_output_bytes"], 262_144);
+    assert_eq!(
+        batch["work"]["relationship_neighborhood_items_ok"], 3,
+        "{batch}"
+    );
+
+    // Structural request-level errors reject the whole batch 400 with no items
+    // and never pollute sibling validation; unknown pin is 409 snapshot_mismatch
+    // before any item work (never CURRENT fallback).
+    for bad_item in [
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "direction": "outgoing"}),
+        json!({"kind": "relationship_neighborhood", "origin": ORIGIN_A, "direction": "outgoing"}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "depth": null}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "max_nodes": null}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "max_edges": "100"}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "max_output_bytes": 1.5}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "depth": -1}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": 1, "direction": "outgoing"}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": "1", "origin": ORIGIN_A, "direction": "outgoing"}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": 1}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "snapshot_id": pin_b}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "root": "/tmp"}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "cursor": "x"}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "pin": pin_b}),
+        json!({"kind": "relationship_neighborhood", "symbol_id": fx.handles_b.root, "origin": ORIGIN_A, "direction": "outgoing", "extra": 1}),
+    ] {
+        let (status, raw, err) = post_context_tcp(port, &pin_b, &[bad_item]);
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(err["code"], "bad_request", "{err}");
+        assert!(err.get("items").is_none(), "{err}");
+    }
+    // Raw wire float/exponent/out-of-i64 symbol id rejected before item work.
+    for raw_item in [
+        format!(
+            r#"{{"snapshot_id":"{pin_b}","items":[{{"kind":"relationship_neighborhood","symbol_id":1.0,"origin":"{ORIGIN_A}","direction":"outgoing"}}]}}"#
+        ),
+        format!(
+            r#"{{"snapshot_id":"{pin_b}","items":[{{"kind":"relationship_neighborhood","symbol_id":1e2,"origin":"{ORIGIN_A}","direction":"outgoing"}}]}}"#
+        ),
+        format!(
+            r#"{{"snapshot_id":"{pin_b}","items":[{{"kind":"relationship_neighborhood","symbol_id":9223372036854775808,"origin":"{ORIGIN_A}","direction":"outgoing"}}]}}"#
+        ),
+    ] {
+        let (status, raw) = post_raw(port, "/api/v1/context", raw_item.as_bytes());
+        let err: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(status, 400, "{raw_item}: {err}");
+        assert_eq!(err["code"], "bad_request", "{err}");
+        assert!(err.get("items").is_none(), "{err}");
+    }
+    for bad_pin in [
+        pin_a.clone(),
+        format!(" {pin_b}"),
+        format!("{pin_b} "),
+        "CURRENT".to_string(),
+        "wrong".to_string(),
+    ] {
+        let (status, raw, err) = post_context_tcp(
+            port,
+            &bad_pin,
+            &[
+                json!({"kind": "file", "path": GRAPH_PATH}),
+                neighborhood_item(
+                    fx.handles_b.root,
+                    ORIGIN_A,
+                    "sideways",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(status, 409, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(err["code"], "snapshot_mismatch", "{err}");
+        assert!(err.get("items").is_none(), "{err}");
+        for forbidden in &forbidden_refs {
+            assert!(!err.to_string().contains(forbidden), "{err}");
+        }
+    }
+
+    // Generation A server serves the same context item parity for pin A and
+    // rejects pin B with batch 409 snapshot_mismatch (never crosses generations).
+    let searcher_a = Searcher::open_generation(&fx.repo, &fx.index, &pin_a).unwrap();
+    let pool_a = SearcherPool::open_generation(&fx.index, &pin_a, 2).unwrap();
+    let app_a = xref_server::router_with_workers(pool_a, None, 2, Vec::new());
+    let server_a = TestServer::start(app_a).await;
+    let (status, raw, batch_a) = post_context_tcp(
+        server_a.port,
+        &pin_a,
+        &[neighborhood_item(
+            fx.handles_a.root,
+            ORIGIN_A,
+            "outgoing",
+            Some(2),
+            None,
+            None,
+            None,
+        )],
+    );
+    assert_eq!(status, 200, "{batch_a}");
+    assert_batch_envelope(&raw, &batch_a, &pin_a);
+    let direct_a = direct_neighborhood(
+        server_a.port,
+        &pin_a,
+        fx.handles_a.root,
+        ORIGIN_A,
+        "outgoing",
+        Some(2),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(batch_a["items"][0]["data"], direct_a, "{batch_a}");
+    assert_eq!(
+        batch_a["items"][0]["data"],
+        library_json(
+            &searcher_a,
+            &pin_a,
+            fx.handles_a.root,
+            ORIGIN_A,
+            RelationshipDirection::Outgoing,
+            RelationshipNeighborhoodOptions {
+                depth: 2,
+                ..Default::default()
+            }
+        )
+    );
+    let (status, raw, err) = post_context_tcp(
+        server_a.port,
+        &pin_b,
+        &[neighborhood_item(
+            fx.handles_a.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+        )],
+    );
+    assert_eq!(status, 409, "{}", String::from_utf8_lossy(&raw));
+    assert_eq!(err["code"], "snapshot_mismatch", "{err}");
+    assert!(err.get("items").is_none(), "{err}");
+
+    // Old format-22 copy missing both composite origin indexes: neighborhood
+    // items fail closed item-locally 409 relationship_origin_index_missing
+    // without fallback/empty success, while file sibling succeeds; wrong pin
+    // stays batch 409 before any item work.
+    let old_index = fx._tmp.path().join("old-context-index");
+    copy_tree(&fx.index, &old_index);
+    {
+        let conn = Connection::open(generation_db(&old_index, &pin_b)).unwrap();
+        conn.execute("DROP INDEX idx_relationships_source_origin", [])
+            .unwrap();
+        conn.execute("DROP INDEX idx_relationships_target_origin", [])
+            .unwrap();
+    }
+    let old_pool = SearcherPool::open_generation(&old_index, &pin_b, 2).unwrap();
+    let old_app = xref_server::router_with_workers(old_pool, None, 2, Vec::new());
+    let old_server = TestServer::start(old_app).await;
+    let (status, raw, old_batch) = post_context_tcp(
+        old_server.port,
+        &pin_b,
+        &[
+            json!({"kind": "file", "path": GRAPH_PATH, "start_line": 0, "end_line": 1}),
+            neighborhood_item(
+                fx.handles_b.root,
+                ORIGIN_A,
+                "outgoing",
+                None,
+                None,
+                None,
+                None,
+            ),
+            neighborhood_item(
+                fx.handles_b.root,
+                ORIGIN_A,
+                "incoming",
+                None,
+                None,
+                None,
+                None,
+            ),
+            neighborhood_item(
+                fx.handles_b.root,
+                UNKNOWN_ORIGIN,
+                "outgoing",
+                None,
+                None,
+                None,
+                None,
+            ),
+            neighborhood_item(
+                fx.handles_b.root,
+                ORIGIN_A,
+                "sideways",
+                None,
+                None,
+                None,
+                None,
+            ),
+            neighborhood_item(999999, ORIGIN_A, "outgoing", None, None, None, None),
+            json!({"kind": "file", "path": GRAPH_PATH, "start_line": 0, "end_line": 1}),
+        ],
+    );
+    assert_eq!(status, 200, "{old_batch}");
+    assert_batch_envelope(&raw, &old_batch, &pin_b);
+    assert_eq!(old_batch["complete"], true, "{old_batch}");
+    let out = old_batch["items"].as_array().unwrap();
+    assert_eq!(out[0]["ok"], true, "{out:?}");
+    assert_eq!(out[6]["ok"], true, "{out:?}");
+    for (index, direction) in [(1usize, "outgoing"), (2, "incoming"), (3, "outgoing")] {
+        let item = &out[index];
+        assert_item_error(item, "relationship_origin_index_missing");
+        let message = item["error"]["error"].as_str().unwrap();
+        let expected_index = if direction == "outgoing" {
+            "idx_relationships_source_origin"
+        } else {
+            "idx_relationships_target_origin"
+        };
+        assert!(message.contains(expected_index), "{message}");
+        assert!(message.contains("fresh index"), "{message}");
+        assert!(message.contains("re-import SCIP"), "{message}");
+        for forbidden in &forbidden_refs {
+            assert!(!item.to_string().contains(forbidden), "{item}");
+        }
+    }
+    assert_item_error(&out[4], "bad_request");
+    assert_item_error(&out[5], "not_found");
+    assert_eq!(old_batch["work"]["relationship_neighborhood_items_ok"], 0);
+    assert_eq!(old_batch["work"]["file_items_ok"], 2);
+    let (status, raw, err) = post_context_tcp(
+        old_server.port,
+        &pin_a,
+        &[neighborhood_item(
+            fx.handles_b.root,
+            ORIGIN_A,
+            "outgoing",
+            None,
+            None,
+            None,
+            None,
+        )],
+    );
+    assert_eq!(status, 409, "{}", String::from_utf8_lossy(&raw));
+    assert_eq!(err["code"], "snapshot_mismatch", "{err}");
+    assert!(err.get("items").is_none(), "{err}");
+
+    // Capabilities remain unchanged by the additive HTTP item kind/counter.
+    let (status, _, caps) = get_json(port, "/api/v1/capabilities");
+    assert_eq!(status, 200, "{caps}");
+    assert_eq!(caps["features"]["context_batch"], true);
+    assert_eq!(caps["features"]["relationship_neighborhood"], true);
+    assert!(caps["features"]
+        .get("context_relationship_neighborhood")
+        .is_none());
+    assert!(caps["limits"]
+        .get("context_relationship_neighborhood_items_max")
+        .is_none());
+}
+
+fn build_dense_neighborhood_fixture() -> (tempfile::TempDir, tempfile::TempDir, String, i64) {
+    let root = tempfile::tempdir().unwrap();
+    let idx = tempfile::tempdir().unwrap();
+    write_dense_file(root.path(), "demo.c", "int src(void) { return 0; }\n");
+    build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+    let source = format!("cxx . demo/ Source_{}#", "s".repeat(12_000));
+    let target_prefix = format!("cxx . demo/ Target_{}_", "t".repeat(12_000));
+    let relationships: Vec<Relationship> = (0..105)
+        .map(|index| Relationship {
+            symbol: format!("{target_prefix}{index:03}#"),
+            is_reference: true,
+            ..Default::default()
+        })
+        .collect();
+    let doc = Document {
+        relative_path: "demo.c".into(),
+        position_encoding: protobuf::EnumOrUnknown::new(
+            PositionEncoding::UTF8CodeUnitOffsetFromLineStart,
+        ),
+        occurrences: vec![Occurrence {
+            range: vec![0, 4, 0, 7],
+            symbol: source.clone(),
+            symbol_roles: 1,
+            ..Default::default()
+        }],
+        symbols: vec![SymbolInformation {
+            symbol: source,
+            relationships,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.path().display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    let scip_path = root.path().join("dense-neighborhood.scip");
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    import_scip(&ScipImportOptions {
+        index_dir: idx.path().to_path_buf(),
+        scip_path,
+        origin: "A".into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+    let pool = SearcherPool::open(idx.path(), 4).unwrap();
+    let snapshot = pool.snapshot_id().to_string();
+    let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+    let rows = searcher.store().scip_relationships(Some("A")).unwrap();
+    let source_id = rows
+        .first()
+        .expect("dense neighborhood relationship row")
+        .source_symbol_id;
+    // Drop the pool before moving ownership to caller? Keep index open by
+    // reopening in caller; return snapshot/source only.
+    drop(pool);
+    (root, idx, snapshot, source_id)
+}
+
+fn write_dense_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_relationship_neighborhood_dense_large_fields_hit_batch_response_cap_with_zero_source_work(
+) {
+    let (_root, idx, snapshot, source_id) = build_dense_neighborhood_fixture();
+    let pool = SearcherPool::open(idx.path(), 4).unwrap();
+    let app = xref_server::router_with_workers(pool, None, 4, Vec::new());
+    let server = TestServer::start(app).await;
+    let port = server.port;
+
+    let item = neighborhood_item(source_id, "A", "outgoing", None, None, None, Some(262_144));
+    // Single direct GET and library projection confirm the large raw-field
+    // output stays inside the per-item graph byte cap (never truncated).
+    let direct = direct_neighborhood(
+        port,
+        &snapshot,
+        source_id,
+        "A",
+        "outgoing",
+        None,
+        None,
+        None,
+        Some(262_144),
+    );
+    assert_eq!(direct.as_object().unwrap().len(), 13, "{direct}");
+    assert_eq!(direct["output_bytes"], json_core_bytes(&direct));
+    assert!(
+        direct["output_bytes"].as_u64().unwrap() as usize > 200_000,
+        "dense item must exercise a large near-256 KiB output: {}",
+        direct["output_bytes"]
+    );
+    assert!(
+        direct["partial"].is_object(),
+        "dense raw fields must report partial: {direct}"
+    );
+    let searcher = Searcher::open(_root.path(), idx.path()).unwrap();
+    let lib = library_json(
+        &searcher,
+        &snapshot,
+        source_id,
+        "A",
+        RelationshipDirection::Outgoing,
+        RelationshipNeighborhoodOptions {
+            max_output_bytes: 262_144,
+            ..Default::default()
+        },
+    );
+    assert_eq!(direct, lib, "direct GET vs library");
+    assert!(
+        direct["output_bytes"].as_u64().unwrap() as usize <= 262_144,
+        "{direct}"
+    );
+
+    // 16 identical high-output items: earlier legal siblings succeed, the full
+    // serialized item that would exceed the remaining shared 2 MiB response
+    // budget becomes the existing typed batch_limit_exceeded (no data, never
+    // truncated fake success), later items are typed skipped; source work is 0.
+    let items = vec![item; 16];
+    let (status, raw, batch) = post_context_tcp(port, &snapshot, &items);
+    assert_eq!(status, 200, "{batch}");
+    assert_batch_envelope(&raw, &batch, &snapshot);
+    assert_eq!(batch["complete"], false, "{batch}");
+    assert_eq!(batch["limit_status"]["hit"], true, "{batch}");
+    assert_eq!(batch["limit_status"]["kind"], "response_bytes", "{batch}");
+    assert_eq!(batch["limit_status"]["limit"], 2 * 1024 * 1024, "{batch}");
+    assert!(batch["response_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024);
+    assert_eq!(
+        batch["response_bytes"].as_u64().unwrap() as usize,
+        raw.len()
+    );
+    let out = batch["items"].as_array().unwrap();
+    assert_eq!(out.len(), 16);
+    let successes: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["ok"] == true)
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!successes.is_empty(), "{out:?}");
+    assert!(successes.len() < 16, "{out:?}");
+    for index in &successes {
+        let data = &out[*index]["data"];
+        assert_eq!(
+            data, &direct,
+            "successful item {index} data equals direct GET"
+        );
+        assert_eq!(out[*index]["kind"], "relationship_neighborhood");
+    }
+    let limited = out
+        .iter()
+        .find(|item| item["ok"] == false && item["error"]["code"] == "batch_limit_exceeded")
+        .expect("typed response_bytes limit item");
+    assert_item_error_code_retryable(limited, "batch_limit_exceeded", false);
+    assert_eq!(limited["error"]["limit"]["kind"], "response_bytes");
+    assert_eq!(limited["error"]["limit"]["limit"], 2 * 1024 * 1024);
+    let skipped = out.iter().skip(successes.len()).all(|item| {
+        item["ok"] == false
+            && item["error"]["code"] == "batch_limit_exceeded"
+            && item.get("data").is_none()
+    });
+    assert!(skipped, "{out:?}");
+    assert_eq!(
+        batch["work"]["relationship_neighborhood_items_ok"],
+        successes.len() as u64
+    );
+    assert_eq!(batch["work"]["successful_items"], successes.len() as u64);
+    assert!(batch["work"]["failed_items"].as_u64().unwrap() >= 1);
+    assert!(batch["work"]["skipped_items"].as_u64().unwrap() >= 1);
+    assert_eq!(batch["work"]["file_bytes_read"], 0, "{batch}");
+}
+
+fn assert_item_error_code_retryable(item: &Value, code: &str, retryable: bool) {
+    assert_eq!(item["ok"], false, "{item}");
+    assert!(item.get("data").is_none(), "{item}");
+    assert_eq!(item["error"]["code"], code, "{item}");
+    assert_eq!(item["error"]["retryable"], retryable, "{item}");
+}

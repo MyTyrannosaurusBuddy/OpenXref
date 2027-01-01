@@ -5770,6 +5770,7 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             "relationships": 0,
             "search": 0,
             "symbol_location": 0,
+            "relationship_neighborhood": 0,
         }
         for index, item in enumerate(payload["items"]):
             self.assertEqual(item["index"], index)
@@ -5778,6 +5779,8 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 self.assertIsInstance(item["data"], dict)
                 if item["kind"] == "symbol_location":
                     check_symbol_location_data_semantics(item["data"])
+                if item["kind"] == "relationship_neighborhood":
+                    check_relationship_neighborhood_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -5789,6 +5792,10 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         self.assertEqual(work["search_items_ok"], kind_ok["search"])
         self.assertEqual(
             work["symbol_location_items_ok"], kind_ok["symbol_location"]
+        )
+        self.assertEqual(
+            work["relationship_neighborhood_items_ok"],
+            kind_ok["relationship_neighborhood"],
         )
         self.assertEqual(
             sum(kind_ok.values()), work["successful_items"]
@@ -6034,6 +6041,14 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         symbol_location_count_bad["work"].pop("symbol_location_items_ok")
         expect_invalid(
             "real work missing symbol_location_items_ok", symbol_location_count_bad
+        )
+        relationship_neighborhood_count_bad = copy.deepcopy(real)
+        relationship_neighborhood_count_bad["work"].pop(
+            "relationship_neighborhood_items_ok"
+        )
+        expect_invalid(
+            "real work missing relationship_neighborhood_items_ok",
+            relationship_neighborhood_count_bad,
         )
 
     def test_context_real_tcp_four_kind_batch_parity_dirty_pin_and_limits(self) -> None:
@@ -8323,6 +8338,186 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         self.assertEqual(status, 404, get_err)
         self.assertEqual(get_err["code"], "not_found")
 
+    def test_context_relationship_neighborhood_real_tcp_parity_errors_and_work(self) -> None:
+        snap = self.snapshot
+        source = self.relationship_source
+
+        def direct_get(params: dict[str, object]) -> dict:
+            query = dict(params)
+            query["snapshot_id"] = snap
+            target = "/api/v1/symbols/relationship-neighborhood?" + urllib.parse.urlencode(query)
+            status, body = self.get_json_on(self.port, target)
+            self.assertEqual(status, 200, f"{target}: {body}")
+            validate("relationship_neighborhood", body)
+            check_relationship_neighborhood_data_semantics(
+                body, expected_snapshot_id=snap
+            )
+            return body
+
+        def neighborhood(
+            symbol_id: object,
+            origin: object,
+            direction: object,
+            **options: object,
+        ) -> dict:
+            item: dict[str, object] = {
+                "kind": "relationship_neighborhood",
+                "symbol_id": symbol_id,
+                "origin": origin,
+                "direction": direction,
+            }
+            item.update(options)
+            return item
+
+        direct_a = direct_get(
+            {"symbol_id": source, "origin": "origin-A", "direction": "outgoing"}
+        )
+        direct_b = direct_get(
+            {
+                "symbol_id": source,
+                "origin": "origin-B",
+                "direction": "incoming",
+                "depth": 2,
+                "max_nodes": 64,
+                "max_edges": 100,
+                "max_output_bytes": 262144,
+            }
+        )
+        direct_unknown_origin = direct_get(
+            {"symbol_id": source, "origin": "unknown origin + 中文", "direction": "incoming", "depth": 2}
+        )
+        self.assertEqual(
+            direct_unknown_origin["nodes"], [{"symbol_id": source, "depth": 0}]
+        )
+        self.assertEqual(direct_unknown_origin["edges"], [])
+        self.assertIsNone(direct_unknown_origin["partial"])
+
+        raw_items = [
+            {"kind": "file", "path": "src/demo.c"},
+            neighborhood(source, "origin-A", "outgoing"),
+            neighborhood(
+                source,
+                "origin-B",
+                "incoming",
+                depth=2,
+                max_nodes=64,
+                max_edges=100,
+                max_output_bytes=262144,
+            ),
+            neighborhood(source, "unknown origin + 中文", "incoming", depth=2),
+            neighborhood(9223372036854775807, "origin-A", "outgoing"),
+            neighborhood(0, "origin-A", "outgoing"),
+            neighborhood(-1, "origin-A", "outgoing"),
+            neighborhood(source, "", "outgoing"),
+            neighborhood(source, "bad\u0000origin", "outgoing"),
+            neighborhood(source, "origin-A", "both"),
+            neighborhood(source, "origin-A", ""),
+            neighborhood(source, "origin-A", "outgoing", depth=0),
+            neighborhood(source, "origin-A", "outgoing", max_nodes=65),
+            neighborhood(source, "origin-A", "outgoing", max_edges=101),
+            neighborhood(source, "origin-A", "outgoing", max_output_bytes=1),
+            neighborhood(source, "origin-B", "outgoing"),
+        ]
+        request = {"snapshot_id": snap, "items": raw_items}
+        VALIDATORS["context_request"].validate(request)
+        status, raw, batch = self.post_context(request)
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_context_response(raw, batch, complete=True)
+        out = batch["items"]
+        self.assertEqual(out[0]["data"]["path"], "src/demo.c")
+        self.assertEqual(out[1]["data"], direct_a)
+        self.assertEqual(out[2]["data"], direct_b)
+        self.assertEqual(out[3]["data"], direct_unknown_origin)
+        validate("relationship_neighborhood", out[1]["data"])
+        validate("relationship_neighborhood", out[2]["data"])
+        validate("relationship_neighborhood", out[3]["data"])
+        for index, code in (
+            (4, "not_found"),
+            (5, "bad_request"),
+            (6, "bad_request"),
+            (7, "bad_request"),
+            (8, "bad_request"),
+            (9, "bad_request"),
+            (10, "bad_request"),
+            (11, "bad_request"),
+            (12, "bad_request"),
+            (13, "bad_request"),
+            (14, "bad_request"),
+        ):
+            item = out[index]
+            self.assertFalse(item["ok"], item)
+            self.assertNotIn("data", item)
+            self.assertEqual(item["error"]["code"], code, item)
+            self.assertFalse(item["error"]["retryable"], item)
+        validate("relationship_neighborhood", out[15]["data"])
+        direct_b_out = direct_get(
+            {"symbol_id": source, "origin": "origin-B", "direction": "outgoing"}
+        )
+        self.assertEqual(out[15]["data"], direct_b_out)
+        work = batch["work"]
+        self.assertEqual(work["file_items_ok"], 1)
+        self.assertEqual(work["relationship_neighborhood_items_ok"], 4)
+        self.assertEqual(work["successful_items"], 5)
+        self.assertEqual(work["failed_items"], 11)
+        self.assertEqual(work["skipped_items"], 0)
+        self.assertGreater(work["file_bytes_read"], 0)
+
+        # Neighborhood-only batch reads zero source bytes.
+        status, raw_only, only = self.post_context(
+            {
+                "snapshot_id": snap,
+                "items": [neighborhood(source, "origin-A", "outgoing")],
+            }
+        )
+        self.assertEqual(status, 200, only)
+        only = self.assert_context_response(raw_only, only, complete=True)
+        self.assertEqual(only["work"]["file_bytes_read"], 0)
+        self.assertEqual(only["work"]["relationship_neighborhood_items_ok"], 1)
+
+        # Wrong batch pin is typed 409 snapshot_mismatch before any item work.
+        status, _raw, wrong = self.post_context(
+            {
+                "snapshot_id": "wrong-pin",
+                "items": [neighborhood(0, "", "bad")],
+            }
+        )
+        self.assertEqual(status, 409, wrong)
+        self.assertEqual(wrong["code"], "snapshot_mismatch")
+        self.assertNotIn("items", wrong)
+
+        # Structural missing/wrong-type/null/extra fields reject whole batch 400
+        # before item work; never HTTP 200 with fabricated empty success.
+        for label, item in (
+            ("missing symbol", {"kind": "relationship_neighborhood", "origin": "o", "direction": "outgoing"}),
+            ("missing origin", {"kind": "relationship_neighborhood", "symbol_id": 1, "direction": "outgoing"}),
+            ("missing direction", {"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o"}),
+            ("null origin", {"kind": "relationship_neighborhood", "symbol_id": 1, "origin": None, "direction": "outgoing"}),
+            ("null depth", neighborhood(1, "o", "outgoing", depth=None)),
+            ("string depth", neighborhood(1, "o", "outgoing", depth="1")),
+            ("float max_nodes", neighborhood(1, "o", "outgoing", max_nodes=1.5)),
+            ("negative max_edges", neighborhood(1, "o", "outgoing", max_edges=-1)),
+            ("extra snapshot", neighborhood(1, "o", "outgoing", snapshot_id=snap)),
+            ("extra root", neighborhood(1, "o", "outgoing", root="/tmp")),
+            ("extra cursor", neighborhood(1, "o", "outgoing", cursor="x")),
+            ("extra field", neighborhood(1, "o", "outgoing", extra=1)),
+        ):
+            status, _raw, err = self.post_context(
+                {"snapshot_id": snap, "items": [item]}
+            )
+            self.assertEqual(status, 400, f"{label}: {err}")
+            self.assertEqual(err["code"], "bad_request", f"{label}: {err}")
+            self.assertNotIn("items", err, label)
+        for label, raw_item in (
+            ("float symbol", b'{"snapshot_id":"S","items":[{"kind":"relationship_neighborhood","symbol_id":1.0,"origin":"o","direction":"outgoing"}]}'),
+            ("exponent symbol", b'{"snapshot_id":"S","items":[{"kind":"relationship_neighborhood","symbol_id":1e2,"origin":"o","direction":"outgoing"}]}'),
+            ("over i64 symbol", b'{"snapshot_id":"S","items":[{"kind":"relationship_neighborhood","symbol_id":9223372036854775808,"origin":"o","direction":"outgoing"}]}'),
+        ):
+            raw_body = raw_item.replace(b"S", query_encode(snap).encode("utf-8"))
+            status, _raw, err = self.post_context_raw(raw_body)
+            self.assertEqual(status, 400, f"{label}: {err}")
+            self.assertEqual(err["code"], "bad_request", f"{label}: {err}")
+            self.assertNotIn("items", err)
+
     @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
     def test_context_real_tcp_work_and_response_caps_distinct_from_router_deadline(
         self,
@@ -8549,6 +8744,7 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 "relationships_items_ok": 0,
                 "search_items_ok": 0,
                 "symbol_location_items_ok": 0,
+                "relationship_neighborhood_items_ok": 0,
                 "file_bytes_read": 0,
                 "budget": {
                     "items": 16,
@@ -9000,6 +9196,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             "relationships": 0,
             "search": 0,
             "symbol_location": 0,
+            "relationship_neighborhood": 0,
         }
         for index, item in enumerate(batch["items"]):
             self.assertEqual(item["index"], index)
@@ -9008,6 +9205,8 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                 self.assertIsInstance(item["data"], dict)
                 if item["kind"] == "symbol_location":
                     check_symbol_location_data_semantics(item["data"])
+                if item["kind"] == "relationship_neighborhood":
+                    check_relationship_neighborhood_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -9019,6 +9218,10 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
         self.assertEqual(work["search_items_ok"], kind_ok["search"])
         self.assertEqual(
             work["symbol_location_items_ok"], kind_ok["symbol_location"]
+        )
+        self.assertEqual(
+            work["relationship_neighborhood_items_ok"],
+            kind_ok["relationship_neighborhood"],
         )
         self.assertEqual(sum(kind_ok.values()), work["successful_items"])
         self.assertIs(batch["complete"], complete)
@@ -13087,6 +13290,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             "relationships": 0,
             "search": 0,
             "symbol_location": 0,
+            "relationship_neighborhood": 0,
         }
         for index, item in enumerate(batch["items"]):
             self.assertEqual(item["index"], index)
@@ -13094,6 +13298,8 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
                 self.assertNotIn("error", item)
                 if item["kind"] == "symbol_location":
                     check_symbol_location_data_semantics(item["data"])
+                if item["kind"] == "relationship_neighborhood":
+                    check_relationship_neighborhood_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -13105,6 +13311,10 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
         self.assertEqual(work["search_items_ok"], kind_ok["search"])
         self.assertEqual(
             work["symbol_location_items_ok"], kind_ok["symbol_location"]
+        )
+        self.assertEqual(
+            work["relationship_neighborhood_items_ok"],
+            kind_ok["relationship_neighborhood"],
         )
         self.assertIs(batch["complete"], complete)
         if complete:
@@ -16724,6 +16934,7 @@ class ContextBatchContractTest(unittest.TestCase):
                 "relationships_items_ok": 0,
                 "search_items_ok": 0,
                 "symbol_location_items_ok": 0,
+                "relationship_neighborhood_items_ok": 0,
                 "file_bytes_read": 0,
                 "budget": {
                     "items": 16,
@@ -16839,6 +17050,30 @@ class ContextBatchContractTest(unittest.TestCase):
                 ],
             },
             "all kinds/null/max values",
+        )
+        legal(
+            {
+                "snapshot_id": "gen-a",
+                "items": [
+                    {
+                        "kind": "relationship_neighborhood",
+                        "symbol_id": -9223372036854775808,
+                        "origin": "",
+                        "direction": "sideways",
+                        "depth": 0,
+                        "max_nodes": 65,
+                        "max_edges": 18446744073709551615,
+                        "max_output_bytes": 0,
+                    },
+                    {
+                        "kind": "relationship_neighborhood",
+                        "symbol_id": 1,
+                        "origin": " origin raw ",
+                        "direction": "incoming",
+                    },
+                ],
+            },
+            "relationship_neighborhood wire-legal item-local values",
         )
         # Exact branch raw values: presence of exact_path (including null or
         # arbitrary JSON) keeps siblings and allows raw limit/offset/cursor
@@ -16984,6 +17219,33 @@ class ContextBatchContractTest(unittest.TestCase):
             ("symbol_location extra offset", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_location", "symbol_id": 1, "offset": 0}]}),
             ("symbol_location extra cursor", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_location", "symbol_id": 1, "cursor": "x"}]}),
             ("symbol_location extra field", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_location", "symbol_id": 1, "extra": 1}]}),
+            ("relationship_neighborhood missing symbol", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "origin": "A", "direction": "outgoing"}]}),
+            ("relationship_neighborhood missing origin", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "direction": "outgoing"}]}),
+            ("relationship_neighborhood missing direction", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A"}]}),
+            ("relationship_neighborhood string symbol", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": "1", "origin": "A", "direction": "outgoing"}]}),
+            ("relationship_neighborhood float symbol", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1.5, "origin": "A", "direction": "outgoing"}]}),
+            ("relationship_neighborhood bool symbol", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": True, "origin": "A", "direction": "outgoing"}]}),
+            ("relationship_neighborhood null symbol", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": None, "origin": "A", "direction": "outgoing"}]}),
+            ("relationship_neighborhood >i64", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 9223372036854775808, "origin": "A", "direction": "outgoing"}]}),
+            ("relationship_neighborhood <i64", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": -9223372036854775809, "origin": "A", "direction": "outgoing"}]}),
+            ("relationship_neighborhood nonstring origin", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": 1, "direction": "outgoing"}]}),
+            ("relationship_neighborhood null origin", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": None, "direction": "outgoing"}]}),
+            ("relationship_neighborhood nonstring direction", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": 1}]}),
+            ("relationship_neighborhood null direction", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": None}]}),
+            ("relationship_neighborhood depth null", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": None}]}),
+            ("relationship_neighborhood depth negative", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": -1}]}),
+            ("relationship_neighborhood depth float", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": 1.5}]}),
+            ("relationship_neighborhood depth string", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": "1"}]}),
+            ("relationship_neighborhood max_nodes null", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_nodes": None}]}),
+            ("relationship_neighborhood max_nodes huge", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_nodes": 18446744073709551616}]}),
+            ("relationship_neighborhood max_edges negative", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_edges": -1}]}),
+            ("relationship_neighborhood max_output_bytes bool", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_output_bytes": True}]}),
+            ("relationship_neighborhood extra snapshot", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "snapshot_id": "gen-a"}]}),
+            ("relationship_neighborhood extra root", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "root": "/tmp"}]}),
+            ("relationship_neighborhood extra cursor", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "cursor": "x"}]}),
+            ("relationship_neighborhood extra pin", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "pin": "gen-a"}]}),
+            ("relationship_neighborhood extra graph", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "graph": {}}]}),
+            ("relationship_neighborhood extra field", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "extra": 1}]}),
         ):
             invalid(payload, label)
 
@@ -17165,6 +17427,78 @@ class ContextBatchContractTest(unittest.TestCase):
         def expect_invalid(label: str, payload: object) -> None:
             with self.assertRaises(ValidationError, msg=label):
                 validator.validate(payload)
+
+        # #304 relationship_neighborhood success data reuses the closed shared
+        # #293 13-field relationship-neighborhood-response schema.
+        neighborhood_sample = RelationshipNeighborhoodSchemaContractTest()._sample()
+        check_relationship_neighborhood_data_semantics(neighborhood_sample)
+        neighborhood_payload = self._valid_response()
+        neighborhood_payload["items"] = [
+            {
+                "index": 0,
+                "kind": "relationship_neighborhood",
+                "ok": True,
+                "data": neighborhood_sample,
+            },
+            {
+                "index": 1,
+                "kind": "relationship_neighborhood",
+                "ok": False,
+                "error": {
+                    "error": "symbol 999 does not exist in this snapshot",
+                    "code": "not_found",
+                    "retryable": False,
+                },
+            },
+        ]
+        neighborhood_payload["work"].update(
+            items_requested=2,
+            items_processed=2,
+            successful_items=1,
+            failed_items=1,
+            skipped_items=0,
+            file_items_ok=0,
+            xref_items_ok=0,
+            refs_items_ok=0,
+            relationships_items_ok=0,
+            search_items_ok=0,
+            symbol_location_items_ok=0,
+            relationship_neighborhood_items_ok=1,
+        )
+        validator.validate(neighborhood_payload)
+        for label, mutate in (
+            (
+                "relationship_neighborhood data missing nodes",
+                lambda p: p["items"][0]["data"].pop("nodes"),
+            ),
+            (
+                "relationship_neighborhood data extra field",
+                lambda p: p["items"][0]["data"].update(extra=1),
+            ),
+            (
+                "relationship_neighborhood wrong direction",
+                lambda p: p["items"][0]["data"].update(direction="both"),
+            ),
+            (
+                "relationship_neighborhood wrong output_bytes",
+                lambda p: p["items"][0]["data"].update(output_bytes=0),
+            ),
+            (
+                "relationship_neighborhood missing work count",
+                lambda p: p["work"].pop("relationship_neighborhood_items_ok"),
+            ),
+            (
+                "relationship_neighborhood work count type",
+                lambda p: p["work"].update(relationship_neighborhood_items_ok="1"),
+            ),
+            (
+                "relationship_neighborhood kind with symbol_location data",
+                lambda p: p["items"][0].update(data=symbol_location_located),
+            ),
+        ):
+            bad = copy.deepcopy(neighborhood_payload)
+            mutate(bad)
+            expect_invalid(label, bad)
 
         for label, mutate in (
             ("search data missing hits", lambda p: p["items"][0]["data"].pop("hits")),
@@ -17362,6 +17696,8 @@ class ContextBatchContractTest(unittest.TestCase):
             ("search_items_ok", -1),
             ("symbol_location_items_ok", 17),
             ("symbol_location_items_ok", -1),
+            ("relationship_neighborhood_items_ok", 17),
+            ("relationship_neighborhood_items_ok", -1),
             ("file_bytes_read", -1),
             ("file_bytes_read", 8388609),
             ("file_bytes_read", "0"),
@@ -17596,6 +17932,56 @@ class ContextBatchContractTest(unittest.TestCase):
         self.assertIn("cursor", bad_400)
         refs_get = spec["paths"]["/api/v1/refs"]["get"]
         self.assertIn("#267", refs_get["description"])
+        # #304 relationship_neighborhood HTTP-only item reuses the closed
+        # #293 GET response schema; MCP context remains six branches/27 tools
+        # and capabilities are unchanged.
+        self.assertIn(
+            "relationship_neighborhood",
+            SCHEMAS["context_response"]["$defs"]["kind"]["enum"],
+        )
+        self.assertIn(
+            "relationship_neighborhood_items_ok",
+            SCHEMAS["context_response"]["$defs"]["work"]["required"],
+        )
+        relationship_branch = [
+            branch
+            for branch in success_item["allOf"]
+            if branch["if"]["properties"]["kind"]["const"] == "relationship_neighborhood"
+        ]
+        self.assertEqual(len(relationship_branch), 1)
+        self.assertEqual(
+            relationship_branch[0]["then"]["properties"]["data"]["$ref"],
+            "./relationship-neighborhood-response.schema.json",
+        )
+        relationship_request = SCHEMAS["context_request"]["$defs"][
+            "relationshipNeighborhoodItem"
+        ]
+        self.assertEqual(
+            relationship_request["required"],
+            ["kind", "symbol_id", "origin", "direction"],
+        )
+        self.assertEqual(
+            relationship_request["properties"]["kind"]["const"],
+            "relationship_neighborhood",
+        )
+        self.assertEqual(
+            relationship_request["properties"]["symbol_id"]["$ref"],
+            "#/$defs/i64",
+        )
+        for field in ("depth", "max_nodes", "max_edges", "max_output_bytes"):
+            self.assertEqual(
+                relationship_request["properties"][field]["$ref"],
+                "#/$defs/usize",
+            )
+        self.assertEqual(relationship_request["additionalProperties"], False)
+        self.assertIn(
+            {"$ref": "#/$defs/relationshipNeighborhoodItem"},
+            SCHEMAS["context_request"]["$defs"]["item"]["oneOf"],
+        )
+        self.assertIn("#304", op["description"])
+        self.assertIn("relationship_neighborhood", op["description"])
+        self.assertIn("six local branches", op["description"])
+        self.assertIn("relationship_neighborhood", bad_400)
 
 
 CAPABILITIES_INDEX_FORMAT = 22

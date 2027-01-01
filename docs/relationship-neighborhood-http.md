@@ -123,6 +123,28 @@ feature（最多 38/36/76）；不暴露 roots/mappings/路径。
   覆盖 closed schema 正负控、语义 helper 双侧界/正例自检、OpenAPI 与
   capabilities 契约。
 
+## HTTP context sibling（#304，POST /api/v1/context `relationship_neighborhood`）
+
+`POST /api/v1/context` 增加一个 HTTP-only item `kind=relationship_neighborhood`，复用
+上述同一 `Searcher::relationship_neighborhood` evaluator 与闭集 13 字段响应，成功
+`data` 与同 pin 直接 GET 逐字段一致（不新增 BFS/图遍历、不改变本 GET 路由、不改变
+MCP context/工具 inventory、不新增 capabilities）。闭集字段：required strict JSON i64
+`symbol_id`（正值；合法 i64 <=0 为 item-local `bad_request`，未知正值为 item-local
+404 `not_found`）、required 原始非空 `origin`（空/NUL item-local 400；未知非空
+origin 完整 root-only 成功）、required `direction`（`incoming`|`outgoing`，非法/空字符串
+item-local 400）；optional strict JSON 无符号整数 `depth`（1..=2 默认 1）、`max_nodes`
+（1..=64 默认 64）、`max_edges`（1..=100 默认 100）、`max_output_bytes`（1..=262144
+默认 262144，不 clamp；省略用默认，显式 null/负/浮点/字符串/错型为请求级 400，0/>max
+为 item-local 400；不允许任何额外 pin/root/cursor/graph 字段）。继承 batch 顶层 exact
+pin（错 pin 批级 409 `snapshot_mismatch` 优先于 item 工作，不回落 CURRENT）；旧
+format-22 缺 origin index 为 item-local 409 `relationship_origin_index_missing`；
+比 root-only 投影更小的 `max_output_bytes` 为 item-local 400。原始邻域只读关系元数据，
+不读取源码，`work.file_bytes_read` 计 0；完整 `data` 仍受每 item graph byte cap 与批次
+2 MiB 累计响应预算约束（完整序列化后超剩余预算的 item 为既有 typed
+`batch_limit_exceeded`，不截断假成功/不吞 sibling，后续 skipped）；batch deadline 沿
+既有 item 入/出检查。新增 additive `work.relationship_neighborhood_items_ok` 计数。
+MCP context adapter 本票不改（仍既有六分支）。
+
 ## MCP sibling（#296，`openxref_relationship_neighborhood`）
 
 `xref mcp` 新增第 24 个只读本地工具 `openxref_relationship_neighborhood`，薄映射

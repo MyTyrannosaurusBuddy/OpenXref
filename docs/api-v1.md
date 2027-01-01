@@ -4072,6 +4072,50 @@ symbol_location 位置证据）。
   与直接 POST 逐字段一致，MCP 不独立计算位置/预算、不自动 fetch/repin/
   preflight/额外 GET/重试/拆批、不吞 typed errors 或伪造成功；工具总数仍 22、
   旧五 kind/调用/响应兼容，无新 capability/tool。
+- `relationship_neighborhood`（#304 HTTP `POST /api/v1/context` 第七种 item；仅
+  HTTP，既有 MCP `openxref_context` 适配器本票不改）：闭集字段仅 required
+  `symbol_id`（严格 JSON i64 wire 整数，不经浮点/舍入；缺失/非整数/`1.0`/
+  指数/超 i64/错型为请求级 400 无 item work；合法正值 `1..=i64::MAX` 进入
+  item，合法 i64 `<=0` 为 item-local typed `bad_request` 保留 sibling）、
+  required 原始非空字符串 `origin`（不 trim/大小写/Unicode 归一化，绝不跨
+  origin 或回落 CURRENT；缺失/null/非字符串请求级 400；空串或含 NUL 为
+  item-local `bad_request`；未知非空 origin 为完整 root-only 200 成功，
+  不是空/partial 错误）、required 字符串 `direction`（合法字面
+  `incoming`/`outgoing`；缺失/非字符串请求级 400；非法/空字符串 item-local
+  `bad_request`），以及 optional 严格 JSON 无符号整数 `depth`（1..=2 默认 1）、
+  `max_nodes`（1..=64 默认 64）、`max_edges`（1..=100 默认 100）、
+  `max_output_bytes`（1..=262144 默认 262144）；省略选项使用库默认，显式
+  null/负数/浮点/字符串/bool/超 usize 均为请求级 400，合法 wire 整数 0/>max
+  为 item-local `bad_request`（不 clamp），item 内 `snapshot_id`/pin/`root`/
+  `cursor`/graph control/任何额外字段均为请求级 400；未知字段/结构错误在任何
+  item 读取前整批 400。继承 batch 顶层 exact snapshot pin：顶层错 pin
+  在任何 item 工作前批级 409 `snapshot_mismatch`（含同批语义非法 item），
+  不回落 CURRENT。复用同一个已加载 `Searcher` 与 #282
+  `Searcher::relationship_neighborhood` evaluator 及 #293
+  `relationship_neighborhood_json` 13 字段投影（不做第二套 BFS/图遍历、不
+  扩大默认深度/权限、不新增 context session/cursor/自动分页）：合法项 `data`
+  与同 pin 直接 `GET /api/v1/symbols/relationship-neighborhood?...` 响应逐字段
+  一致（`snapshot_id`/`root_symbol_id`/`origin`/`direction`/`depth`/
+  `max_nodes`/`max_edges`/`max_output_bytes`/`nodes[]`/`edges[]`/`output_bytes`/
+  `partial`/`work`），保留原样 raw flags/source file/深度/BFS discovery 顺序/
+  平行边/self-loop/cycle/精确 compact UTF-8 `output_bytes`；错误隔离保持
+  #293 映射：未知正 symbol → item-local 404 `not_found`；旧 format-22 缺
+  outgoing/incoming 复合 origin 索引 → item-local 409
+  `relationship_origin_index_missing`（保留 fresh index/re-import 指引，不
+  回退空成功/慢扫描）；`max_output_bytes` 小于 root-only 最小投影 →
+  item-local 400 `bad_request`；其他 #293 typed 错误原样映射为 item-local
+  error 且保留合法 sibling。原始邻域只读已有 SQLite 关系元数据，不读取源码
+  内容/工作树文件，不增加 `work.file_bytes_read`（source work 0；output bytes
+  绝不当 source read）；完整 `data` 仍进入共享 2 MiB `MAX_CONTEXT_RESPONSE_BYTES`
+  累计输出预算，完整序列化后超剩余预算的 item 返回既有 typed
+  `batch_limit_exceeded`（`limit.kind="response_bytes"`）且无 `data`（绝不截断
+  成假成功），后续 items 按既有 `not processed` 契约结算，此前合法 sibling
+  保留；单 item graph `max_output_bytes` 上限与 batch 响应上限同时生效。共享
+  5 s batch deadline 沿既有 item 入/出检查（不宣称未实现的细粒度取消），过期
+  后不返回越界 data/不继续无界工作。新增 additive per-kind
+  `work.relationship_neighborhood_items_ok` 计数；`/api/v1/capabilities` 与
+  既有接口/旧 item 语义不变，MCP inventory/schema 不变（仍 27 工具且
+  `openxref_context` 仍六分支）。
 - **合并计账（refs 不绕开批次预算）**：`refs` item 为计算 UTF-16 坐标实际
   读取的每个源文件（按 item 内路径缓存，命中不重复读取/计费）都进入与
   `file`/`xref` 相同的 8 MiB `MAX_CONTEXT_WORK_FILE_BYTES` 批次实际源码读取
@@ -4131,11 +4175,13 @@ symbol_location 位置证据）。
   `work:{items_requested,items_processed,successful_items,failed_items,
   skipped_items,file_items_ok,xref_items_ok,refs_items_ok,
   relationships_items_ok,search_items_ok,symbol_location_items_ok,
-  file_bytes_read,budget:{items,request_bytes,response_bytes,
-  work_file_bytes,deadline_ms}}`；旧字段名称/含义与 `schema_version=1`
-  保持不变，`refs_items_ok`（#66）、`relationships_items_ok`（#128）、
-  `search_items_ok`（#263）与 `symbol_location_items_ok`（#270）为 additive
-  新增计数（旧客户端可忽略），前五 kind 计数口径不变；`symbol_location`
+  relationship_neighborhood_items_ok,file_bytes_read,budget:{items,
+  request_bytes,response_bytes,work_file_bytes,deadline_ms}}`；旧字段名称/含义
+  与 `schema_version=1` 保持不变，`refs_items_ok`（#66）、
+  `relationships_items_ok`（#128）、`search_items_ok`（#263）、
+  `symbol_location_items_ok`（#270）与
+  `relationship_neighborhood_items_ok`（#304）为 additive 新增计数（旧客户端
+  可忽略），前五 kind 计数口径不变；`symbol_location`
   实际新建 line-index 的固定快照内容扫描字节计入 `file_bytes_read`
   （unknown/早期拒绝/无候选/同 item cache hit 等确实未执行内容扫描的路径不计；
   已扫描后才失败并最终 `no_readable_location` 的 invalid candidate 仍计实际字节）。
@@ -4152,8 +4198,11 @@ symbol_location 位置证据）。
   output/work/deadline 是 200 内可机器识别的 `limit_status` + item typed error；
   包含 file/xref/refs（含 #267 exact_path 显式 v2 cursor 单页续页）/
   relationships 第一页、#263 有界首屏 search（offset=0、strict limit
-  默认 100/硬上限 200、无自动续页）及 #270 单个已知 symbol identity 的
-  symbol_location（复用 GET 语义、无其它 symbol 扫描/工作树读取/自动 GET），
+  默认 100/硬上限 200、无自动续页）、#270 单个已知 symbol identity 的
+  symbol_location（复用 GET 语义、无其它 symbol 扫描/工作树读取/自动 GET）
+  及 #304 单 origin 有界双跳原始关系邻域 relationship_neighborhood（复用
+  #282/#293 GET 13 字段语义、零源码读取、无第二套图遍历/跨 origin/CURRENT
+  回落/自动分页），
   不包含 graph 推理、自动翻页/连续续页
   engine、legacy refs cursor、边推断/跳转、AST/cursor/item 回页；MCP 适配器由 #132 单独
   以固定 `openxref_context` 工具包装此单一 POST 端点（见 §12；#264 在既有
@@ -4172,10 +4221,15 @@ symbol_location 位置证据）。
   `kind=relationships` 复用共享 `relationships-response.schema.json`，
   #263 新增有界 `kind=search` 并复用共享 `search-response.schema.json`，
   #270 新增有界 `kind=symbol_location` 并复用共享
-  `symbol-location-response.schema.json`（六种成功 data 静态切片；`work`
-  闭集新增 `search_items_ok` 与 `symbol_location_items_ok`；request schema
-  新增 `searchItem` 仅 `q`+严格 `limit` 与 `symbolLocationItem` 仅必填
-  signed i64 `symbol_id`）；#267 request schema 为
+  `symbol-location-response.schema.json`，#304 新增 HTTP-only 有界
+  `kind=relationship_neighborhood` 并复用共享
+  `relationship-neighborhood-response.schema.json`（七种成功 data 静态切片；
+  `work` 闭集新增 `search_items_ok`、`symbol_location_items_ok` 与
+  `relationship_neighborhood_items_ok`；request schema 新增 `searchItem` 仅
+  `q`+严格 `limit`、`symbolLocationItem` 仅必填 signed i64 `symbol_id` 与
+  `relationshipNeighborhoodItem` 必填 `symbol_id`/`origin`/`direction` 及
+  可选严格整数 `depth`/`max_nodes`/`max_edges`/`max_output_bytes`）；#267
+  request schema 为
   `refsItem` 增加 raw `cursor` 属性并仅在 `exact_path` 在场时放宽原始
   JSON 值，无 `exact_path` 时条件拒绝任何 present cursor；跨字段算式
   （`items_requested`/partition、`items_processed`、`response_bytes` 实际字节、
@@ -4391,6 +4445,32 @@ symbol_location 位置证据）。
   `cargo test --locked -p xref-cli --test refs_exact_path_serve -- --nocapture`、
   `python tools/test_verify_mcp_sdk_interop.py -v`、
   `XREF_BIN=$PWD/target/release/xref python tools/verify_mcp_sdk_interop.py --binary $PWD/target/release/xref`。
+- #304 `relationship_neighborhood` item 测试：`crates/xref-server/tests/relationship_neighborhood.rs`
+  在既有 #293 真实临时 Git A/B + 两 origin SCIP/dirty worktree fixture 上追加
+  `context_relationship_neighborhood_real_git_scip_parity_oracle_errors_work`
+  与 `context_relationship_neighborhood_dense_large_fields_hit_batch_response_cap_with_zero_source_work`：
+  真实 loopback HTTP `POST /api/v1/context` 混合 file/xref/refs/relationships/
+  neighborhood 16-item batch 与同 pin 直接 GET 13 字段逐项对拍、#282 library
+  与独立 raw SQLite/BFS oracle 对拍；incoming/outgoing、depth 1/2、A/B 两
+  origin、diamond/cycle/self-loop/平行 raw edges、external handle、未知 origin
+  root-only 完整成功、原始空白/Unicode origin 不 trim 回显、node/edge/byte
+  K/K+1 partial 与 root projection K-1/K 相邻正负控、unknown root 404、i64<=0/
+  空或 NUL origin/非法 direction/越界 options item-local 400、结构缺字段/错型/
+  null options/float/指数/超 i64/额外 pin/root/cursor/graph 字段请求级 400 无
+  items、错/padded/CURRENT pin 批级 409 优先、A/B 代隔离；文件/邻居错项不污染
+  sibling、neighborhood-only `file_bytes_read=0` 与
+  `relationship_neighborhood_items_ok` 计数；旧 format-22 缺 source/target
+  origin index item-local 409 `relationship_origin_index_missing` 且 file
+  sibling 成功；16 个高 output 大字段 items 实际触发 2 MiB 累计 response_bytes
+  上限（此前合法 sibling 逐字段等于直接 GET、超预算项 typed
+  `batch_limit_exceeded` 无 data、后续 skipped、`file_bytes_read=0`）；caps
+  不新增字段。`crates/xref-server/src/lib.rs` 单测
+  `context_relationship_neighborhood_deadline_options_and_zero_source_work`
+  覆盖 expired deadline 零查询/零 source bytes、选项/语义坏值零 source bytes、
+  unknown root 404 零 source bytes 与严格结构解析（null/负/浮点/字符串/超
+  usize/未知字段请求级拒绝）。`tools/test_api_v1_schema.py` 更新 request/
+  response schema legal/负控、work checker、shared
+  `check_relationship_neighborhood_data_semantics` 与 OpenAPI 断言。
 - `crates/xref-server/tests/context_relationships.rs` **3 passed**（#128）：真实
   两 origin SCIP + nullable `source_file` fixture，同一批 mixed file/xref/refs/
   relationships（16 items 上限内）逐项对拍直接路由 `data`，覆盖 incoming/

@@ -1380,7 +1380,21 @@ stricter MCP local tool schema:
   `symbol_location` (required signed i64 JSON `symbol_id` only; item
   `snapshot_id`/`root`/`path`/`origin`/`offset`/`cursor`/extra fields and
   missing/non-integer/float/out-of-i64/wrong-type values are request-level
-  400 before item work). #267 adds
+  400 before item work) and #304 `relationship_neighborhood` (required strict
+  JSON i64 `symbol_id`, raw non-empty string `origin`, string `direction`;
+  optional omitted-only strict JSON unsigned integers `depth` 1..=2 default 1,
+  `max_nodes` 1..=64 default 64, `max_edges` 1..=100 default 100,
+  `max_output_bytes` 1..=262144 default 262144; missing/null/wrong-type/
+  negative/float/out-of-usize fields and item-level snapshot_id/pin/root/
+  cursor/graph/extra fields are request-level 400 before item work; legal
+  wire integers 0/>max options, i64 <=0, empty/NUL origin and invalid
+  direction are item-local 400 bad_request preserving siblings; unknown
+  positive symbol is item-local 404 not_found; legacy format-22 missing origin
+  index is item-local 409 relationship_origin_index_missing; root-projection-
+  too-small is item-local 400 bad_request; unknown non-empty origin is a
+  complete root-only success; no CURRENT/cross-origin fallback; success data
+  is field-equal to the closed 13-field #293 GET response and reads zero
+  source work). #267 adds
   raw `cursor` to the `refs` branch only when `exact_path` is present: the
   request schema conditional forbids any present `cursor` (and `offset`) when
   `exact_path` is absent while allowing raw values for item-local validation
@@ -1471,7 +1485,7 @@ stricter MCP local tool schema:
   `items[]` is a closed oneOf of success
   `{index,kind,ok:true,data:<object>}` and error
   `{index,kind,ok:false,error:<context-item-error.schema.json>}` for
-  `file/xref/refs/relationships/search/symbol_location`, with no `data` on
+  `file/xref/refs/relationships/search/symbol_location/relationship_neighborhood`, with no `data` on
   error and no `error` on success. `data` is always a JSON object; #186
   requires kind=file success data to match the shared
   `file-response.schema.json` and kind=xref success data the shared
@@ -1487,10 +1501,18 @@ stricter MCP local tool schema:
   (same closed located/no_readable_location shapes as GET
   `/api/v1/symbols/location`, with no_readable_location having no location
   property; item-local errors use `context-item-error.schema.json`, whose
-  closed code enum adds `symbol_location_limit_exceeded`). `work` closes
+  closed code enum adds `symbol_location_limit_exceeded`), and #304 requires
+  kind=relationship_neighborhood success data to match the shared
+  `relationship-neighborhood-response.schema.json` (same closed 13-field
+  GET /api/v1/symbols/relationship-neighborhood shape including exact compact
+  output_bytes, partial and work; raw metadata reads charge zero source work,
+  while full item data still consumes the shared 2 MiB response cap with
+  over-budget full serialized items becoming typed `batch_limit_exceeded`, never
+  truncated success). `work` closes
   `items_requested/items_processed/successful_items/failed_items/
   skipped_items/file_items_ok/xref_items_ok/refs_items_ok/
   relationships_items_ok/search_items_ok/symbol_location_items_ok/
+  relationship_neighborhood_items_ok/
   file_bytes_read/budget`, with fixed
   constants `budget={items:16,request_bytes:262144,response_bytes:2097152,
   work_file_bytes:8388608,deadline_ms:5000}`, counts bounded 0..16 and
@@ -1580,8 +1602,9 @@ stricter MCP local tool schema:
   shared work/output budget rejection with cursor pages; injected expired
   deadline unit tests prove cursor items are skipped before any source read.
 - **Coverage split**: real Git A/B + dirty/Unicode + two-origin SCIP fixed B
-  pin (with stale A pin 409), all six legal item kinds (#263 search and #270 symbol_location added)
-  with direct-route field parity, dirty/future isolation, mixed item-local
+  pin (with stale A pin 409), all seven HTTP legal item kinds (#263 search,
+  #270 symbol_location and #304 relationship_neighborhood added) with
+  direct-route field parity, dirty/future isolation, mixed item-local
   exact raw/null/offset/relationships/range/search errors with sibling
   preservation, legacy wrong-type request 400s, old missing origin-index/
   posting item errors, 1/16/17 item boundaries, 256 KiB body exact/over

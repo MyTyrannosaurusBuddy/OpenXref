@@ -602,13 +602,14 @@ def normalize_refs_page(data: dict[str, Any], cursor_binding: dict[str, Any] | N
 
 
 CONTEXT_TOP_FIELDS = {"schema_version", "snapshot_id", "items", "complete", "partial_reason", "limit_status", "response_bytes", "work"}
-CONTEXT_WORK_FIELDS = {
+CONTEXT_WORK_FIELDS_LEGACY = {
     "items_requested", "items_processed", "successful_items", "failed_items", "skipped_items",
     "file_items_ok", "xref_items_ok", "refs_items_ok", "relationships_items_ok",
     "search_items_ok", "symbol_location_items_ok", "file_bytes_read", "budget",
 }
+CONTEXT_WORK_FIELDS = CONTEXT_WORK_FIELDS_LEGACY | {"relationship_neighborhood_items_ok"}
 CONTEXT_BUDGET = {"items": 16, "request_bytes": 262144, "response_bytes": 2097152, "work_file_bytes": 8388608, "deadline_ms": 5000}
-CONTEXT_KINDS = ("file", "xref", "refs", "relationships", "search", "symbol_location")
+CONTEXT_KINDS = ("file", "xref", "refs", "relationships", "search", "symbol_location", "relationship_neighborhood")
 CONTEXT_LIMIT_CONSTANTS = {"deadline": 5000, "request_work_bytes": 8388608, "response_bytes": 2097152}
 CONTEXT_ITEM_ERROR_CODES = {
     "bad_request", "not_found", "internal", "busy", "snapshot_mismatch",
@@ -742,7 +743,7 @@ def validate_context_batch_envelope(parsed: Any, expected_kinds: list[str], pin:
                 fail("context_batch_invalid", f"context items[{index}] error wrapper invalid")
             _validate_context_item_error(item.get("error"), f"context items[{index}]")
     work = parsed.get("work")
-    if not isinstance(work, dict) or set(work) != CONTEXT_WORK_FIELDS:
+    if not isinstance(work, dict) or set(work) not in (CONTEXT_WORK_FIELDS_LEGACY, CONTEXT_WORK_FIELDS):
         fail("context_batch_invalid", "context work object fields differ from closed contract",
              {"missing": sorted(CONTEXT_WORK_FIELDS - set(work or {})) if isinstance(work, dict) else None,
               "extra": sorted(set(work) - CONTEXT_WORK_FIELDS) if isinstance(work, dict) else None})
@@ -753,6 +754,12 @@ def validate_context_batch_envelope(parsed: Any, expected_kinds: list[str], pin:
                 "file_items_ok", "xref_items_ok", "refs_items_ok", "relationships_items_ok",
                 "search_items_ok", "symbol_location_items_ok"):
         counts[key] = _ctx_int(work.get(key), f"work.{key}", 0, 16)
+    if "relationship_neighborhood_items_ok" in work:
+        counts["relationship_neighborhood_items_ok"] = _ctx_int(
+            work.get("relationship_neighborhood_items_ok"),
+            "work.relationship_neighborhood_items_ok", 0, 16)
+    else:
+        counts["relationship_neighborhood_items_ok"] = 0
     _ctx_int(work.get("file_bytes_read"), "work.file_bytes_read", 0, 8388608)
     if counts["items_requested"] != len(items):
         fail("context_batch_invalid", "work.items_requested must equal len(items)")
@@ -764,6 +771,7 @@ def validate_context_batch_envelope(parsed: Any, expected_kinds: list[str], pin:
         ("file_items_ok", "file"), ("xref_items_ok", "xref"), ("refs_items_ok", "refs"),
         ("relationships_items_ok", "relationships"), ("search_items_ok", "search"),
         ("symbol_location_items_ok", "symbol_location"),
+        ("relationship_neighborhood_items_ok", "relationship_neighborhood"),
     ):
         if counts[key] != kind_ok[kind]:
             fail("context_batch_invalid", f"work.{key} must equal successful items of kind {kind}",

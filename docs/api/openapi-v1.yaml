@@ -144,12 +144,15 @@ info:
     and the closed `context-response.schema.json` HTTP 200 envelope/item
     wrapper model; failed item error objects reuse the unchanged
     `context-item-error.schema.json`. Successful item `data` is always a JSON
-    object; kind=file/xref/refs/relationships/search/symbol_location data must
+    object; kind=file/xref/refs/relationships/search/symbol_location/relationship_neighborhood data must
     match the shared closed `file-response.schema.json` /
     `xref-response.schema.json` / `refs-response.schema.json` /
     `relationships-response.schema.json` / `search-response.schema.json` /
-    `symbol-location-response.schema.json` schemas
-    (#186/#187/#189/#263/#270). Batch cumulative budget/deadline partials and
+    `symbol-location-response.schema.json` /
+    `relationship-neighborhood-response.schema.json` schemas
+    (#186/#187/#189/#263/#270/#304). #304 adds only the HTTP context
+    relationship_neighborhood item reusing #282/#293 semantics, without
+    changing capabilities or the MCP context adapter. Batch cumulative budget/deadline partials and
     item-local validation/detail errors stay HTTP 200 JSON, while request
     framing/snapshot/Content-Type/size/admission failures use the declared
     typed HTTP error statuses. #270 adds only the bounded HTTP context
@@ -4587,10 +4590,45 @@ paths:
         only describes batch cumulative limits, never refs inner page partials,
         search result page partials or item-local errors. Successful item
         `data` is always a JSON object; for
-        kind=file/xref/refs/relationships/search/symbol_location it must match
+        kind=file/xref/refs/relationships/search/symbol_location/relationship_neighborhood it must match
         the shared closed file-response / xref-response / refs-response /
-        relationships-response / search-response / symbol-location-response
-        schemas (#186/#187/#189/#263/#270). #270 symbol_location accepts only
+        relationships-response / search-response / symbol-location-response /
+        relationship-neighborhood-response
+        schemas (#186/#187/#189/#263/#270/#304). #304 relationship_neighborhood
+        is an HTTP-only closed item (the MCP context adapter remains separate
+        and unchanged): required strict JSON i64 symbol_id (positive
+        1..=9223372036854775807; missing/non-integer/float/1.0/exponent/
+        out-of-i64/wrong-type values are request-level 400 before item work,
+        legal i64 <=0 is item-local bad_request), required raw non-empty
+        string origin (no trim/normalization/cross-origin fallback; empty/NUL
+        is item-local bad_request; unknown non-empty origin is a complete
+        root-only success), required string direction (legal incoming|outgoing,
+        invalid/empty string item-local bad_request), and optional strict JSON
+        unsigned integers depth (1..=2 default 1), max_nodes (1..=64 default
+        64), max_edges (1..=100 default 100) and max_output_bytes (1..=262144
+        default 262144), omitted-only defaults with explicit null/negative/
+        float/string/out-of-usize/wrong-type values request-level 400 and
+        0/>max wire integers item-local bad_request; no item-level pin/
+        snapshot/root/cursor/graph-control or unknown fields. It inherits the
+        batch exact pin (wrong pin is batch 409 snapshot_mismatch before item
+        work, no CURRENT fallback), reuses the same Searcher and #282
+        relationship_neighborhood evaluator (no second BFS/traversal or
+        permission expansion), and returns data field-equal to the closed
+        13-field GET /api/v1/symbols/relationship-neighborhood response (#293:
+        snapshot_id/root_symbol_id/origin/direction/depth/max_nodes/max_edges/
+        max_output_bytes/nodes/edges/output_bytes/partial/work) including exact
+        compact UTF-8 output_bytes. Unknown positive symbol_id is item-local
+        404 not_found; legacy format-22 missing composite origin index is
+        item-local 409 relationship_origin_index_missing; max_output_bytes
+        smaller than the root projection is item-local 400 bad_request; other
+        #293 errors stay typed item-local and preserve siblings. Raw
+        neighborhood metadata reads no source-file content (zero source-work
+        bytes; output bytes are not source reads); each item graph byte cap and
+        the shared 2 MiB cumulative response budget both apply, with over-budget
+        full serialized items returning the existing typed batch_limit_exceeded
+        error (never truncated fake success); batch deadline checks stay on item
+        entry/exit. work.relationship_neighborhood_items_ok is the additive
+        per-kind successful count; capabilities are unchanged. #270 symbol_location accepts only
         required signed i64 JSON symbol_id (no item-level snapshot_id, root,
         path, origin, offset, cursor or any other field; missing/non-integer/
         out-of-i64/wrong-type/extra fields are request-level 400 before item
@@ -4684,9 +4722,10 @@ paths:
             normal 200 results; cumulative work/response/deadline limits set
             complete=false, non-null partial_reason and limit_status.hit=true
             plus typed batch_limit_exceeded/batch_deadline_exceeded item errors.
-            Successful file/xref/refs/relationships/search/symbol_location
-            item data uses the shared GET file/xref/refs/relationships/search/
-            symbol-location schemas.
+            Successful file/xref/refs/relationships/search/symbol_location/
+            relationship_neighborhood item data uses the shared GET file/xref/
+            refs/relationships/search/symbol-location/relationship-neighborhood
+            schemas.
           content:
             application/json:
               schema:
@@ -4698,12 +4737,20 @@ paths:
             missing/blank snapshot_id, 0 or 17+ items, legacy (no exact_path)
             refs wrong-type limit/offset/cursor, symbol_location missing/
             non-integer/out-of-i64/wrong-type symbol_id or item-level
-            snapshot_id/root/path/origin/offset/cursor/extra fields, JSON
+            snapshot_id/root/path/origin/offset/cursor/extra fields,
+            relationship_neighborhood missing/non-integer/float/out-of-i64/
+            wrong-type symbol_id, missing/null/non-string origin, missing/
+            null/non-string direction, explicit null/negative/float/string/bool/
+            out-of-u64 options depth/max_nodes/max_edges/max_output_bytes or
+            item-level snapshot_id/pin/root/cursor/graph/extra fields, JSON
             syntax error after successful Content-Type/body read, or 5000 ms
             body read timeout. Never used for item-local errors (including raw
             exact_path refs cursor null/non-string/blank/malformed/oversize/
-            wrong-owner values and symbol_location legal i64 <=0/unknown/
-            limit_exceeded), which are HTTP 200 typed item errors.
+            wrong-owner values, symbol_location legal i64 <=0/unknown/
+            limit_exceeded and relationship_neighborhood legal i64 <=0/unknown
+            root/empty or NUL origin/invalid direction/out-of-range options/
+            missing origin index/root-projection-too-small), which are HTTP 200
+            typed item errors.
           content:
             application/json:
               schema:
@@ -4718,8 +4765,9 @@ paths:
           description: >-
             Typed 409 snapshot_mismatch (retryable=false): raw snapshot_id
             does not match the loaded snapshot; rejected before any item read
-            (including symbol_location item-local <=0/unknown/limit work),
-            never re-pinned/fallback to another generation.
+            (including symbol_location item-local <=0/unknown/limit work and
+            relationship_neighborhood item-local <=0/unknown/empty-origin/
+            missing-index work), never re-pinned/fallback to another generation.
           content:
             application/json:
               schema:
