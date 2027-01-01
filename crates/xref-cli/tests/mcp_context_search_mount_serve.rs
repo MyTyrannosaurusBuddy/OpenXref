@@ -307,6 +307,14 @@ impl Drop for Server {
     }
 }
 
+fn try_health_probe(port: u16) -> Option<(u16, Value)> {
+    // Polling a newly spawned server can race before its listener is bound
+    // (especially on Linux); treat connection refusal as not-ready instead of
+    // panicking from http_get, then retry until the startup deadline.
+    TcpStream::connect(("127.0.0.1", port)).ok()?;
+    Some(http_get(port, "/api/v1/health"))
+}
+
 fn start_server(binary: &str, index: &Path, root: &Path, port: u16, snapshot_id: &str) -> Server {
     let child = Command::new(binary)
         .args(["serve", "-i"])
@@ -331,9 +339,10 @@ fn start_server(binary: &str, index: &Path, root: &Path, port: u16, snapshot_id:
         if let Ok(Some(status)) = server.0.as_mut().unwrap().try_wait() {
             panic!("xref serve exited early: {status}");
         }
-        let (status, body) = http_get(port, "/api/v1/health");
-        if status == 200 && body["ready"] == true {
-            return server;
+        if let Some((status, body)) = try_health_probe(port) {
+            if status == 200 && body["ready"] == true {
+                return server;
+            }
         }
         assert!(Instant::now() < deadline, "xref serve not healthy");
         thread::sleep(Duration::from_millis(25));
