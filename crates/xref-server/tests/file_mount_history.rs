@@ -1976,8 +1976,8 @@ async fn mount_history_shallow_caps_and_git_errors_match_70_core_and_http_route(
     let (status, _headers, mount_caps) = get_json(mount_server.port, "/api/v1/capabilities");
     assert_eq!(status, 200, "{mount_caps}");
     assert_eq!(mount_caps["features"]["mount_file_history"], true);
-    assert_eq!(mount_caps["features"].as_object().unwrap().len(), 34);
-    assert_eq!(mount_caps["endpoints"].as_array().unwrap().len(), 36);
+    assert_eq!(mount_caps["features"].as_object().unwrap().len(), 35);
+    assert_eq!(mount_caps["endpoints"].as_array().unwrap().len(), 37);
     assert!(mount_caps["endpoints"]
         .as_array()
         .unwrap()
@@ -2000,7 +2000,7 @@ async fn mount_history_shallow_caps_and_git_errors_match_70_core_and_http_route(
     let (status, _headers, caps) = get_json(single_server.port, "/api/v1/capabilities");
     assert_eq!(status, 200, "{caps}");
     let endpoints = caps["endpoints"].as_array().unwrap();
-    assert_eq!(endpoints.len(), 35);
+    assert_eq!(endpoints.len(), 36);
     assert!(endpoints
         .iter()
         .any(|value| value == "/api/v1/file/history"));
@@ -2008,7 +2008,7 @@ async fn mount_history_shallow_caps_and_git_errors_match_70_core_and_http_route(
         .iter()
         .any(|value| value == "/api/v1/file/mount-history"));
     assert_eq!(caps["features"]["file_history"], true);
-    assert_eq!(caps["features"].as_object().unwrap().len(), 33);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 34);
     assert!(caps["features"].get("mount_file_history").is_none());
     assert!(caps.get("mount_file_history").is_none());
     assert_eq!(mount_caps["limits"], caps["limits"]);

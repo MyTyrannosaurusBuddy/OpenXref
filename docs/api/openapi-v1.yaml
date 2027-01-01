@@ -103,10 +103,22 @@ info:
     depth-1..=2 bounded raw SCIP relationship neighborhood contract, a thin
     adapter over #282 Searcher::relationship_neighborhood (not a complete call
     graph); it adds the endpoint, features.relationship_neighborhood=true and
-    five relationship_neighborhood_* limits to default capabilities (now 35
-    endpoints / 33 features / 76 limits; optional mount routes extend up to 38
-    endpoints / 36 features) and does not change #63 /api/v1/relationships,
-    retained routers, CLI/Web/MCP/context or any other route. #273 documents only
+    five relationship_neighborhood_* limits to default capabilities (now 36
+    endpoints / 34 features / 76 limits after #315; optional mount routes extend
+    up to 39 endpoints / 37 features) and does not change #63 /api/v1/relationships,
+    retained routers, CLI/Web/MCP/context or any other route. #315 documents only
+    the explicit opt-in normal loaded-snapshot GET /api/v1/search/literal route
+    with its shared search-literal-response.schema.json resumable single-literal
+    full-text page contract: fixed server budgets, strict once-decoded four-key
+    query whitelist, 1-based raw UTF-8 byte line/col and 0-based half-open byte
+    ranges with UTF-16 snippet highlights, global_no_match only for a first-page
+    empty exhausted response, explicit budget_exhausted no-match/terminal rules,
+    raw query validation before pin/limit/query/cursor typed errors and shared
+    admission/execution deadlines; it is HTTP-only on the main router (not
+    retained/CLI/MCP/context/Web), adds endpoint/feature/detail
+    literal_fulltext_cursor (36 endpoints / 34 features / 76 limits) and leaves
+    legacy GET /api/v1/search, GET /api/v1/search/ast and retained behavior
+    unchanged. #273 documents only
     the explicit optional `mount` query selector on the already-existing
     GET /api/v1/search route (reusing the #272 fixed-snapshot mount-owned
     evaluator in the shared HTTP search core; unchanged closed
@@ -721,6 +733,256 @@ paths:
                         const: search_deadline_exceeded
                       retryable:
                         const: false
+  /api/v1/search/literal:
+    get:
+      operationId: searchLiteralFulltext
+      summary: Opt-in resumable single-literal full-text page on the normal loaded snapshot
+      description: >-
+        Explicit opt-in GET /api/v1/search/literal route (#315), a thin read-only
+        HTTP adapter over #314 Searcher::search_literal_fulltext_page_with_checkpoint
+        mounted on the normal loaded-snapshot main router. It is distinct from
+        legacy GET /api/v1/search (unchanged offset pagination, 500 per-file and
+        10000 offset caps, eight-field response) and GET /api/v1/search/ast
+        (text/path AST), and it is NOT added to retained routers, CLI, MCP,
+        context batches or Web; it does not change the index format, lib/search,
+        mount selector or other query syntax. HEAD is explicitly 405 with
+        Allow: GET and an empty body with zero query extraction/admission/database
+        work; other non-GET methods are 405. Request query keys are a strict
+        once-decoded whitelist: snapshot_id (required non-empty exact loader pin;
+        missing/empty is typed 400 bad_request and any non-empty mismatch,
+        including padded/CURRENT/old pins, is typed 409 snapshot_mismatch with no
+        trim and no implicit CURRENT/fallback), q (required legacy single
+        substring/phrase query text parsed by parse_query; regex, multiple
+        patterns, filters such as file:/lang:/sym:/-path:, empty query and empty
+        or oversized literals are typed 400 bad_request), optional limit (strict
+        ASCII decimal digits 1..=200 default 100, never clamped) and optional
+        cursor (opaque lsf1 continuation token of a previous next_cursor, max 4096
+        bytes). Unknown parameters (including offset, mount, scope_evidence,
+        kind, literal, budget/page_size or any budget increase), duplicate keys
+        after once decoding, malformed percent escapes and invalid UTF-8 are typed
+        400 bad_request before admission. Values are form/percent-decoded exactly
+        once: raw + becomes space, literal + requires %2B, literal % requires %25,
+        Unicode is preserved literally; q is never trimmed, Unicode-normalized or
+        re-decoded, and a cursor is only a continuation binding, never an
+        authorization credential. Validation order is raw query syntax/once
+        decode -> explicit non-empty snapshot_id presence -> loaded snapshot pin
+        equality (409) -> limit (400) -> legacy query shape/literal compilation
+        (400) -> cursor integrity/binding/position (400 invalid_cursor,
+        unsupported_cursor_version, non_advancing_cursor; 409 snapshot_mismatch,
+        cursor_query_mismatch, cursor_case_mismatch) -> shared execution deadline
+        checks (504 search_deadline_exceeded, never a partial 200). Server work
+        budgets are fixed #314 defaults and cannot be raised or overridden by the
+        caller; the fixed response serialization limit is 2097152 bytes (413
+        response_too_large if exceeded). Successful 200 is the closed fourteen-field
+        object modeled by search-literal-response.schema.json: snapshot_id,
+        literal, pattern_kind (substring|phrase), case_sensitive, limit,
+        continuation (request supplied a cursor), global_no_match, hits[] each
+        closed nine-field {path,kind='match',text,start_byte,end_byte,line,col,
+        highlight_start,highlight_end} (ordered non-overlapping path UTF-8 byte
+        order then half-open byte range), outcome (exhausted|has_more|
+        budget_exhausted), next_cursor, continuable (next_cursor != null),
+        budget_exhausted_reason, coordinates and complete work evidence; no total
+        is fabricated. Coordinates are explicit: start_byte/end_byte are 0-based
+        half-open raw UTF-8 byte offsets in captured content; line and col are
+        1-based (col is a raw UTF-8 byte column, NOT UTF-16); highlight_start/
+        highlight_end are 0-based half-open UTF-16 code units in the returned
+        snippet text (or null); coordinates echoes this fixed contract. The
+        adapter builds hits directly from the library page without rereading
+        source or recomputing positions; work honestly reports per-page planner,
+        metadata, content read/decode, regex evaluated bytes, matches, position
+        conversions, line-table rebuilds/bytes, entries_returned and
+        recomputed_previous_page_hits=0. Only a first-page (continuation=false)
+        empty exhausted response sets global_no_match=true; an empty exhausted
+        continuation tail has global_no_match=false and only proves no remaining
+        hits after the cursor recovery point, never a global no-match; zero-hit
+        budget_exhausted is never exhausted/global_no_match. outcome=budget_exhausted
+        sets budget_exhausted_reason and work.budget_exhausted_kind to the same
+        fixed budget kind; with returned hits next_cursor is non-null, while a
+        zero-hit budget_exhausted has next_cursor null/continuable=false and is
+        terminal: the client cannot continue from this token and must not loop
+        retrying the same cursor with fixed server budgets. Budget_exhausted with
+        next_cursor null must not be retried. Errors use the closed
+        error.schema.json envelope (retryable=false except admission busy):
+        400 bad_request/invalid_cursor/unsupported_cursor_version/
+        non_advancing_cursor; 409 snapshot_mismatch/cursor_query_mismatch/
+        cursor_case_mismatch; 413 response_too_large; 500 sanitized internal;
+        504 search_deadline_exceeded; 503 busy. The shared execution deadline
+        gates planner before/after, scanning loops, final page commit, response
+        rendering and post-serialization with no partial 200. Legacy
+        /api/v1/search and /api/v1/search/ast behavior/schemas remain unchanged.
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: true
+          description: >-
+            Required explicit non-empty exact loaded snapshot pin decoded once;
+            never trimmed or defaulted. Missing/empty is typed 400 bad_request;
+            any non-empty mismatch (padded, CURRENT, old/other generation) is
+            typed 409 snapshot_mismatch before limit/query/cursor work, with no
+            CURRENT fallback or re-pin.
+          schema:
+            type: string
+            minLength: 1
+        - name: q
+          in: query
+          required: true
+          description: >-
+            Required legacy single substring or quoted phrase query decoded once
+            by legacy parse_query; case-insensitive by default and explicit
+            case:yes/true/sensitive/on supported. Regex, multiple patterns,
+            file:/lang:/sym:/-path: filters, empty queries/phrases and UTF-8
+            literals longer than 4096 bytes are typed 400 bad_request. Never
+            trimmed, normalized or decoded twice.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: >-
+            Optional strict ASCII decimal page limit 1..=200 default 100; empty,
+            signed, fractional, non-digit, out-of-range or overflowing values are
+            typed 400 bad_request and never clamped.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+        - name: cursor
+          in: query
+          required: false
+          description: >-
+            Optional opaque continuation token from a previous next_cursor:
+            bounded ASCII lsf1 token max 4096 bytes binding snapshot pin,
+            literal, pattern kind, case flag, strict forward scan position and
+            checksum. Malformed/oversized/invalid-position cursors are 400
+            invalid_cursor; non-advancing cursors are 400 non_advancing_cursor;
+            lsfN with N != 1 is 400 unsupported_cursor_version; wrong
+            pin/query/kind/case binding is 409 snapshot_mismatch/
+            cursor_query_mismatch/cursor_case_mismatch. Opaque to clients.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: >-
+            Closed fourteen-field resumable literal full-text page modeled by
+            search-literal-response.schema.json: snapshot_id, literal,
+            pattern_kind, case_sensitive, limit, continuation, global_no_match,
+            hits (closed nine-field legacy SearchHit fields with explicit raw
+            UTF-8 byte offsets and 1-based line/UTF-8 byte column plus UTF-16
+            snippet highlights), outcome exhausted|has_more|budget_exhausted,
+            next_cursor, continuable, budget_exhausted_reason, coordinates and
+            complete work evidence; no total. Only continuation=false empty
+            exhausted sets global_no_match=true; empty continuation tails have
+            global_no_match=false; zero-hit budget_exhausted is terminal.
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas/search-literal-response.schema.json"
+        "400":
+          description: >-
+            Typed 400 error envelope (retryable=false): bad_request for strict
+            query syntax/unknown/duplicate/encoding errors, missing/empty pin,
+            limit bounds, unsupported query shape/filter/literal; invalid_cursor
+            for malformed/oversized/invalid-position/checksum cursor tokens;
+            unsupported_cursor_version for lsf version != 1; non_advancing_cursor
+            for a valid-checksum token that does not strictly advance.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - bad_request
+                          - invalid_cursor
+                          - unsupported_cursor_version
+                          - non_advancing_cursor
+                      retryable:
+                        const: false
+        "409":
+          description: >-
+            Typed 409 conflict envelope (retryable=false): snapshot_mismatch for
+            a wrong request pin or cursor pin, cursor_query_mismatch for same-pin
+            cursor literal/pattern-kind mismatch, cursor_case_mismatch for
+            case-flag mismatch.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - snapshot_mismatch
+                          - cursor_query_mismatch
+                          - cursor_case_mismatch
+                      retryable:
+                        const: false
+        "413":
+          description: >-
+            Typed 413 response_too_large envelope (retryable=false) when the
+            serialized successful page exceeds the fixed 2097152-byte response
+            limit; no partial 200 is returned and server budgets cannot be raised
+            to bypass it.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        enum:
+                          - response_too_large
+                      retryable:
+                        const: false
+        "500":
+          description: >-
+            Sanitized 500 internal error envelope (retryable=false) for
+            unexpected content/storage/serialization failures; no SQL/source/
+            local paths/library text leak.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: internal
+                      retryable:
+                        const: false
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          description: >-
+            Typed 504 search_deadline_exceeded envelope (retryable=false, no
+            partial 200) when the shared execution deadline expires before or
+            after planner, during scanning or before/after page rendering/
+            serialization.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./schemas/error.schema.json"
+                  - properties:
+                      code:
+                        const: search_deadline_exceeded
+                      retryable:
+                        const: false
+    head:
+      operationId: searchLiteralHead
+      summary: HEAD is 405 Allow GET with zero work on the literal search route
+      description: >-
+        Dedicated HEAD handler returns 405 with Allow: GET and an empty body
+        without query extraction, pin/limit/query/cursor validation, admission,
+        search, storage work or side effects.
+      responses:
+        "405":
+          description: Method Not Allowed with Allow GET and empty body.
+          headers:
+            Allow:
+              schema:
+                const: GET
   /api/v1/file:
     get:
       operationId: readFile
@@ -3431,7 +3693,7 @@ paths:
         503 busy uses the standard envelope. Route is GET-only with explicit
         HEAD 405 + Allow: GET + empty body and zero query extraction/database
         work; other methods 405. Capabilities advertise only the
-        /api/v1/symbols/details endpoint (current default 35/33/76; #286 added
+        /api/v1/symbols/details endpoint (current default 36/34/76; #286 added
         only this endpoint with no new feature/limits); default retained/new-generation behavior is not
         extended.
       parameters:
@@ -4505,27 +4767,34 @@ paths:
         const 22 (current INDEX_FORMAT) and matches workspace.runtime_build and
         stats.build. Successful 200 shape is the closed
         capabilities-response.schema.json: api_version, snapshot_id,
-        index_format, build (3 fields), endpoints[35 unique default entries
-        including the default read-only GET /api/v1/symbols/details route
+        index_format, build (3 fields), endpoints[36 unique default entries
+        including the default read-only GET /api/v1/search/literal route (#315),
+        the default read-only GET /api/v1/symbols/details route
         (#286) and default read-only GET /api/v1/symbols/relationship-neighborhood
-        route (#293), 36 when exactly one of the independent explicit opt-in
+        route (#293), 37 when exactly one of the independent explicit opt-in
         GET /api/v1/file/mount-history, GET /api/v1/file/mount-blame or
-        GET /api/v1/file/mount-diff routes is registered, 37 when two are
-        registered, or 38 when all three are registered], limits[76],
-        features[33 default keys including relationship_neighborhood=true plus
-        optional independent features.mount_file_history=true,
-        features.mount_file_blame=true and/or features.mount_file_diff=true iff
-        their own route is registered], symbol_name_substring,
-        file_literal_find, refs_exact_path, symbol_name_qualified,
-        tree_descendant, languages[18], optional file_diff_pair present iff
-        features.file_diff is true, and optional mount_file_diff_pair present
-        iff features.mount_file_diff is true (the independent semantic checker
-        also enforces pair.new_snapshot_id == snapshot_id). Default/retained/
-        no-opt-in capability payloads remain byte-shape compatible (35
-        endpoints, 33 features, 76 limits; mount_file_history, mount_file_blame,
-        mount_file_diff and their endpoints absent; #293 adds the fixed
-        relationship_neighborhood feature/endpoint and five
-        relationship_neighborhood_* limits). Explicit mount-history route registration (embedder
+        GET /api/v1/file/mount-diff routes is registered, 38 when two are
+        registered, or 39 when all three are registered], limits[76],
+        features[34 default keys including relationship_neighborhood=true and
+        literal_fulltext_cursor=true plus optional independent
+        features.mount_file_history=true, features.mount_file_blame=true and/or
+        features.mount_file_diff=true iff their own route is registered],
+        symbol_name_substring, file_literal_find, refs_exact_path,
+        symbol_name_qualified, tree_descendant, literal_fulltext_cursor (closed
+        detail advertising the #315 fixed page/cursor/literal/response limits and
+        non-caller-adjustable fixed #314 server budgets; http-only normal
+        loaded-snapshot router, retained_router_supported=false, never claims
+        retained/CLI/MCP/context/Web support), languages[18], optional
+        file_diff_pair present iff features.file_diff is true, and optional
+        mount_file_diff_pair present iff features.mount_file_diff is true (the
+        independent semantic checker also enforces pair.new_snapshot_id ==
+        snapshot_id). Default/retained/no-opt-in capability payloads remain
+        byte-shape compatible (36 endpoints, 34 features, 76 limits;
+        mount_file_history, mount_file_blame, mount_file_diff and their
+        endpoints absent; #293 adds the fixed relationship_neighborhood
+        feature/endpoint and five relationship_neighborhood_* limits; #315 adds
+        the always-present literal_fulltext_cursor feature/detail and endpoint).
+        Explicit mount-history route registration (embedder
         opt-in constructor or CLI --mount-history-root) adds only
         features.mount_file_history=true and the /api/v1/file/mount-history
         endpoint entry; mount-history-only registration does not advertise
@@ -5313,7 +5582,7 @@ paths:
         fixed snapshot identity are captured at construction/startup and never
         read CURRENT/live HEAD/cwd/manifest-root fallback or derive roots from
         --root/request parameters. Default capabilities and the #70 GET
-        /api/v1/file/history route/shape remain unchanged (35 endpoints / 33 features / 76 limits with no mount_file_history claim). Only when this
+        /api/v1/file/history route/shape remain unchanged (36 endpoints / 34 features / 76 limits with no mount_file_history claim). Only when this
         explicit opt-in route is actually registered does GET /api/v1/capabilities
         add features.mount_file_history=true and the
         /api/v1/file/mount-history endpoint entry (no limits/detail additions

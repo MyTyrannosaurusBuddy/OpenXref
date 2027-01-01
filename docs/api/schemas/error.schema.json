@@ -17,6 +17,8 @@
         "unsupported_cursor_version",
         "cursor_prefix_mismatch",
         "cursor_query_mismatch",
+        "cursor_case_mismatch",
+        "non_advancing_cursor",
         "cursor_plan_mismatch",
         "search_deadline_exceeded",
         "mount_search_catalog_unavailable",

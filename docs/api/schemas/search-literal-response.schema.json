@@ -1,0 +1,456 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/search-literal-response.schema.json",
+  "title": "OpenXref API v1 resumable single-literal full-text search response",
+  "description": "Closed response contract for the explicit opt-in normal loaded-snapshot GET /api/v1/search/literal route (#315), a thin HTTP adapter over #314 xref-index Searcher::search_literal_fulltext_page_with_checkpoint. It is distinct from legacy GET /api/v1/search (offset pagination, 500 per-file and 10000 offset caps, eight-field response) and GET /api/v1/search/ast (text/path AST). The route is mounted on the main loaded-snapshot router only; it is not added to retained routers, CLI, MCP, context batch or Web and does not change the index format. GET is supported; HEAD and other non-GET methods return 405 with Allow: GET and empty body with zero query extraction or database work. Request query keys are a strict once-decoded whitelist: snapshot_id (required non-empty exact loader pin; missing/empty is typed 400 bad_request and any non-empty mismatch is typed 409 snapshot_mismatch, with no implicit CURRENT/fallback), q (required legacy single substring/phrase query text; parsed by legacy parse_query, so regex, multiple patterns, file:/lang:/sym:/-path: filters and empty or oversized literals are typed 400 bad_request), optional limit (strict ASCII decimal digits, default 100, range 1..=200, never clamped) and optional cursor (opaque continuation token from a previous next_cursor; max 4096 bytes). Unknown query parameters (including offset, mount, scope_evidence, kind, literal, budget, page_size or any extension), duplicate keys after once decoding, malformed percent escapes and invalid UTF-8 are typed 400 bad_request before admission. Values are form/percent-decoded once: raw + becomes space, literal + requires %2B, literal % requires %25, Unicode is preserved literally; q is never trimmed, normalized or re-decoded, and cursor is only continuation binding, never an authorization credential. Validation order is raw query syntax/once-decode -> explicit non-empty snapshot_id presence -> snapshot pin equality (409) -> limit (400) -> query shape/literal compilation (400) -> cursor integrity/binding/position (400 invalid_cursor/unsupported_cursor_version/non_advancing_cursor or 409 snapshot_mismatch/cursor_query_mismatch/cursor_case_mismatch) -> execution deadline checks (504 search_deadline_exceeded, never a partial 200). A caller cannot raise or override server work budgets. Fixed server budgets are the #314 defaults and are advertised in capabilities.literal_fulltext_cursor: per-page candidate metadata files/bytes, content read bytes, regex evaluated bytes, generated matches, position conversions and line-table bytes; fixed response serialization cap is 2097152 bytes (413 response_too_large if exceeded). The adapter builds the legacy SearchHit fields directly from the library page without rereading source content or recomputing UTF-16 positions: each hit carries path, kind ('match'), legacy snippet text, 0-based half-open start_byte/end_byte UTF-8 byte offsets in the captured file, 1-based display line, 1-based UTF-8 byte column (NOT UTF-16), and 0-based half-open UTF-16 code-unit highlight range relative to snippet text (or null). coordinates echoes the fixed coordinate contract. The response echoes the actual loaded snapshot_id, parsed literal, pattern_kind (substring|phrase), case_sensitive and requested limit. outcome is exhausted|has_more|budget_exhausted; next_cursor is an opaque bounded lsf1 token only when more work is resumable; continuable is exactly next_cursor != null. continuous ordering is path UTF-8 byte order then non-overlapping half-open byte ranges; no total is fabricated. continuation records whether the request supplied a cursor. global_no_match is true ONLY for a first-page (continuation=false) empty hits + outcome=exhausted response; an empty exhausted continuation tail has global_no_match=false (it only proves no remaining hits after the cursor recovery point, not a global no-match), and zero-hit budget_exhausted is never exhausted/global_no_match. budget_exhausted_reason and work.budget_exhausted_kind are null unless outcome=budget_exhausted and then equal one of the seven fixed budget kinds. When outcome=budget_exhausted and next_cursor is null (necessarily zero hits), continuable=false and terminal/no-progress retry is explicit: the client must not loop retrying the same cursor and fixed server budget. work echoes the complete library work counters (planner rebuilt per page, candidate metadata, content read/decoded bytes, regex evaluated bytes, matches generated, position conversions, line table rebuilds/bytes, entries returned, recomputed_previous_page_hits=0, budget kind); wall time and RSS are not response fields and are recorded separately in tests/docs. A first-page empty exhausted response is a proven global no-match; a continuation empty exhausted tail is not. Errors use the closed error.schema.json envelope with retryable=false. JSON Schema alone does not validate cross-field count/offset/hit/cursor coupling or request echoes: independent contract tests and check_search_literal_data_semantics in tools/test_api_v1_schema.py enforce closed types, UTF-8 encodability, literal/limit bounds, hit range/coordinate bounds, outcome/next_cursor/continuable/global_no_match/budget-reason couplings, work invariants and request binding.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "literal",
+    "pattern_kind",
+    "case_sensitive",
+    "limit",
+    "continuation",
+    "global_no_match",
+    "hits",
+    "outcome",
+    "next_cursor",
+    "continuable",
+    "budget_exhausted_reason",
+    "coordinates",
+    "work"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded snapshot generation id echoed from Searcher::snapshot_id(). Non-empty loader safe generation component (not '.'/'..', no slash/backslash/colon/NUL; legal whitespace/LF/CR ids stay untrimmed). Request snapshot_id is required and compared byte-literally without trim/fallback; missing/empty is typed 400 bad_request and any non-empty mismatch is typed 409 snapshot_mismatch, with no CURRENT fallback."
+    },
+    "literal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Exact legacy literal text parsed from q (Pattern::Substring or Pattern::Phrase); non-empty, UTF-8 byte length <=4096 (helper checks UTF-8 bytes, schema maxLength is only a code-point bound), never trimmed, normalized or rewritten."
+    },
+    "pattern_kind": {
+      "type": "string",
+      "enum": ["substring", "phrase"],
+      "description": "Parsed legacy pattern kind: substring or phrase. Bound into cursor continuation."
+    },
+    "case_sensitive": {
+      "type": "boolean",
+      "description": "Parsed q case:yes/true/sensitive/on vs default/other false; bound into cursor continuation."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "description": "Requested page limit in 1..=200 (default 100 when omitted); never clamped."
+    },
+    "continuation": {
+      "type": "boolean",
+      "description": "True iff the request supplied a cursor parameter. False for a complete first page (cursor omitted)."
+    },
+    "global_no_match": {
+      "type": "boolean",
+      "description": "True iff continuation=false, outcome=exhausted and hits is empty. This is the ONLY case that proves a fixed-snapshot/query global no-match. Empty exhausted continuation tails have false; budget_exhausted has false."
+    },
+    "hits": {
+      "type": "array",
+      "maxItems": 200,
+      "items": { "$ref": "#/$defs/hit" },
+      "description": "Ordered non-overlapping hits: path UTF-8 byte order, then half-open start/end byte range. At most limit entries (semantic invariant; limit<=200). Empty hits may be first-page global no-match, continuation exhausted tail, or zero-hit budget partial depending on outcome/continuation/global_no_match."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["exhausted", "has_more", "budget_exhausted"],
+      "description": "exhausted: candidate traversal reached end of the page recovery range (next_cursor null); has_more: limit hits returned and a lookahead match proved more (next_cursor non-null, continuable true); budget_exhausted: a fixed work budget stopped the page before exhaustion/has-more (budget_exhausted_reason non-null; next_cursor present iff hits nonempty; zero-hit budget_exhausted is terminal and must not be retried with the same cursor/fixed server budget)."
+    },
+    "next_cursor": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^lsf1\\.[0-9a-z.]+$",
+      "description": "Opaque bounded continuation token (lsf1 version binding snapshot pin, literal hash, pattern kind, case, strict from/next position and checksum; max 4096 bytes), or null. Non-null iff continuable=true. For has_more always non-null; for budget_exhausted non-null iff hits nonempty; for exhausted always null. Wrong pin/query/kind/case/version/checksum/out-of-range/non-advancing tokens are typed errors."
+    },
+    "continuable": {
+      "type": "boolean",
+      "description": "Exactly next_cursor is not null. When outcome=budget_exhausted and continuable=false, this request is terminal and cannot progress with the same cursor/fixed server budgets; do not loop retrying it."
+    },
+    "budget_exhausted_reason": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "candidate_metadata_files",
+        "candidate_metadata_bytes",
+        "content_read_bytes",
+        "regex_evaluated_bytes",
+        "matches_generated",
+        "position_conversions",
+        "line_table_bytes"
+      ],
+      "description": "Null unless outcome=budget_exhausted; then exactly the #314 work budget kind that stopped the page, equal to work.budget_exhausted_kind."
+    },
+    "coordinates": {
+      "$ref": "#/$defs/coordinates"
+    },
+    "work": {
+      "$ref": "#/$defs/work"
+    }
+  },
+  "$defs": {
+    "hit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "text",
+        "start_byte",
+        "end_byte",
+        "line",
+        "col",
+        "highlight_start",
+        "highlight_end"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Captured repository-relative path (UTF-8, non-empty), ordered by UTF-8 bytes across files."
+        },
+        "kind": {
+          "type": "string",
+          "const": "match",
+          "description": "Legacy SearchHit kind; literal full-text hits always use 'match'."
+        },
+        "text": {
+          "type": "string",
+          "description": "Legacy snippet centered around the match (ellipsis truncated when the line exceeds the snippet window); source content is data, not instructions."
+        },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based UTF-8 byte offset of the half-open match start in the captured file content."
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based UTF-8 byte offset of the half-open match end in the captured file content; start_byte < end_byte (semantic invariant)."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "1-based display line number; only LF starts a new line (CR before LF stays on the preceding line, matching legacy SearchHit.line)."
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "1-based UTF-8 byte column of the match start within its line (NOT UTF-16 code units; matches legacy SearchHit.col)."
+        },
+        "highlight_start": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based half-open UTF-16 code-unit start within snippet text, or null when not visible in the truncated snippet."
+        },
+        "highlight_end": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "0-based half-open UTF-16 code-unit end within snippet text, or null when not visible in the truncated snippet; when both highlights are present highlight_start < highlight_end (semantic invariant)."
+        }
+      }
+    },
+    "coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "byte_offset_unit",
+        "byte_offset_base",
+        "byte_range",
+        "line_base",
+        "column_unit",
+        "column_base",
+        "highlight_unit",
+        "highlight_base"
+      ],
+      "properties": {
+        "byte_offset_unit": { "const": "utf8_bytes" },
+        "byte_offset_base": { "const": 0 },
+        "byte_range": { "const": "half_open" },
+        "line_base": { "const": 1 },
+        "column_unit": { "const": "utf8_bytes" },
+        "column_base": { "const": 1 },
+        "highlight_unit": { "const": "utf16_code_units" },
+        "highlight_base": { "const": 0 }
+      },
+      "description": "Fixed coordinate contract echoed per response. Hits reuse already-computed legacy SearchHit fields; the HTTP adapter does not reread source or fabricate UTF-16 line/character coordinates."
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "cursor_version",
+        "limit",
+        "full_scan",
+        "non_ascii_superset_applied",
+        "candidate_planner_runs",
+        "candidate_files",
+        "candidate_order_rank_lookups",
+        "candidate_order_sorted_files",
+        "candidate_metadata_files",
+        "candidate_metadata_bytes",
+        "scanned_files",
+        "content_read_files",
+        "content_read_bytes",
+        "content_decoded_bytes",
+        "regex_evaluated_bytes",
+        "matches_generated",
+        "position_conversions",
+        "line_table_builds",
+        "line_table_bytes",
+        "entries_returned",
+        "recomputed_previous_page_hits",
+        "budget_exhausted_kind"
+      ],
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "const": "fixed_snapshot_literal_fulltext_resumable_regex_v1"
+        },
+        "cursor_version": { "const": 1 },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "full_scan": { "type": "boolean" },
+        "non_ascii_superset_applied": { "type": "boolean" },
+        "candidate_planner_runs": { "const": 1 },
+        "candidate_files": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "candidate_order_rank_lookups": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "candidate_order_sorted_files": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "candidate_metadata_files": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "candidate_metadata_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "scanned_files": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "content_read_files": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "content_read_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "content_decoded_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "regex_evaluated_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "matches_generated": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "position_conversions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "line_table_builds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "line_table_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "entries_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "recomputed_previous_page_hits": { "const": 0 },
+        "budget_exhausted_kind": {
+          "type": ["string", "null"],
+          "enum": [
+            null,
+            "candidate_metadata_files",
+            "candidate_metadata_bytes",
+            "content_read_bytes",
+            "regex_evaluated_bytes",
+            "matches_generated",
+            "position_conversions",
+            "line_table_bytes"
+          ]
+        }
+      },
+      "description": "Complete #314 per-page work evidence. Planner/content decode/line-table are rebuilt per page and counted honestly; prior returned hits are never recomputed (recomputed_previous_page_hits=0). Wall time and RSS are separate evidence, not response fields."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "outcome": { "const": "exhausted" } },
+        "required": ["outcome"]
+      },
+      "then": {
+        "properties": {
+          "next_cursor": { "type": "null" },
+          "continuable": { "const": false },
+          "budget_exhausted_reason": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "outcome": { "const": "has_more" } },
+        "required": ["outcome"]
+      },
+      "then": {
+        "properties": {
+          "next_cursor": { "type": "string" },
+          "continuable": { "const": true },
+          "budget_exhausted_reason": { "type": "null" },
+          "hits": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "outcome": { "const": "budget_exhausted" } },
+        "required": ["outcome"]
+      },
+      "then": {
+        "properties": {
+          "budget_exhausted_reason": {
+            "type": "string",
+            "enum": [
+              "candidate_metadata_files",
+              "candidate_metadata_bytes",
+              "content_read_bytes",
+              "regex_evaluated_bytes",
+              "matches_generated",
+              "position_conversions",
+              "line_table_bytes"
+            ]
+          },
+          "work": {
+            "properties": {
+              "budget_exhausted_kind": {
+                "type": "string",
+                "enum": [
+                  "candidate_metadata_files",
+                  "candidate_metadata_bytes",
+                  "content_read_bytes",
+                  "regex_evaluated_bytes",
+                  "matches_generated",
+                  "position_conversions",
+                  "line_table_bytes"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "continuable": { "const": true } },
+        "required": ["continuable"]
+      },
+      "then": {
+        "properties": { "next_cursor": { "type": "string" } }
+      },
+      "else": {
+        "properties": { "next_cursor": { "type": "null" } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome": { "const": "budget_exhausted" },
+          "hits": { "maxItems": 0 }
+        },
+        "required": ["outcome", "hits"]
+      },
+      "then": {
+        "properties": {
+          "next_cursor": { "type": "null" },
+          "continuable": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome": { "const": "budget_exhausted" },
+          "hits": { "minItems": 1 }
+        },
+        "required": ["outcome", "hits"]
+      },
+      "then": {
+        "properties": {
+          "next_cursor": { "type": "string" },
+          "continuable": { "const": true }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "continuation": { "const": false },
+          "outcome": { "const": "exhausted" },
+          "hits": { "maxItems": 0 }
+        },
+        "required": ["continuation", "outcome", "hits"]
+      },
+      "then": {
+        "properties": { "global_no_match": { "const": true } }
+      },
+      "else": {
+        "properties": { "global_no_match": { "const": false } }
+      }
+    }
+  ]
+}

@@ -18,9 +18,9 @@ context/MCP、跨挂载 diff、全树索引或 #286 符号详情 UI；也不改�
   `--mount-history-root`（history-only）不会启用、授权或暗示 Mount blame；
   仅注册 `--mount-blame-root`（blame-only）即可使用 Mount blame 且不需要
   `mount_file_history`；两者同时启用时各自 root 列表独立，同一 mount 必须在
-  两个列表都显式授权才同时拥有两个入口（capabilities 计数仍为默认 35
-  endpoints / 33 features / 76 limits；blame-only 或 history-only 为 36/34/76；
-  两者为 37/35/76）。
+  两个列表都显式授权才同时拥有两个入口（capabilities 计数仍为默认 36
+  endpoints / 34 features / 76 limits；blame-only 或 history-only 为 37/35/76；
+  两者为 38/36/76）。
 - 缺失/不成对时点击入口显示 `.mount-blame-not-configured`
   （`data-error-kind=authorization_not_configured`，
   `data-error-code=mount_file_blame_not_configured`，消息包含具体 issue，如
@@ -243,7 +243,7 @@ mount 前缀、不猜/改写成请求的新路径，也不伪造跨挂载 permal
   promisor/unsupported typed 409、dirty generation C、固定 A/B pin 与 live C
   dirty 隔离），用独立 raw `git blame --line-porcelain` oracle 逐行对拍
   commit/source_path/original_line/line_number；另覆盖 default/history-only/
-  blame-only（36/34/76）/both（37/35/76）与不同 mount 授权、default 真实静态 HTML
+  blame-only（37/35/76）/both（38/36/76）与不同 mount 授权、default 真实静态 HTML
   fallback 与 browser 转发的真实 HTML fallback、unsupported/dirty/old-pin
   真实 409 净化响应、12 类真实 200 malformed/mismatch 响应拒绝，以及真实
   TCP 延迟下的重复点击/文件切换/关闭/同名不同 mount/同文件范围竞态和请求

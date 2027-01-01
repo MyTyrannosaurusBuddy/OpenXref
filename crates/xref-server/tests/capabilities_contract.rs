@@ -17,12 +17,13 @@ use xref_server::{DirectoryHistoryPagesOptions, FileHistoryPagesOptions};
 
 const TARGET: &str = "src/a.c";
 
-const EXPECTED_ENDPOINTS: [&str; 35] = [
+const EXPECTED_ENDPOINTS: [&str; 36] = [
     "/api/v1/capabilities",
     "/api/v1/health",
     "/api/v1/stats",
     "/api/v1/search",
     "/api/v1/search/ast",
+    "/api/v1/search/literal",
     "/api/v1/file",
     "/api/v1/file/find",
     "/api/v1/file/history",
@@ -409,6 +410,60 @@ async fn capabilities_default_fixed_generation_tcp_contract_build_query_head_and
     assert_eq!(caps["features"]["cors"], false);
     assert_eq!(caps["features"]["relationships"], true);
     assert_eq!(caps["features"]["relationship_neighborhood"], true);
+    assert_eq!(caps["features"]["literal_fulltext_cursor"], true);
+    assert_eq!(caps["literal_fulltext_cursor"]["enabled"], true);
+    assert_eq!(
+        caps["literal_fulltext_cursor"]["endpoint"],
+        "/api/v1/search/literal"
+    );
+    assert_eq!(caps["literal_fulltext_cursor"]["http_only_opt_in"], true);
+    assert_eq!(
+        caps["literal_fulltext_cursor"]["retained_router_supported"],
+        false
+    );
+    assert_eq!(caps["literal_fulltext_cursor"]["limit_default"], 100);
+    assert_eq!(caps["literal_fulltext_cursor"]["limit_max"], 200);
+    assert_eq!(caps["literal_fulltext_cursor"]["literal_max_bytes"], 4096);
+    assert_eq!(caps["literal_fulltext_cursor"]["cursor_max_bytes"], 4096);
+    assert_eq!(caps["literal_fulltext_cursor"]["cursor_version"], 1);
+    assert_eq!(
+        caps["literal_fulltext_cursor"]["response_bytes_max"],
+        2_097_152
+    );
+    assert_eq!(
+        caps["literal_fulltext_cursor"]["budgets_caller_adjustable"],
+        false
+    );
+    assert_eq!(
+        caps["literal_fulltext_cursor"]["budget"],
+        json!({
+            "max_candidate_metadata_files": 100_000,
+            "max_candidate_metadata_bytes": 67_108_864,
+            "max_content_read_bytes": 536_870_912,
+            "max_regex_evaluated_bytes": 536_870_912,
+            "max_matches_generated": 1_000_000,
+            "max_position_conversions": 200,
+            "max_line_table_bytes": 536_870_912,
+        })
+    );
+    assert_eq!(
+        caps["literal_fulltext_cursor"]["outcomes"],
+        json!(["exhausted", "has_more", "budget_exhausted"])
+    );
+    assert_eq!(
+        caps["literal_fulltext_cursor"]["cursor_binding"],
+        json!([
+            "snapshot_id",
+            "literal",
+            "pattern_kind",
+            "case_sensitive",
+            "cursor_version"
+        ])
+    );
+    assert!(caps["literal_fulltext_cursor"]["limitation"]
+        .as_str()
+        .unwrap()
+        .contains("retained"));
     assert_eq!(caps["symbol_name_substring"]["enabled"], false);
     assert_eq!(caps["symbol_name_qualified"]["enabled"], false);
     assert_eq!(caps["tree_descendant"]["enabled"], false);

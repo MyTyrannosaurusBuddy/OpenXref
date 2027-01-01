@@ -11,6 +11,18 @@ a change to any response:
   separate closed nine-field `search-scope-response.schema.json` with
   evaluator-resolved canonical `mount` evidence while omitting the opt-in keeps
   the old eight-field shape byte-compatible)
+- `GET /api/v1/search/literal` → `search-literal-response.schema.json` (#315;
+  closed fourteen-field explicit opt-in normal loaded-snapshot thin adapter over
+  #314 `Searcher::search_literal_fulltext_page_with_checkpoint`: strict
+  once-decoded four-key `snapshot_id/q/limit/cursor` whitelist, fixed #314
+  budgets not caller-adjustable, ordered non-overlapping `SearchHit` rows with
+  raw UTF-8 byte offsets and 1-based line/UTF-8 byte column plus UTF-16 snippet
+  highlights, `outcome=exhausted|has_more|budget_exhausted`, opaque bounded
+  `next_cursor`, `continuable == next_cursor != null`, `global_no_match` true
+  only for first-page empty exhausted, terminal zero-hit budget_exhausted, no
+  fabricated total, complete per-page work evidence, 2 MiB response cap 413,
+  shared admission/execution deadline gates including render/post-serialization,
+  HEAD 405 Allow GET; HTTP-only, not retained/CLI/MCP/context/Web)
 - `GET /api/v1/file` → `file-response.schema.json`
 - `GET /api/v1/file/find` → `file-find-response.schema.json` (#156)
 - `GET /api/v1/file/blame` → `file-blame-response.schema.json` (#217; closed
@@ -47,8 +59,9 @@ a change to any response:
   and matching work counts, exact compact-core output_bytes not HTTP bytes,
   typed 404 not_found/500 symbol_details_output_byte_budget_too_small/
   sanitized 500 internal, explicit HEAD 405 Allow GET; #286 added only this
-  endpoint with no new feature/limit (current default is 35/33/76 including
-  #293's default relationship neighborhood endpoint/feature/limits))
+  endpoint with no new feature/limit (current default is 36/34/76 including
+  #293's default relationship neighborhood endpoint/feature/limits and #315's
+  literal endpoint/feature/detail))
 - `GET /api/v1/symbols/relationship-neighborhood` →
   `relationship-neighborhood-response.schema.json` (#293; closed thirteen-field
   default read-only fixed-snapshot single-origin depth-1..=2 bounded raw SCIP
@@ -63,7 +76,7 @@ a change to any response:
   1..=262144, unknown handle 404, legacy format-22 missing origin index 409,
   root-budget-too-small 400, sanitized 500 internal, explicit HEAD 405 Allow
   GET; default route adds endpoint, features.relationship_neighborhood=true and
-  five relationship_neighborhood_* limits: default capabilities 35/33/76)
+  five relationship_neighborhood_* limits: default capabilities 36/34/76)
 - `GET /api/v1/file/mount-history` → `mount-history-response.schema.json`
   (#262/#266; closed eighteen-field explicit opt-in fixed-snapshot
   single-authorized-mount recent file history response: fixed snapshot_id/
@@ -77,10 +90,10 @@ a change to any response:
   root), explicit HEAD 405/Allow GET, strict five-parameter query whitelist with
   once form/percent decode, raw byte-literal pin/path, absolute-path-shaped
   project_name rejected typed 409, no local absolute root or workspace
-  provenance leak, default/retained/no-opt-in capabilities (35/33/76) and #70
+  provenance leak, default/retained/no-opt-in capabilities (36/34/76) and #70
   route unchanged; when the explicit opt-in route is registered capabilities
   add only features.mount_file_history=true and the
-  /api/v1/file/mount-history endpoint (36 endpoints/34 features, 76 limits
+  /api/v1/file/mount-history endpoint (37 endpoints/35 features, 76 limits
   unchanged, coupled by schema/validator, no roots/mappings/object storage);
   response entries reuse the closed seven-field FileHistoryEntry model)
 - `GET /api/v1/file/mount-blame` → `mount-blame-response.schema.json`
@@ -95,7 +108,7 @@ a change to any response:
   required four-parameter query whitelist with once form/percent decode, raw
   byte-literal pin/path, fixed 200/262144/5000 budgets, repo-relative
   porcelain source_path, no host root/provenance/Git stderr leak;
-  default/retained/no-opt-in capabilities stay 35/33/76 and only actual
+  default/retained/no-opt-in capabilities stay 36/34/76 and only actual
   mount-blame registration adds coupled features.mount_file_blame=true +
   endpoint independently from #279)
 - `GET /api/v1/file/mount-diff` → `mount-file-diff-response.schema.json`
@@ -117,8 +130,8 @@ a change to any response:
   roots/mappings/Git stderr/host paths; independent
   check_mount_file_diff_data_semantics projects shared diff fields into
   check_file_diff_data_semantics with effective budgets; default capabilities
-  stay 35/33/76 and registration adds only endpoint/feature/closed
-  mount_file_diff_pair, 36/34/76)
+  stay 36/34/76 and registration adds only endpoint/feature/closed
+  mount_file_diff_pair, 37/35/76)
 - `GET /api/v1/file/diff` → `file-diff-response.schema.json` (#223; closed
   twenty-field fixed-snapshot-pair single-file text diff response with closed
   six-field hunks and four-field lines, fixed context_lines=3/
@@ -178,9 +191,10 @@ a change to any response:
   workspace identity, repositories/selection, captured source revision and
   runtime_build provenance response)
 - `GET /api/v1/capabilities` → `capabilities-response.schema.json` (#193;
-  closed discovery/effective-limit response: current fixed 35-endpoint
-  inventory, 76 limit keys, 33 feature flags, detail objects, 18-language matrix and
-  optional `file_diff_pair` coupled to `features.file_diff`)
+  closed discovery/effective-limit response: current fixed 36-endpoint
+  inventory, 76 limit keys, 34 feature flags, detail objects including
+  `literal_fulltext_cursor`, 18-language matrix and optional `file_diff_pair`
+  coupled to `features.file_diff`)
 - `GET /api/v1/stats` → `stats-response.schema.json` (#195; closed
   fixed-snapshot stats and semantic coverage response: loaded
   snapshot_id/generation, running-binary build, files/symbols/refs/indexed_files
@@ -2460,10 +2474,11 @@ production behavior besides fixing the reported effective search deadline).
   loaded in-memory snapshot; there is no 409 snapshot_mismatch from this route,
   no disk CURRENT read/write and no other-generation selection. Retained
   `--snapshot A` reports the loaded A identity.
-- **Closed top-level fields**: 13 required (`api_version`, `snapshot_id`,
+- **Closed top-level fields**: 14 required (`api_version`, `snapshot_id`,
   `index_format`, `build`, `endpoints`, `limits`, `features`,
   `symbol_name_substring`, `file_literal_find`, `refs_exact_path`,
-  `symbol_name_qualified`, `tree_descendant`, `languages`) plus optional
+  `symbol_name_qualified`, `tree_descendant`, `literal_fulltext_cursor`,
+  `languages`) plus optional
   `file_diff_pair` present iff `features.file_diff=true`. `build` is closed
   3-field `version/commit/dirty` (running binary, never corpus revision):
   `commit` is full 40/64 lowercase hex or `unknown`, `dirty` is
@@ -2473,8 +2488,8 @@ production behavior besides fixing the reported effective search deadline).
   (current `INDEX_FORMAT`) and matches `workspace.runtime_build.index_format`
   and `stats.build.index_format`; a future format change must update this
   contract rather than silently widening the current-format schema.
-- **Fixed inventories**: `endpoints` is the default 35 unique `/api/v1/...`
-  strings (schema enum 38 values + 35..=38 items + uniqueItems), optionally
+- **Fixed inventories**: `endpoints` is the default 36 unique `/api/v1/...`
+  strings (schema enum 39 values + 36..=39 items + uniqueItems), optionally
   extended with `/api/v1/file/mount-history` iff the explicit opt-in
   mount-history route is registered, `/api/v1/file/mount-blame` iff the
   independent explicit embedding mount-blame route (#283) is registered and/or
@@ -2493,16 +2508,17 @@ production behavior besides fixing the reported effective search deadline).
   `max_lifetime_ms` `>=1` up to u64::MAX without pinning defaults). The
   cross-field `page_size_default <= page_size_max` relation is not statically
   expressible in JSON Schema and is enforced by the independent semantic
-  checker on any payload. `features` has 33 default keys: 26 fixed `true`
-  consts (including `relationship_neighborhood=true`) and 7 dynamic booleans (`symbol_name_substring_top_k`,
+  checker on any payload. `features` has 34 default keys: 27 fixed `true`
+  consts (including `relationship_neighborhood=true` and
+  `literal_fulltext_cursor=true`) and 7 dynamic booleans (`symbol_name_substring_top_k`,
   `symbol_name_qualified_top_k`, `tree_descendant_top_k`,
   `file_history_pages`, `directory_history_pages`, `file_diff`, `cors`), plus
   optional independent `mount_file_history=true`, `mount_file_blame=true`
   and/or `mount_file_diff=true` present iff their own explicit route is
   registered; schema `allOf` and the independent semantic checker enforce exact
   per-route coupling between each feature and its optional endpoint (default/
-  retained/no-opt-in payloads stay 35/33/76 and contain none; one optional
-  route gives 36/34; two give 37/35; all three give 38/36). Optional `mount_file_diff_pair`
+  retained/no-opt-in payloads stay 36/34/76 and contain none; one optional
+  route gives 37/35; two give 38/36; all three give 39/37). Optional `mount_file_diff_pair`
   is present iff `features.mount_file_diff` is true and contains only the
   closed two-field `{old_snapshot_id,new_snapshot_id}` (new must equal
   top-level `snapshot_id`, A=A allowed; never roots/mappings). `languages` is exactly 18 closed rows (id/name/
@@ -2511,10 +2527,12 @@ production behavior besides fixing the reported effective search deadline).
   (oneOf + uniqueItems), the compiled capability matrix rather than corpus
   languages.
 - **Detail objects and couplings**: `symbol_name_substring`,
-  `file_literal_find`, `refs_exact_path`, `symbol_name_qualified` and
-  `tree_descendant` are closed objects with fixed semantic consts
-  (`loopback_only=true`, 4096 scan budgets, outcomes, cursor version/bound
-  conditions, etc.) and non-empty notes/limitations. Schema `allOf`
+  `file_literal_find`, `refs_exact_path`, `symbol_name_qualified`,
+  `tree_descendant` and `literal_fulltext_cursor` are closed objects with fixed
+  semantic consts (`loopback_only=true`, 4096 scan budgets, outcomes, cursor
+  version/bound conditions, fixed #314 literal budget/cursor/response limits,
+  `http_only_opt_in=true`, `retained_router_supported=false`, etc.) and
+  non-empty notes/limitations. Schema `allOf`
   if/then/else enforces `features.symbol_name_substring_top_k ==
   symbol_name_substring.enabled`, the same for qualified/tree descendant, and
   `features.file_diff` iff `file_diff_pair` present. The independent semantic
@@ -3197,8 +3215,8 @@ full bucket scan, source/Git/worktree read, disk-format change or index rebuild)
   fixed-generation adapters share `V1FilesBasename`,
   `validate_files_basename_query_parameters`, `v1_files_basename_in` and the
   same reader/lease/admission/error/status behavior; no new capability feature
-  or limit keys are added (`file_basename_top_k=true`, default 35 endpoints /
-  33 features / 76 limits unchanged; old servers that do not accept `mount`
+  or limit keys are added (`file_basename_top_k=true`, default 36 endpoints /
+  34 features / 76 limits unchanged; old servers that do not accept `mount`
   remain honest via their existing strict whitelist/capability contract).
 - **Closed response (explicit mount only)**: seven top-level fields
   `snapshot_id`, `mount`, `basename`, `limit`, `files`, `truncated`, `work`;
@@ -3347,8 +3365,8 @@ or index format/schema migration is added (the later #307 HTTP context item
 and #308 MCP context eighth branch are separate additive thin consumers
 documented in the context section above; MCP openxref_context remains 27
 tools and capabilities are not extended). Capabilities add only
-`endpoints[]` `/api/v1/symbols/details` (current default 35 endpoints / 33
-features / 76 limits; optional mount routes extend up to 38/36/76), with old feature/
+`endpoints[]` `/api/v1/symbols/details` (current default 36 endpoints / 34
+features / 76 limits; optional mount routes extend up to 39/37/76), with old feature/
 limit/route semantics unchanged. Real Git+SCIP two-origin A/B/dirty-C/raw
 oracle/TCP/HEAD/budget/invalid-row/metadata-error/schema-negative evidence
 lives in `crates/xref-server/tests/symbol_details.rs`,
@@ -3362,7 +3380,7 @@ and docs/api-v1.md §8.5.1.
 opt-in `GET /api/v1/file/mount-history` 200 response (#262/#266). It is a
 thin adapter over #261 `recent_mount_file_history_for_snapshot`, not a change
 to #70 `GET /api/v1/file/history`: the OpenAPI path set now also includes this
-opt-in path (35 total with #283 mount-blame), and the OpenAPI `get`/`head`
+opt-in path (39 total after #315 and #283 mount-blame), and the OpenAPI `get`/`head`
 pair documents the explicit HEAD 405 + `Allow: GET` empty-body behavior. The route is registered only by
 `router_with_workers_and_mount_file_history(pool, ..., authorized_mount_roots)`
 or by the #266 local CLI/`serve()` explicit opt-in
@@ -3373,11 +3391,11 @@ startup). It is absent from the default router, default CLI `serve()` without
 that flag, retained HTTP, Web UI and default capabilities; #301 adds only the
 explicit read-only MCP thin adapter `openxref_mount_file_history` over this same
 opt-in route (default payload
-remains 35/33/76 with no mount_file_history claim; `capabilities-response.schema.json`
+remains 36/34/76 with no mount_file_history claim; `capabilities-response.schema.json`
 documents optional coupled `features.mount_file_history=true` +
 `/api/v1/file/mount-history` in `endpoints` only when the explicit route is
-registered, 36 endpoints/34 features when only mount-history is enabled and
-37/35 if #283 mount-blame is also explicitly registered; 76 limits unchanged,
+registered, 37 endpoints/35 features when only mount-history is enabled and
+38/36 if #283 mount-blame is also explicitly registered; 76 limits unchanged,
 never exposing configured absolute paths, authorization mappings or object
 storage). CLI enablement
 reuses the shared `router_with_workers_settings_with_mount_history` so existing
@@ -3467,7 +3485,7 @@ options/flags (root, diff pair, paged histories, symbol/tree opt-ins, H2C,
 CORS, static) and default HTTP/1 remain preserved. Unregistered default routes
 return 404 without `static_dir`, or the existing SPA `index.html` HTML
 fallback with a configured `static_dir`. Capabilities
-(35/33/76 default) add only `features.mount_file_blame=true` plus
+(36/34/76 default) add only `features.mount_file_blame=true` plus
 `/api/v1/file/mount-blame` when this route is actually registered; the
 optional feature/endpoint pair is bidirectionally coupled by schema/validator,
 independent from `mount_file_history`, limits remain 76, and no roots,
@@ -3581,7 +3599,7 @@ identity/provenance/authorization/captured-hash preflight failures happen
 before any Git subprocess. `MountFileDiffSchemaContractTest` validates the
 schema/OpenAPI/codes and the independent coupled capabilities claim
 (`features.mount_file_diff=true`, endpoint and closed two-pin
-`mount_file_diff_pair`; default 35/33/76 unchanged). Scope is HTTP opt-in
+`mount_file_diff_pair`; default 36/34/76 unchanged). Scope is HTTP opt-in
 fixed-pair fixed-snapshot single-authorized-mount same-path text diff only:
 no CLI/Web/MCP entry, auto generation selection/hot switch, cross-mount or
 full-tree diff, pagination/cursor or authorization expansion.
@@ -3649,7 +3667,79 @@ SQLite/BFS parity lives in
 `tools/fixtures/relationship-neighborhood-validator-parity.json` fixture is
 checked by both this Python helper and the #296 MCP validator.
 `RelationshipNeighborhoodSchemaContractTest` validates schema/OpenAPI/codes,
-capabilities defaults 35/33/76 and that removing the relationship neighborhood
+capabilities defaults 36/34/76 and that removing the relationship neighborhood
 feature/endpoint or changing its five limits is rejected. Scope is default
 read-only HTTP only: no retained/CLI/Web/MCP/context changes, full call graph,
 cross-origin merge, cursor or authorization expansion.
+
+
+## Opt-in resumable single-literal full-text HTTP contract (#315)
+
+`search-literal-response.schema.json` documents the explicit opt-in normal
+loaded-snapshot `GET /api/v1/search/literal` 200 response (#315), a thin
+read-only HTTP adapter over #314
+`Searcher::search_literal_fulltext_page_with_checkpoint`. It is mounted only on
+the normal main router, not retained routers, CLI, MCP, context or Web; it does
+not change legacy `GET /api/v1/search`, `GET /api/v1/search/ast`, mounts, query
+syntax or `INDEX_FORMAT`. The OpenAPI path set grows from 38 to 39 by adding
+this path with GET plus explicit HEAD 405 `Allow: GET` empty body (zero query
+extraction/admission/search/storage work).
+
+Request query keys are the strict once-decoded whitelist `snapshot_id`, `q`,
+optional `limit` (strict ASCII decimal 1..=200, default 100, never clamped) and
+optional opaque `cursor`; unknown (including offset/mount/scope_evidence/kind/
+literal/budget/page_size), decoded-duplicate, malformed percent and invalid
+UTF-8 keys/values are typed 400 bad_request before admission. `snapshot_id` must
+be explicit non-empty exact loaded pin (missing/empty 400, non-empty mismatch
+incl. padded/CURRENT/old 409 snapshot_mismatch, no trim/CURRENT fallback). `q`
+is parsed by legacy `parse_query` and accepts only one non-empty substring or
+phrase literal (UTF-8 bytes <=4096) with default/explicit case semantics;
+regex/multi-pattern/filter/empty/oversized shapes are 400 bad_request.
+Validation order is raw syntax/once-decode -> explicit non-empty pin ->
+pin equality 409 -> limit 400 -> query shape/literal 400 -> cursor
+integrity/binding/position (400 invalid_cursor, unsupported_cursor_version,
+non_advancing_cursor; 409 snapshot_mismatch, cursor_query_mismatch,
+cursor_case_mismatch) -> shared execution deadline 504 search_deadline_exceeded.
+Fixed #314 server budgets cannot be raised or overridden by request parameters;
+fixed per-page limit is <=200 and serialized response hard cap is 2097152 bytes
+(413 response_too_large, no partial 200). The deadline gates planner before/after,
+scanning loops, final page commit, response rendering and post-serialization
+with no partial 200; cancellation/errors never deliver a partial 200.
+
+The closed 14-field response contains `snapshot_id`, `literal`, `pattern_kind`
+(substring|phrase), `case_sensitive`, `limit`, `continuation`,
+`global_no_match`, ordered non-overlapping `hits[]` (closed 9-field legacy
+SearchHit projection: path, kind=match, text, start_byte, end_byte, line, col,
+highlight_start, highlight_end), `outcome` (exhausted|has_more|budget_exhausted),
+`next_cursor`, `continuable == next_cursor != null`, `budget_exhausted_reason`,
+`coordinates` and closed 23-field `work`. Coordinates are explicit: byte offsets
+are 0-based half-open raw UTF-8 bytes; line and col are 1-based (col is a raw
+UTF-8 byte column, NOT UTF-16); highlights are 0-based half-open UTF-16 code
+units in snippet text (or null); the HTTP adapter reuses library hits without
+rereading source or recomputing positions. `global_no_match` is true ONLY for
+first-page (continuation=false) empty exhausted; an empty continuation exhausted
+tail is false (not global no-match); zero-hit budget_exhausted is never
+exhausted/no-match and has next_cursor=null/continuable=false (terminal; clients
+must not loop retry the same cursor with fixed server budgets). Partial
+budget_exhausted with hits is resumable. No total is fabricated; `work` honestly
+counts planner rebuild, metadata/content/decode/regex/matches/position/line-table
+work with `recomputed_previous_page_hits=0`.
+
+Capabilities default inventories move from 35/33/76 to 36 endpoints / 34 features
+/ 76 limits (3 optional mount routes all registered: 39/37/76, limits unchanged):
+add `/api/v1/search/literal`, fixed feature
+`literal_fulltext_cursor=true`, and always-present closed detail object
+`literal_fulltext_cursor` with endpoint, `http_only_opt_in=true`,
+`retained_router_supported=false`, limit/literal/cursor/response caps,
+non-caller-adjustable fixed #314 budget fields, outcomes, cursor_binding and
+limitation. `error.schema.json` adds `cursor_case_mismatch` and
+`non_advancing_cursor`. Independent
+`check_search_literal_data_semantics` in `tools/test_api_v1_schema.py` enforces
+closed fields, strict finite integers, UTF-8 literal byte length, hit order/
+non-overlap/byte range/highlight bounds, outcome/cursor/global_no_match/budget
+terminal couplings, cursor token binding/advance and all #314 work/budget
+invariants; `SearchLiteralSchemaContractTest` covers positive/negative schema/
+OpenAPI/semantic controls and `SearchLiteralHttpSchemaTest` validates real
+`xref serve` loopback TCP responses/capabilities. Real anonymous Git A/B raw
+oracle/library parity and deep-page work evidence live in
+`crates/xref-server/tests/search_literal.rs` and `docs/search-literal-http.md`.

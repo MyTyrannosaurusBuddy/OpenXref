@@ -1657,6 +1657,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "protobuf",
+ "regex",
  "rusqlite",
  "scip",
  "serde",

@@ -631,10 +631,10 @@ static fallback 返回 HTML，绝不返回 mount-history JSON）；CLI 启用通
 固定启动时 snapshot/mapping，只读且不修改 index/repo/授权目录，绝不把配置的
 绝对 root 回显给 HTTP/capabilities/workspace，也不由 `--root`/CURRENT/HEAD/
 cwd/manifest 声明 revision/name 推导 root。默认/retained/无 opt-in
-capabilities 与 #70 `GET /api/v1/file/history` 不变（35/33/76，无
+capabilities 与 #70 `GET /api/v1/file/history` 不变（36/34/76，无
 `mount_file_history` 声明）；仅显式注册本路由时 capabilities 新增
 `features.mount_file_history=true` 与 `/api/v1/file/mount-history` 端点
-（36/34，limit 仍 76，绝不泄漏 root/mapping/object storage），#279 Web
+（37/35，limit 仍 76，绝不泄漏 root/mapping/object storage），#279 Web
 文件栏常驻 `Mount history` 入口作为发现/解释未配置或不可用 UI；面板仅消费
 该 capability 与既有 `/api/v1/workspace` 固定快照 catalog（含完整 captured
 clean Git provenance 与扁平投影一致性）验证通过后，才发送 `snapshot_id`+

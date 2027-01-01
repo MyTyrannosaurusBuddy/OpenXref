@@ -148,7 +148,7 @@ xref serve -i <index> --bind 127.0.0.1 --snapshot <NEW_GENERATION> \
 
 ## Capabilities
 
-默认 capabilities 仍为 35 endpoints / 33 features / 76 limits，不宣称本路由；显式注册时增加 endpoint/feature/pair 后为 36/34/76。
+默认 capabilities 仍为 36 endpoints / 34 features / 76 limits，不宣称本路由；显式注册时增加 endpoint/feature/pair 后为 37/35/76。
 仅当显式构造注册时增加：`endpoints` 中 `/api/v1/file/mount-diff`、
 `features.mount_file_diff=true`、闭集 `mount_file_diff_pair:
 {old_snapshot_id,new_snapshot_id}`（最多两个公开 snapshot ID；A=A 允许；new 必须

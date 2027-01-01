@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://openxref.local/api/v1/capabilities-response.schema.json",
   "title": "OpenXref API v1 capabilities discovery and effective limits response",
-  "description": "Closed Draft 2020-12 contract for the existing GET /api/v1/capabilities HTTP 200 response (#193). api_version='v1'; snapshot_id is the currently loaded in-memory generation (no query/pin discovery); build is the closed running binary shape (version/commit/dirty; commit is 40/64 lowercase hex or 'unknown', dirty is 'true'/'false'/'unknown' with commit='unknown' forcing dirty='unknown'), and it is never corpus revision; top-level index_format is const 22 (current INDEX_FORMAT) and matches workspace.runtime_build/stats.build. endpoints is the default fixed 35-entry unique inventory including the default read-only GET /api/v1/symbols/details route (#286) and default read-only GET /api/v1/symbols/relationship-neighborhood route (#293) (listed does not mean enabled), optionally extended with '/api/v1/file/mount-history' iff the explicit opt-in GET /api/v1/file/mount-history route is registered, '/api/v1/file/mount-blame' iff the independent explicit opt-in GET /api/v1/file/mount-blame route is registered (embedding constructor or CLI --mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT), and/or '/api/v1/file/mount-diff' iff the independent explicit embedder fixed-pair GET /api/v1/file/mount-diff route is registered (35..38 entries; none optional enabled by default, retained adapters or another route's opt-in); features has the default 33 keys (26 const true + 7 dynamic booleans including relationship_neighborhood=true for the default bounded raw neighborhood route) plus optional independent features.mount_file_history=true, features.mount_file_blame=true and/or features.mount_file_diff=true iff their own route is registered (default/retained/no opt-in/mount-history-only leaves the corresponding feature and endpoint absent); detail objects expose fixed semantics and coupled enabled flags; limits has 76 keys unchanged by mount-history, mount-blame or mount-diff opt-in: 61 compile-time fixed consts plus 15 runtime-effective limits (including relationship_neighborhood_depth_default=1/depth_max=2/nodes_max=64/edges_max=100/output_bytes_max=262144) with static clamp bounds (search_execution_deadline_ms 0..u64::MAX; each paged-history group: page_size_default/page_size_max 1..100, commit_scan_limit 1..256, output_bytes_limit 1..262144, max_active_sessions/idle_timeout_ms/max_lifetime_ms >=1 up to u64::MAX; cross-field page_size_default <= page_size_max is enforced by the independent semantic checker); languages is the fixed 18-row compiled L0/L1/L2 capability matrix; optional file_diff_pair is present iff features.file_diff is true and the independent semantic checker additionally enforces pair.new_snapshot_id == snapshot_id. Mount-history/mount-blame discovery never exposes configured absolute roots, authorization mappings, mount-blame root lists or repository object storage metadata, and the independent semantic checker enforces exact per-route endpoint/feature coupling (both independent optional pairs may be present together only when both routes are registered). The capabilities handler takes no query parameters: arbitrary query strings are ignored and non-GET methods return 405. GET-only routes either use axum default HEAD (same status/headers as GET with an empty body) or an explicit non-GET 405 handler with Allow: GET and an empty body (the relationship-neighborhood route explicitly rejects every non-GET method with 405 + Allow: GET + empty body and zero query extraction/admission/DB work); other methods return 405. Optional mount_file_diff_pair is present iff features.mount_file_diff is true and contains only the closed two snapshot IDs old_snapshot_id/new_snapshot_id (new must equal top-level snapshot_id; A=A allowed; never roots or authorization mappings).",
+  "description": "Closed Draft 2020-12 contract for the existing GET /api/v1/capabilities HTTP 200 response (#193). api_version='v1'; snapshot_id is the currently loaded in-memory generation (no query/pin discovery); build is the closed running binary shape (version/commit/dirty; commit is 40/64 lowercase hex or 'unknown', dirty is 'true'/'false'/'unknown' with commit='unknown' forcing dirty='unknown'), and it is never corpus revision; top-level index_format is const 22 (current INDEX_FORMAT) and matches workspace.runtime_build/stats.build. endpoints is the default fixed 36-entry unique inventory including the default read-only GET /api/v1/search/literal (#315), default read-only GET /api/v1/symbols/details route (#286) and default read-only GET /api/v1/symbols/relationship-neighborhood route (#293) (listed does not mean enabled), optionally extended with '/api/v1/file/mount-history' iff the explicit opt-in GET /api/v1/file/mount-history route is registered, '/api/v1/file/mount-blame' iff the independent explicit opt-in GET /api/v1/file/mount-blame route is registered (embedding constructor or CLI --mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT), and/or '/api/v1/file/mount-diff' iff the independent explicit embedder fixed-pair GET /api/v1/file/mount-diff route is registered (36..39 entries; none optional enabled by default, retained adapters or another route's opt-in); features has the default 34 keys (27 const true + 7 dynamic booleans including relationship_neighborhood=true for the default bounded raw neighborhood route) plus optional independent features.mount_file_history=true, features.mount_file_blame=true and/or features.mount_file_diff=true iff their own route is registered (default/retained/no opt-in/mount-history-only leaves the corresponding feature and endpoint absent); detail objects expose fixed semantics and coupled enabled flags, including the always-present closed literal_fulltext_cursor detail object (fixed #314 page/cursor/literal/response limits and non-caller-adjustable fixed server budgets; http-only normal loaded-snapshot, retained_router_supported=false, never claims retained/CLI/MCP/context/Web support); limits has 76 keys unchanged by mount-history, mount-blame or mount-diff opt-in: 61 compile-time fixed consts plus 15 runtime-effective limits (including relationship_neighborhood_depth_default=1/depth_max=2/nodes_max=64/edges_max=100/output_bytes_max=262144) with static clamp bounds (search_execution_deadline_ms 0..u64::MAX; each paged-history group: page_size_default/page_size_max 1..100, commit_scan_limit 1..256, output_bytes_limit 1..262144, max_active_sessions/idle_timeout_ms/max_lifetime_ms >=1 up to u64::MAX; cross-field page_size_default <= page_size_max is enforced by the independent semantic checker); languages is the fixed 18-row compiled L0/L1/L2 capability matrix; optional file_diff_pair is present iff features.file_diff is true and the independent semantic checker additionally enforces pair.new_snapshot_id == snapshot_id. Mount-history/mount-blame discovery never exposes configured absolute roots, authorization mappings, mount-blame root lists or repository object storage metadata, and the independent semantic checker enforces exact per-route endpoint/feature coupling (both independent optional pairs may be present together only when both routes are registered). The capabilities handler takes no query parameters: arbitrary query strings are ignored and non-GET methods return 405. GET-only routes either use axum default HEAD (same status/headers as GET with an empty body) or an explicit non-GET 405 handler with Allow: GET and an empty body (the relationship-neighborhood route explicitly rejects every non-GET method with 405 + Allow: GET + empty body and zero query extraction/admission/DB work); other methods return 405. Optional mount_file_diff_pair is present iff features.mount_file_diff is true and contains only the closed two snapshot IDs old_snapshot_id/new_snapshot_id (new must equal top-level snapshot_id; A=A allowed; never roots or authorization mappings).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,6 +18,7 @@
     "refs_exact_path",
     "symbol_name_qualified",
     "tree_descendant",
+    "literal_fulltext_cursor",
     "languages"
   ],
   "properties": {
@@ -100,8 +101,8 @@
     },
     "endpoints": {
       "type": "array",
-      "minItems": 35,
-      "maxItems": 38,
+      "minItems": 36,
+      "maxItems": 39,
       "uniqueItems": true,
       "items": {
         "type": "string",
@@ -111,6 +112,7 @@
           "/api/v1/stats",
           "/api/v1/search",
           "/api/v1/search/ast",
+          "/api/v1/search/literal",
           "/api/v1/file",
           "/api/v1/file/find",
           "/api/v1/file/history",
@@ -512,12 +514,13 @@
         "file_path_search",
         "full_text",
         "include_resolution",
+        "literal_fulltext_cursor",
         "query_ast_text_path",
         "references",
         "refs_exact_path",
         "refs_keyset_cursor",
-        "relationships",
         "relationship_neighborhood",
+        "relationships",
         "snapshot_catalog",
         "symbol_location_by_id",
         "symbol_name_prefix_top_k",
@@ -639,6 +642,9 @@
         "mount_file_diff": {
           "const": true,
           "description": "Optional independent capability discovery present only when the explicit embedder fixed-pair GET /api/v1/file/mount-diff route is registered with already-loaded fixed old/new pools and one shared authorized root mapping. Absent for default/retained servers and other opt-ins; never exposes roots, mappings or repository object storage metadata."
+        },
+        "literal_fulltext_cursor": {
+          "const": true
         }
       }
     },
@@ -733,6 +739,143 @@
           "minLength": 1
         }
       }
+    },
+    "literal_fulltext_cursor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "endpoint",
+        "http_only_opt_in",
+        "retained_router_supported",
+        "limit_default",
+        "limit_max",
+        "literal_max_bytes",
+        "cursor_max_bytes",
+        "cursor_version",
+        "response_bytes_max",
+        "budgets_caller_adjustable",
+        "budget",
+        "outcomes",
+        "cursor_binding",
+        "limitation"
+      ],
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "endpoint": {
+          "const": "/api/v1/search/literal"
+        },
+        "http_only_opt_in": {
+          "const": true
+        },
+        "retained_router_supported": {
+          "const": false
+        },
+        "limit_default": {
+          "const": 100
+        },
+        "limit_max": {
+          "const": 200
+        },
+        "literal_max_bytes": {
+          "const": 4096
+        },
+        "cursor_max_bytes": {
+          "const": 4096
+        },
+        "cursor_version": {
+          "const": 1
+        },
+        "response_bytes_max": {
+          "const": 2097152
+        },
+        "budgets_caller_adjustable": {
+          "const": false
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "max_candidate_metadata_files",
+            "max_candidate_metadata_bytes",
+            "max_content_read_bytes",
+            "max_regex_evaluated_bytes",
+            "max_matches_generated",
+            "max_position_conversions",
+            "max_line_table_bytes"
+          ],
+          "properties": {
+            "max_candidate_metadata_files": {
+              "const": 100000
+            },
+            "max_candidate_metadata_bytes": {
+              "const": 67108864
+            },
+            "max_content_read_bytes": {
+              "const": 536870912
+            },
+            "max_regex_evaluated_bytes": {
+              "const": 536870912
+            },
+            "max_matches_generated": {
+              "const": 1000000
+            },
+            "max_position_conversions": {
+              "const": 200
+            },
+            "max_line_table_bytes": {
+              "const": 536870912
+            }
+          }
+        },
+        "outcomes": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "prefixItems": [
+            {
+              "const": "exhausted"
+            },
+            {
+              "const": "has_more"
+            },
+            {
+              "const": "budget_exhausted"
+            }
+          ],
+          "items": false
+        },
+        "cursor_binding": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "prefixItems": [
+            {
+              "const": "snapshot_id"
+            },
+            {
+              "const": "literal"
+            },
+            {
+              "const": "pattern_kind"
+            },
+            {
+              "const": "case_sensitive"
+            },
+            {
+              "const": "cursor_version"
+            }
+          ],
+          "items": false
+        },
+        "limitation": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "description": "Fixed HTTP adapter semantics/limits for #315 GET /api/v1/search/literal (normal loaded-snapshot router only; not retained/CLI/MCP/context/Web). Budgets are fixed #314 defaults and cannot be raised through request query parameters. Only first-page (no input cursor) empty exhausted is a global no-match; empty continuation exhausted tail is not; budget_exhausted with next_cursor null is terminal and must not be retried with the same cursor/fixed budgets."
     },
     "file_literal_find": {
       "type": "object",
@@ -2081,8 +2224,8 @@
       "then": {
         "properties": {
           "endpoints": {
-            "minItems": 36,
-            "maxItems": 38,
+            "minItems": 37,
+            "maxItems": 39,
             "contains": {
               "const": "/api/v1/file/mount-history"
             }
@@ -2134,8 +2277,8 @@
       "then": {
         "properties": {
           "endpoints": {
-            "minItems": 36,
-            "maxItems": 38,
+            "minItems": 37,
+            "maxItems": 39,
             "contains": {
               "const": "/api/v1/file/mount-blame"
             }
@@ -2190,8 +2333,8 @@
         ],
         "properties": {
           "endpoints": {
-            "minItems": 36,
-            "maxItems": 38,
+            "minItems": 37,
+            "maxItems": 39,
             "contains": {
               "const": "/api/v1/file/mount-diff"
             }

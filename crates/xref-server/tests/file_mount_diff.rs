@@ -810,8 +810,8 @@ async fn mount_file_diff_http_matches_library_oracle_same_named_mounts_and_speci
         .unwrap()
         .iter()
         .any(|endpoint| endpoint == "/api/v1/file/mount-diff"));
-    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 36);
-    assert_eq!(caps["features"].as_object().unwrap().len(), 34);
+    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 37);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 35);
     let caps_text = caps.to_string();
     for forbidden in [
         fx.root.to_string_lossy().as_ref(),

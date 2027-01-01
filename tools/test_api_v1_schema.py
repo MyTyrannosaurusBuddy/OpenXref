@@ -83,6 +83,7 @@ SCHEMAS = {
     "search": load_schema("search-response.schema.json"),
     "search_scope": load_schema("search-scope-response.schema.json"),
     "search_ast": load_schema("search-ast-response.schema.json"),
+    "search_literal": load_schema("search-literal-response.schema.json"),
     "file": load_schema("file-response.schema.json"),
     "file_find": load_schema("file-find-response.schema.json"),
     "file_blame": load_schema("file-blame-response.schema.json"),
@@ -1548,6 +1549,7 @@ class ApiSchemaTest(unittest.TestCase):
             {
                 "/api/v1/search",
                 "/api/v1/search/ast",
+                "/api/v1/search/literal",
                 "/api/v1/file",
                 "/api/v1/file/find",
                 "/api/v1/file/blame",
@@ -2969,6 +2971,7 @@ class HistoryPagesContractTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -14698,6 +14701,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             {
                 "/api/v1/search",
                 "/api/v1/search/ast",
+                "/api/v1/search/literal",
                 "/api/v1/file",
                 "/api/v1/file/find",
                 "/api/v1/file/blame",
@@ -16997,6 +17001,7 @@ fn main() {
             {
                 "/api/v1/search",
                 "/api/v1/search/ast",
+                "/api/v1/search/literal",
                 "/api/v1/file",
                 "/api/v1/file/find",
                 "/api/v1/file/blame",
@@ -18244,6 +18249,7 @@ class ContextBatchContractTest(unittest.TestCase):
             {
                 "/api/v1/search",
                 "/api/v1/search/ast",
+                "/api/v1/search/literal",
                 "/api/v1/file",
                 "/api/v1/file/find",
                 "/api/v1/file/blame",
@@ -18565,8 +18571,1016 @@ class ContextBatchContractTest(unittest.TestCase):
         self.assertIn("symbol_details", bad_400)
 
 
+SEARCH_LITERAL_COORDINATES = {
+    "byte_offset_unit": "utf8_bytes",
+    "byte_offset_base": 0,
+    "byte_range": "half_open",
+    "line_base": 1,
+    "column_unit": "utf8_bytes",
+    "column_base": 1,
+    "highlight_unit": "utf16_code_units",
+    "highlight_base": 0,
+}
+SEARCH_LITERAL_BUDGET_KINDS = [
+    "candidate_metadata_files",
+    "candidate_metadata_bytes",
+    "content_read_bytes",
+    "regex_evaluated_bytes",
+    "matches_generated",
+    "position_conversions",
+    "line_table_bytes",
+]
+SEARCH_LITERAL_BUDGET_MAX = {
+    "max_candidate_metadata_files": 100000,
+    "max_candidate_metadata_bytes": 67108864,
+    "max_content_read_bytes": 536870912,
+    "max_regex_evaluated_bytes": 536870912,
+    "max_matches_generated": 1000000,
+    "max_position_conversions": 200,
+    "max_line_table_bytes": 536870912,
+}
+SEARCH_LITERAL_WORK_KEYS = {
+    "algorithm",
+    "cursor_version",
+    "limit",
+    "full_scan",
+    "non_ascii_superset_applied",
+    "candidate_planner_runs",
+    "candidate_files",
+    "candidate_order_rank_lookups",
+    "candidate_order_sorted_files",
+    "candidate_metadata_files",
+    "candidate_metadata_bytes",
+    "scanned_files",
+    "content_read_files",
+    "content_read_bytes",
+    "content_decoded_bytes",
+    "regex_evaluated_bytes",
+    "matches_generated",
+    "position_conversions",
+    "line_table_builds",
+    "line_table_bytes",
+    "entries_returned",
+    "recomputed_previous_page_hits",
+    "budget_exhausted_kind",
+}
+SEARCH_LITERAL_TOP_KEYS = {
+    "snapshot_id",
+    "literal",
+    "pattern_kind",
+    "case_sensitive",
+    "limit",
+    "continuation",
+    "global_no_match",
+    "hits",
+    "outcome",
+    "next_cursor",
+    "continuable",
+    "budget_exhausted_reason",
+    "coordinates",
+    "work",
+}
+SEARCH_LITERAL_HIT_KEYS = {
+    "path",
+    "kind",
+    "text",
+    "start_byte",
+    "end_byte",
+    "line",
+    "col",
+    "highlight_start",
+    "highlight_end",
+}
+
+
+def literal_test_cursor(
+    snapshot_id: str,
+    *,
+    pattern_kind: str = "substring",
+    case_sensitive: bool = False,
+    from_pos: tuple[int, int] = (0, 0),
+    next_pos: tuple[int, int] = (1, 1),
+    query_hash: str = "a" * 64,
+    checksum: str = "b" * 64,
+) -> str:
+    return ".".join(
+        [
+            "lsf1",
+            snapshot_id.encode("utf-8").hex(),
+            query_hash,
+            "p" if pattern_kind == "phrase" else "s",
+            "1" if case_sensitive else "0",
+            str(from_pos[0]),
+            str(from_pos[1]),
+            str(next_pos[0]),
+            str(next_pos[1]),
+            checksum,
+        ]
+    )
+
+
+def literal_test_hit(
+    *,
+    path: str = "a.txt",
+    text: str = "needle",
+    start_byte: int = 0,
+    end_byte: int = 6,
+    line: int = 1,
+    col: int = 1,
+    highlight_start: int | None = 0,
+    highlight_end: int | None = 6,
+) -> dict:
+    return {
+        "path": path,
+        "kind": "match",
+        "text": text,
+        "start_byte": start_byte,
+        "end_byte": end_byte,
+        "line": line,
+        "col": col,
+        "highlight_start": highlight_start,
+        "highlight_end": highlight_end,
+    }
+
+
+def literal_test_work(
+    limit: int,
+    *,
+    entries: int = 0,
+    matches_generated: int = 0,
+    budget_kind: str | None = None,
+) -> dict:
+    return {
+        "algorithm": "fixed_snapshot_literal_fulltext_resumable_regex_v1",
+        "cursor_version": 1,
+        "limit": limit,
+        "full_scan": False,
+        "non_ascii_superset_applied": False,
+        "candidate_planner_runs": 1,
+        "candidate_files": 0,
+        "candidate_order_rank_lookups": 0,
+        "candidate_order_sorted_files": 0,
+        "candidate_metadata_files": 0,
+        "candidate_metadata_bytes": 0,
+        "scanned_files": 0,
+        "content_read_files": 0,
+        "content_read_bytes": 0,
+        "content_decoded_bytes": 0,
+        "regex_evaluated_bytes": 0,
+        "matches_generated": matches_generated,
+        "position_conversions": entries,
+        "line_table_builds": 0,
+        "line_table_bytes": 0,
+        "entries_returned": entries,
+        "recomputed_previous_page_hits": 0,
+        "budget_exhausted_kind": budget_kind,
+    }
+
+
+def literal_test_payload(
+    *,
+    snapshot_id: str = "gen-example",
+    literal: str = "needle",
+    pattern_kind: str = "substring",
+    case_sensitive: bool = False,
+    limit: int = 7,
+    continuation: bool = False,
+    hits: list[dict] | None = None,
+    outcome: str = "exhausted",
+    next_cursor: str | None = None,
+    budget_exhausted_reason: str | None = None,
+    work: dict | None = None,
+) -> dict:
+    hits = list(hits or [])
+    continuation = bool(continuation)
+    global_no_match = not continuation and outcome == "exhausted" and not hits
+    return {
+        "snapshot_id": snapshot_id,
+        "literal": literal,
+        "pattern_kind": pattern_kind,
+        "case_sensitive": case_sensitive,
+        "limit": limit,
+        "continuation": continuation,
+        "global_no_match": global_no_match,
+        "hits": hits,
+        "outcome": outcome,
+        "next_cursor": next_cursor,
+        "continuable": next_cursor is not None,
+        "budget_exhausted_reason": budget_exhausted_reason,
+        "coordinates": dict(SEARCH_LITERAL_COORDINATES),
+        "work": work if work is not None else literal_test_work(limit),
+    }
+
+
+def check_search_literal_data_semantics(
+    payload: dict,
+    *,
+    expected_snapshot_id: str | None = None,
+) -> None:
+    """Independent cross-field semantic checker for GET /api/v1/search/literal.
+
+    JSON Schema bounds types/enums/closed objects; this helper enforces the
+    library/HTTP couplings JSON Schema cannot express: literal UTF-8 byte
+    length, strict finite integers, hit ordering/non-overlap/coordinate
+    bounds, outcome/cursor/continuable/global_no_match/no-match tail
+    semantics, zero-hit budget terminality, cursor binding/advance, and all
+    #314 work/budget invariants.
+    """
+    if not isinstance(payload, dict):
+        raise AssertionError("literal search response must be an object")
+    if set(payload) != SEARCH_LITERAL_TOP_KEYS:
+        raise AssertionError(
+            f"literal search response keys differ from closed contract: {sorted(payload)}"
+        )
+    snapshot_id = payload["snapshot_id"]
+    if (
+        not isinstance(snapshot_id, str)
+        or not snapshot_id
+        or snapshot_id in (".", "..")
+        or any(ch in snapshot_id for ch in "/\\:\x00")
+    ):
+        raise AssertionError(f"unsafe literal search snapshot_id {snapshot_id!r}")
+    if expected_snapshot_id is not None and snapshot_id != expected_snapshot_id:
+        raise AssertionError(
+            f"snapshot_id {snapshot_id!r} != expected {expected_snapshot_id!r}"
+        )
+    literal = payload["literal"]
+    if (
+        not isinstance(literal, str)
+        or not literal
+        or len(literal.encode("utf-8")) > 4096
+    ):
+        raise AssertionError(f"literal must be non-empty <=4096 UTF-8 bytes: {literal!r}")
+    pattern_kind = payload["pattern_kind"]
+    if pattern_kind not in ("substring", "phrase"):
+        raise AssertionError(f"invalid pattern_kind {pattern_kind!r}")
+    case_sensitive = payload["case_sensitive"]
+    if not isinstance(case_sensitive, bool):
+        raise AssertionError("case_sensitive must be boolean")
+    limit = payload["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+        raise AssertionError(f"limit out of 1..=200: {limit!r}")
+    continuation = payload["continuation"]
+    if not isinstance(continuation, bool):
+        raise AssertionError("continuation must be boolean")
+    outcome = payload["outcome"]
+    if outcome not in ("exhausted", "has_more", "budget_exhausted"):
+        raise AssertionError(f"invalid outcome {outcome!r}")
+    hits = payload["hits"]
+    if not isinstance(hits, list) or len(hits) > limit:
+        raise AssertionError(f"hits must be a list of at most limit={limit}")
+    previous_path: str | None = None
+    previous_end: int | None = None
+    for index, hit in enumerate(hits):
+        if not isinstance(hit, dict) or set(hit) != SEARCH_LITERAL_HIT_KEYS:
+            raise AssertionError(f"hit {index} must be closed 9-field object")
+        path = hit["path"]
+        if not isinstance(path, str) or not path:
+            raise AssertionError(f"hit {index} path must be non-empty")
+        if hit["kind"] != "match":
+            raise AssertionError(f"hit {index} kind must be match")
+        text = hit["text"]
+        if not isinstance(text, str):
+            raise AssertionError(f"hit {index} text must be string")
+        for field in ("start_byte", "end_byte", "line", "col"):
+            value = hit[field]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 0 <= value <= U64_MAX
+            ):
+                raise AssertionError(f"hit {index} {field} must be u64 integer")
+        if not 0 < hit["end_byte"] - hit["start_byte"]:
+            raise AssertionError(
+                f"hit {index} byte range must be non-empty half-open: {hit!r}"
+            )
+        if hit["line"] < 1 or hit["col"] < 1:
+            raise AssertionError(f"hit {index} line/col are 1-based")
+        hs, he = hit["highlight_start"], hit["highlight_end"]
+        if (hs is None) != (he is None):
+            raise AssertionError(f"hit {index} highlight range must be both null or int")
+        if hs is not None:
+            if (
+                isinstance(hs, bool)
+                or isinstance(he, bool)
+                or not isinstance(hs, int)
+                or not isinstance(he, int)
+                or hs < 0
+                or he <= hs
+            ):
+                raise AssertionError(f"hit {index} invalid highlight range {hs!r}..{he!r}")
+            snippet_units = len(text.encode("utf-16-le")) // 2
+            if he > snippet_units:
+                raise AssertionError(
+                    f"hit {index} highlight_end {he} > snippet UTF-16 units {snippet_units}"
+                )
+        path_bytes = path.encode("utf-8")
+        if previous_path is not None:
+            if previous_path != path:
+                if path_bytes <= previous_path.encode("utf-8"):
+                    raise AssertionError(
+                        f"hits must be ordered by path UTF-8 bytes at hit {index}"
+                    )
+            elif previous_end is not None and hit["start_byte"] < previous_end:
+                raise AssertionError(f"hit {index} overlaps prior hit in {path}")
+        previous_path = path
+        previous_end = hit["end_byte"]
+
+    next_cursor = payload["next_cursor"]
+    if next_cursor is not None:
+        if (
+            not isinstance(next_cursor, str)
+            or not next_cursor
+            or len(next_cursor.encode("ascii", "ignore")) != len(next_cursor)
+            or len(next_cursor) > 4096
+        ):
+            raise AssertionError("next_cursor must be non-empty ASCII <=4096 bytes or null")
+        parts = next_cursor.split(".")
+        if (
+            len(parts) != 10
+            or parts[0] != "lsf1"
+            or not parts[1]
+            or len(parts[1]) % 2 != 0
+            or any(ch not in "0123456789abcdef" for ch in parts[1])
+            or len(parts[2]) != 64
+            or any(ch not in "0123456789abcdef" for ch in parts[2])
+            or parts[3] != ("p" if pattern_kind == "phrase" else "s")
+            or parts[4] != ("1" if case_sensitive else "0")
+            or len(parts[9]) != 64
+            or any(ch not in "0123456789abcdef" for ch in parts[9])
+        ):
+            raise AssertionError(
+                f"next_cursor token does not bind response/format: {next_cursor!r}"
+            )
+        for part in parts[5:9]:
+            if not re.fullmatch(r"0|[1-9][0-9]*", part):
+                raise AssertionError(f"next_cursor position {part!r} is not canonical decimal")
+        try:
+            token_pin = bytes.fromhex(parts[1]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as error:
+            raise AssertionError(f"next_cursor pin_hex invalid: {error}") from error
+        if token_pin != snapshot_id:
+            raise AssertionError(
+                f"next_cursor pin {token_pin!r} != response snapshot_id {snapshot_id!r}"
+            )
+        from_pos = (int(parts[5]), int(parts[6]))
+        next_pos = (int(parts[7]), int(parts[8]))
+        if next_pos <= from_pos:
+            raise AssertionError(
+                f"next_cursor must advance strictly: {from_pos!r} -> {next_pos!r}"
+            )
+    continuable = payload["continuable"]
+    if not isinstance(continuable, bool) or continuable != (next_cursor is not None):
+        raise AssertionError("continuable must equal (next_cursor is not None)")
+    budget_reason = payload["budget_exhausted_reason"]
+    if budget_reason is not None and budget_reason not in SEARCH_LITERAL_BUDGET_KINDS:
+        raise AssertionError(f"invalid budget_exhausted_reason {budget_reason!r}")
+    expected_global_no_match = (
+        not continuation and outcome == "exhausted" and len(hits) == 0
+    )
+    if payload["global_no_match"] is not expected_global_no_match:
+        raise AssertionError(
+            "global_no_match must be true ONLY for first-page (continuation=false) "
+            "empty exhausted; empty continuation tail and budget_exhausted are not "
+            "global no-match"
+        )
+    if payload["coordinates"] != SEARCH_LITERAL_COORDINATES:
+        raise AssertionError("coordinates must equal the fixed byte/UTF-16 contract")
+
+    if outcome == "exhausted":
+        if next_cursor is not None or budget_reason is not None:
+            raise AssertionError("exhausted requires null next_cursor/budget reason")
+    elif outcome == "has_more":
+        if len(hits) != limit or next_cursor is None or budget_reason is not None:
+            raise AssertionError(
+                "has_more requires exactly limit hits, non-null cursor and null budget reason"
+            )
+    else:
+        if budget_reason is None:
+            raise AssertionError("budget_exhausted requires budget_exhausted_reason")
+        if hits:
+            if next_cursor is None:
+                raise AssertionError("budget_exhausted with hits requires next_cursor")
+        elif next_cursor is not None:
+            raise AssertionError(
+                "zero-hit budget_exhausted is terminal and must not issue next_cursor"
+            )
+
+    work = payload["work"]
+    if not isinstance(work, dict) or set(work) != SEARCH_LITERAL_WORK_KEYS:
+        raise AssertionError("work must be the closed 23-field object")
+    if work["algorithm"] != "fixed_snapshot_literal_fulltext_resumable_regex_v1":
+        raise AssertionError("work.algorithm mismatch")
+    if work["cursor_version"] != 1 or isinstance(work["cursor_version"], bool):
+        raise AssertionError("work.cursor_version must be 1")
+    if work["limit"] != limit or isinstance(work["limit"], bool):
+        raise AssertionError("work.limit must echo request limit")
+    for field in ("full_scan", "non_ascii_superset_applied"):
+        if not isinstance(work[field], bool):
+            raise AssertionError(f"work.{field} must be boolean")
+    if work["candidate_planner_runs"] != 1:
+        raise AssertionError("work.candidate_planner_runs must be 1")
+    for field in (
+        "candidate_files",
+        "candidate_order_rank_lookups",
+        "candidate_order_sorted_files",
+        "candidate_metadata_files",
+        "candidate_metadata_bytes",
+        "scanned_files",
+        "content_read_files",
+        "content_read_bytes",
+        "content_decoded_bytes",
+        "regex_evaluated_bytes",
+        "matches_generated",
+        "position_conversions",
+        "line_table_builds",
+        "line_table_bytes",
+        "entries_returned",
+        "recomputed_previous_page_hits",
+    ):
+        value = work[field]
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= U64_MAX:
+            raise AssertionError(f"work.{field} must be non-negative u64 integer")
+    if work["entries_returned"] != len(hits):
+        raise AssertionError("work.entries_returned must equal hits length")
+    if work["position_conversions"] != len(hits):
+        raise AssertionError("work.position_conversions must equal hits length")
+    if work["recomputed_previous_page_hits"] != 0:
+        raise AssertionError("work.recomputed_previous_page_hits must be 0")
+    if work["candidate_metadata_files"] > work["candidate_files"]:
+        raise AssertionError("candidate_metadata_files > candidate_files")
+    if work["scanned_files"] > work["candidate_metadata_files"]:
+        raise AssertionError("scanned_files > candidate_metadata_files")
+    if work["content_read_files"] > work["scanned_files"]:
+        raise AssertionError("content_read_files > scanned_files")
+    if work["line_table_builds"] > work["content_read_files"]:
+        raise AssertionError("line_table_builds > content_read_files")
+    if work["position_conversions"] > work["matches_generated"]:
+        raise AssertionError("position_conversions > matches_generated")
+    if work["regex_evaluated_bytes"] > work["content_decoded_bytes"]:
+        raise AssertionError("regex_evaluated_bytes > content_decoded_bytes")
+    if work["content_read_bytes"] > SEARCH_LITERAL_BUDGET_MAX["max_content_read_bytes"]:
+        raise AssertionError("work.content_read_bytes exceeds fixed budget")
+    if work["content_decoded_bytes"] > SEARCH_LITERAL_BUDGET_MAX["max_content_read_bytes"]:
+        raise AssertionError("work.content_decoded_bytes exceeds fixed content budget")
+    if work["regex_evaluated_bytes"] > SEARCH_LITERAL_BUDGET_MAX["max_regex_evaluated_bytes"]:
+        raise AssertionError("work.regex_evaluated_bytes exceeds fixed budget")
+    if work["candidate_metadata_files"] > SEARCH_LITERAL_BUDGET_MAX["max_candidate_metadata_files"]:
+        raise AssertionError("work.candidate_metadata_files exceeds fixed budget")
+    if work["candidate_metadata_bytes"] > SEARCH_LITERAL_BUDGET_MAX["max_candidate_metadata_bytes"]:
+        raise AssertionError("work.candidate_metadata_bytes exceeds fixed budget")
+    if work["matches_generated"] > SEARCH_LITERAL_BUDGET_MAX["max_matches_generated"]:
+        raise AssertionError("work.matches_generated exceeds fixed budget")
+    if work["position_conversions"] > SEARCH_LITERAL_BUDGET_MAX["max_position_conversions"]:
+        raise AssertionError("work.position_conversions exceeds fixed budget")
+    if work["line_table_bytes"] > SEARCH_LITERAL_BUDGET_MAX["max_line_table_bytes"]:
+        raise AssertionError("work.line_table_bytes exceeds fixed budget")
+    work_budget_kind = work["budget_exhausted_kind"]
+    if outcome == "budget_exhausted":
+        if work_budget_kind != budget_reason:
+            raise AssertionError(
+                "work.budget_exhausted_kind must equal budget_exhausted_reason"
+            )
+    elif work_budget_kind is not None:
+        raise AssertionError(
+            "work.budget_exhausted_kind must be null unless outcome=budget_exhausted"
+        )
+
+
+class SearchLiteralSchemaContractTest(unittest.TestCase):
+    """Closed schema/OpenAPI semantic contract for GET /api/v1/search/literal (#315)."""
+
+    def _assert_valid(self, payload: dict) -> None:
+        validate("search_literal", payload)
+        check_search_literal_data_semantics(payload)
+
+    def test_schema_positive_shapes(self) -> None:
+        empty = literal_test_payload()
+        self.assertIs(empty["global_no_match"], True)
+        self._assert_valid(empty)
+
+        cursor = literal_test_cursor("gen-example")
+        has_more = literal_test_payload(
+            limit=1,
+            hits=[literal_test_hit()],
+            outcome="has_more",
+            next_cursor=cursor,
+            work=literal_test_work(1, entries=1, matches_generated=2),
+        )
+        self.assertIs(has_more["global_no_match"], False)
+        self._assert_valid(has_more)
+
+        tail = literal_test_payload(continuation=True)
+        self._assert_valid(tail)
+
+        budget_empty = literal_test_payload(
+            outcome="budget_exhausted",
+            budget_exhausted_reason="candidate_metadata_files",
+            work=literal_test_work(7, budget_kind="candidate_metadata_files"),
+        )
+        budget_empty["work"]["candidate_files"] = 1
+        self.assertIs(budget_empty["global_no_match"], False)
+        self.assertIs(budget_empty["continuable"], False)
+        self._assert_valid(budget_empty)
+
+        budget_partial = literal_test_payload(
+            limit=7,
+            hits=[literal_test_hit()],
+            outcome="budget_exhausted",
+            next_cursor=cursor,
+            budget_exhausted_reason="matches_generated",
+            work=literal_test_work(
+                7, entries=1, matches_generated=2, budget_kind="matches_generated"
+            ),
+        )
+        budget_partial["work"]["candidate_files"] = 1
+        self._assert_valid(budget_partial)
+
+        phrase_hit = literal_test_hit(
+            text="😀 café",
+            start_byte=0,
+            end_byte=10,
+            highlight_start=2,
+            highlight_end=7,
+        )
+        phrase_cursor = literal_test_cursor(
+            "gen-example", pattern_kind="phrase", case_sensitive=True
+        )
+        phrase = literal_test_payload(
+            literal="café",
+            pattern_kind="phrase",
+            case_sensitive=True,
+            limit=1,
+            hits=[phrase_hit],
+            outcome="has_more",
+            next_cursor=phrase_cursor,
+            work=literal_test_work(1, entries=1, matches_generated=2),
+        )
+        self._assert_valid(phrase)
+
+    def test_schema_closed_and_semantic_negative_controls(self) -> None:
+        base = literal_test_payload(
+            limit=1,
+            hits=[literal_test_hit()],
+            outcome="has_more",
+            next_cursor=literal_test_cursor("gen-example"),
+            work=literal_test_work(1, entries=1, matches_generated=2),
+        )
+        self._assert_valid(base)
+        schema = SCHEMAS["search_literal"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(
+            set(schema["$defs"]["work"]["required"]), SEARCH_LITERAL_WORK_KEYS
+        )
+        self.assertEqual(set(schema["required"]), SEARCH_LITERAL_TOP_KEYS)
+        self.assertFalse(schema["$defs"]["hit"]["additionalProperties"])
+        self.assertFalse(schema["$defs"]["coordinates"]["additionalProperties"])
+        self.assertFalse(schema["$defs"]["work"]["additionalProperties"])
+
+        schema_rejections = [
+            ("extra top-level total", lambda p: p.update({"total": 1})),
+            ("missing coordinates", lambda p: p.pop("coordinates")),
+            (
+                "wrong coordinate column unit",
+                lambda p: p["coordinates"].update({"column_unit": "utf16_code_units"}),
+            ),
+            ("hit extra field", lambda p: p["hits"][0].update({"extra": 1})),
+            ("hit kind changed", lambda p: p["hits"][0].update({"kind": "text"})),
+            ("work extra field", lambda p: p["work"].update({"wall_ms": 1})),
+            (
+                "work algorithm changed",
+                lambda p: p["work"].update({"algorithm": "legacy"}),
+            ),
+            ("unknown outcome", lambda p: p.update({"outcome": "complete"})),
+            (
+                "unknown budget reason",
+                lambda p: p.update({"budget_exhausted_reason": "timeout"}),
+            ),
+            ("limit zero", lambda p: p.update({"limit": 0})),
+            ("limit 201", lambda p: p.update({"limit": 201})),
+            ("limit bool", lambda p: p.update({"limit": True})),
+            ("hit start bool", lambda p: p["hits"][0].update({"start_byte": True})),
+            ("negative hit", lambda p: p["hits"][0].update({"start_byte": -1})),
+            ("unsafe snapshot slash", lambda p: p.update({"snapshot_id": "gen/x"})),
+            ("unsafe snapshot dotdot", lambda p: p.update({"snapshot_id": ".."})),
+        ]
+        for label, mutate in schema_rejections:
+            bad = copy.deepcopy(base)
+            mutate(bad)
+            self.assertTrue(
+                list(VALIDATORS["search_literal"].iter_errors(bad)),
+                f"schema accepted negative control: {label}",
+            )
+
+        semantic_rejections = [
+            (
+                "continuation empty exhausted claims no-match",
+                lambda p: p.update(
+                    {
+                        "continuation": True,
+                        "outcome": "exhausted",
+                        "hits": [],
+                        "next_cursor": None,
+                        "continuable": False,
+                        "global_no_match": True,
+                        "work": literal_test_work(1),
+                    }
+                ),
+            ),
+            (
+                "first empty exhausted claims not no-match",
+                lambda p: p.update(
+                    {
+                        "outcome": "exhausted",
+                        "hits": [],
+                        "next_cursor": None,
+                        "continuable": False,
+                        "global_no_match": False,
+                        "work": literal_test_work(1),
+                    }
+                ),
+            ),
+            (
+                "zero-hit budget claims global no-match",
+                lambda p: p.update(
+                    {
+                        "outcome": "budget_exhausted",
+                        "hits": [],
+                        "next_cursor": None,
+                        "continuable": False,
+                        "global_no_match": True,
+                        "budget_exhausted_reason": "matches_generated",
+                        "work": literal_test_work(1, budget_kind="matches_generated"),
+                    }
+                ),
+            ),
+            (
+                "zero-hit budget issues cursor",
+                lambda p: p.update(
+                    {
+                        "outcome": "budget_exhausted",
+                        "hits": [],
+                        "next_cursor": literal_test_cursor("gen-example"),
+                        "continuable": True,
+                        "budget_exhausted_reason": "matches_generated",
+                        "work": literal_test_work(1, budget_kind="matches_generated"),
+                    }
+                ),
+            ),
+            (
+                "budget partial lacks cursor",
+                lambda p: p.update(
+                    {
+                        "outcome": "budget_exhausted",
+                        "next_cursor": None,
+                        "continuable": False,
+                        "budget_exhausted_reason": "matches_generated",
+                        "work": literal_test_work(
+                            1,
+                            entries=1,
+                            matches_generated=2,
+                            budget_kind="matches_generated",
+                        ),
+                    }
+                ),
+            ),
+            (
+                "budget partial missing reason",
+                lambda p: p.update(
+                    {
+                        "outcome": "budget_exhausted",
+                        "budget_exhausted_reason": None,
+                        "work": literal_test_work(
+                            1, entries=1, matches_generated=2, budget_kind=None
+                        ),
+                    }
+                ),
+            ),
+            (
+                "budget reason disagrees with work",
+                lambda p: p.update(
+                    {
+                        "outcome": "budget_exhausted",
+                        "budget_exhausted_reason": "matches_generated",
+                        "work": literal_test_work(
+                            1,
+                            entries=1,
+                            matches_generated=2,
+                            budget_kind="position_conversions",
+                        ),
+                    }
+                ),
+            ),
+            (
+                "has_more fewer than limit hits",
+                lambda p: p.update(
+                    {
+                        "limit": 7,
+                        "work": literal_test_work(7, entries=1, matches_generated=2),
+                    }
+                ),
+            ),
+            (
+                "has_more null cursor",
+                lambda p: p.update({"next_cursor": None, "continuable": False}),
+            ),
+            ("continuable disagrees", lambda p: p.update({"continuable": False})),
+            (
+                "hits exceed limit",
+                lambda p: p["hits"].append(
+                    literal_test_hit(start_byte=6, end_byte=12, col=7)
+                ),
+            ),
+            (
+                "overlapping hits",
+                lambda p: p.update(
+                    {
+                        "limit": 7,
+                        "outcome": "exhausted",
+                        "next_cursor": None,
+                        "continuable": False,
+                        "work": literal_test_work(7, entries=2, matches_generated=2),
+                        "hits": [
+                            literal_test_hit(start_byte=0, end_byte=6),
+                            literal_test_hit(start_byte=5, end_byte=11, col=6),
+                        ],
+                    }
+                ),
+            ),
+            (
+                "equal start/end hit",
+                lambda p: p["hits"][0].update({"end_byte": 0}),
+            ),
+            ("hit line zero", lambda p: p["hits"][0].update({"line": 0})),
+            (
+                "highlight past snippet",
+                lambda p: p["hits"][0].update({"highlight_end": 99}),
+            ),
+            (
+                "highlight half null",
+                lambda p: p["hits"][0].update({"highlight_end": None}),
+            ),
+            ("literal too many bytes", lambda p: p.update({"literal": "é" * 2049})),
+            ("empty literal", lambda p: p.update({"literal": ""})),
+            (
+                "work entries mismatch",
+                lambda p: p["work"].update({"entries_returned": 0}),
+            ),
+            (
+                "work recomputes prior hits",
+                lambda p: p["work"].update({"recomputed_previous_page_hits": 1}),
+            ),
+            ("work limit mismatch", lambda p: p["work"].update({"limit": 7})),
+            (
+                "work planner zero",
+                lambda p: p["work"].update({"candidate_planner_runs": 0}),
+            ),
+            (
+                "work position exceeds matches",
+                lambda p: p["work"].update({"matches_generated": 0}),
+            ),
+            (
+                "work exceeds fixed content budget",
+                lambda p: p["work"].update({"content_read_bytes": 536870913}),
+            ),
+            (
+                "cursor wrong binding pin",
+                lambda p: p.update(
+                    {
+                        "next_cursor": literal_test_cursor("gen-other"),
+                        "continuable": True,
+                    }
+                ),
+            ),
+            (
+                "cursor wrong pattern kind",
+                lambda p: p.update(
+                    {
+                        "next_cursor": literal_test_cursor(
+                            "gen-example", pattern_kind="phrase"
+                        ),
+                        "continuable": True,
+                    }
+                ),
+            ),
+            (
+                "cursor wrong case binding",
+                lambda p: p.update(
+                    {
+                        "next_cursor": literal_test_cursor(
+                            "gen-example", case_sensitive=True
+                        ),
+                        "continuable": True,
+                    }
+                ),
+            ),
+            (
+                "cursor non-advancing",
+                lambda p: p.update(
+                    {
+                        "next_cursor": literal_test_cursor(
+                            "gen-example", from_pos=(1, 1), next_pos=(1, 1)
+                        ),
+                        "continuable": True,
+                    }
+                ),
+            ),
+            (
+                "cursor wrong version",
+                lambda p: p.update(
+                    {
+                        "next_cursor": "lsf2"
+                        + literal_test_cursor("gen-example")[4:],
+                        "continuable": True,
+                    }
+                ),
+            ),
+        ]
+        for label, mutate in semantic_rejections:
+            bad = copy.deepcopy(base)
+            mutate(bad)
+            with self.assertRaises(AssertionError, msg=label):
+                check_search_literal_data_semantics(bad)
+        bad_snapshot = copy.deepcopy(base)
+        with self.assertRaises(AssertionError):
+            check_search_literal_data_semantics(
+                bad_snapshot, expected_snapshot_id="gen-expected"
+            )
+
+    def test_openapi_and_error_schema(self) -> None:
+        spec = openapi_spec()
+        path = "/api/v1/search/literal"
+        self.assertIn(path, spec["paths"])
+        op = spec["paths"][path]["get"]
+        self.assertEqual(op["operationId"], "searchLiteralFulltext")
+        params = {param["name"]: param for param in op["parameters"]}
+        self.assertEqual(set(params), {"snapshot_id", "q", "limit", "cursor"})
+        self.assertIs(params["snapshot_id"]["required"], True)
+        self.assertIs(params["q"]["required"], True)
+        self.assertIs(params["limit"]["required"], False)
+        self.assertIs(params["cursor"]["required"], False)
+        self.assertEqual(params["limit"]["schema"]["minimum"], 1)
+        self.assertEqual(params["limit"]["schema"]["maximum"], 200)
+        desc = " ".join(op["description"].split())
+        for needle in (
+            "#315",
+            "Searcher::search_literal_fulltext_page_with_checkpoint",
+            "search-literal-response.schema.json",
+            "global_no_match",
+            "next_cursor null",
+            "retained",
+            "raw UTF-8 byte",
+            "response_too_large",
+            "search_deadline_exceeded",
+        ):
+            self.assertIn(needle, desc)
+        responses = op["responses"]
+        for status in ("200", "400", "409", "413", "500", "503", "504"):
+            self.assertIn(status, responses)
+        self.assertEqual(
+            responses["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/search-literal-response.schema.json",
+        )
+        codes_400 = responses["400"]["content"]["application/json"]["schema"][
+            "allOf"
+        ][1]["properties"]["code"]["enum"]
+        for code in (
+            "bad_request",
+            "invalid_cursor",
+            "unsupported_cursor_version",
+            "non_advancing_cursor",
+        ):
+            self.assertIn(code, codes_400)
+        codes_409 = responses["409"]["content"]["application/json"]["schema"][
+            "allOf"
+        ][1]["properties"]["code"]["enum"]
+        for code in (
+            "snapshot_mismatch",
+            "cursor_query_mismatch",
+            "cursor_case_mismatch",
+        ):
+            self.assertIn(code, codes_409)
+        self.assertIn(
+            "response_too_large",
+            responses["413"]["content"]["application/json"]["schema"]["allOf"][1][
+                "properties"
+            ]["code"]["enum"],
+        )
+        self.assertEqual(
+            responses["504"]["content"]["application/json"]["schema"]["allOf"][1][
+                "properties"
+            ]["code"]["const"],
+            "search_deadline_exceeded",
+        )
+        head = spec["paths"][path]["head"]
+        self.assertEqual(head["operationId"], "searchLiteralHead")
+        self.assertEqual(
+            head["responses"]["405"]["headers"]["Allow"]["schema"]["const"], "GET"
+        )
+        self.assertNotIn("content", head["responses"]["405"])
+        err_codes = SCHEMAS["error"]["properties"]["code"]["enum"]
+        for code in (
+            "cursor_case_mismatch",
+            "non_advancing_cursor",
+            "response_too_large",
+        ):
+            self.assertIn(code, err_codes)
+        info = " ".join(spec["info"]["description"].split())
+        self.assertIn("#315", info)
+        self.assertIn("search-literal-response.schema.json", info)
+        self.assertIn("36 endpoints / 34 features / 76 limits", info)
+        caps_desc = " ".join(
+            spec["paths"]["/api/v1/capabilities"]["get"]["description"].split()
+        )
+        self.assertIn("/api/v1/search/literal", caps_desc)
+        self.assertIn("36 unique default entries", caps_desc)
+        self.assertIn("literal_fulltext_cursor", caps_desc)
+
+
+@unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+class SearchLiteralHttpSchemaTest(unittest.TestCase):
+    """Real xref serve TCP response validates against the new closed schema."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.repo = root / "repo"
+        cls.index = root / "index"
+        init_git_repo(cls.repo)
+        write_repo_file(cls.repo, "src/a.txt", "needle one\nneedle two\n")
+        write_repo_file(
+            cls.repo, "src/unicode.txt", "Kelvin \u212Aelvin caf\u00e9 cafe\u0301\n"
+        )
+        git_run(cls.repo, "add", "-A")
+        git_run(cls.repo, "commit", "-q", "-m", "A")
+        cls.gen = build_xref_index(cls.repo, cls.index)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "tmp"):
+            cls.tmp.cleanup()
+
+    def _uri(self, *, q: str = "needle", extra: str = "") -> str:
+        return (
+            f"/api/v1/search/literal?snapshot_id={query_encode(self.gen)}"
+            f"&q={query_encode(q)}{extra}"
+        )
+
+    def test_real_tcp_schema_cursor_tail_and_capabilities(self) -> None:
+        with XrefServe(self.index, self.repo) as server:
+            status, headers, page1 = server.get(self._uri(extra="&limit=1"))
+            self.assertEqual(status, 200, page1)
+            self.assertEqual(headers.get("content-type"), "application/json")
+            validate("search_literal", page1)
+            check_search_literal_data_semantics(page1, expected_snapshot_id=self.gen)
+            self.assertEqual(page1["outcome"], "has_more")
+            self.assertEqual(len(page1["hits"]), 1)
+            self.assertIs(page1["global_no_match"], False)
+            cursor = page1["next_cursor"]
+            self.assertIsNotNone(cursor)
+            status, _headers, page2 = server.get(
+                self._uri(extra=f"&limit=1&cursor={query_encode(cursor)}")
+            )
+            self.assertEqual(status, 200, page2)
+            validate("search_literal", page2)
+            check_search_literal_data_semantics(page2, expected_snapshot_id=self.gen)
+            self.assertEqual(page2["outcome"], "exhausted")
+            self.assertEqual(page2["continuation"], True)
+            self.assertIs(page2["global_no_match"], False)
+            status, _headers, absent = server.get(
+                self._uri(q="absent_unique_xyz", extra="&limit=2")
+            )
+            self.assertEqual(status, 200, absent)
+            validate("search_literal", absent)
+            check_search_literal_data_semantics(absent, expected_snapshot_id=self.gen)
+            self.assertIs(absent["global_no_match"], True)
+            status, _headers, error = server.get(self._uri(extra="&offset=1"))
+            self.assertEqual(status, 400, error)
+            self.assertEqual(error["code"], "bad_request")
+            status, _headers, error = server.get(self._uri(extra="&limit=201"))
+            self.assertEqual(status, 400, error)
+            self.assertEqual(error["code"], "bad_request")
+            status, headers, body = server.raw("HEAD", self._uri())
+            self.assertEqual(status, 405)
+            self.assertEqual(headers.get("allow"), "GET")
+            self.assertEqual(body, b"")
+            status, _headers, caps = server.get("/api/v1/capabilities")
+            self.assertEqual(status, 200, caps)
+            validate("capabilities", caps)
+            check_capabilities_data_semantics(caps)
+            self.assertEqual(len(caps["endpoints"]), 36)
+            self.assertEqual(len(caps["features"]), 34)
+            self.assertEqual(len(caps["limits"]), 76)
+            self.assertIn("/api/v1/search/literal", caps["endpoints"])
+            self.assertIs(caps["features"]["literal_fulltext_cursor"], True)
+            self.assertIs(
+                caps["literal_fulltext_cursor"]["retained_router_supported"], False
+            )
+
+
 CAPABILITIES_INDEX_FORMAT = 22
-CAPABILITIES_ENDPOINTS = ['/api/v1/capabilities', '/api/v1/health', '/api/v1/stats', '/api/v1/search', '/api/v1/search/ast', '/api/v1/file', '/api/v1/file/find', '/api/v1/file/history', '/api/v1/directory/history', '/api/v1/file/history/pages', '/api/v1/directory/history/pages', '/api/v1/file/blame', '/api/v1/file/diff', '/api/v1/file/symbols', '/api/v1/tree', '/api/v1/tree/descendants', '/api/v1/include', '/api/v1/xref', '/api/v1/xref/spans', '/api/v1/context', '/api/v1/symbols', '/api/v1/symbols/name-prefix', '/api/v1/symbols/location', '/api/v1/symbols/details', '/api/v1/symbols/relationship-neighborhood', '/api/v1/symbols/name-substring', '/api/v1/symbols/name-qualified', '/api/v1/files', '/api/v1/files/prefix', '/api/v1/files/basename', '/api/v1/files/basename-prefix', '/api/v1/refs', '/api/v1/relationships', '/api/v1/workspace', '/api/v1/snapshots']
+CAPABILITIES_ENDPOINTS = ['/api/v1/capabilities', '/api/v1/health', '/api/v1/stats', '/api/v1/search', '/api/v1/search/ast', '/api/v1/search/literal', '/api/v1/file', '/api/v1/file/find', '/api/v1/file/history', '/api/v1/directory/history', '/api/v1/file/history/pages', '/api/v1/directory/history/pages', '/api/v1/file/blame', '/api/v1/file/diff', '/api/v1/file/symbols', '/api/v1/tree', '/api/v1/tree/descendants', '/api/v1/include', '/api/v1/xref', '/api/v1/xref/spans', '/api/v1/context', '/api/v1/symbols', '/api/v1/symbols/name-prefix', '/api/v1/symbols/location', '/api/v1/symbols/details', '/api/v1/symbols/relationship-neighborhood', '/api/v1/symbols/name-substring', '/api/v1/symbols/name-qualified', '/api/v1/files', '/api/v1/files/prefix', '/api/v1/files/basename', '/api/v1/files/basename-prefix', '/api/v1/refs', '/api/v1/relationships', '/api/v1/workspace', '/api/v1/snapshots']
 CAPABILITIES_MOUNT_HISTORY_ENDPOINT = '/api/v1/file/mount-history'
 CAPABILITIES_MOUNT_BLAME_ENDPOINT = '/api/v1/file/mount-blame'
 CAPABILITIES_MOUNT_DIFF_ENDPOINT = '/api/v1/file/mount-diff'
@@ -18580,7 +19594,7 @@ CAPABILITIES_ALL_ENDPOINTS = CAPABILITIES_ENDPOINTS + [
     CAPABILITIES_MOUNT_BLAME_ENDPOINT,
     CAPABILITIES_MOUNT_DIFF_ENDPOINT,
 ]
-CAPABILITIES_FIXED_FEATURE_KEYS = ['context_batch', 'context_relationships', 'definition_search', 'directory_history', 'file_basename_prefix_top_k', 'file_basename_top_k', 'file_blame', 'file_history', 'file_literal_find', 'file_outline', 'file_path_prefix_cursor', 'file_path_search', 'full_text', 'include_resolution', 'query_ast_text_path', 'references', 'refs_exact_path', 'refs_keyset_cursor', 'relationships', 'relationship_neighborhood', 'snapshot_catalog', 'symbol_location_by_id', 'symbol_name_prefix_top_k', 'symbol_search', 'tree_direct_children_pagination', 'workspace_catalog']
+CAPABILITIES_FIXED_FEATURE_KEYS = ['context_batch', 'context_relationships', 'definition_search', 'directory_history', 'file_basename_prefix_top_k', 'file_basename_top_k', 'file_blame', 'file_history', 'file_literal_find', 'file_outline', 'file_path_prefix_cursor', 'file_path_search', 'full_text', 'include_resolution', 'literal_fulltext_cursor', 'query_ast_text_path', 'references', 'refs_exact_path', 'refs_keyset_cursor', 'relationships', 'relationship_neighborhood', 'snapshot_catalog', 'symbol_location_by_id', 'symbol_name_prefix_top_k', 'symbol_search', 'tree_direct_children_pagination', 'workspace_catalog']
 CAPABILITIES_DYNAMIC_FEATURE_KEYS = ['cors', 'directory_history_pages', 'file_diff', 'file_history_pages', 'symbol_name_qualified_top_k', 'symbol_name_substring_top_k', 'tree_descendant_top_k']
 CAPABILITIES_OPTIONAL_FEATURE_KEYS = ['mount_file_history', 'mount_file_blame', 'mount_file_diff']
 CAPABILITIES_DEFAULT_LIMITS = {'basename_limit_default': 20, 'basename_limit_max': 100, 'basename_prefix_limit_default': 20, 'basename_prefix_limit_max': 100, 'blame_max_lines': 200, 'blame_max_output_bytes': 262144, 'blame_timeout_ms': 5000, 'context_batch_deadline_ms': 5000, 'context_body_read_timeout_ms': 5000, 'context_items_max': 16, 'context_request_bytes_max': 262144, 'context_response_bytes_max': 2097152, 'context_work_file_bytes_max': 8388608, 'diff_context_lines': 3, 'diff_max_lines': 2000, 'diff_max_output_bytes': 262144, 'diff_timeout_ms': 5000, 'directory_history_commit_scan_default': 256, 'directory_history_commit_scan_max': 4096, 'directory_history_output_bytes_default': 262144, 'directory_history_output_bytes_max': 1048576, 'directory_history_pages_commit_scan_limit': 256, 'directory_history_pages_idle_timeout_ms': 300000, 'directory_history_pages_max_active_sessions': 32, 'directory_history_pages_max_lifetime_ms': 1800000, 'directory_history_pages_output_bytes_limit': 262144, 'directory_history_pages_page_size_default': 20, 'directory_history_pages_page_size_max': 100, 'file_find_limit_default': 20, 'file_find_limit_max': 200, 'file_find_needle_max_bytes': 4096, 'file_find_path_max_bytes': 4096, 'file_find_scan_budget_bytes': 8388608, 'file_lines_max': 5000, 'file_symbols_max': 2000, 'files_limit_max': 500, 'history_commit_scan_default': 256, 'history_commit_scan_max': 4096, 'history_limit_default': 20, 'history_limit_max': 100, 'history_output_bytes_default': 262144, 'history_output_bytes_max': 1048576, 'history_pages_commit_scan_limit': 256, 'history_pages_idle_timeout_ms': 300000, 'history_pages_max_active_sessions': 32, 'history_pages_max_lifetime_ms': 1800000, 'history_pages_output_bytes_limit': 262144, 'history_pages_page_size_default': 20, 'history_pages_page_size_max': 100, 'offset_max': 10000, 'refs_limit_max': 1000, 'relationship_limit_default': 20, 'relationship_limit_max': 100, 'relationship_neighborhood_depth_default': 1, 'relationship_neighborhood_depth_max': 2, 'relationship_neighborhood_edges_max': 100, 'relationship_neighborhood_nodes_max': 64, 'relationship_neighborhood_output_bytes_max': 262144, 'search_execution_deadline_ms': 5000, 'search_limit_max': 200, 'spans_max': 20000, 'symbol_name_prefix_limit_default': 20, 'symbol_name_prefix_limit_max': 100, 'symbol_name_qualified_limit_default': 20, 'symbol_name_qualified_limit_max': 100, 'symbol_name_qualified_max_bytes': 4096, 'symbol_name_qualified_scan_rows': 4096, 'symbol_name_substring_limit_default': 20, 'symbol_name_substring_limit_max': 100, 'symbol_name_substring_max_bytes': 4096, 'symbol_name_substring_scan_rows': 4096, 'symbols_limit_max': 500, 'tree_descendant_limit_default': 20, 'tree_descendant_limit_max': 100, 'tree_descendant_max_bytes': 4096, 'tree_page_size_max': 500}
@@ -18592,6 +19606,30 @@ CAPABILITIES_DETAIL_STATIC = {
     'refs_exact_path': {'cursor_bound_conditions': ['snapshot_id', 'symbol_id', 'origin', 'exact_path'], 'cursor_version': 2, 'limitation': 'Opt-in literal exact index-relative path filter on GET /api/v1/refs; no glob/prefix/suffix/case/Unicode normalization; exact_path cursor is isolated from legacy refs cursors; missing materialized postings return typed refs_exact_path_unavailable with rebuild guidance.', 'offset_supported': False, 'parameter': 'exact_path', 'requires_materialized_postings': True},
     'symbol_name_qualified': {'covers_large_index_full_scan': False, 'limitation': 'Bounded exact stored container+name scan of at most 4096 same-name symbol rows per query over idx_symbols_name; matches after 4096 rows are unknown and outcome budget_exhausted is partial (never complete/no-match); outcome missing_qualification_metadata is not a no-match and no name-only fallback is performed; existing indexes have no (name, container) composite index, so this is not a full-index or composite-index qualified search.', 'loopback_only': True, 'missing_qualification_metadata_is_not_no_match': True, 'outcome_after_budget_exhausted': 'unknown', 'scan_row_budget': 4096},
     'tree_descendant': {'limitation': 'Returns canonical descendant directories only (excludes self and files), sorted by canonical path UTF-8 bytes; truncated only proves more exist (K+1 lookahead), not a total. Query work is one bounded binary search plus at most K+1 sequential path checks; probes may inspect unrelated paths and a boundary check may read one non-matching path; work reports actual query-time accesses. No pagination/cursor/total; old /api/v1/tree depth=1/recursive behavior unchanged.', 'loopback_only': True, 'query_work_note': 'One bounded lower-bound binary search over the snapshot-shared sorted directory path list plus at most K+1 sequential path checks; binary-search probes and a possible one non-matching boundary check may touch unrelated paths; preprocessing (dir_paths_sorted) is built once per snapshot and is not repeated per HTTP request.'},
+    'literal_fulltext_cursor': {
+        'budget': {
+            'max_candidate_metadata_files': 100000,
+            'max_candidate_metadata_bytes': 67108864,
+            'max_content_read_bytes': 536870912,
+            'max_regex_evaluated_bytes': 536870912,
+            'max_matches_generated': 1000000,
+            'max_position_conversions': 200,
+            'max_line_table_bytes': 536870912,
+        },
+        'budgets_caller_adjustable': False,
+        'cursor_binding': ['snapshot_id', 'literal', 'pattern_kind', 'case_sensitive', 'cursor_version'],
+        'cursor_max_bytes': 4096,
+        'cursor_version': 1,
+        'endpoint': '/api/v1/search/literal',
+        'http_only_opt_in': True,
+        'limit_default': 100,
+        'limit_max': 200,
+        'limitation': 'Fixed-snapshot single non-empty legacy substring/phrase resumable pages over one explicit snapshot_id with ordered non-overlapping hits and raw UTF-8 byte coordinates; no regex/multi-pattern/filter/AST/mount selector/offset, no caller budget override, no total, and no retained/CLI/MCP/context/Web integration. Only a first-page (no input cursor) empty exhausted response is a global no-match; an empty continuation exhausted tail is not; budget_exhausted with next_cursor null is terminal and must not be retried with the same cursor and fixed server budgets.',
+        'literal_max_bytes': 4096,
+        'outcomes': ['exhausted', 'has_more', 'budget_exhausted'],
+        'response_bytes_max': 2097152,
+        'retained_router_supported': False,
+    },
 }
 CAPABILITIES_LANGUAGES = [
     {'id': 'c', 'name': 'c', 'extensions': ['c', 'h'], 'filenames': [], 'l0_search': True, 'l1_parse': True, 'l1_xref': True, 'l2_import': 'external-scip', 'l2_verified_producer': False, 'render_highlight': True, 'notes': 'tree-sitter C; headers may be promoted to C++ by content sniff'},
@@ -18671,6 +19709,10 @@ def _expected_capabilities(
         "tree_descendant": {
             "enabled": features["tree_descendant_top_k"],
             **CAPABILITIES_DETAIL_STATIC["tree_descendant"],
+        },
+        "literal_fulltext_cursor": {
+            "enabled": True,
+            **CAPABILITIES_DETAIL_STATIC["literal_fulltext_cursor"],
         },
         "languages": copy.deepcopy(CAPABILITIES_LANGUAGES),
     }
@@ -18821,6 +19863,20 @@ def check_capabilities_data_semantics(
             raise AssertionError(
                 f"feature {feature_key} disagrees with {detail_key}.enabled"
             )
+    if features.get("literal_fulltext_cursor") is not True:
+        raise AssertionError("features.literal_fulltext_cursor must be true")
+    literal_caps = payload.get("literal_fulltext_cursor")
+    if not isinstance(literal_caps, dict):
+        raise AssertionError("literal_fulltext_cursor must be an object")
+    expected_literal_caps = {
+        "enabled": True,
+        **CAPABILITIES_DETAIL_STATIC["literal_fulltext_cursor"],
+    }
+    if literal_caps != expected_literal_caps:
+        raise AssertionError(
+            "literal_fulltext_cursor must equal the fixed closed endpoint/limit/"
+            f"budget/cursor contract: {literal_caps!r}"
+        )
     pair_present = "file_diff_pair" in payload
     if not isinstance(features["file_diff"], bool):
         raise AssertionError("features.file_diff must be boolean")
@@ -19059,19 +20115,20 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 "refs_exact_path",
                 "symbol_name_qualified",
                 "tree_descendant",
+                "literal_fulltext_cursor",
                 "languages",
             },
         )
-        self.assertEqual(len(CAPABILITIES_ENDPOINTS), 35)
-        self.assertEqual(len(set(CAPABILITIES_ENDPOINTS)), 35)
-        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 38)
-        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 38)
+        self.assertEqual(len(CAPABILITIES_ENDPOINTS), 36)
+        self.assertEqual(len(set(CAPABILITIES_ENDPOINTS)), 36)
+        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 39)
+        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 39)
         self.assertEqual(
             schema["properties"]["endpoints"]["items"]["enum"],
             CAPABILITIES_ALL_ENDPOINTS,
         )
-        self.assertEqual(schema["properties"]["endpoints"]["minItems"], 35)
-        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 38)
+        self.assertEqual(schema["properties"]["endpoints"]["minItems"], 36)
+        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 39)
         self.assertEqual(len(CAPABILITIES_DEFAULT_LIMITS), 76)
         self.assertEqual(len(CAPABILITIES_FIXED_LIMIT_KEYS), 61)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_LIMIT_KEYS), 15)
@@ -19102,7 +20159,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             self.assertEqual(
                 set(optional_feature_schema), {"const", "description"}
             )
-        self.assertEqual(len(CAPABILITIES_FIXED_FEATURE_KEYS), 26)
+        self.assertEqual(len(CAPABILITIES_FIXED_FEATURE_KEYS), 27)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_FEATURE_KEYS), 7)
         self.assertEqual(len(CAPABILITIES_OPTIONAL_FEATURE_KEYS), 3)
         self.assertEqual(len(CAPABILITIES_LANGUAGES), 18)
@@ -19280,6 +20337,64 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             lambda c: c["tree_descendant"].pop("query_work_note"),
         )
         rejected(
+            "literal detail missing",
+            lambda c: c.pop("literal_fulltext_cursor"),
+        )
+        rejected(
+            "literal feature missing",
+            lambda c: c["features"].pop("literal_fulltext_cursor"),
+        )
+        rejected(
+            "literal detail endpoint changed",
+            lambda c: c["literal_fulltext_cursor"].update(
+                {"endpoint": "/api/v1/search"}
+            ),
+        )
+        rejected(
+            "literal detail retained support claimed",
+            lambda c: c["literal_fulltext_cursor"].update(
+                {"retained_router_supported": True}
+            ),
+        )
+        rejected(
+            "literal detail caller budget adjustable",
+            lambda c: c["literal_fulltext_cursor"].update(
+                {"budgets_caller_adjustable": True}
+            ),
+        )
+        rejected(
+            "literal detail budget changed",
+            lambda c: c["literal_fulltext_cursor"]["budget"].update(
+                {"max_content_read_bytes": 536870913}
+            ),
+        )
+        rejected(
+            "literal detail outcomes reordered",
+            lambda c: c["literal_fulltext_cursor"].update(
+                {"outcomes": ["has_more", "exhausted", "budget_exhausted"]}
+            ),
+        )
+        rejected(
+            "literal detail cursor binding changed",
+            lambda c: c["literal_fulltext_cursor"].update(
+                {"cursor_binding": ["snapshot_id", "literal"]}
+            ),
+        )
+        rejected(
+            "literal detail response bytes changed",
+            lambda c: c["literal_fulltext_cursor"].update(
+                {"response_bytes_max": 2097151}
+            ),
+        )
+        rejected(
+            "literal detail empty limitation",
+            lambda c: c["literal_fulltext_cursor"].update({"limitation": ""}),
+        )
+        rejected(
+            "literal endpoint missing",
+            lambda c: c["endpoints"].remove("/api/v1/search/literal"),
+        )
+        rejected(
             "file_diff true without pair",
             lambda c: c["features"].update({"file_diff": True}),
         )
@@ -19360,8 +20475,8 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
         )
         validate("capabilities", all_dynamic)
         check_capabilities_data_semantics(all_dynamic)
-        self.assertEqual(len(all_dynamic["endpoints"]), 38)
-        self.assertEqual(len(all_dynamic["features"]), 36)
+        self.assertEqual(len(all_dynamic["endpoints"]), 39)
+        self.assertEqual(len(all_dynamic["features"]), 37)
         self.assertEqual(len(all_dynamic["limits"]), 76)
         self.assertIn("/api/v1/file/mount-history", all_dynamic["endpoints"])
         self.assertIn("/api/v1/file/mount-blame", all_dynamic["endpoints"])
@@ -19399,8 +20514,8 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
         )
         validate("capabilities", both_mounts_payload)
         check_capabilities_data_semantics(both_mounts_payload)
-        self.assertEqual(len(both_mounts_payload["endpoints"]), 37)
-        self.assertEqual(len(both_mounts_payload["features"]), 35)
+        self.assertEqual(len(both_mounts_payload["endpoints"]), 38)
+        self.assertEqual(len(both_mounts_payload["features"]), 36)
         rejected(
             "mount_file_history false",
             lambda c: c["features"].update({"mount_file_history": False}),
@@ -19427,7 +20542,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 lambda c: c["features"].pop("mount_file_history"),
             ),
             (
-                "mount-history missing default endpoint (35 endpoints)",
+                "mount-history missing default endpoint (36 endpoints)",
                 lambda c: c["endpoints"].pop(0),
             ),
         ):
@@ -19449,7 +20564,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 lambda c: c["features"].pop("mount_file_blame"),
             ),
             (
-                "mount-blame missing default endpoint (35 endpoints)",
+                "mount-blame missing default endpoint (36 endpoints)",
                 lambda c: c["endpoints"].pop(0),
             ),
             (
@@ -19558,6 +20673,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -19596,7 +20712,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/capabilities"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -19922,7 +21038,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             self._assert_index_unchanged()
 
     def test_optin_mount_history_capability_discovery_only_when_registered(self) -> None:
-        # Default/no opt-in stays byte-shape compatible: 35 endpoints, 33
+        # Default/no opt-in stays byte-shape compatible: 36 endpoints, 34
         # features, 76 limits and no mount_file_history claim.
         with XrefServe(self.index, self.repo) as server:
             caps_default = self._capabilities(server)
@@ -19933,7 +21049,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 caps_default,
                 _expected_capabilities(self.gen_c, build_default),
             )
-            self.assertEqual(len(caps_default["endpoints"]), 35)
+            self.assertEqual(len(caps_default["endpoints"]), 36)
             self.assertNotIn("mount_file_history", caps_default["features"])
             self.assertNotIn("mount_file_blame", caps_default["features"])
             self.assertNotIn(
@@ -19961,7 +21077,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 ),
             )
             self.assertIs(caps["features"]["mount_file_history"], True)
-            self.assertEqual(len(caps["endpoints"]), 36)
+            self.assertEqual(len(caps["endpoints"]), 37)
             self.assertIn("/api/v1/file/mount-history", caps["endpoints"])
             self.assertNotIn("/api/v1/file/mount-blame", caps["endpoints"])
             self.assertNotIn("mount_file_blame", caps["features"])
@@ -21643,6 +22759,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -21681,7 +22798,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/stats"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -22253,6 +23370,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -22291,7 +23409,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/health"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -23934,6 +25052,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -23972,7 +25091,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -25943,6 +27062,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -25981,7 +27101,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/files"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -28898,6 +30018,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -28936,7 +30057,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/tree"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -31031,6 +32152,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -31069,7 +32191,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/include"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -32425,6 +33547,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -32463,7 +33586,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/file/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -34358,6 +35481,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -34396,7 +35520,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/tree/descendants"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -36929,6 +38053,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -36967,7 +38092,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/file/blame"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -40801,6 +41926,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -40839,7 +41965,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"]["/api/v1/file/history"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -45242,6 +46368,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/diff",
@@ -45280,7 +46407,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -49150,6 +50277,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -49188,7 +50316,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -51761,6 +52889,7 @@ class SymbolNamePrefixContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -51799,7 +52928,7 @@ class SymbolNamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -56859,6 +57988,7 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -56897,7 +58027,7 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -57961,8 +59091,8 @@ class FileBasenameMountHttpSchemaTest(unittest.TestCase):
             self.assertEqual(status, 200, caps)
             validate("capabilities", caps)
             check_capabilities_data_semantics(caps)
-            self.assertEqual(len(caps["endpoints"]), 35)
-            self.assertEqual(len(caps["features"]), 33)
+            self.assertEqual(len(caps["endpoints"]), 36)
+            self.assertEqual(len(caps["features"]), 34)
             self.assertEqual(len(caps["limits"]), 76)
             self.assertIs(caps["features"]["file_basename_top_k"], True)
             self.assertIn("/api/v1/files/basename", caps["endpoints"])
@@ -61134,6 +62264,7 @@ class FileBasenamePrefixContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -61172,7 +62303,7 @@ class FileBasenamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -64091,6 +65222,7 @@ class SymbolLocationContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -64129,7 +65261,7 @@ class SymbolLocationContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsLocation")
@@ -66008,7 +67140,7 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
 
         # OpenAPI/error/capabilities contract and inventory counts.
         spec = openapi_spec()
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         self.assertIn(self.ROUTE, spec["paths"])
         path = spec["paths"][self.ROUTE]
         op = path["get"]
@@ -66065,10 +67197,10 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
         self.assertIn("symbol-details-response.schema.json", info)
         caps_schema = SCHEMAS["capabilities"]
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 38
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 39
         )
-        self.assertEqual(caps_schema["properties"]["endpoints"]["minItems"], 35)
-        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 38)
+        self.assertEqual(caps_schema["properties"]["endpoints"]["minItems"], 36)
+        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 39)
         self.assertIn(
             self.ROUTE, caps_schema["properties"]["endpoints"]["items"]["enum"]
         )
@@ -66249,9 +67381,9 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
             caps = json.loads(caps_body)
             validate("capabilities", caps)
             check_capabilities_data_semantics(caps)
-            self.assertEqual(len(caps["endpoints"]), 35)
+            self.assertEqual(len(caps["endpoints"]), 36)
             self.assertIn(self.ROUTE, caps["endpoints"])
-            self.assertEqual(len(caps["features"]), 33)
+            self.assertEqual(len(caps["features"]), 34)
             self.assertEqual(len(caps["limits"]), 76)
             pin = query_encode(self.gen_b)
             status, _headers, loc_body = server_b.raw(
@@ -67185,6 +68317,7 @@ class FilesPrefixContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -67223,7 +68356,7 @@ class FilesPrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getFilesPrefix")
@@ -70828,6 +71961,7 @@ class SymbolNameSubstringContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -70866,7 +72000,7 @@ class SymbolNameSubstringContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsNameSubstring")
@@ -73489,6 +74623,7 @@ class SymbolNameQualifiedContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -73527,7 +74662,7 @@ class SymbolNameQualifiedContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -77428,6 +78563,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -77466,7 +78602,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -80031,6 +81167,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
         expected_paths = {
             "/api/v1/search",
             "/api/v1/search/ast",
+            "/api/v1/search/literal",
             "/api/v1/file",
             "/api/v1/file/find",
             "/api/v1/file/blame",
@@ -80069,7 +81206,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -81974,8 +83111,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         default_payload = _expected_capabilities("gen-example", build)
         validate("capabilities", default_payload)
         check_capabilities_data_semantics(default_payload)
-        self.assertEqual(len(default_payload["endpoints"]), 35)
-        self.assertEqual(len(default_payload["features"]), 33)
+        self.assertEqual(len(default_payload["endpoints"]), 36)
+        self.assertEqual(len(default_payload["features"]), 34)
         self.assertEqual(len(default_payload["limits"]), 76)
         self.assertNotIn(
             "/api/v1/file/mount-history", default_payload["endpoints"]
@@ -81986,10 +83123,10 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         self.assertNotIn("mount_file_history", default_payload["features"])
         self.assertNotIn("mount_file_blame", default_payload["features"])
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 38
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 39
         )
         self.assertEqual(
-            caps_schema["properties"]["endpoints"]["maxItems"], 38
+            caps_schema["properties"]["endpoints"]["maxItems"], 39
         )
         for endpoint in (
             "/api/v1/file/mount-history",
@@ -82015,8 +83152,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", optin_payload)
         check_capabilities_data_semantics(optin_payload)
-        self.assertEqual(len(optin_payload["endpoints"]), 36)
-        self.assertEqual(len(optin_payload["features"]), 34)
+        self.assertEqual(len(optin_payload["endpoints"]), 37)
+        self.assertEqual(len(optin_payload["features"]), 35)
         self.assertNotIn("mount_file_blame", optin_payload["features"])
         self.assertNotIn(
             "/api/v1/file/mount-blame", optin_payload["endpoints"]
@@ -82026,8 +83163,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", blame_payload)
         check_capabilities_data_semantics(blame_payload)
-        self.assertEqual(len(blame_payload["endpoints"]), 36)
-        self.assertEqual(len(blame_payload["features"]), 34)
+        self.assertEqual(len(blame_payload["endpoints"]), 37)
+        self.assertEqual(len(blame_payload["features"]), 35)
         self.assertNotIn("mount_file_history", blame_payload["features"])
         self.assertNotIn(
             "/api/v1/file/mount-history", blame_payload["endpoints"]
@@ -82040,8 +83177,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", both_payload)
         check_capabilities_data_semantics(both_payload)
-        self.assertEqual(len(both_payload["endpoints"]), 37)
-        self.assertEqual(len(both_payload["features"]), 35)
+        self.assertEqual(len(both_payload["endpoints"]), 38)
+        self.assertEqual(len(both_payload["features"]), 36)
         self.assertEqual(len(both_payload["limits"]), 76)
 
 
@@ -82471,13 +83608,13 @@ class MountBlameSchemaContractTest(unittest.TestCase):
     def test_mount_blame_capabilities_schema_independent_coupling(self) -> None:
         build = {"version": "0.1.0", "commit": "a" * 40, "dirty": "false"}
         for kwargs, endpoint_count, feature_count, expect_history, expect_blame in (
-            ({}, 35, 33, False, False),
-            ({"mount_file_history": True}, 36, 34, True, False),
-            ({"mount_file_blame": True}, 36, 34, False, True),
+            ({}, 36, 34, False, False),
+            ({"mount_file_history": True}, 37, 35, True, False),
+            ({"mount_file_blame": True}, 37, 35, False, True),
             (
                 {"mount_file_history": True, "mount_file_blame": True},
-                37,
-                35,
+                38,
+                36,
                 True,
                 True,
             ),
@@ -84768,8 +85905,8 @@ class MountFileDiffSchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", caps)
         check_capabilities_data_semantics(caps)
-        self.assertEqual(len(caps["endpoints"]), 36)
-        self.assertEqual(len(caps["features"]), 34)
+        self.assertEqual(len(caps["endpoints"]), 37)
+        self.assertEqual(len(caps["features"]), 35)
         self.assertEqual(len(caps["limits"]), 76)
         self.assertEqual(caps["mount_file_diff_pair"], pair)
         self.assertIn("/api/v1/file/mount-diff", caps["endpoints"])
@@ -85169,7 +86306,7 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
 
     def test_relationship_neighborhood_openapi_docs_and_capabilities_contract(self) -> None:
         spec = openapi_spec()
-        self.assertEqual(len(spec["paths"]), 38)
+        self.assertEqual(len(spec["paths"]), 39)
         self.assertIn(self.ROUTE, spec["paths"])
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get", "head"})
@@ -85248,8 +86385,8 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
         caps = _expected_capabilities("gen-x", build)
         validate("capabilities", caps)
         check_capabilities_data_semantics(caps)
-        self.assertEqual(len(caps["endpoints"]), 35)
-        self.assertEqual(len(caps["features"]), 33)
+        self.assertEqual(len(caps["endpoints"]), 36)
+        self.assertEqual(len(caps["features"]), 34)
         self.assertEqual(len(caps["limits"]), 76)
         self.assertIn(self.ROUTE, caps["endpoints"])
         self.assertIs(caps["features"]["relationship_neighborhood"], True)

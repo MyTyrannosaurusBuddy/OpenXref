@@ -1029,8 +1029,8 @@ fn cli_serve_mount_history_default_disabled_static_fallback_and_compat() {
     let (status, _headers, caps) = get_json(port, "/api/v1/capabilities");
     assert_eq!(status, 200, "{caps}");
     assert_eq!(caps["snapshot_id"], fx.gen_id);
-    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 35);
-    assert_eq!(caps["features"].as_object().unwrap().len(), 33);
+    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 36);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 34);
     assert_eq!(caps["limits"].as_object().unwrap().len(), 76);
     assert!(!caps["endpoints"]
         .as_array()
@@ -1122,8 +1122,8 @@ fn cli_serve_mount_history_default_disabled_static_fallback_and_compat() {
     assert_eq!(caps["features"]["file_history_pages"], true);
     assert_eq!(caps["features"]["directory_history_pages"], true);
     assert_eq!(caps["features"]["mount_file_history"], true);
-    assert_eq!(caps["features"].as_object().unwrap().len(), 34);
-    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 36);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 35);
+    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 37);
     assert!(caps["endpoints"]
         .as_array()
         .unwrap()
@@ -1555,8 +1555,8 @@ fn cli_serve_mount_history_real_git_tcp_ab_oracle_trace_and_read_only() {
     assert_eq!(status, 200, "{caps_a}");
     assert_eq!(caps_a["snapshot_id"], fx.gen_a);
     assert_eq!(caps_a["features"]["mount_file_history"], true);
-    assert_eq!(caps_a["features"].as_object().unwrap().len(), 34);
-    assert_eq!(caps_a["endpoints"].as_array().unwrap().len(), 36);
+    assert_eq!(caps_a["features"].as_object().unwrap().len(), 35);
+    assert_eq!(caps_a["endpoints"].as_array().unwrap().len(), 37);
     assert!(caps_a["endpoints"]
         .as_array()
         .unwrap()
@@ -1586,8 +1586,8 @@ fn cli_serve_mount_history_real_git_tcp_ab_oracle_trace_and_read_only() {
     assert_eq!(caps_b["features"]["directory_history_pages"], true);
     assert_eq!(caps_b["features"]["cors"], true);
     assert_eq!(caps_b["features"]["mount_file_history"], true);
-    assert_eq!(caps_b["features"].as_object().unwrap().len(), 34);
-    assert_eq!(caps_b["endpoints"].as_array().unwrap().len(), 36);
+    assert_eq!(caps_b["features"].as_object().unwrap().len(), 35);
+    assert_eq!(caps_b["endpoints"].as_array().unwrap().len(), 37);
     assert!(caps_b["endpoints"]
         .as_array()
         .unwrap()

@@ -3,8 +3,11 @@
 本票在 `xref-index` 库层增加 **opt-in、仅针对单个非空 legacy 字面模式的
 可恢复分页入口**，用于在不改变旧 `search*`、HTTP `offset<=10000`、每文件
 `PER_FILE_MATCH_CAP=500`、CLI/Web/MCP/context 与磁盘索引格式的前提下遍历完整
-结果。它不是提高旧 cap，也不是新 HTTP 接口；不新增 server session/cache，不
-在每页物化或丢弃前页命中，不宣称 Android17 全树/性能收益。
+结果。它不是提高旧 cap；#314 本身不新增 HTTP 接口；后续 #315 仅在
+normal loaded-snapshot HTTP main router 增加独立 opt-in 适配
+`GET /api/v1/search/literal`（见 `docs/search-literal-http.md`），不接入
+retained/CLI/MCP/context/Web，不改本库层 API/语义。不新增 server
+session/cache，不在每页物化或丢弃前页命中，不宣称 Android17 全树/性能收益。
 
 ## API 与类型
 
@@ -48,8 +51,9 @@ Searcher::search_literal_fulltext_page_with_checkpoint(
     后续，`next_cursor=Some`；
   - `BudgetExhausted`：触达某项 per-page work budget，不能冒充无结果。有返回
     命中时 `next_cursor=Some`（严格要求前进到最后一个已返回命中之后）；零命中
-    时 `next_cursor=None`（不发零命中续页 cursor），调用方可用更大预算重试同一
-    cursor；
+    时 `next_cursor=None`（不发零命中续页 cursor）；库层调用方可用更大预算重试
+    同一 cursor，但 #315 HTTP 入口服务端预算固定不可调，该零命中终止页禁止循环
+    重试（见 `docs/search-literal-http.md`）；
 - `LiteralSearchError`：`SnapshotMismatch`、`UnsupportedQueryShape`、
   `InvalidQueryLiteral`、`InvalidLimit`、`InvalidCursor`、
   `UnsupportedCursorVersion`、`CursorSnapshotMismatch`、`CursorQueryMismatch`、
@@ -163,8 +167,10 @@ pin/query/cursor 校验先于 deadline gate。
 
 ## 限制
 
-- 仅库层单字面模式；不扩展 HTTP/CLI/Web/MCP/context，不提供 HTTP cursor 或
-  自动分页；未支持 query 形状全部 typed reject，不 fallback。
+- 本库层条目仅单字面模式；不扩展旧 HTTP/CLI/Web/MCP/context，不修改旧
+  `GET /api/v1/search` 或自动分页；#315 的独立
+  `GET /api/v1/search/literal` 适配层仅显式使用本库层分页，不提供 retained/
+  CLI/MCP/context/Web 支持；未支持 query 形状全部 typed reject，不 fallback。
 - 旧 `Searcher::search*`、HTTP `offset<=10000`、`PER_FILE_MATCH_CAP=500` 与
   API/CLI/Web/MCP/context 行为逐字节不变；无 index format 变更。
 - 每页允许重建候选 planner、内容解码与 line table，实际成本已计量；未声称

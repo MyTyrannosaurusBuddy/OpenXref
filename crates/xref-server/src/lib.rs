@@ -60,16 +60,19 @@ use xref_index::relationship_neighborhood::{
 use xref_index::search::{
     byte_to_utf16_position, utf16_to_byte_col, validate_full_text_query, AstPlannerBudget,
     BasenameMountQueryError, BasenamePrefixQueryError, DirectoryDescendantQueryError,
-    FileLiteralOutcome, FileLiteralQueryError, MountOwnedSearchError, QueryError,
+    FileLiteralOutcome, FileLiteralQueryError, LiteralSearchError, LiteralSearchOutcome,
+    LiteralSearchPage, LiteralSearchRequest, MountOwnedSearchError, QueryError,
     SearchDeadlineExceeded, SearchReadBudget, SearchReadBudgetError, Searcher, SearcherPool,
     SymbolLocationQueryError, SymbolLocationResolution, SymbolPrefixQueryError,
     SymbolQualifiedOutcome, SymbolQualifiedQueryError, SymbolSubstringOutcome,
     SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
     DEFAULT_BASENAME_LIMIT, DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_FILE_LITERAL_LIMIT,
-    DEFAULT_PATH_PREFIX_LIMIT, DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT,
-    DEFAULT_SYMBOL_SUBSTRING_LIMIT, MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT,
+    DEFAULT_LITERAL_SEARCH_BUDGET, DEFAULT_LITERAL_SEARCH_LIMIT, DEFAULT_PATH_PREFIX_LIMIT,
+    DEFAULT_SYMBOL_PREFIX_LIMIT, DEFAULT_SYMBOL_QUALIFIED_LIMIT, DEFAULT_SYMBOL_SUBSTRING_LIMIT,
+    LITERAL_SEARCH_CURSOR_VERSION, MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT,
     MAX_DIRECTORY_DESCENDANT_PATH_BYTES, MAX_FILE_LITERAL_LIMIT, MAX_FILE_LITERAL_NEEDLE_BYTES,
-    MAX_FILE_LITERAL_SCAN_BYTES, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT,
+    MAX_FILE_LITERAL_SCAN_BYTES, MAX_LITERAL_SEARCH_CURSOR_BYTES, MAX_LITERAL_SEARCH_LIMIT,
+    MAX_LITERAL_SEARCH_QUERY_BYTES, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT,
     MAX_SYMBOL_QUALIFIED_BYTES, MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
     MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
 };
@@ -110,6 +113,9 @@ pub fn confidence_scope(confidence: &str) -> &str {
 /// Server-side caps.
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_OFFSET: usize = 10_000;
+/// Fixed response-size hard cap for the opt-in literal full-text page route.
+const LITERAL_SEARCH_RESPONSE_BYTES_MAX: usize = 2 * 1024 * 1024;
+const LITERAL_SEARCH_ENDPOINT: &str = "/api/v1/search/literal";
 const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
 const MAX_SPANS: usize = 20_000;
@@ -623,7 +629,8 @@ pub struct AppState {
     admission: Arc<AdmissionMetrics>,
     queue_timeout: Duration,
     /// Cooperative full-text search execution deadline, distinct from queue
-    /// waiting. `GET /api/v1/search` and opt-in `/api/v1/search/ast` use it.
+    /// waiting. `GET /api/v1/search`, opt-in `/api/v1/search/ast` and opt-in
+    /// `/api/v1/search/literal` use it.
     search_deadline: Duration,
     /// Candidate planner budget for the opt-in AST search path; defaults to
     /// [`DEFAULT_AST_PLANNER_BUDGET`] and is injectable in tests.
@@ -1796,7 +1803,7 @@ pub fn router_with_workers_and_tree_descendants(
 /// `static_dir` the default router returns 404 for this unregistered path; with
 /// a configured `static_dir` the existing SPA static fallback serves
 /// `index.html` HTML, never mount-history JSON. Default capabilities remain
-/// unchanged (35 endpoints / 33 features / 76 limits); only when this route is
+/// unchanged (36 endpoints / 34 features / 76 limits); only when this route is
 /// explicitly registered does `GET /api/v1/capabilities` add
 /// `features.mount_file_history=true` and the `/api/v1/file/mount-history`
 /// endpoint (never roots/mappings/limits), and `GET /api/v1/file/history`
@@ -1854,7 +1861,7 @@ pub fn router_with_workers_and_mount_file_history(
 /// `--mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT` (#285) with its own roots.
 /// Without `static_dir` an unregistered path returns 404;
 /// with `static_dir` the existing SPA fallback serves HTML, never mount-blame
-/// JSON. Default capabilities remain 35 endpoints / 33 features / 76 limits;
+/// JSON. Default capabilities remain 36 endpoints / 34 features / 76 limits;
 /// only when this route is actually registered does `GET /api/v1/capabilities`
 /// add `features.mount_file_blame=true` and
 /// `/api/v1/file/mount-blame` (independent of `mount_file_history` and never
@@ -2172,6 +2179,10 @@ fn router_with_workers_settings_with_mount_history(
     let mut v1 = Router::new()
         .route("/api/v1/search", get(v1_search))
         .route("/api/v1/search/ast", get(v1_search_ast))
+        .route(
+            LITERAL_SEARCH_ENDPOINT,
+            get(v1_search_literal).head(v1_search_literal_head_not_allowed),
+        )
         .route("/api/v1/file", get(v1_file))
         .route(
             FILE_FIND_ENDPOINT,
@@ -3580,6 +3591,303 @@ async fn v1_search_ast(
         v1_search_ast_in(s, p, budget, search_deadline)
     })
     .await
+}
+
+/// Strict once-decoded query whitelist for `GET /api/v1/search/literal`:
+/// only `snapshot_id`, `q`, `limit` and `cursor` are accepted. Keys and values
+/// are form/percent-decoded exactly once as valid UTF-8 with valid percent
+/// escapes; unknown, duplicate and malformed parameters are typed 400 before
+/// admission. Validation never writes decoded values back.
+fn validate_search_literal_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "q" | "limit" | "cursor") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by {LITERAL_SEARCH_ENDPOINT}; only snapshot_id, q, limit and cursor are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by {LITERAL_SEARCH_ENDPOINT}"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct V1SearchLiteral {
+    snapshot_id: Option<String>,
+    q: Option<String>,
+    limit: Option<String>,
+    cursor: Option<String>,
+}
+
+/// Strict decimal page limit for literal resumable search: default 100,
+/// range 1..=200, never clamped. Empty, signed, fractional, non-digit and
+/// out-of-range values are typed 400.
+fn parse_literal_search_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_LITERAL_SEARCH_LIMIT);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_LITERAL_SEARCH_LIMIT}"
+        )));
+    }
+    let limit: usize = raw.parse().map_err(|_| {
+        ApiError::bad_request(format!(
+            "invalid limit {raw:?}: expected an integer between 1 and {MAX_LITERAL_SEARCH_LIMIT}"
+        ))
+    })?;
+    if !(1..=MAX_LITERAL_SEARCH_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit {limit} must be between 1 and {MAX_LITERAL_SEARCH_LIMIT}; values are not clamped"
+        )));
+    }
+    Ok(limit)
+}
+
+fn literal_search_outcome_str(outcome: LiteralSearchOutcome) -> &'static str {
+    match outcome {
+        LiteralSearchOutcome::Exhausted => "exhausted",
+        LiteralSearchOutcome::HasMore => "has_more",
+        LiteralSearchOutcome::BudgetExhausted => "budget_exhausted",
+    }
+}
+
+fn literal_search_api_error(error: LiteralSearchError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        LiteralSearchError::SnapshotMismatch {
+            requested,
+            loaded,
+        } => ApiError::conflict(format!(
+            "literal search snapshot pin {requested:?} does not match loaded snapshot {loaded:?}"
+        )),
+        LiteralSearchError::UnsupportedQueryShape { .. }
+        | LiteralSearchError::InvalidQueryLiteral { .. }
+        | LiteralSearchError::InvalidLimit { .. } => ApiError::bad_request(message),
+        LiteralSearchError::InvalidCursor { .. }
+        | LiteralSearchError::CursorPositionInvalid { .. }
+        | LiteralSearchError::CursorTooLarge { .. } => ApiError::invalid_cursor(message),
+        LiteralSearchError::UnsupportedCursorVersion { .. } => {
+            ApiError::unsupported_cursor_version(message)
+        }
+        LiteralSearchError::CursorSnapshotMismatch {
+            requested,
+            loaded,
+        } => ApiError::conflict(format!(
+            "literal search cursor snapshot pin {requested:?} does not match loaded snapshot {loaded:?}"
+        )),
+        LiteralSearchError::CursorQueryMismatch => ApiError::cursor_query_mismatch(message),
+        LiteralSearchError::CursorCaseMismatch => ApiError::cursor_case_mismatch(message),
+        LiteralSearchError::NonAdvancingCursor => ApiError::non_advancing_cursor(message),
+        LiteralSearchError::DeadlineExceeded { .. } => {
+            ApiError::search_deadline_exceeded(message)
+        }
+        LiteralSearchError::ContentMissing { .. } | LiteralSearchError::Search { .. } => {
+            ApiError::internal("literal full-text search failed".to_string())
+        }
+    }
+}
+
+fn literal_search_coordinates_json() -> Value {
+    json!({
+        "byte_offset_unit": "utf8_bytes",
+        "byte_offset_base": 0,
+        "byte_range": "half_open",
+        "line_base": 1,
+        "column_unit": "utf8_bytes",
+        "column_base": 1,
+        "highlight_unit": "utf16_code_units",
+        "highlight_base": 0,
+    })
+}
+
+fn literal_search_response_json(page: &LiteralSearchPage, continuation: bool) -> Value {
+    let hits: Vec<Value> = page
+        .hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "path": &hit.path,
+                "kind": &hit.kind,
+                "text": &hit.text,
+                "start_byte": hit.start_byte,
+                "end_byte": hit.end_byte,
+                "line": hit.line,
+                "col": hit.col,
+                "highlight_start": hit.highlight_start,
+                "highlight_end": hit.highlight_end,
+            })
+        })
+        .collect();
+    let budget_reason = page.work.budget_exhausted_kind.map(|kind| kind.as_str());
+    let global_no_match =
+        !continuation && page.outcome == LiteralSearchOutcome::Exhausted && page.hits.is_empty();
+    let continuable = page.next_cursor.is_some();
+    json!({
+        "snapshot_id": &page.snapshot_id,
+        "literal": &page.literal,
+        "pattern_kind": page.pattern_kind.as_str(),
+        "case_sensitive": page.case_sensitive,
+        "limit": page.limit,
+        "continuation": continuation,
+        "global_no_match": global_no_match,
+        "hits": hits,
+        "outcome": literal_search_outcome_str(page.outcome),
+        "next_cursor": &page.next_cursor,
+        "continuable": continuable,
+        "budget_exhausted_reason": budget_reason,
+        "coordinates": literal_search_coordinates_json(),
+        "work": {
+            "algorithm": page.work.algorithm,
+            "cursor_version": page.work.cursor_version,
+            "limit": page.work.limit,
+            "full_scan": page.work.full_scan,
+            "non_ascii_superset_applied": page.work.non_ascii_superset_applied,
+            "candidate_planner_runs": page.work.candidate_planner_runs,
+            "candidate_files": page.work.candidate_files,
+            "candidate_order_rank_lookups": page.work.candidate_order_rank_lookups,
+            "candidate_order_sorted_files": page.work.candidate_order_sorted_files,
+            "candidate_metadata_files": page.work.candidate_metadata_files,
+            "candidate_metadata_bytes": page.work.candidate_metadata_bytes,
+            "scanned_files": page.work.scanned_files,
+            "content_read_files": page.work.content_read_files,
+            "content_read_bytes": page.work.content_read_bytes,
+            "content_decoded_bytes": page.work.content_decoded_bytes,
+            "regex_evaluated_bytes": page.work.regex_evaluated_bytes,
+            "matches_generated": page.work.matches_generated,
+            "position_conversions": page.work.position_conversions,
+            "line_table_builds": page.work.line_table_builds,
+            "line_table_bytes": page.work.line_table_bytes,
+            "entries_returned": page.work.entries_returned,
+            "recomputed_previous_page_hits": page.work.recomputed_previous_page_hits,
+            "budget_exhausted_kind": budget_reason,
+        },
+    })
+}
+
+fn literal_search_response_bytes(
+    page: &LiteralSearchPage,
+    continuation: bool,
+) -> Result<Vec<u8>, ApiError> {
+    let value = literal_search_response_json(page, continuation);
+    let bytes = serde_json::to_vec(&value).map_err(|_| {
+        ApiError::internal("failed to serialize literal search response".to_string())
+    })?;
+    if bytes.len() > LITERAL_SEARCH_RESPONSE_BYTES_MAX {
+        return Err(ApiError::too_large(format!(
+            "literal search response exceeds the fixed limit of {LITERAL_SEARCH_RESPONSE_BYTES_MAX} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+async fn v1_search_literal_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+async fn v1_search_literal(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1SearchLiteral>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    validate_search_literal_query_parameters(raw.as_deref())?;
+    let search_deadline = st.search_deadline;
+    run(&st, move |s| v1_search_literal_in(s, p, search_deadline)).await
+}
+
+fn v1_search_literal_in(
+    searcher: &Searcher,
+    p: V1SearchLiteral,
+    search_deadline: Duration,
+) -> Result<Response, ApiError> {
+    let deadline = Instant::now().checked_add(search_deadline);
+    let mut now = || Instant::now();
+    v1_search_literal_in_with_clock(searcher, p, deadline, &mut now)
+}
+
+fn v1_search_literal_in_with_clock(
+    searcher: &Searcher,
+    p: V1SearchLiteral,
+    deadline: Option<Instant>,
+    now: &mut dyn FnMut() -> Instant,
+) -> Result<Response, ApiError> {
+    v1_search_literal_in_with_checkpoint(searcher, p, &mut || {
+        deadline.is_some_and(|deadline| now() >= deadline)
+    })
+}
+
+fn v1_search_literal_in_with_checkpoint(
+    searcher: &Searcher,
+    p: V1SearchLiteral,
+    check_deadline: &mut dyn FnMut() -> bool,
+) -> Result<Response, ApiError> {
+    // Pin presence/equality, limit and query/cursor validation order follows
+    // #314's library order and precedes the deadline gate. Missing/empty pin
+    // is a typed 400; any non-empty wrong pin is 409 snapshot_mismatch.
+    let snapshot_id = match p.snapshot_id.as_deref() {
+        Some(pin) if !pin.is_empty() => pin,
+        _ => {
+            return Err(ApiError::bad_request(
+                "literal full-text search requires an explicit non-empty snapshot_id".to_string(),
+            ))
+        }
+    };
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_literal_search_limit(p.limit.as_deref())?;
+    let query = parse_query(p.q.as_deref().unwrap_or(""));
+    let request = LiteralSearchRequest {
+        limit,
+        cursor: p.cursor.clone(),
+        budget: DEFAULT_LITERAL_SEARCH_BUDGET,
+    };
+    let page = searcher
+        .search_literal_fulltext_page_with_checkpoint(snapshot_id, &query, request, check_deadline)
+        .map_err(literal_search_api_error)?;
+    if check_deadline() {
+        return Err(ApiError::search_deadline_exceeded(
+            "literal full-text search deadline exceeded before response rendering".to_string(),
+        ));
+    }
+    let continuation = p.cursor.is_some();
+    let bytes = literal_search_response_bytes(&page, continuation)?;
+    if check_deadline() {
+        return Err(ApiError::search_deadline_exceeded(
+            "literal full-text search deadline exceeded while serializing the response".to_string(),
+        ));
+    }
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
 
 fn ast_eval_api_error(error: EvalError) -> ApiError {
@@ -11687,6 +11995,40 @@ struct V1Workspace {
     snapshot_id: Option<String>,
 }
 
+fn literal_search_capabilities_detail() -> Value {
+    json!({
+        "enabled": true,
+        "endpoint": LITERAL_SEARCH_ENDPOINT,
+        "http_only_opt_in": true,
+        "retained_router_supported": false,
+        "limit_default": DEFAULT_LITERAL_SEARCH_LIMIT,
+        "limit_max": MAX_LITERAL_SEARCH_LIMIT,
+        "literal_max_bytes": MAX_LITERAL_SEARCH_QUERY_BYTES,
+        "cursor_max_bytes": MAX_LITERAL_SEARCH_CURSOR_BYTES,
+        "cursor_version": LITERAL_SEARCH_CURSOR_VERSION,
+        "response_bytes_max": LITERAL_SEARCH_RESPONSE_BYTES_MAX,
+        "budgets_caller_adjustable": false,
+        "budget": {
+            "max_candidate_metadata_files": DEFAULT_LITERAL_SEARCH_BUDGET.max_candidate_metadata_files,
+            "max_candidate_metadata_bytes": DEFAULT_LITERAL_SEARCH_BUDGET.max_candidate_metadata_bytes,
+            "max_content_read_bytes": DEFAULT_LITERAL_SEARCH_BUDGET.max_content_read_bytes,
+            "max_regex_evaluated_bytes": DEFAULT_LITERAL_SEARCH_BUDGET.max_regex_evaluated_bytes,
+            "max_matches_generated": DEFAULT_LITERAL_SEARCH_BUDGET.max_matches_generated,
+            "max_position_conversions": DEFAULT_LITERAL_SEARCH_BUDGET.max_position_conversions,
+            "max_line_table_bytes": DEFAULT_LITERAL_SEARCH_BUDGET.max_line_table_bytes,
+        },
+        "outcomes": ["exhausted", "has_more", "budget_exhausted"],
+        "cursor_binding": [
+            "snapshot_id",
+            "literal",
+            "pattern_kind",
+            "case_sensitive",
+            "cursor_version",
+        ],
+        "limitation": "Fixed-snapshot single non-empty legacy substring/phrase resumable pages over one explicit snapshot_id with ordered non-overlapping hits and raw UTF-8 byte coordinates; no regex/multi-pattern/filter/AST/mount selector/offset, no caller budget override, no total, and no retained/CLI/MCP/context/Web integration. Only a first-page (no input cursor) empty exhausted response is a global no-match; an empty continuation exhausted tail is not; budget_exhausted with next_cursor null is terminal and must not be retried with the same cursor and fixed server budgets.",
+    })
+}
+
 async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
     let build = xref_index::build_info();
     let page_limits = st
@@ -11715,6 +12057,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/stats",
             "/api/v1/search",
             "/api/v1/search/ast",
+            LITERAL_SEARCH_ENDPOINT,
             "/api/v1/file",
             FILE_FIND_ENDPOINT,
             "/api/v1/file/history",
@@ -11827,6 +12170,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
         "features": {
             "full_text": true,
             "query_ast_text_path": true,
+            "literal_fulltext_cursor": true,
             "definition_search": true,
             "symbol_search": true,
             "symbol_name_prefix_top_k": true,
@@ -11866,6 +12210,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "covers_large_index_full_scan": false,
             "limitation": "Bounded single-cursor literal substring scan of at most 4096 symbol rows per query; outcome budget_exhausted is partial and does not prove a symbol is absent, and this is not a full-index substring search for large indexes.",
         },
+        "literal_fulltext_cursor": literal_search_capabilities_detail(),
         "file_literal_find": {
             "enabled": true,
             "endpoint": FILE_FIND_ENDPOINT,
@@ -11916,7 +12261,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
         // #279 minimal discovery for the explicit opt-in route: advertise the
         // feature flag and endpoint only when the route is actually registered.
         // Default/retained/no-opt-in capabilities stay byte-shape compatible
-        // (35 endpoints / 33 features); never expose roots or authorization
+        // (36 endpoints / 34 features); never expose roots or authorization
         // mappings and never add limits or detail objects.
         if let Some(features) = caps.get_mut("features").and_then(Value::as_object_mut) {
             features.insert("mount_file_history".to_string(), json!(true));
@@ -12929,6 +13274,20 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             code: "cursor_query_mismatch",
+            message,
+        }
+    }
+    fn cursor_case_mismatch(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "cursor_case_mismatch",
+            message,
+        }
+    }
+    fn non_advancing_cursor(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "non_advancing_cursor",
             message,
         }
     }
@@ -22456,5 +22815,324 @@ mod tests {
         assert!(uncaptured
             .message
             .contains("no request parameter can restore it"));
+    }
+
+    #[test]
+    fn literal_search_response_maps_tail_and_zero_hit_budget_without_mislabeling() {
+        use xref_index::search::{
+            LiteralPatternKind, LiteralSearchBudgetKind, LiteralSearchOutcome, LiteralSearchPage,
+            LiteralSearchWork, LITERAL_SEARCH_ALGORITHM, LITERAL_SEARCH_CURSOR_VERSION,
+        };
+        let base_page = |outcome: LiteralSearchOutcome,
+                         hits: Vec<xref_index::search::SearchHit>,
+                         next_cursor: Option<String>,
+                         budget: Option<LiteralSearchBudgetKind>|
+         -> LiteralSearchPage {
+            let limit = 7usize;
+            let entries = hits.len();
+            LiteralSearchPage {
+                snapshot_id: "gen-example".to_string(),
+                literal: "needle".to_string(),
+                pattern_kind: LiteralPatternKind::Substring,
+                case_sensitive: false,
+                limit,
+                hits,
+                outcome,
+                next_cursor,
+                work: LiteralSearchWork {
+                    algorithm: LITERAL_SEARCH_ALGORITHM,
+                    cursor_version: LITERAL_SEARCH_CURSOR_VERSION,
+                    limit,
+                    full_scan: true,
+                    non_ascii_superset_applied: false,
+                    candidate_planner_runs: 1,
+                    candidate_files: 1,
+                    candidate_order_rank_lookups: 0,
+                    candidate_order_sorted_files: 0,
+                    candidate_metadata_files: 1,
+                    candidate_metadata_bytes: 6,
+                    scanned_files: 1,
+                    content_read_files: 1,
+                    content_read_bytes: 12,
+                    content_decoded_bytes: 12,
+                    regex_evaluated_bytes: 12,
+                    matches_generated: entries,
+                    position_conversions: entries,
+                    line_table_builds: 1,
+                    line_table_bytes: 12,
+                    entries_returned: entries,
+                    recomputed_previous_page_hits: 0,
+                    budget_exhausted_kind: budget,
+                },
+            }
+        };
+        // First-page empty exhausted is the only global no-match.
+        let first = literal_search_response_json(
+            &base_page(LiteralSearchOutcome::Exhausted, Vec::new(), None, None),
+            false,
+        );
+        assert_eq!(first["outcome"], "exhausted");
+        assert_eq!(first["global_no_match"], true);
+        assert_eq!(first["continuation"], false);
+        // The same empty exhausted page on continuation is only a tail.
+        let tail = literal_search_response_json(
+            &base_page(LiteralSearchOutcome::Exhausted, Vec::new(), None, None),
+            true,
+        );
+        assert_eq!(tail["outcome"], "exhausted");
+        assert_eq!(tail["global_no_match"], false);
+        assert_eq!(tail["continuation"], true);
+        // Zero-hit budget_exhausted is terminal, never exhausted/no-match.
+        let budget = base_page(
+            LiteralSearchOutcome::BudgetExhausted,
+            Vec::new(),
+            None,
+            Some(LiteralSearchBudgetKind::CandidateMetadataFiles),
+        );
+        let budget_json = literal_search_response_json(&budget, false);
+        assert_eq!(budget_json["outcome"], "budget_exhausted");
+        assert_eq!(budget_json["global_no_match"], false);
+        assert_eq!(budget_json["next_cursor"], Value::Null);
+        assert_eq!(budget_json["continuable"], false);
+        assert_eq!(
+            budget_json["budget_exhausted_reason"],
+            "candidate_metadata_files"
+        );
+        assert_eq!(
+            budget_json["work"]["budget_exhausted_kind"],
+            "candidate_metadata_files"
+        );
+    }
+
+    #[test]
+    fn literal_search_response_size_cap_and_adapter_render_serialization_deadline_gates() {
+        use xref_index::search::{
+            LiteralPatternKind, LiteralSearchOutcome, LiteralSearchPage, LiteralSearchWork,
+            SearchHit, SearcherPool, LITERAL_SEARCH_ALGORITHM, LITERAL_SEARCH_CURSOR_VERSION,
+        };
+
+        // Synthetic 200-hit page with long paths exceeds the fixed 2 MiB JSON
+        // serialization cap and becomes typed 413 before any 200 response.
+        let long_path = format!("{}/hit.txt", "p".repeat(12_000));
+        let hits: Vec<SearchHit> = (0..200usize)
+            .map(|index| SearchHit {
+                path: format!("{index:03}_{long_path}"),
+                line: 1,
+                col: 1,
+                start_byte: 0,
+                end_byte: 6,
+                text: "needle".to_string(),
+                kind: "match".to_string(),
+                highlight_start: Some(0),
+                highlight_end: Some(6),
+            })
+            .collect();
+        let oversized = LiteralSearchPage {
+            snapshot_id: "gen-example".to_string(),
+            literal: "needle".to_string(),
+            pattern_kind: LiteralPatternKind::Substring,
+            case_sensitive: false,
+            limit: 200,
+            hits,
+            outcome: LiteralSearchOutcome::Exhausted,
+            next_cursor: None,
+            work: LiteralSearchWork {
+                algorithm: LITERAL_SEARCH_ALGORITHM,
+                cursor_version: LITERAL_SEARCH_CURSOR_VERSION,
+                limit: 200,
+                full_scan: true,
+                non_ascii_superset_applied: false,
+                candidate_planner_runs: 1,
+                candidate_files: 200,
+                candidate_order_rank_lookups: 0,
+                candidate_order_sorted_files: 0,
+                candidate_metadata_files: 200,
+                candidate_metadata_bytes: 2_500_000,
+                scanned_files: 200,
+                content_read_files: 200,
+                content_read_bytes: 1000,
+                content_decoded_bytes: 1000,
+                regex_evaluated_bytes: 1000,
+                matches_generated: 200,
+                position_conversions: 200,
+                line_table_builds: 200,
+                line_table_bytes: 1000,
+                entries_returned: 200,
+                recomputed_previous_page_hits: 0,
+                budget_exhausted_kind: None,
+            },
+        };
+        let error = literal_search_response_bytes(&oversized, false).unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code, "response_too_large");
+        assert!(error.message.contains("2097152"));
+
+        // Deterministic adapter gates after the library page and after
+        // serialization: allow all library checkpoint calls, then fail exactly
+        // the render pre-gate or the final post-serialization gate.
+        let (_root, idx, snapshot) = build_search_fixture();
+        let pool = SearcherPool::open(idx.path(), 1).unwrap();
+        let searcher = pool.acquire().unwrap();
+        let make_p = || V1SearchLiteral {
+            snapshot_id: Some(snapshot.clone()),
+            q: Some("needle".to_string()),
+            limit: Some("7".to_string()),
+            cursor: None,
+        };
+        let mut total_calls = 0usize;
+        let response = v1_search_literal_in_with_checkpoint(&searcher, make_p(), &mut || {
+            total_calls += 1;
+            false
+        })
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert!(
+            total_calls >= 5,
+            "library plus render/serialization gates must run: {total_calls}"
+        );
+
+        // First call that returns true is the adapter pre-render gate
+        // (total_calls - 1), after all library checkpoint calls.
+        let mut calls = 0usize;
+        let error = v1_search_literal_in_with_checkpoint(&searcher, make_p(), &mut || {
+            calls += 1;
+            calls == total_calls - 1
+        })
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.code, "search_deadline_exceeded");
+        assert!(error.message.contains("before response rendering"));
+        assert_eq!(calls, total_calls - 1);
+
+        // Allow render, then fail the final post-serialization gate.
+        let mut calls = 0usize;
+        let error = v1_search_literal_in_with_checkpoint(&searcher, make_p(), &mut || {
+            calls += 1;
+            calls == total_calls
+        })
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.code, "search_deadline_exceeded");
+        assert!(error.message.contains("while serializing"));
+        assert_eq!(calls, total_calls);
+    }
+
+    #[test]
+    fn literal_search_error_mapping_is_typed_and_sanitized() {
+        use xref_index::search::LiteralSearchError;
+        let cases = [
+            (
+                LiteralSearchError::SnapshotMismatch {
+                    requested: "old".into(),
+                    loaded: "new".into(),
+                },
+                409,
+                "snapshot_mismatch",
+            ),
+            (
+                LiteralSearchError::CursorSnapshotMismatch {
+                    requested: "old".into(),
+                    loaded: "new".into(),
+                },
+                409,
+                "snapshot_mismatch",
+            ),
+            (
+                LiteralSearchError::CursorQueryMismatch,
+                409,
+                "cursor_query_mismatch",
+            ),
+            (
+                LiteralSearchError::CursorCaseMismatch,
+                409,
+                "cursor_case_mismatch",
+            ),
+            (
+                LiteralSearchError::NonAdvancingCursor,
+                400,
+                "non_advancing_cursor",
+            ),
+            (
+                LiteralSearchError::InvalidCursor {
+                    reason: "bad".into(),
+                },
+                400,
+                "invalid_cursor",
+            ),
+            (
+                LiteralSearchError::CursorPositionInvalid {
+                    reason: "bad".into(),
+                },
+                400,
+                "invalid_cursor",
+            ),
+            (
+                LiteralSearchError::CursorTooLarge {
+                    length: 5000,
+                    max: 4096,
+                },
+                400,
+                "invalid_cursor",
+            ),
+            (
+                LiteralSearchError::UnsupportedCursorVersion {
+                    version: "lsf2".into(),
+                },
+                400,
+                "unsupported_cursor_version",
+            ),
+            (
+                LiteralSearchError::UnsupportedQueryShape {
+                    message: "bad".into(),
+                },
+                400,
+                "bad_request",
+            ),
+            (
+                LiteralSearchError::InvalidQueryLiteral {
+                    message: "bad".into(),
+                },
+                400,
+                "bad_request",
+            ),
+            (
+                LiteralSearchError::InvalidLimit { limit: 0, max: 200 },
+                400,
+                "bad_request",
+            ),
+            (
+                LiteralSearchError::DeadlineExceeded {
+                    scanned_files: 1,
+                    candidate_files: 2,
+                },
+                504,
+                "search_deadline_exceeded",
+            ),
+        ];
+        for (error, status, code) in cases {
+            let api = literal_search_api_error(error);
+            assert_eq!(api.status.as_u16(), status, "{code}");
+            assert_eq!(api.code, code);
+            assert!(!api.message.is_empty());
+        }
+        for error in [
+            LiteralSearchError::ContentMissing {
+                path: "secret-host-path/source.c".into(),
+            },
+            LiteralSearchError::Search {
+                message: "secret sqlite SELECT local path".into(),
+            },
+        ] {
+            let api = literal_search_api_error(error);
+            assert_eq!(api.status.as_u16(), 500);
+            assert_eq!(api.code, "internal");
+            assert_eq!(api.message, "literal full-text search failed");
+            assert!(!api.message.contains("secret"));
+            assert!(!api.message.contains("sqlite"));
+        }
     }
 }
