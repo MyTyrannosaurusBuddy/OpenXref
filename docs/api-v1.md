@@ -4056,11 +4056,13 @@ symbol_location 位置证据）。
   `no_readable_location`/internal/`symbol_location_limit_exceeded`；完整
   `data` 进入共享 2 MiB 累计输出预算与真实 `response_bytes` 结算；普通 GET
   `/api/v1/symbols/location` 不传 hook，保持既有结果/无新增限制。新增
-  per-kind `work.symbol_location_items_ok` 仅为 additive 计数（旧客户端可
-  忽略，旧 MCP/archive 响应不被新服务端解析器改写；旧 mock/archive 缺该
-  字段仍可由 MCP 薄适配透传），旧五 kind 计数/`file`/`xref`/`refs`/
-  `relationships`/`search` 行为不变。`/api/v1/capabilities` 不新增字段/feature，
-  不扩大 discovery 范围。#274 在既有 MCP `openxref_context` 工具中薄映射本
+  per-kind `work.symbol_location_items_ok` 仅为 additive 计数：仅允许未知字段
+  的宽容客户端可忽略该新字段；严格使用旧闭集 `context-response.schema.json`
+  （`work` 为 `additionalProperties:false`）的消费者必须随服务端同步新版
+  schema，即使批次只包含旧 kind 也必须看到该字段（旧 MCP/archive 响应不被新
+  服务端解析器改写；旧 mock/archive 缺该字段仍可由 MCP 薄适配透传），旧五
+  kind 计数/`file`/`xref`/`refs`/`relationships`/`search` 行为不变。
+  `/api/v1/capabilities` 不新增字段/feature，不扩大 discovery 范围。#274 在既有 MCP `openxref_context` 工具中薄映射本
   item 为第六个闭集分支：本地 required signed i64 JSON integer `symbol_id`；
   missing/non-integer/float/1.0/exponent/out-of-i64/string/bool/null/array/
   object/wrong type 及 item-level snapshot_id/root/path/origin/offset/cursor/
@@ -4113,9 +4115,13 @@ symbol_location 位置证据）。
   保留；单 item graph `max_output_bytes` 上限与 batch 响应上限同时生效。共享
   5 s batch deadline 沿既有 item 入/出检查（不宣称未实现的细粒度取消），过期
   后不返回越界 data/不继续无界工作。新增 additive per-kind
-  `work.relationship_neighborhood_items_ok` 计数；`/api/v1/capabilities` 与
-  既有接口/旧 item 语义不变，MCP inventory/schema 不变（仍 27 工具且
-  `openxref_context` 仍六分支）。
+  `work.relationship_neighborhood_items_ok` 计数**对所有 200 HTTP 批次响应出现**
+  （即使请求只含旧 `file` 等 kind 也返回 `0`）；仅允许未知字段的宽容客户端可
+  忽略该字段，严格使用 #304 前闭集 `context-response.schema.json` 的消费者须
+  同步更新本地 schema 版本（因为 `work.additionalProperties=false` 会拒绝
+  新字段，即使请求只含旧 kind）；旧 MCP/archive 响应缺该字段仍可由 MCP 薄
+  适配透传。`/api/v1/capabilities` 与既有接口/旧 item 语义不变，MCP
+  inventory/schema 不变（仍 27 工具且 `openxref_context` 仍六分支）。
 - **合并计账（refs 不绕开批次预算）**：`refs` item 为计算 UTF-16 坐标实际
   读取的每个源文件（按 item 内路径缓存，命中不重复读取/计费）都进入与
   `file`/`xref` 相同的 8 MiB `MAX_CONTEXT_WORK_FILE_BYTES` 批次实际源码读取
@@ -4180,9 +4186,11 @@ symbol_location 位置证据）。
   与 `schema_version=1` 保持不变，`refs_items_ok`（#66）、
   `relationships_items_ok`（#128）、`search_items_ok`（#263）、
   `symbol_location_items_ok`（#270）与
-  `relationship_neighborhood_items_ok`（#304）为 additive 新增计数（旧客户端
-  可忽略），前五 kind 计数口径不变；`symbol_location`
-  实际新建 line-index 的固定快照内容扫描字节计入 `file_bytes_read`
+  `relationship_neighborhood_items_ok`（#304）为 additive 新增计数（对所有
+  200 批次响应出现：仅宽容允许未知字段的客户端可忽略；严格旧闭集 schema
+  消费者须同步新版 schema，即使批次只含旧 kind 也会因该字段被旧
+  `work.additionalProperties=false` 拒绝），前五 kind 计数口径不变；
+  `symbol_location` 实际新建 line-index 的固定快照内容扫描字节计入 `file_bytes_read`
   （unknown/早期拒绝/无候选/同 item cache hit 等确实未执行内容扫描的路径不计；
   已扫描后才失败并最终 `no_readable_location` 的 invalid candidate 仍计实际字节）。
   `context-item-error.schema.json` 闭集新增

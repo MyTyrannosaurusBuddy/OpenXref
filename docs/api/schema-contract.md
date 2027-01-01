@@ -1516,7 +1516,17 @@ stricter MCP local tool schema:
   file_bytes_read/budget`, with fixed
   constants `budget={items:16,request_bytes:262144,response_bytes:2097152,
   work_file_bytes:8388608,deadline_ms:5000}`, counts bounded 0..16 and
-  `file_bytes_read` 0..8388608. Item-local failures, old posting/origin
+  `file_bytes_read` 0..8388608. `work` is closed (`additionalProperties:false`)
+  and #304's additive `relationship_neighborhood_items_ok` is present in **every**
+  HTTP 200 context batch response, including batches containing only pre-#304
+  kinds (value 0). Two client behaviors are explicit: tolerant clients that
+  ignore unknown fields may accept this additive field; strict clients using a
+  pre-#304 closed `context-response.schema.json` reject the new response on
+  `work` (extra property) even when their request contains only old kinds, and
+  must update their local schema version with the server. Old MCP/archive
+  responses lacking the field remain accepted only by the thin MCP passthrough
+  path, not by the current closed HTTP response schema. Item-local failures,
+  old posting/origin
   unavailability, refs inner page partial (`data.complete=false` /
   `next_cursor`) and search result page partial (`complete=false` /
   `next_offset`) are valid inside a `complete=true` batch; only cumulative

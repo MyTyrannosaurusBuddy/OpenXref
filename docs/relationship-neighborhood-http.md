@@ -142,7 +142,10 @@ format-22 缺 origin index 为 item-local 409 `relationship_origin_index_missing
 不读取源码，`work.file_bytes_read` 计 0；完整 `data` 仍受每 item graph byte cap 与批次
 2 MiB 累计响应预算约束（完整序列化后超剩余预算的 item 为既有 typed
 `batch_limit_exceeded`，不截断假成功/不吞 sibling，后续 skipped）；batch deadline 沿
-既有 item 入/出检查。新增 additive `work.relationship_neighborhood_items_ok` 计数。
+既有 item 入/出检查。新增 additive `work.relationship_neighborhood_items_ok` 计数，
+对所有 200 context 批次响应出现（仅旧 kind 批次也为 0）；仅允许未知字段的宽容
+客户端可忽略，严格使用 #304 前闭集 `context-response.schema.json` 的消费者须
+同步新版 schema（即使请求只含旧 kind）。
 MCP context adapter 本票不改（仍既有六分支）。
 
 ## MCP sibling（#296，`openxref_relationship_neighborhood`）

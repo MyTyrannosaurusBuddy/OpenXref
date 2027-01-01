@@ -8338,6 +8338,53 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         self.assertEqual(status, 404, get_err)
         self.assertEqual(get_err["code"], "not_found")
 
+    def test_context_old_only_response_new_and_pre_304_closed_schema_contrast(
+        self,
+    ) -> None:
+        # #304 P2: work.relationship_neighborhood_items_ok is additive on every
+        # HTTP 200 context batch response, even for a pre-#304 kind-only request.
+        request = {
+            "snapshot_id": self.snapshot,
+            "items": [
+                {
+                    "kind": "file",
+                    "path": "src/demo.c",
+                    "start_line": 0,
+                    "end_line": 1,
+                }
+            ],
+        }
+        VALIDATORS["context_request"].validate(request)
+        status, raw, payload = self.post_context(request)
+        self.assertEqual(status, 200, payload)
+        batch = self.assert_context_response(raw, payload, complete=True)
+        self.assertEqual([item["kind"] for item in batch["items"]], ["file"])
+        self.assertEqual(batch["work"]["file_items_ok"], 1)
+        self.assertEqual(batch["work"]["relationship_neighborhood_items_ok"], 0)
+        self.assertIn("relationship_neighborhood_items_ok", batch["work"])
+
+        # Reconstruct the pre-#304 closed work shape from the current schema:
+        # only the additive work property/required entry is removed. The real
+        # old-only response must fail there solely on that extra work property,
+        # while the rest of the payload remains valid.
+        old_schema = copy.deepcopy(SCHEMAS["context_response"])
+        old_work = old_schema["$defs"]["work"]
+        self.assertIs(old_work["additionalProperties"], False)
+        old_work["properties"].pop("relationship_neighborhood_items_ok")
+        old_work["required"].remove("relationship_neighborhood_items_ok")
+        old_validator = Draft202012Validator(old_schema, registry=SCHEMA_REGISTRY)
+        errors = sorted(
+            old_validator.iter_errors(batch), key=lambda e: list(e.absolute_path)
+        )
+        self.assertEqual(len(errors), 1, errors)
+        error = errors[0]
+        self.assertEqual(list(error.absolute_path), ["work"])
+        self.assertEqual(error.validator, "additionalProperties")
+        self.assertIn("relationship_neighborhood_items_ok", error.message)
+        compatible = copy.deepcopy(batch)
+        compatible["work"].pop("relationship_neighborhood_items_ok")
+        old_validator.validate(compatible)
+
     def test_context_relationship_neighborhood_real_tcp_parity_errors_and_work(self) -> None:
         snap = self.snapshot
         source = self.relationship_source
