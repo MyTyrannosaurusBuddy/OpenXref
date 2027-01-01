@@ -202,6 +202,40 @@ cargo fmt --all -- --check
 cargo clippy --locked -p xref-index --all-targets -- -D warnings
 ```
 
+## MCP 薄适配扩展（#303）
+
+既有只读 MCP 工具 `openxref_files_basename`（#253，仍为第 22 个工具、总工具数
+仍 27，不新增 tool/capability key，不改本库入口、生产 HTTP、索引、CLI、Web、
+context）新增 optional literal string `mount`，薄映射 #300 scoped
+`GET /api/v1/files/basename`：
+
+- schema closed，仅新增 `mount: {"type":"string"}`（无 `minLength`/`maxLength`）；
+  present null/boolean/number/array/object、未知字段等结构问题本地 typed 400
+  零 GET；任何字符串（含空/NUL/Unicode/空格/`+`/`%`/超长）原样一次
+  percent/form 编码，按 `snapshot_id, basename, optional limit, optional mount`
+  顺序恰一次 GET，不 trim/casefold/NFC 归一化；pin/selector/catalog/selection/
+  limit/basename 业务语义与 typed 错误由 #300 后端权威。
+- 无 mount 时原五字段响应/validator/排序/错误完全兼容；显式 mount 时校验闭集
+  七字段 `snapshot_id/mount/basename/limit/files/truncated/work`、echo、路径
+  顺序/末段 basename、segment-boundary mount 前缀 scope、truncated/K 耦合和
+  8 字段 work 固定常量/精确计数关系（`candidate_entries_accessed ==
+  truncated ? limit+1 : entries_returned`、`entries_returned == len(files)`、
+  正 `selector_validation_probes` 等），不暴露 `file_id/total/cursor/complete`。
+  薄 adapter 没有 catalog，不能独立证明最长前缀所有权或精确 probes，禁止声称
+  已证明；真实固定 Git/catalog 对拍在
+  `crates/xref-cli/tests/mcp_files_basename_mount_serve.rs`（A/B 多 mount、
+  subset、Unicode BMP+supplementary、NFC/NFD/空格/`+`/`%`、raw `git ls-tree
+  -r --long --full-tree` path/size oracle、global K 被其他 mount 占满、K/K+1/
+  nohit/default20/max100、旧 pin/dirty C/CURRENT、legacy/plain/unsupported/
+  unknown/uncaptured、空/非法/重复/超长 query、旧 server 五字段 mock、
+  malformed mock、虚构作者/邮箱脱敏、本地非法零 GET/合法恰一 GET）。
+  Rust validator 与 Python #300/#229 helper 共用
+  `tools/fixtures/files-basename-mount-validator-parity.json`（15 正控/61
+  负控）；官方锁定 SDK 1.27.0 保持 27 tools、112 checks（新增
+  `files_basename_mount` 与
+  `files_basename_mount_local_validation_and_typed_errors`）；历史 22–27 tool
+  档位保留。不声称 Android17 性能（#280 仍阻断），不扩 scope 到其他搜索模式。
+
 ## 限制
 
 - 仅支持已有明确合法 `workspace_repositories` mount catalog 的固定快照；普通单仓、

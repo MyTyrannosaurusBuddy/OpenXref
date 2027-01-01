@@ -546,7 +546,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
         self.assertEqual(report["tools"]["count"], 27)
-        self.assertEqual(len(report["checks"]), 110)
+        self.assertEqual(len(report["checks"]), 112)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
@@ -585,6 +585,8 @@ class RealBinarySmokeTest(unittest.TestCase):
             "files_basename_chain",
             "files_basename_wrong_pin_409",
             "files_basename_local_structural_400",
+            "files_basename_mount",
+            "files_basename_mount_local_validation_and_typed_errors",
             "file",
             "point_xref",
             "refs_pages",
@@ -842,6 +844,48 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(checks["files_basename_local_structural_400"]["case_count"], 11)
         self.assertEqual(checks["files_basename_local_structural_400"]["local_http_requests"], 0)
         self.assertEqual(checks["files_basename_local_structural_400"]["forwarded_case_count"], 2)
+        self.assertEqual(checks["files_basename_mount"]["scoped_case_count"], 3)
+        self.assertEqual(checks["files_basename_mount"]["closed_fields"], 7)
+        self.assertEqual(checks["files_basename_mount"]["work_fields"], 8)
+        self.assertIs(checks["files_basename_mount"]["unscoped_five_field_positive"], True)
+        self.assertIs(checks["files_basename_mount"]["mount_encoded_once"], True)
+        self.assertIs(checks["files_basename_mount"]["exactly_one_get_each_call"], True)
+        self.assertEqual(
+            checks["files_basename_mount_local_validation_and_typed_errors"]["local_case_count"],
+            6,
+        )
+        self.assertEqual(
+            checks["files_basename_mount_local_validation_and_typed_errors"]["local_http_requests"],
+            0,
+        )
+        self.assertEqual(
+            checks["files_basename_mount_local_validation_and_typed_errors"][
+                "forwarded_typed_case_count"
+            ],
+            5,
+        )
+        self.assertIs(
+            checks["files_basename_mount_local_validation_and_typed_errors"][
+                "old_server_typed_400"
+            ],
+            True,
+        )
+        self.assertIs(
+            checks["files_basename_mount_local_validation_and_typed_errors"][
+                "wrong_pin_409"
+            ],
+            True,
+        )
+        self.assertIs(
+            checks["files_basename_mount_local_validation_and_typed_errors"][
+                "hint_mentions_repin"
+            ],
+            True,
+        )
+        self.assertIs(
+            checks["files_basename_mount_local_validation_and_typed_errors"]["retryable"],
+            False,
+        )
         self.assertEqual(checks["symbol_details"]["steps"], 2)
         self.assertIs(checks["symbol_details"]["explicit_pin_each_step"], True)
         self.assertEqual(checks["symbol_details"]["closed_fields"], 24)

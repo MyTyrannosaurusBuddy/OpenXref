@@ -332,6 +332,10 @@ python tools/test_bench_mcp_real_project.py -v
   `openxref_symbol_details`、#296 新增只读 `openxref_relationship_neighborhood`、
   #298 新增只读 `openxref_mount_file_diff`、#299 新增只读
   `openxref_mount_file_blame` 与 #301 新增只读 `openxref_mount_file_history`）。
+  #303 不新增 tool，仅扩展现有 `openxref_files_basename` 的 optional literal
+  string `mount`（scoped #300 七字段响应/work 校验，无 mount 时旧五字段行为
+  完全兼容；本地结构非法零请求、旧 server 400/五字段诚实 typed 错误）；当前
+  仍为二十七工具，历史 22–27 tool 档位保持不变。
   验证器强制同一固定 binary 的 A/B 两个 session 使用完全相同的 exact
   inventory，并按 binary build commit 绑定：
   `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史十工具，#163 基线

@@ -51331,6 +51331,7 @@ FILE_BASENAME_MOUNT_WORK_FIXED = {
     "ownership_checks": 0,
     "path_comparisons": 0,
 }
+FILE_BASENAME_MOUNT_MAX_SAFE_INTEGER = (1 << 53) - 1
 
 
 def _file_basename_mount_is_valid(value: object) -> bool:
@@ -51466,6 +51467,10 @@ def check_file_basename_mount_data_semantics(
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise AssertionError(
                 f"file basename mount work.{key} must be a non-negative integer: {value!r}"
+            )
+        if value > FILE_BASENAME_MOUNT_MAX_SAFE_INTEGER:
+            raise AssertionError(
+                f"file basename mount work.{key} must be a safe integer <= {FILE_BASENAME_MOUNT_MAX_SAFE_INTEGER}: {value!r}"
             )
     if work["selector_validation_probes"] < 1:
         raise AssertionError(
@@ -53759,6 +53764,75 @@ class FileBasenameMountSchemaContractTest(unittest.TestCase):
             catalog_mounts=["a", "a/tools"],
             selected_mounts=["a", "a/tools"],
         )
+
+    def test_files_basename_mount_shared_validator_parity_fixture(self) -> None:
+        fixture_path = (
+            Path(__file__).resolve().parent
+            / "fixtures"
+            / "files-basename-mount-validator-parity.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            fixture["schema"],
+            "openxref-files-basename-mount-validator-parity-v1",
+        )
+        cases = fixture["cases"]
+        self.assertEqual(len(cases), 76)
+        seen_names: set[str] = set()
+        accepted = 0
+        rejected = 0
+        for case in cases:
+            name = case["name"]
+            self.assertNotIn(name, seen_names)
+            seen_names.add(name)
+            args = case["args"]
+            payload = case["payload"]
+            scope = case["scope"]
+            self.assertEqual(
+                scope,
+                "scoped" if "mount" in args else "unscoped",
+                name,
+            )
+            with self.subTest(case=name):
+                if scope == "scoped":
+                    kwargs = {
+                        "expected_snapshot_id": args["snapshot_id"],
+                        "requested_snapshot_id": args["snapshot_id"],
+                        "expected_mount": args["mount"],
+                        "requested_mount": args["mount"],
+                        "expected_basename": args["basename"],
+                        "requested_basename": args["basename"],
+                        "expected_limit": args.get(
+                            "limit", FILE_BASENAME_CONTRACT_LIMIT_DEFAULT
+                        ),
+                    }
+                    if case["accept"]:
+                        accepted += 1
+                        validate("file_basename_mount", payload)
+                        check_file_basename_mount_data_semantics(payload, **kwargs)
+                    else:
+                        rejected += 1
+                        with self.assertRaises(AssertionError):
+                            check_file_basename_mount_data_semantics(payload, **kwargs)
+                else:
+                    kwargs = {
+                        "expected_snapshot_id": args["snapshot_id"],
+                        "requested_snapshot_id": args["snapshot_id"],
+                        "expected_basename": args["basename"],
+                        "requested_basename": args["basename"],
+                        "expected_limit": args.get(
+                            "limit", FILE_BASENAME_CONTRACT_LIMIT_DEFAULT
+                        ),
+                    }
+                    if case["accept"]:
+                        accepted += 1
+                        validate("file_basename", payload)
+                        check_file_basename_data_semantics(payload, **kwargs)
+                    else:
+                        rejected += 1
+                        with self.assertRaises(AssertionError):
+                            check_file_basename_data_semantics(payload, **kwargs)
+        self.assertEqual((accepted, rejected), (15, 61))
 
     def test_file_basename_mount_openapi_contract(self) -> None:
         op = openapi_spec()["paths"]["/api/v1/files/basename"]["get"]

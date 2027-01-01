@@ -1,0 +1,2689 @@
+{
+  "schema": "openxref-files-basename-mount-validator-parity-v1",
+  "description": "Shared positive/negative response-validation parity cases for #303 openxref_files_basename MCP adapter (Rust) and #229/#300 Python check_file_basename_data_semantics/check_file_basename_mount_data_semantics helpers (scoped and unscoped). All args are structurally valid requests; payloads are backend 200 responses; catalog/probe ownership oracles are separate real Git/catalog tests.",
+  "cases": [
+    {
+      "name": "unscoped_default_two_rows",
+      "scope": "unscoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_exact_k_limit_2_false",
+      "scope": "unscoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 2,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_k1_truncated",
+      "scope": "unscoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 1
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 1,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          }
+        ],
+        "truncated": true
+      }
+    },
+    {
+      "name": "unscoped_duplicate_identical_rows",
+      "scope": "unscoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 4
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 4,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_unicode_special_literal",
+      "scope": "unscoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "中文 café+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "中文 café+%2B.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "中文 空格/src/中文 café+%2B.c",
+            "lang": "",
+            "size": 4096,
+            "mtime": 123
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_nohit_default",
+      "scope": "unscoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_wrong_snapshot_echo",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-other",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      },
+      "expected_code": "snapshot_mismatch"
+    },
+    {
+      "name": "unscoped_extra_work_field",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false,
+        "work": {}
+      }
+    },
+    {
+      "name": "unscoped_missing_top_field",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ]
+      }
+    },
+    {
+      "name": "unscoped_wrong_basename_echo",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "other.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_path_order_descending",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          },
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_path_final_segment_mismatch",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/other.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_truncated_shorter_than_limit",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 3
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 3,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          }
+        ],
+        "truncated": true
+      }
+    },
+    {
+      "name": "unscoped_files_exceed_limit",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 1
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 1,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_truncated_empty",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 2,
+        "files": [],
+        "truncated": true
+      }
+    },
+    {
+      "name": "unscoped_empty_basename_echo",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": ""
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_negative_size",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": -1,
+            "mtime": 0
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_null_lang",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": null,
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_wrong_limit_echo",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "unscoped_limit_out_of_range_echo",
+      "scope": "unscoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 101,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "scoped_default_two_rows",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_nohit_default_zero_candidate",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 0,
+          "path_comparisons": 0,
+          "entries_returned": 0
+        }
+      }
+    },
+    {
+      "name": "scoped_exact_k_limit_2_false",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 2,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_k1_truncated_candidate_k_plus_one",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 1
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 1,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          }
+        ],
+        "truncated": true,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 2,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_limit_100_nohit",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 100
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 100,
+        "files": [],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 0,
+          "path_comparisons": 0,
+          "entries_returned": 0
+        }
+      }
+    },
+    {
+      "name": "scoped_duplicate_identical_rows",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 4
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 4,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_unicode_space_plus_percent_mount",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "z café+50% 空间",
+        "basename": "中文 café+%2B.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "z café+50% 空间",
+        "basename": "中文 café+%2B.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "z café+50% 空间/src/中文 café+%2B.c",
+            "lang": "c",
+            "size": 7,
+            "mtime": -2
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 3,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_path_equals_mount_segment_boundary",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "a/tools",
+        "basename": "tools"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a/tools",
+        "basename": "tools",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/tools",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 2,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_selector_probes_positive_safe_integer_boundary",
+      "scope": "scoped",
+      "accept": true,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 9007199254740991,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_probes_unsafe_integer",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 9007199254740992,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_unscoped_five_field_200_rejected",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/src/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": -9223372036854775808
+          },
+          {
+            "path": "b/src/shared.c",
+            "lang": "c",
+            "size": 18446744073709551615,
+            "mtime": 9223372036854775807
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "scoped_wrong_snapshot_echo",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-other",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      },
+      "expected_code": "snapshot_mismatch"
+    },
+    {
+      "name": "scoped_extra_top_field_total",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        },
+        "total": 2
+      }
+    },
+    {
+      "name": "scoped_extra_top_field_file_id",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        },
+        "file_id": 1
+      }
+    },
+    {
+      "name": "scoped_work_missing",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "name": "scoped_mount_echo_mismatch",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "b",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_mount_noncanonical_double_slash",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "a//b",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a//b",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a//b/x/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_mount_empty_echo",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_mount_control_character",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "a\tb",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a\tb",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a\tb/x/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_mount_leading_slash",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "/abs",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "/abs",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "/abs/x/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_mount_dotdot_segment",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "a/../b",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a/../b",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/../b/x/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_mount_colon",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "mount": "a:b",
+        "basename": "shared.c"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a:b",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a:b/x/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_basename_echo_mismatch",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "other.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_limit_echo_mismatch",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_limit_zero",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 0,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_limit_out_of_range",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 101,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_path_sibling_prefix_not_segment_boundary",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a2/x/shared.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_path_final_segment_mismatch",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/x/other.c",
+            "lang": "c",
+            "size": 0,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_path_order_descending",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          },
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_file_extra_file_id",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0,
+            "file_id": 1
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_file_null_lang",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": null,
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_file_negative_size",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": -1,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_file_float_mtime",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 1.5
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_truncated_shorter_than_limit",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 2,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          }
+        ],
+        "truncated": true,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 3,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_truncated_empty",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 2,
+        "files": [],
+        "truncated": true,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 3,
+          "path_comparisons": 0,
+          "entries_returned": 0
+        }
+      }
+    },
+    {
+      "name": "scoped_files_exceed_limit",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 1
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 1,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_extra_field",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2,
+          "extra": 0
+        }
+      }
+    },
+    {
+      "name": "scoped_work_missing_field",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_wrong_algorithm",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_probes_zero",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 0,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_probes_float",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1.0,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_probes_bool",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": true,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_probes_negative",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": -1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_probes_string",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": "1",
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_mount_scope_lookups_two",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 2,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_bucket_lookups_zero",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 0,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_ownership_checks_one",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 1,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_work_path_comparisons_one",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 1,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_candidate_exceeds_limit_plus_one",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 1
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 1,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          }
+        ],
+        "truncated": true,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 3,
+          "path_comparisons": 0,
+          "entries_returned": 1
+        }
+      }
+    },
+    {
+      "name": "scoped_candidate_truncated_not_limit_plus_one",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a",
+        "limit": 2
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 2,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": true,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_candidate_nontruncated_not_entries_returned",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 1,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_entries_returned_mismatch",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 3
+        }
+      }
+    },
+    {
+      "name": "scoped_candidate_float",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2.0,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    },
+    {
+      "name": "scoped_entries_returned_bool",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": true
+        }
+      }
+    },
+    {
+      "name": "scoped_work_not_object",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": false,
+        "work": []
+      }
+    },
+    {
+      "name": "scoped_truncated_string",
+      "scope": "scoped",
+      "accept": false,
+      "args": {
+        "snapshot_id": "gen-example",
+        "basename": "shared.c",
+        "mount": "a"
+      },
+      "payload": {
+        "snapshot_id": "gen-example",
+        "mount": "a",
+        "basename": "shared.c",
+        "limit": 20,
+        "files": [
+          {
+            "path": "a/one/shared.c",
+            "lang": "c",
+            "size": 10,
+            "mtime": 0
+          },
+          {
+            "path": "a/two/shared.c",
+            "lang": "c",
+            "size": 11,
+            "mtime": -1
+          }
+        ],
+        "truncated": "false",
+        "work": {
+          "algorithm": "sorted_basename_mount_bucket_lookup",
+          "selector_validation_probes": 1,
+          "mount_scope_lookups": 1,
+          "bucket_lookups": 1,
+          "ownership_checks": 0,
+          "candidate_entries_accessed": 2,
+          "path_comparisons": 0,
+          "entries_returned": 2
+        }
+      }
+    }
+  ]
+}

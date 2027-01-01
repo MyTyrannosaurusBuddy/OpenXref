@@ -2949,6 +2949,52 @@ full bucket scan, source/Git/worktree read, disk-format change or index rebuild)
   blocked. The #302 Web exact-filename mount selector is only a thin consumer
   that validates this same closed seven-field/work/ownership/probe contract
   before rendering; it adds no HTTP schema or capability key.
+- **MCP thin adapter parity (#303)**: the existing read-only MCP tool
+  `openxref_files_basename` (#253; still 27 tools total, no new capability key,
+  production HTTP/library/index/CLI/Web/context change, or historical 22–27
+  tool profile change) accepts an optional literal string `mount` argument.
+  Its closed discovery schema adds only `mount: {"type": "string"}` (no
+  minLength/maxLength): present null/boolean/number/array/object, unknown
+  fields and other structural errors are local typed 400 `bad_request` with
+  zero backend GET; any string including empty/NUL/Unicode/space/`+`/`%`/
+  overlong is forwarded byte-literally once after `snapshot_id`, `basename`
+  and optional `limit`, with no trim/casefold/NFC normalization, while #300
+  backend pin/catalog/selector/selection/limit/basename semantics and typed
+  errors remain authoritative. Absent `mount` keeps the original five-field
+  response validator/behavior byte-for-byte unchanged. Explicit `mount`
+  validates the closed seven-field response (`snapshot_id/mount/basename/
+  limit/files/truncated/work`) fail-closed for safe snapshot echo, canonical
+  literal mount echo, basename/limit echo, closed `path/lang/size/mtime` rows
+  (duplicate equal rows preserved), nondecreasing full-path UTF-8 bytes,
+  literal final-segment basename, segment-boundary `mount + "/"` prefix scope
+  (or `path == mount`), truncated/K coupling, and closed eight-field work
+  constants/count relations (`sorted_basename_mount_bucket_lookup`,
+  positive exact `selector_validation_probes`, lookups 1/1, ownership/path
+  checks 0/0, candidate access `truncated ? limit+1 : entries_returned` and
+  `<= limit+1`, `entries_returned == len(files)`), with no `file_id/total/
+  cursor/complete`. Because the thin adapter has no catalog it proves only
+  these local invariants and never claims longest-prefix ownership or exact
+  probe counts beyond real fixed Git/catalog fixture oracles; work counters
+  are direct backend pass-through, never recomputed or fabricated. A 200
+  wrong `snapshot_id` maps to typed 409 `snapshot_mismatch` + re-pin hint;
+  malformed/inexact scoped payloads and an old-server unscoped five-field 200
+  for an explicit mount request fail closed as typed `internal`; old-server
+  typed 400 and other backend 400/404/409/500/503 errors pass through with
+  `_meta.http_status`/retryability and no host path/root mapping/Git stderr/
+  private env leak. The Rust MCP validator and Python
+  `check_file_basename_data_semantics` /
+  `check_file_basename_mount_data_semantics` share
+  `tools/fixtures/files-basename-mount-validator-parity.json` (15 positive /
+  61 negative scoped+unscoped cases) with parity assertions on both sides;
+  real fixed A/B multi-mount Git/catalog TCP/stdio tests in
+  `crates/xref-cli/tests/mcp_files_basename_mount_serve.rs` use an
+  independent raw `git ls-tree -r --long --full-tree` path/size oracle and
+  separate controlled mock-backend cases. The locked official MCP SDK 1.27.0
+  verifier still exposes 27 tools and now reports 112 checks (including
+  `files_basename_mount` and
+  `files_basename_mount_local_validation_and_typed_errors`); the real-project
+  report verifier keeps all historical 22–27 tool profiles intact. No
+  Android17 performance claim is made (#280 remains blocked).
 
 ## Default fixed-snapshot selected symbol details contract (#286)
 

@@ -8131,6 +8131,57 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     真实 22 工具 workflow `openxref_files_basename → 用户显式选择返回 path →
     openxref_file`（每步独立 pin、无隐藏请求）及负例扩展
     `tools/verify_mcp_sdk_interop.py`。
+  - `openxref_files_basename` 显式 mount 扩展（#303，父 #33/#38/#42，依赖
+    #278 库 / #300 scoped HTTP）：仅扩展现有第 22 个只读 MCP 工具，不新增
+    tool（仍 27）、能力 key、生产 HTTP/库/索引/CLI/Web/context，历史 22–27
+    tool 档位保留。closed schema 新增 optional literal string `mount`
+    （仅 `"type":"string"`，无 minLength/maxLength）：present null/boolean/
+    number/array/object、未知字段与结构错误本地 typed 400 `bad_request`
+    零后端请求；任何 string（含空/NUL/Unicode/空格/`+`/`%`/超长）原样一次
+    percent/form 编码，按 `snapshot_id, basename, optional limit, optional
+    mount` 顺序恰一次 GET `/api/v1/files/basename`，不 trim/casefold/NFC
+    归一化；空/非法/未知/未捕获 selector、K 范围与错 pin 优先等业务语义交由
+    #300 后端（无 capability preflight、workspace/catalog 发现、额外请求、
+    retry/re-pin/分页/fallback/后置 global K 过滤/自动选路径/内容读取）。
+    无 mount 时原五字段 schema/GET/validator/排序/错误完全兼容；显式 mount
+    时返回 #300 闭集七字段 `snapshot_id/mount/basename/limit/files/truncated/
+    work`（files 四字段闭集，允许合法相等/重复行不去重），fail-closed 校验
+    安全 pin echo、canonical literal mount echo、basename/limit echo、files
+    非降序完整 path UTF-8 bytes、末段 literal basename、segment-boundary
+    mount 前缀 scope（`path == mount` 或 `mount + "/"`）、len/truncated
+    耦合，以及闭集 8 字段工作计数（`algorithm=sorted_basename_mount_bucket_
+    lookup`、正整数 `selector_validation_probes`、`mount_scope_lookups=1`、
+    `bucket_lookups=1`、`ownership_checks=0`、`path_comparisons=0`、
+    `candidate_entries_accessed == truncated ? limit+1 : entries_returned
+    且 <= limit+1`、`entries_returned==len(files)`）；无 file_id/total/cursor/
+    complete。薄 adapter 无 catalog，不声称独立证明 longest-prefix catalog
+    ownership 或精确 probe 数，只用真实固定 Git/catalog 夹具对拍证明且不增加
+    请求。200 错 pin 本地 typed 409 `snapshot_mismatch` + re-pin hint；畸形/
+    echo 矛盾/计数不符/显式 mount 收到旧 server unscoped 五字段 200 均 fail-
+    closed typed `internal`，绝不冒充 scoped 成功；旧 server strict 400 与
+    其他后端 400/404/409/500/503 原样透传并保留 `_meta.http_status`/
+    retryability，错误不泄露主机路径/root 映射/Git stderr/私有 env。Rust
+    validator 与 Python #300/#229 `check_file_basename_mount_data_semantics`/
+    `check_file_basename_data_semantics` 共用
+    `tools/fixtures/files-basename-mount-validator-parity.json`（15 正控/61
+    负控，覆盖 scoped/unscoped、work/truncation/order/echo/probe 边界与旧
+    server 五字段负控）做 parity 断言；真实匿名临时 Git A/B multi-mount
+    （同名相邻/父嵌套 `a`/`a/tools`/`a2`、NFC/NFD/空格/`+`/`%` mount、Unicode
+    BMP+supplementary、subset selection、raw `git ls-tree -r --long
+    --full-tree` path/size oracle、global K 被其他 mount 占满而 scoped 完整
+    有界、K/K+1/nohit/default20/max100、旧 pin/dirty C/CURRENT、未知/未捕获/
+    legacy/plain/unsupported catalog、空/非法/重复/超长 raw query、旧 server
+    五字段 mock、malformed work/order/echo mock、本地非法零 GET/合法恰一 GET、
+    虚构作者/邮箱与脱敏断言）在
+    `crates/xref-cli/tests/mcp_files_basename_mount_serve.rs`；既有
+    `crates/xref-cli/tests/mcp_files_basename_serve.rs` 的无 mount 正控与全部
+    既有测试保持兼容。官方锁定 SDK 1.27.0 全流程仍 27 tools、共 112 checks：
+    `files_basename_mount` 与
+    `files_basename_mount_local_validation_and_typed_errors` 覆盖既有
+    `openxref_files_basename` 的 scoped 七字段直连 parity、unscoped 五字段
+    正控、mount 一次编码、本地结构 400 零请求、空/非法/未知/错 pin typed
+    errors 与受控旧 server 400；不声称 Android17 性能（#280 仍阻断），不扩
+    scope 到其他搜索模式。
   - `openxref_symbol_details`（#289）：第 23 个只读本地 MCP 工具，薄映射既有
     `GET /api/v1/symbols/details`（#286/#284），不修改 HTTP/库/索引/授权/
     其他工具。严格闭集 schema：required 显式 raw 非空 `snapshot_id`（缺失/真正空串/
