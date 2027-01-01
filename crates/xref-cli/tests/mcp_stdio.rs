@@ -4959,6 +4959,27 @@ fn mcp_stdio_context_search_mount_schema_binding_parsers_and_errors() {
         for (index, item) in items.iter().enumerate() {
             let kind = item["kind"].as_str().unwrap_or("");
             if kind != "search" {
+                if kind == "file"
+                    && matches!(
+                        item["path"].as_str(),
+                        Some("reverse_unrequested_hit" | "reverse_unrequested_empty")
+                    )
+                {
+                    let mut data = mock_scoped_search_response(snapshot, "a");
+                    if item["path"].as_str() == Some("reverse_unrequested_empty") {
+                        data["hits"] = json!([]);
+                        data["candidate_files"] = json!(0);
+                        data["scanned_files"] = json!(0);
+                        data["full_scan"] = json!(true);
+                    }
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": "search",
+                        "ok": true,
+                        "data": data
+                    }));
+                    continue;
+                }
                 response_items.push(json!({
                     "index": index,
                     "kind": kind,
@@ -4969,6 +4990,97 @@ fn mcp_stdio_context_search_mount_schema_binding_parsers_and_errors() {
             }
             let q = item["q"].as_str().unwrap_or("");
             let mount = item.get("mount").and_then(Value::as_str);
+            let malformed_error = match q {
+                "error_empty_object" => Some(json!({})),
+                "error_missing_error" => Some(json!({"code": "bad_request", "retryable": false})),
+                "error_missing_code" => Some(json!({"error": "x", "retryable": false})),
+                "error_missing_retryable" => Some(json!({"error": "x", "code": "bad_request"})),
+                "error_wrong_error_type" => {
+                    Some(json!({"error": 1, "code": "bad_request", "retryable": false}))
+                }
+                "error_bad_code" => {
+                    Some(json!({"error": "x", "code": "unknown_code", "retryable": false}))
+                }
+                "error_bad_retryable" => {
+                    Some(json!({"error": "x", "code": "bad_request", "retryable": "false"}))
+                }
+                "error_extra_field" => Some(
+                    json!({"error": "x", "code": "bad_request", "retryable": false, "extra": 1}),
+                ),
+                "error_limit_wrong_type" => Some(
+                    json!({"error": "x", "code": "bad_request", "retryable": false, "limit": []}),
+                ),
+                "error_limit_missing_fields" => Some(json!({
+                    "error": "x",
+                    "code": "batch_limit_exceeded",
+                    "retryable": false,
+                    "limit": {"kind": "request_work_bytes"}
+                })),
+                "error_limit_extra_field" => Some(json!({
+                    "error": "x",
+                    "code": "batch_limit_exceeded",
+                    "retryable": false,
+                    "limit": {"kind": "request_work_bytes", "limit": 1, "used": 0, "extra": 1}
+                })),
+                "error_limit_wrong_kind" => Some(json!({
+                    "error": "x",
+                    "code": "batch_limit_exceeded",
+                    "retryable": false,
+                    "limit": {"kind": "deadline", "limit": 5000, "used": 0}
+                })),
+                "error_limit_retryable" => Some(json!({
+                    "error": "x",
+                    "code": "batch_limit_exceeded",
+                    "retryable": true,
+                    "limit": {"kind": "request_work_bytes", "limit": 1, "used": 0}
+                })),
+                "error_limit_missing" => {
+                    Some(json!({"error": "x", "code": "batch_limit_exceeded", "retryable": false}))
+                }
+                "error_limit_negative" => Some(json!({
+                    "error": "x",
+                    "code": "bad_request",
+                    "retryable": false,
+                    "limit": {"kind": "deadline", "limit": -1, "used": 0}
+                })),
+                "error_limit_float" => Some(json!({
+                    "error": "x",
+                    "code": "bad_request",
+                    "retryable": false,
+                    "limit": {"kind": "deadline", "limit": 1.5, "used": 0}
+                })),
+                "error_deadline_retryable" => Some(json!({
+                    "error": "x",
+                    "code": "batch_deadline_exceeded",
+                    "retryable": false,
+                    "limit": {"kind": "deadline", "limit": 5000, "used": 0}
+                })),
+                "error_deadline_wrong_kind" => Some(json!({
+                    "error": "x",
+                    "code": "batch_deadline_exceeded",
+                    "retryable": true,
+                    "limit": {"kind": "request_work_bytes", "limit": 5000, "used": 0}
+                })),
+                "error_deadline_limit_zero" => Some(json!({
+                    "error": "x",
+                    "code": "batch_deadline_exceeded",
+                    "retryable": true,
+                    "limit": {"kind": "deadline", "limit": 0, "used": 0}
+                })),
+                "error_deadline_missing_limit" => Some(
+                    json!({"error": "x", "code": "batch_deadline_exceeded", "retryable": true}),
+                ),
+                _ => None,
+            };
+            if let Some(error) = malformed_error {
+                response_items.push(json!({
+                    "index": index,
+                    "kind": "search",
+                    "ok": false,
+                    "error": error
+                }));
+                continue;
+            }
             if q == "item_error" {
                 let code = match mount {
                     Some("") => "bad_request",
@@ -5631,6 +5743,77 @@ fn mcp_stdio_context_search_mount_schema_binding_parsers_and_errors() {
             !message.contains("/src/") && !message.contains("src/a.c"),
             "{q}: internal error must not echo response paths: {result}"
         );
+    }
+
+    // P2a symmetric search-involvement binding: a response search success at a
+    // requested non-search slot (normal hit and empty hit, normal parser and
+    // exact_path raw-forwarding parser) must fail closed as typed internal with
+    // exactly one POST and no fallback; other-kind sibling pairs stay untouched.
+    for path in ["reverse_unrequested_hit", "reverse_unrequested_empty"] {
+        for items in [
+            json!([
+                {"kind": "search", "q": "valid_scoped_hit", "mount": "a"},
+                {"kind": "file", "path": path}
+            ]),
+            json!([
+                {"kind": "refs", "symbol_id": 1, "exact_path": "src/a.c"},
+                {"kind": "file", "path": path}
+            ]),
+        ] {
+            let before = mock.requests().len();
+            let result = client.call_tool(
+                "openxref_context",
+                json!({"snapshot_id": "mock-pin", "items": items}),
+            );
+            assert_eq!(result["result"]["isError"], true, "{path}: {result}");
+            assert_eq!(mock.requests().len(), before + 1, "{path}");
+            let error = &result["result"]["structuredContent"];
+            assert_eq!(error["code"], "internal", "{path}: {result}");
+            assert_eq!(error["retryable"], false, "{path}: {result}");
+            assert!(error.get("response").is_none(), "{path}: {result}");
+        }
+    }
+
+    // P2b closed search item-error envelope validation: every malformed error
+    // shape/type/code/limit/conditional combination fails closed as typed
+    // internal with one POST; valid item-local errors and budget/deadline
+    // errors remain pass-through and are exercised below.
+    for q in [
+        "error_empty_object",
+        "error_missing_error",
+        "error_missing_code",
+        "error_missing_retryable",
+        "error_wrong_error_type",
+        "error_bad_code",
+        "error_bad_retryable",
+        "error_extra_field",
+        "error_limit_wrong_type",
+        "error_limit_missing_fields",
+        "error_limit_extra_field",
+        "error_limit_wrong_kind",
+        "error_limit_retryable",
+        "error_limit_missing",
+        "error_limit_negative",
+        "error_limit_float",
+        "error_deadline_retryable",
+        "error_deadline_wrong_kind",
+        "error_deadline_limit_zero",
+        "error_deadline_missing_limit",
+    ] {
+        let before = mock.requests().len();
+        let result = client.call_tool(
+            "openxref_context",
+            json!({
+                "snapshot_id": "mock-pin",
+                "items": [{"kind": "search", "q": q, "mount": "a"}]
+            }),
+        );
+        assert_eq!(result["result"]["isError"], true, "{q}: {result}");
+        assert_eq!(mock.requests().len(), before + 1, "{q}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "internal", "{q}: {result}");
+        assert_eq!(error["retryable"], false, "{q}: {result}");
+        assert!(error.get("response").is_none(), "{q}: {result}");
     }
 
     // Reverse trap and unscoped fails closed for both normal hit and empty hit:

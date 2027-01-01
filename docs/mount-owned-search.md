@@ -332,8 +332,14 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   skipped；2 MiB response/16 items/5 s deadline 与 `work.search_items_ok`
   兼容不变。#312 MCP 只透传该 HTTP response/work/budget，不本地重算预算；
   无 mount 成功必须保持旧严格 8 字段、显式 mount 成功必须为严格 9 字段且
-  `mount`/`snapshot_id` 与请求 item/pin 绑定，畸形/错位/错 mount/错 pin 的
-  200 success fail-closed typed internal，旧 server 批级 400 原样保留。
+  `mount`/`snapshot_id` 与请求 item/pin **双向**绑定（request/response 任一
+  侧为 search 即要求两侧同 index/kind search，未经请求的 scoped result 不得
+  作为成功呈现；通用原则：scope 证据必须由请求绑定，既禁止回显未应用请求值/
+  由 hits 推导 scope，也禁止接受未请求 mount 证据）；search item-local 错误
+  按闭合 `context-item-error.schema.json` 校验（缺/空/错类型/未知 code/非法
+  limit 或 batch_limit/deadline 条件不符均 fail-closed internal，校验后不落入
+  success data 分支），合法错误/siblings 原样保留；畸形/错位/错 mount/错 pin
+  的 200 success fail-closed typed internal，旧 server 批级 400 原样保留。
   默认与 retained 固定代 context router 共用同一 parser/
   `v1_context_in_with_deadline` 预算/evaluator/lease 与错误/退化约定。真实 Git/
   `.repo` A/B 多 mount/父子嵌套/近邻/Unicode/`+`/`%`/dirty/raw blob UTF-16

@@ -272,7 +272,12 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   正常/empty/partial 与旧 data 兼容、受控/旧 server 400 与 synthetic
   response-shape 正反控由
   `crates/xref-cli/tests/mcp_context_search_mount_serve.rs`、
-  `crates/xref-cli/tests/mcp_stdio.rs` 覆盖。
+  `crates/xref-cli/tests/mcp_stdio.rs` 覆盖。响应 search involvement 双向绑定
+  （request/response 任一侧为 search 即要求两侧同 index/kind search，未经请求
+  的 scoped result 不得作为成功呈现；scope 证据必须由请求绑定为通用原则），
+  search error item 按闭合 `context-item-error.schema.json` 校验（required/
+  type/code enum/retryable/limit 与 batch_limit/deadline 条件，畸形 error
+  fail-closed 且不落入 success data 分支）。
 - `openxref_context` 第七分支 `relationship_neighborhood`（#306）：仍 27 tools、
   schema digest 更新；`context_relationship_neighborhood_siblings_and_work`
   覆盖 mixed 15-item 单 POST 与 direct HTTP 逐字段 parity、item 1/2/3/12/13/14

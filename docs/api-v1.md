@@ -8922,12 +8922,19 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     显式 mount 的 success `data` 必须是 #311 严格九字段 scoped shape，mount
     为 evaluator-resolved canonical 字面且与请求原始字面字节相等、snapshot_id
     同 batch pin，hits/空命中/partial/next_offset/scanned/candidate/limit 耦合
-    均按 #309 规则校验；响应按请求 item index/kind/pin 绑定（错 index/kind/
-    额外/缺字段/错 mount/错 pin 或畸形 success 返回 typed internal，200 错 pin
-    保持 409 snapshot_mismatch；不猜/回显/补造 mount、不从 hits 推导 scope、
-    不重试/不第二次 POST）；结构合法 item-local 错误（无 data）与共享
-    budget/skipped/partial/response_bytes/work.search_items_ok 原样保留，旧
-    server 对新 scoped 请求整批 typed 400 直接透传不降级。输入 item 本地严格
+    均按 #309 规则校验；响应按请求 item index/kind/pin **双向**绑定（request
+    或 response 任一侧为 search 即要求两侧同 index/kind 均为 search，未经请求
+    的 scoped result 不得作为成功呈现；可泛化为通用原则：scope 证据必须由请求
+    绑定，既禁止回显未应用请求值/由 hits 推导 scope，也禁止接受未请求的 mount
+    证据；错 index/kind/额外/缺字段/错 mount/错 pin 或畸形 success 返回 typed
+    internal，200 错 pin 保持 409 snapshot_mismatch；不猜/回显/补造 mount、不
+    重试/不第二次 POST）；结构合法 item-local 错误（无 data）也按闭集
+    `context-item-error.schema.json` 校验 required `error`/`code` enum/
+    `retryable`/可选闭合 `limit` 及 `batch_limit_exceeded`/`batch_deadline_
+    exceeded` 条件，畸形/空 error object fail-closed typed internal 且不落入
+    success 分支；合法 error 与共享 budget/skipped/partial/response_bytes/
+    work.search_items_ok 原样保留，旧 server 对新 scoped 请求整批 typed 400
+    直接透传不降级。输入 item 本地严格
     typed 反序列化后原样序列化为一次 `Content-Type: application/json` 的
     `POST /api/v1/context`（保留 Unicode/空格等原值；固定 loopback backend 与
     固定路径，不提供通用 POST/任意方法或路径）；200 响应校验 `snapshot_id`、

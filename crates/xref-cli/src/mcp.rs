@@ -8851,17 +8851,160 @@ fn validate_context_unscoped_search_response(
     Ok(())
 }
 
+/// Validate the closed `context-item-error.schema.json` error object of one
+/// #312 search item (required string error, known code enum, boolean
+/// retryable, optional closed limit object with kind/limit/used numeric
+/// constraints and batch_limit/deadline conditional requirements). Malformed
+/// item-local errors fail closed as typed internal, while valid search
+/// item-local errors remain pass-through siblings.
+fn validate_context_search_item_error(
+    error: &Value,
+    index: usize,
+) -> std::result::Result<(), Value> {
+    let Some(object) = error.as_object() else {
+        return Err(search_internal_error(format!(
+            "backend context error item at search index {index} error must be an object"
+        )));
+    };
+    const ERROR_FIELDS: [&str; 4] = ["error", "code", "retryable", "limit"];
+    if !object
+        .keys()
+        .all(|key| ERROR_FIELDS.contains(&key.as_str()))
+    {
+        return Err(search_internal_error(format!(
+            "backend context error item at search index {index} error has unknown/extra fields"
+        )));
+    }
+    if !object.get("error").is_some_and(Value::is_string) {
+        return Err(search_internal_error(format!(
+            "backend context error item at search index {index} error.error must be a string"
+        )));
+    }
+    const ERROR_CODES: [&str; 15] = [
+        "bad_request",
+        "not_found",
+        "internal",
+        "busy",
+        "snapshot_mismatch",
+        "mount_search_catalog_unavailable",
+        "mount_search_catalog_unsupported",
+        "relationship_origin_index_missing",
+        "refs_exact_path_unavailable",
+        "symbol_location_limit_exceeded",
+        "symbol_details_output_byte_budget_too_small",
+        "response_too_large",
+        "request_too_large",
+        "batch_limit_exceeded",
+        "batch_deadline_exceeded",
+    ];
+    let Some(code) = object.get("code").and_then(Value::as_str) else {
+        return Err(search_internal_error(format!(
+            "backend context error item at search index {index} error.code must be a string"
+        )));
+    };
+    if !ERROR_CODES.contains(&code) {
+        return Err(search_internal_error(format!(
+            "backend context error item at search index {index} error.code is not a known context item error code"
+        )));
+    }
+    let Some(retryable) = object.get("retryable").and_then(Value::as_bool) else {
+        return Err(search_internal_error(format!(
+            "backend context error item at search index {index} error.retryable must be a boolean"
+        )));
+    };
+    let limit = match object.get("limit") {
+        None => None,
+        Some(value) => {
+            let Some(limit_object) = value.as_object() else {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} error.limit must be an object"
+                )));
+            };
+            const LIMIT_FIELDS: [&str; 3] = ["kind", "limit", "used"];
+            if limit_object.len() != LIMIT_FIELDS.len()
+                || !LIMIT_FIELDS
+                    .iter()
+                    .all(|field| limit_object.contains_key(*field))
+            {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} error.limit must contain exactly kind/limit/used"
+                )));
+            }
+            let Some(kind) = limit_object.get("kind").and_then(Value::as_str) else {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} error.limit.kind must be a string"
+                )));
+            };
+            if !matches!(kind, "request_work_bytes" | "response_bytes" | "deadline") {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} error.limit.kind is invalid"
+                )));
+            }
+            let Some(limit_value) = limit_object.get("limit").and_then(Value::as_u64) else {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} error.limit.limit must be a non-negative integer"
+                )));
+            };
+            let Some(used_value) = limit_object.get("used").and_then(Value::as_u64) else {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} error.limit.used must be a non-negative integer"
+                )));
+            };
+            Some((kind, limit_value, used_value))
+        }
+    };
+    match code {
+        "batch_limit_exceeded" => {
+            let Some((kind, _, _)) = limit else {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} batch_limit_exceeded requires error.limit"
+                )));
+            };
+            if retryable {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} batch_limit_exceeded requires retryable=false"
+                )));
+            }
+            if !matches!(kind, "request_work_bytes" | "response_bytes") {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} batch_limit_exceeded limit.kind must be request_work_bytes or response_bytes"
+                )));
+            }
+        }
+        "batch_deadline_exceeded" => {
+            let Some((kind, limit_value, _)) = limit else {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} batch_deadline_exceeded requires error.limit"
+                )));
+            };
+            if !retryable {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} batch_deadline_exceeded requires retryable=true"
+                )));
+            }
+            if kind != "deadline" || limit_value < 1 {
+                return Err(search_internal_error(format!(
+                    "backend context error item at search index {index} batch_deadline_exceeded requires limit.kind=deadline and limit>=1"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Per-request item binding for #312 `openxref_context` search-item response
-/// validation. Only request items of kind=search are checked (narrow adapter:
-/// other item kinds keep their existing protocol validation), but each such
-/// request index must bind to the same response index/kind and either a
-/// structurally valid item-local error with no data or a closed success whose
-/// data matches the request branch exactly: omitted mount requires the strict
-/// legacy eight-field unscoped shape (a returned mount or nine-field shape is
-/// rejected, never upgraded), explicit mount requires the strict nine-field
-/// scoped shape with evaluator-resolved mount byte-equal to the request literal
-/// and snapshot_id equal to the batch pin. The validation never guesses or
-/// echoes mount from hits and never sends a second request.
+/// validation. Search involvement is symmetric: when either the request or
+/// response item at an index is kind=search, both sides must be search with
+/// the same index, and either a structurally valid closed item-local error
+/// with no data or a closed success whose data matches the request branch
+/// exactly: omitted mount requires the strict legacy eight-field unscoped
+/// shape (a returned mount or nine-field shape is rejected, never upgraded),
+/// explicit mount requires the strict nine-field scoped shape with
+/// evaluator-resolved mount byte-equal to the request literal and snapshot_id
+/// equal to the batch pin. Non-search/non-search pairs remain untouched for
+/// existing protocol validation; the validation never guesses or echoes mount
+/// from hits and never sends a second request.
 fn validate_context_search_response_items(
     request_items: &Value,
     response_items: &[Value],
@@ -8873,14 +9016,25 @@ fn validate_context_search_response_items(
         ));
     };
     for (index, request_item) in items.iter().enumerate() {
-        if request_item.get("kind").and_then(Value::as_str) != Some("search") {
+        let request_is_search = request_item.get("kind").and_then(Value::as_str) == Some("search");
+        let response_item = response_items.get(index);
+        let response_is_search = response_item
+            .and_then(|item| item.get("kind"))
+            .and_then(Value::as_str)
+            == Some("search");
+        if !request_is_search && !response_is_search {
             continue;
         }
-        let Some(response_item) = response_items.get(index) else {
+        let Some(response_item) = response_item else {
             return Err(search_internal_error(
                 "backend context response is missing the search item at its request index",
             ));
         };
+        if request_is_search != response_is_search {
+            return Err(search_internal_error(format!(
+                "backend context response items[{index}] search kind does not match the request item"
+            )));
+        }
         let Some(object) = response_item.as_object() else {
             return Err(search_internal_error(format!(
                 "backend context response items[{index}] must be an object"
@@ -8911,11 +9065,12 @@ fn validate_context_search_response_items(
                     "backend context error item at search index {index} must contain exactly index/kind/ok/error"
                 )));
             }
-            if !object.get("error").is_some_and(Value::is_object) {
+            let Some(error_value) = object.get("error") else {
                 return Err(search_internal_error(format!(
-                    "backend context error item at search index {index} error must be an object"
+                    "backend context error item at search index {index} is missing error"
                 )));
-            }
+            };
+            validate_context_search_item_error(error_value, index)?;
             continue;
         }
         if object.len() != 4
