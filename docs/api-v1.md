@@ -639,9 +639,10 @@ viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译�
 
 ## 3. `GET /api/v1/search`
 
-请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`、`mount`（#273）。
-`mount` 缺省时保持未筛选既有路径、响应 shape（8 字段，不回显 scope）、默认
-`limit=100`/`offset=0`、clamp/错误优先级及字节行为完全不变。
+请求：`q`、`limit`（服务端上限 200）、`offset`、`snapshot_id`、`mount`（#273）、
+可选 `scope_evidence`（#309 opt-in 字面值仅 `1`）。未带 `scope_evidence=1`
+时保持既有路径、响应 shape（8 字段，不回显 scope）、默认 `limit=100`/`offset=0`、
+clamp/错误优先级及字节行为完全不变（含 #273 mount-scoped 请求）。
 
 **显式可选 `mount` selector（#273，仅 HTTP）**：
 
@@ -681,9 +682,10 @@ viewer 有可用 grammar（Kotlin 复用 Java fallback）。该字段是编译�
 - 默认 router 与 opt-in retained 固定代 adapter 复用同一
   `V1Search`/`v1_search_in_with_deadline_and_cancel` 与 shared core；retained
   显式 pin 选择对应驻留代后在其捕获内容内按同一 selector 查询，保留读者/lease/
-  队列 ownership、HEAD GET fallback 与 #182 h2c 取消语义。范围仅 HTTP selector：
-  响应 schema 不新增字段，不新增 context item 字段、MCP tool、CLI、
-  query-language `repo:`、远程 federation、部署/GC/全树或权限扩展；#273 本身不新增
+  队列 ownership、HEAD GET fallback 与 #182 h2c 取消语义。未带 #309 opt-in 时
+  范围仅 HTTP selector：响应 schema 不新增字段，不新增 context item 字段、
+  MCP tool、CLI、query-language `repo:`、远程 federation、部署/GC/全树或权限扩展；
+  #273 本身不新增
   Web UI，#275 的 Web 薄接入仅消费既有 `GET /api/v1/workspace` 与本接口，见下方
   #275 小节，不改变本 HTTP 契约。
 
@@ -734,8 +736,10 @@ filter 仍是精确匹配。CLI 和 HTTP 共用同一 evaluator。
 返回：`hits[]`（`path`、`kind`、`text`、`start_line`、`start_character`、
 `end_line`、`end_character`、`start_byte`、`end_byte`、`highlight_start?`、
 `highlight_end?`）、`candidate_files`、`scanned_files`、`full_scan`、
-`truncated`、`complete`、`next_offset`。`mount` 不改变该闭集 8 字段响应
-shape，也不额外回显 scope。
+`truncated`、`complete`、`next_offset`。未带 `scope_evidence=1` 时（包括
+`mount`）不改变该闭集 8 字段响应 shape，也不额外回显 scope；带
+`scope_evidence=1` 时见下方 #309 小节，返回闭集 9 字段并新增由 evaluator
+实际解析得到的 canonical `mount` 证据。
 
 #273 测试与实跑：`crates/xref-server/tests/search_mount_selector.rs`（真实
 Git/.repo 多 mount A/B 固定 SHA、raw `git show` blob/UTF-16 CRLF/non-BMP/
@@ -746,6 +750,64 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
 `tools/test_api_v1_schema.py` 的 `SearchMountHttpSchemaTest` 真实 TCP schema/oracle
 与 OpenAPI 断言；既有 `api_v1`/`retained_http_search`/`context_search`/
 `search_deadline`/h2c cancel/CLI/MCP 回归保持。
+
+### #309 可选响应 scope 证据（`scope_evidence=1`，仅 HTTP）
+
+- **opt-in 字面值与必填条件**：仅当 raw query 含 decoded key `scope_evidence`
+  时进入新分支；该值在一次严格 form/percent/UTF-8 decode 后必须精确等于
+  `1`（`scope_evidence=1` 或 `%31`；空值/`0`/`true`/`null`/`01`/畸形编码/
+  重复 decoded key 含 `%73cope_evidence` 变体均为请求级 400 `bad_request`
+  且在 admission/candidate 读取前拒绝）。opt-in 分支使用闭集严格 query
+  whitelist：`q`/`snapshot_id`/`limit`/`offset`/`mount`/`scope_evidence`，
+  未知 query 参数与重复 decoded known key 在该分支为 400；未带 opt-in 的
+  旧请求（unscoped、#273 mount-only、#275 Web）保持原未知/畸形 query 政策、
+  8 字段响应逐字段与字节行为完全不变。
+- **必填与错误优先级**：必须同时提供显式非空 exact `snapshot_id` 与显式
+  非空 `mount`。顺序：strict query 结构校验（上述 400）→ 显式 pin 缺失/空
+  400 → 非空但不精确匹配 pin（含 padded/`CURRENT`/旧代）409
+  `snapshot_mismatch`（优先于 missing mount/selector 语义）→ missing/empty
+  mount 400 → #273 原 selector/catalog/selection 错误（空/非规范 400、未知/
+  未选中 404、legacy/unavailable 或 unsupported catalog 409）→ q/limit/offset
+  既有语义。HTTP fail 路径（400/404/409/504/500）绝不返回成功 scope 证据或
+  伪造 `mount`。
+- **响应闭集 9 字段**：成功 200 使用新闭集
+  `docs/api/schemas/search-scope-response.schema.json`：原 8 字段
+  `snapshot_id/hits/next_offset/complete/truncated/candidate_files/scanned_files/
+  full_scan` 语义与数值与同 pin/同 mount 非 opt-in 响应逐字段相等，仅新增
+  `mount`（evaluator-resolved canonical mount literal：由 #272
+  `search_in_mount_with_checkpoint_and_budget_and_scope` 返回的 validated
+  catalog slot 原字面值，不是 HTTP 外层 echo 请求参数）。**空命中**
+  （`hits=[]`）、`complete=false`/`truncated=true`/`next_offset` 后续页、
+  literal 短查询 full scan、regex、无 finite candidate 等所有成功 200 都
+  带 `mount`；scope K 被其他 mount 占满 global top-K 时 scoped 结果仍按
+  mount 候选返回真实 K 并带证据。不做 post-filter、第二遍扫描、按 hits 推测
+  scope、额外源码读取或本地预算重算；成功响应实测 work/counter 仍来自同一
+  evaluator，不新增 response `work` 字段。
+- **旧响应与新验证器**：旧 8 字段 `search-response.schema.json` 保持原闭集
+  不变且继续验证旧/未 opt-in 响应；新 scoped validator 必须拒绝旧响应（正常
+  命中、空命中、错 mount、缺字段等均失败），旧 strict validator 也拒绝带
+  `mount` 的新 scoped 响应；schema 通过本身不证明 scope 生效，必须结合真实
+  evaluator 应用、逐字段 projection parity、raw Git blob/SQLite/UTF-16 oracle
+  与 #273 错误矩阵。真实旧 binary 无法由安全脱敏当前历史提供时，交付使用
+  实际旧 shape 响应 fixture 明示该负控（不假称旧 binary 实测）。
+- **范围/回归**：仅既有 `GET /api/v1/search` 的 opt-in HTTP 响应证据；不新增
+  endpoint/capability 位/feature/limit、不改 #273 默认/未 opt-in/Web
+  (#275)/context/MCP/CLI/索引格式/权限；默认与 retained 固定代 router 共用
+  同一 `V1Search`/`v1_search_in_with_deadline_and_cancel` 与 shared core，
+  保留 admission/queue/lease/HEAD GET fallback/#182 h2c cancel/deadline 504。
+- **测试**：`crates/xref-index/tests/mount_owned_search.rs` 新增
+  `evaluator_resolved_scope_returns_canonical_mount_without_extra_work`（新库
+  方法返回 resolved scope 的 canonical mount，outcome/error 与既有方法一致）；
+  `crates/xref-server/tests/search_mount_selector.rs` 新增
+  `scope_evidence_opt_in_real_tcp_default_retained_schema_pages_errors_and_deadline`
+  （真实 Git A/B `.repo` 多 mount/Unicode/+/%/nested/sibling、默认+retained
+  TCP 对拍、旧 8 字段相等、空命中/后续页/regex/full scan/global top-K 负控、
+  strict query/重复 decoded key/缺 mount/pin/错 pin 优先/unknown/unselected/
+  legacy catalog 错误矩阵、zero deadline 504 无证据、HEAD GET fallback）；
+  `tools/test_api_v1_schema.py` 新增 `SearchScopeEvidenceSchemaContractTest`、
+  `check_search_scope_data_semantics` 与 `SearchMountHttpSchemaTest` 真实 TCP
+  opt-in oracle/pages/错误/旧响应负控；`docs/api/openapi-v1.yaml`、
+  `docs/api/schema-contract.md`、本文件与 `docs/mount-owned-search.md` 同步。
 
 ### #275 Web 全文搜索显式 mount selector（薄 UI 接入，仅 Full 模式）
 

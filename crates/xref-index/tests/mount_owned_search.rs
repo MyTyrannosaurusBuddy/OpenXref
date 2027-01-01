@@ -1039,6 +1039,125 @@ impl SearchReadBudget for SpyBudget {
 }
 
 #[test]
+fn evaluator_resolved_scope_returns_canonical_mount_without_extra_work() {
+    let fx = fixture();
+    let searcher = fx.searcher();
+    let query = parse_query("case:yes shared_needle");
+    for mount in [MOUNT_UNICODE, MOUNT_NESTED, MOUNT_PARENT] {
+        let mut scoped_budget = SpyBudget::default();
+        let (outcome, resolved_mount) = searcher
+            .search_in_mount_with_checkpoint_and_budget_and_scope(
+                mount,
+                &query,
+                100,
+                &mut || false,
+                Some(&mut scoped_budget),
+            )
+            .unwrap();
+        assert_eq!(resolved_mount, mount);
+        let mut baseline_budget = SpyBudget::default();
+        let baseline = searcher
+            .search_in_mount_with_checkpoint_and_budget(
+                mount,
+                &query,
+                100,
+                &mut || false,
+                Some(&mut baseline_budget),
+            )
+            .unwrap();
+        assert_eq!(outcome, baseline, "{mount}");
+        assert_eq!(
+            scoped_budget.before_lengths, baseline_budget.before_lengths,
+            "{mount}: content-read admission count/work must match"
+        );
+        assert_eq!(
+            scoped_budget.after_bytes, baseline_budget.after_bytes,
+            "{mount}: charged bytes/work must match"
+        );
+    }
+
+    // Budget rejection and deadline errors keep the exact same error/work
+    // behavior; returning the resolved scope string adds no read or scan.
+    let mut reject_scoped = SpyBudget {
+        reject_before: Some(0),
+        ..Default::default()
+    };
+    let mut reject_baseline = SpyBudget {
+        reject_before: Some(0),
+        ..Default::default()
+    };
+    let scoped_error = searcher
+        .search_in_mount_with_checkpoint_and_budget_and_scope(
+            MOUNT_UNICODE,
+            &query,
+            100,
+            &mut || false,
+            Some(&mut reject_scoped),
+        )
+        .unwrap_err();
+    let baseline_error = searcher
+        .search_in_mount_with_checkpoint_and_budget(
+            MOUNT_UNICODE,
+            &query,
+            100,
+            &mut || false,
+            Some(&mut reject_baseline),
+        )
+        .unwrap_err();
+    assert_eq!(scoped_error, baseline_error);
+    assert_eq!(reject_scoped.before_lengths, reject_baseline.before_lengths);
+    assert_eq!(reject_scoped.after_bytes, reject_baseline.after_bytes);
+    assert!(reject_scoped.after_bytes.is_empty());
+
+    let mut untouched_scoped = SpyBudget::default();
+    let mut untouched_baseline = SpyBudget::default();
+    let scoped_deadline = searcher
+        .search_in_mount_with_checkpoint_and_budget_and_scope(
+            MOUNT_UNICODE,
+            &query,
+            100,
+            &mut || true,
+            Some(&mut untouched_scoped),
+        )
+        .unwrap_err();
+    let baseline_deadline = searcher
+        .search_in_mount_with_checkpoint_and_budget(
+            MOUNT_UNICODE,
+            &query,
+            100,
+            &mut || true,
+            Some(&mut untouched_baseline),
+        )
+        .unwrap_err();
+    assert_eq!(scoped_deadline, baseline_deadline);
+    assert_eq!(
+        untouched_scoped.before_lengths,
+        untouched_baseline.before_lengths
+    );
+    assert_eq!(untouched_scoped.after_bytes, untouched_baseline.after_bytes);
+    assert!(untouched_scoped.before_lengths.is_empty());
+    assert!(untouched_scoped.after_bytes.is_empty());
+
+    for bad in ["", "missing", "a/", "A"] {
+        let err = searcher
+            .search_in_mount_with_checkpoint_and_budget_and_scope(
+                bad,
+                &query,
+                100,
+                &mut || false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            searcher
+                .search_in_mount_with_checkpoint_and_budget(bad, &query, 100, &mut || false, None,)
+                .unwrap_err()
+        );
+    }
+}
+
+#[test]
 fn deadline_and_budget_only_expose_owned_candidates_and_reads() {
     let fx = fixture();
     let searcher = fx.searcher();

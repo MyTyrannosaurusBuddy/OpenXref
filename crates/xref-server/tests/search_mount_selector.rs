@@ -724,6 +724,33 @@ fn assert_search_shape(body: &Value) {
     }
 }
 
+fn assert_scope_search_shape(body: &Value, expected_mount: &str) {
+    let object = body
+        .as_object()
+        .unwrap_or_else(|| panic!("not object: {body}"));
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "candidate_files",
+            "complete",
+            "full_scan",
+            "hits",
+            "mount",
+            "next_offset",
+            "scanned_files",
+            "snapshot_id",
+            "truncated"
+        ],
+        "{body}"
+    );
+    assert_eq!(body["mount"], expected_mount, "{body}");
+    let mut old_eight = object.clone();
+    old_eight.remove("mount");
+    assert_search_shape(&Value::Object(old_eight));
+}
+
 async fn start_router(app: Router) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1754,4 +1781,563 @@ async fn retained_http_mount_selector_old_generation_pin_parity_errors_and_deadl
     stop_router(zero_server).await;
     stop_router(default_a).await;
     stop_router(default_b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_evidence_opt_in_real_tcp_default_retained_schema_pages_errors_and_deadline() {
+    let mut fx = fixture();
+    let commit_b = fx.advance_target_to_b();
+    assert_eq!(commit_b, TARGET_B_SHA);
+    let gen_a = fx.generation_a.clone();
+    let gen_b = fx.generation_b.clone().unwrap();
+    let blobs_b = fx.blobs(&gen_b);
+    let oracle_b = oracle_literal_hits(&blobs_b, "shared_needle", false, |path| {
+        owner_from_fixture_catalog(path) == Some(MOUNT_UNICODE)
+    });
+    let oracle_b_cs = oracle_literal_hits(&blobs_b, "shared_needle", true, |path| {
+        owner_from_fixture_catalog(path) == Some(MOUNT_UNICODE)
+    });
+
+    // Untracked live content written after the fixed B index build must never
+    // leak into either old or opt-in scoped fixed-snapshot results.
+    write(
+        &fx.mount_dir(MOUNT_UNICODE),
+        "src/dirty_scope_only.txt",
+        "dirty_scope_only shared_needle\n",
+    );
+    // Malformed/unsupported catalog copy for the #309 error matrix. Prepared
+    // before any router opens the fixture index.
+    let unsupported_scope_idx = fx.base.path().join("index-scope-unsupported");
+    copy_dir_all(&fx.idx, &unsupported_scope_idx);
+    let unsupported_manifest_path = unsupported_scope_idx
+        .join("generations")
+        .join(&gen_b)
+        .join("manifest.json");
+    let mut unsupported_manifest: Value =
+        serde_json::from_slice(&fs::read(&unsupported_manifest_path).unwrap()).unwrap();
+    unsupported_manifest["workspace_repositories"]["unexpected_internal_field"] = Value::from(true);
+    fs::write(
+        &unsupported_manifest_path,
+        serde_json::to_vec_pretty(&unsupported_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let service = RetainedService::new(
+        &fx.idx,
+        &fx.root,
+        service_options(2, 4, Duration::from_secs(2)),
+    )
+    .unwrap();
+    drop(service.initialize_default(&gen_a).unwrap());
+    drop(service.pin_generation(&gen_b).unwrap());
+    service.switch_default(&gen_a, &gen_b).unwrap();
+    let (retained_port, retained_server) = start_router(
+        retained_file_xref_history_refs_blame_search_router(Arc::clone(&service)),
+    )
+    .await;
+    let (retained_zero_port, retained_zero_server) = start_router(
+        retained_file_xref_history_refs_blame_search_router_with_deadline(
+            Arc::clone(&service),
+            Duration::ZERO,
+        ),
+    )
+    .await;
+    let (port_b, server_b) = start_default_router(&fx.idx, &gen_b, None).await;
+    let (zero_port, zero_server) =
+        start_default_router(&fx.idx, &gen_b, Some(Duration::ZERO)).await;
+
+    let with_scope = |base: &str| format!("{base}&scope_evidence=1");
+    let old_url = search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "shared_needle",
+        Some(3),
+        Some(0),
+    );
+    let scope_url = with_scope(&old_url);
+    let (status, _headers, old_page, _) = http_json(port_b, "GET", &old_url).await;
+    assert_eq!(status, 200, "{old_page}");
+    assert_search_shape(&old_page);
+    let (status, headers, scoped_page, raw_scoped) = http_json(port_b, "GET", &scope_url).await;
+    assert_eq!(status, 200, "{scoped_page}");
+    assert_scope_search_shape(&scoped_page, MOUNT_UNICODE);
+    assert_eq!(scoped_page["snapshot_id"], gen_b);
+    assert_eq!(scoped_page["hits"], json!(oracle_b[..3]));
+    assert_eq!(scoped_page["truncated"], true);
+    assert_eq!(scoped_page["complete"], false);
+    assert_eq!(scoped_page["next_offset"], 3);
+    let mut old_eight = scoped_page.as_object().unwrap().clone();
+    old_eight.remove("mount");
+    assert_eq!(Value::Object(old_eight), old_page);
+    assert_eq!(
+        header_value(&headers, "content-length"),
+        Some(raw_scoped.len().to_string().as_str())
+    );
+    assert_eq!(
+        header_value(&headers, "content-type"),
+        Some("application/json")
+    );
+
+    // Retained router shares exact scoped response bytes and HEAD GET fallback.
+    let (status, _, retained_scoped, retained_raw) =
+        http_json(retained_port, "GET", &scope_url).await;
+    assert_eq!(status, 200, "{retained_scoped}");
+    assert_eq!(retained_scoped, scoped_page);
+    assert_eq!(retained_raw, raw_scoped);
+    let (head_status, head_headers, head_body) = http_raw(retained_port, "HEAD", &scope_url).await;
+    assert_eq!(head_status, 200);
+    assert!(head_body.is_empty());
+    assert_eq!(
+        header_value(&head_headers, "content-length"),
+        Some(raw_scoped.len().to_string().as_str())
+    );
+
+    // Retained fixed-generation router applies the same #309 opt-in strict
+    // query, pin, selector and catalog errors with no fabricated evidence.
+    let retained_base = search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "shared_needle",
+        None,
+        None,
+    );
+    for (query_suffix, expected_status, expected_code) in [
+        ("scope_evidence=0", 400, "bad_request"),
+        ("scope_evidence=1&scope_evidence=1", 400, "bad_request"),
+        ("scope_evidence=1&%73cope_evidence=1", 400, "bad_request"),
+        ("scope_evidence=1&foo=bar", 400, "bad_request"),
+        ("scope_evidence=1&snapshot_id=wrong", 400, "bad_request"),
+    ] {
+        let (status, _, error, _) = http_json(
+            retained_port,
+            "GET",
+            &format!("{retained_base}&{query_suffix}"),
+        )
+        .await;
+        assert_error_envelope(status, &error, expected_status, expected_code);
+        assert!(error.get("mount").is_none(), "{query_suffix}: {error}");
+        assert_safe_error(
+            &error,
+            &[
+                &fx.root.to_string_lossy(),
+                &fx.idx.to_string_lossy(),
+                "workspace_repositories",
+            ],
+        );
+    }
+    for (uri, expected_status, expected_code) in [
+        (
+            "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&scope_evidence=1"
+                .to_string(),
+            409,
+            "snapshot_mismatch",
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1",
+                query_encode(&gen_b),
+                query_encode("a/")
+            ),
+            400,
+            "bad_request",
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+        ),
+    ] {
+        let (status, _, error, _) = http_json(retained_port, "GET", &uri).await;
+        assert_error_envelope(status, &error, expected_status, expected_code);
+        assert!(error.get("mount").is_none(), "{uri}: {error}");
+        assert_safe_error(
+            &error,
+            &[
+                &fx.root.to_string_lossy(),
+                &fx.idx.to_string_lossy(),
+                "workspace_repositories",
+            ],
+        );
+    }
+
+    // Every mount returns the exact evaluator-resolved canonical literal in
+    // mount, including nested/sibling/Unicode/+/% mounts, and old 8 fields
+    // are field-equal to the same non-opt-in request.
+    for mount in ALL_MOUNTS {
+        let url =
+            search_url_with_mount(Some(mount), Some(&gen_b), "shared_needle", Some(100), None);
+        let (status, _, old, _) = http_json(port_b, "GET", &url).await;
+        assert_eq!(status, 200, "{mount}: {old}");
+        assert_search_shape(&old);
+        let (status, _, scoped, _) = http_json(port_b, "GET", &with_scope(&url)).await;
+        assert_eq!(status, 200, "{mount}: {scoped}");
+        assert_scope_search_shape(&scoped, mount);
+        let mut old_eight = scoped.as_object().unwrap().clone();
+        old_eight.remove("mount");
+        assert_eq!(Value::Object(old_eight), old, "{mount}");
+        for hit in scoped["hits"].as_array().unwrap() {
+            assert_eq!(
+                owner_from_fixture_catalog(hit["path"].as_str().unwrap()),
+                Some(mount)
+            );
+        }
+    }
+
+    // Once-decoded opt-in value/key variants (`%31`, `%73cope_evidence`) are
+    // accepted, and empty hits / complete=false / subsequent pages all carry
+    // the scope evidence.
+    let encoded_key = format!(
+        "/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&%73cope_evidence=%31",
+        query_encode(&gen_b),
+        query_encode(MOUNT_UNICODE)
+    );
+    let (status, _, encoded_scoped, _) = http_json(port_b, "GET", &encoded_key).await;
+    assert_eq!(status, 200, "{encoded_scoped}");
+    assert_scope_search_shape(&encoded_scoped, MOUNT_UNICODE);
+    let no_hit_old = search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "case:yes no_such_mount_needle_xyz",
+        Some(10),
+        None,
+    );
+    let (status, _, no_hit_old_payload, _) = http_json(port_b, "GET", &no_hit_old).await;
+    assert_eq!(status, 200, "{no_hit_old_payload}");
+    let (status, _, no_hit_scoped, _) = http_json(port_b, "GET", &with_scope(&no_hit_old)).await;
+    assert_eq!(status, 200, "{no_hit_scoped}");
+    assert_scope_search_shape(&no_hit_scoped, MOUNT_UNICODE);
+    assert_eq!(no_hit_scoped["hits"], json!([]));
+    assert_eq!(no_hit_scoped["complete"], true);
+    let mut no_hit_eight = no_hit_scoped.as_object().unwrap().clone();
+    no_hit_eight.remove("mount");
+    assert_eq!(Value::Object(no_hit_eight), no_hit_old_payload);
+
+    let short_old = search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "case:yes qz",
+        Some(10),
+        None,
+    );
+    let (status, _, short_old_payload, _) = http_json(port_b, "GET", &short_old).await;
+    assert_eq!(status, 200, "{short_old_payload}");
+    let (status, _, short_scoped, _) = http_json(port_b, "GET", &with_scope(&short_old)).await;
+    assert_eq!(status, 200, "{short_scoped}");
+    assert_scope_search_shape(&short_scoped, MOUNT_UNICODE);
+    assert_eq!(short_scoped["full_scan"], true);
+    assert_eq!(short_scoped["hits"], json!([]));
+    let mut short_eight = short_scoped.as_object().unwrap().clone();
+    short_eight.remove("mount");
+    assert_eq!(Value::Object(short_eight), short_old_payload);
+
+    // Dirty/untracked live content written after the fixed B snapshot must
+    // still return a 200 with evaluator scope evidence and empty hits.
+    let dirty_old = search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "dirty_scope_only",
+        Some(10),
+        None,
+    );
+    let (status, _, dirty_old_payload, _) = http_json(port_b, "GET", &dirty_old).await;
+    assert_eq!(status, 200, "{dirty_old_payload}");
+    assert_search_shape(&dirty_old_payload);
+    assert_eq!(dirty_old_payload["hits"], json!([]));
+    let (status, _, dirty_scoped, _) = http_json(port_b, "GET", &with_scope(&dirty_old)).await;
+    assert_eq!(status, 200, "{dirty_scoped}");
+    assert_scope_search_shape(&dirty_scoped, MOUNT_UNICODE);
+    assert_eq!(dirty_scoped["hits"], json!([]));
+    let mut dirty_eight = dirty_scoped.as_object().unwrap().clone();
+    dirty_eight.remove("mount");
+    assert_eq!(Value::Object(dirty_eight), dirty_old_payload);
+
+    let regex_q = "case:yes /shared_needle_epsilon/";
+    let regex_old =
+        search_url_with_mount(Some(MOUNT_UNICODE), Some(&gen_b), regex_q, Some(100), None);
+    let (status, _, regex_old_payload, _) = http_json(port_b, "GET", &regex_old).await;
+    assert_eq!(status, 200, "{regex_old_payload}");
+    let (status, _, regex_scoped, _) = http_json(port_b, "GET", &with_scope(&regex_old)).await;
+    assert_eq!(status, 200, "{regex_scoped}");
+    assert_scope_search_shape(&regex_scoped, MOUNT_UNICODE);
+    assert!(!regex_scoped["hits"].as_array().unwrap().is_empty());
+    let mut regex_eight = regex_scoped.as_object().unwrap().clone();
+    regex_eight.remove("mount");
+    assert_eq!(Value::Object(regex_eight), regex_old_payload);
+
+    let page2_old = search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "shared_needle",
+        Some(3),
+        Some(3),
+    );
+    let (status, _, page2_old_payload, _) = http_json(port_b, "GET", &page2_old).await;
+    assert_eq!(status, 200, "{page2_old_payload}");
+    let (status, _, page2_scoped, _) = http_json(port_b, "GET", &with_scope(&page2_old)).await;
+    assert_eq!(status, 200, "{page2_scoped}");
+    assert_scope_search_shape(&page2_scoped, MOUNT_UNICODE);
+    assert_eq!(page2_scoped["hits"], json!(oracle_b[3..6]));
+    assert_eq!(page2_scoped["next_offset"], 6);
+    assert_eq!(page2_scoped["complete"], false);
+    let mut page2_eight = page2_scoped.as_object().unwrap().clone();
+    page2_eight.remove("mount");
+    assert_eq!(Value::Object(page2_eight), page2_old_payload);
+
+    // Scoped K vs global K filled by another mount; opt-in evidence present.
+    let global_k =
+        search_url_with_mount(None, Some(&gen_b), "case:yes shared_needle", Some(3), None);
+    let (status, _, global_top, _) = http_json(port_b, "GET", &global_k).await;
+    assert_eq!(status, 200, "{global_top}");
+    assert!(global_top["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|hit| hit["path"] == "a/src/same.c"));
+    let scoped_k = with_scope(&search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "case:yes shared_needle",
+        Some(3),
+        None,
+    ));
+    let (status, _, scoped_k_payload, _) = http_json(port_b, "GET", &scoped_k).await;
+    assert_eq!(status, 200, "{scoped_k_payload}");
+    assert_scope_search_shape(&scoped_k_payload, MOUNT_UNICODE);
+    assert_eq!(scoped_k_payload["hits"], json!(oracle_b_cs[..3]));
+    assert_eq!(scoped_k_payload["truncated"], true);
+    assert_eq!(scoped_k_payload["next_offset"], 3);
+
+    // Old requests omitting opt-in (including unknown query parameters on old
+    // branches) keep exact old behavior and never gain mount.
+    let old_unknown = format!(
+        "/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&foo=bar",
+        query_encode(&gen_b),
+        query_encode(MOUNT_UNICODE)
+    );
+    let (status, _, old_unknown_payload, _) = http_json(port_b, "GET", &old_unknown).await;
+    assert_eq!(status, 200, "{old_unknown_payload}");
+    assert_search_shape(&old_unknown_payload);
+    assert!(old_unknown_payload.get("mount").is_none());
+
+    // Opt-in structural/error matrix: strict one-decode/closed query shape,
+    // missing/empty mount/pin, duplicate decoded keys, malformed values and
+    // unknown params are 400 before admission/candidate reads; pin mismatch
+    // keeps #273 priority; unknown/invalid mount keeps safe typed errors.
+    let valid_mount = query_encode(MOUNT_UNICODE);
+    let error_urls: Vec<(String, u16, &str)> = vec![
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=0", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=true", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=null", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=01", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=%ZZ", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=%FF", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1&scope_evidence=1", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&%73cope_evidence=1&scope_evidence=1", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1&foo=bar", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1", query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&snapshot_id={}&mount={}&scope_evidence=1", query_encode(&gen_b), query_encode(&gen_b), valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&mount={}&scope_evidence=1", query_encode(&gen_b), valid_mount, valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&scope_evidence=1", query_encode(&gen_b)), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount=&scope_evidence=1", query_encode(&gen_b)), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&mount={}&scope_evidence=1", valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id=&mount={}&scope_evidence=1", valid_mount), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1", query_encode(&gen_a), valid_mount), 409, "snapshot_mismatch"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id=wrong&mount={}&scope_evidence=0", valid_mount), 400, "bad_request"),
+        ("/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&scope_evidence=true".to_string(), 400, "bad_request"),
+        ("/api/v1/search?q=shared_needle&snapshot_id=wrong&scope_evidence=1".to_string(), 409, "snapshot_mismatch"),
+        ("/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&scope_evidence=1".to_string(), 409, "snapshot_mismatch"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1", query_encode(&format!(" {gen_b} ")), valid_mount), 409, "snapshot_mismatch"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount=a%2F&scope_evidence=1", query_encode(&gen_b)), 400, "bad_request"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&scope_evidence=1", query_encode(&gen_b)), 404, "not_found"),
+        (format!("/api/v1/search?q=shared_needle&snapshot_id={}&mount=shared%2Fproject&scope_evidence=1", query_encode(&gen_b)), 404, "not_found"),
+        ("/api/v1/search?q=shared_needle&snapshot_id=x&scope_evidence=1&%ZZ=1".to_string(), 400, "bad_request"),
+    ];
+    for (uri, expected_status, expected_code) in error_urls {
+        let (status, _, error, _) = http_json(port_b, "GET", &uri).await;
+        assert_error_envelope(status, &error, expected_status, expected_code);
+        assert!(error.get("mount").is_none(), "{uri}: {error}");
+        assert_safe_error(
+            &error,
+            &[
+                &fx.root.to_string_lossy(),
+                &fx.idx.to_string_lossy(),
+                "workspace_repositories",
+            ],
+        );
+    }
+    for mount in ["a/", "./a", "a//tools", "a/../b", "/a", "a\\tools", "a:b"] {
+        let uri = format!(
+            "/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1",
+            query_encode(&gen_b),
+            query_encode(mount)
+        );
+        let (status, _, error, _) = http_json(port_b, "GET", &uri).await;
+        assert_error_envelope(status, &error, 400, "bad_request");
+        assert_eq!(
+            error["error"],
+            "mount selector must be a non-empty normalized workspace-relative mount identity"
+        );
+        assert!(error.get("mount").is_none());
+        assert_safe_error(
+            &error,
+            &[
+                &fx.root.to_string_lossy(),
+                &fx.idx.to_string_lossy(),
+                "workspace_repositories",
+            ],
+        );
+    }
+    for mount in ["A", "a ", "a/src/same.c", "shared/project"] {
+        let uri = format!(
+            "/api/v1/search?q=shared_needle&snapshot_id={}&mount={}&scope_evidence=1",
+            query_encode(&gen_b),
+            query_encode(mount)
+        );
+        let (status, _, error, _) = http_json(port_b, "GET", &uri).await;
+        assert_error_envelope(status, &error, 404, "not_found");
+        assert!(error.get("mount").is_none());
+        assert_safe_error(
+            &error,
+            &[
+                &fx.root.to_string_lossy(),
+                &fx.idx.to_string_lossy(),
+                "workspace_repositories",
+            ],
+        );
+    }
+
+    // Zero deadline: valid opt-in maps typed 504 without scope evidence;
+    // structural missing-mount error wins over deadline; wrong pin keeps 409.
+    let (status, _, error, _) = http_json(zero_port, "GET", &scope_url).await;
+    assert_error_envelope(status, &error, 504, "search_deadline_exceeded");
+    assert!(error.get("mount").is_none());
+    let missing_mount_zero = format!(
+        "/api/v1/search?q=shared_needle&snapshot_id={}&scope_evidence=1",
+        query_encode(&gen_b)
+    );
+    let (status, _, error, _) = http_json(zero_port, "GET", &missing_mount_zero).await;
+    assert_error_envelope(status, &error, 400, "bad_request");
+    let (status, _, error, _) = http_json(
+        zero_port,
+        "GET",
+        &format!(
+            "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount={}&scope_evidence=1",
+            valid_mount
+        ),
+    )
+    .await;
+    assert_error_envelope(status, &error, 409, "snapshot_mismatch");
+    let (status, _, error, _) = http_json(retained_zero_port, "GET", &scope_url).await;
+    assert_error_envelope(status, &error, 504, "search_deadline_exceeded");
+    assert!(error.get("mount").is_none());
+
+    // Subset snapshot: selected mount works with evidence, unselected mount is
+    // 404 not_found under opt-in; unscoped old behavior unchanged.
+    stop_router(server_b).await;
+    stop_router(zero_server).await;
+    stop_router(retained_server).await;
+    stop_router(retained_zero_server).await;
+
+    // Malformed/unsupported catalog: typed safe 409 under opt-in, no evidence,
+    // old unscoped search still returns the exact eight-field shape.
+    let (unsupported_scope_port, unsupported_scope_server) =
+        start_default_router(&unsupported_scope_idx, &gen_b, None).await;
+    let unsupported_scope_uri = with_scope(&search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "shared_needle",
+        None,
+        None,
+    ));
+    let (status, _, error, _) =
+        http_json(unsupported_scope_port, "GET", &unsupported_scope_uri).await;
+    assert_error_envelope(status, &error, 409, "mount_search_catalog_unsupported");
+    assert!(error.get("mount").is_none());
+    assert_safe_error(
+        &error,
+        &[
+            &unsupported_scope_idx.to_string_lossy(),
+            "workspace_repositories",
+            "unexpected_internal_field",
+        ],
+    );
+    let (status, _, old_unsupported, _) = http_json(
+        unsupported_scope_port,
+        "GET",
+        &search_url_with_mount(None, Some(&gen_b), "shared_needle", None, None),
+    )
+    .await;
+    assert_eq!(status, 200, "{old_unsupported}");
+    assert_search_shape(&old_unsupported);
+    assert!(old_unsupported.get("mount").is_none());
+    stop_router(unsupported_scope_server).await;
+
+    let subset_idx = fx.base.path().join("index-scope-subset");
+    let mut opts = IndexOptions::new(&fx.root, &subset_idx);
+    opts.selected_mounts = Some(vec![MOUNT_NESTED.to_string(), MOUNT_UNICODE.to_string()]);
+    let subset_report = build_index(&opts).unwrap();
+    let subset_gen = subset_report.generation.clone();
+    let (subset_port, subset_server) = start_default_router(&subset_idx, &subset_gen, None).await;
+    let nested_url = with_scope(&search_url_with_mount(
+        Some(MOUNT_NESTED),
+        Some(&subset_gen),
+        "shared_needle",
+        Some(10),
+        None,
+    ));
+    let (status, _, nested_payload, _) = http_json(subset_port, "GET", &nested_url).await;
+    assert_eq!(status, 200, "{nested_payload}");
+    assert_scope_search_shape(&nested_payload, MOUNT_NESTED);
+    let unselected_url = with_scope(&search_url_with_mount(
+        Some(MOUNT_PARENT),
+        Some(&subset_gen),
+        "shared_needle",
+        None,
+        None,
+    ));
+    let (status, _, error, _) = http_json(subset_port, "GET", &unselected_url).await;
+    assert_error_envelope(status, &error, 404, "not_found");
+    assert_safe_error(
+        &error,
+        &[&subset_idx.to_string_lossy(), "workspace_repositories"],
+    );
+    stop_router(subset_server).await;
+
+    // Legacy plain single-repo snapshot: opt-in mount error 409 unavailable,
+    // unscoped old search still returns old eight-field shape.
+    let plain_root = fx.base.path().join("plain-scope-root");
+    let plain_idx = fx.base.path().join("plain-scope-index");
+    write(
+        &plain_root,
+        "src/main.c",
+        "int plain_scope_helper(void) { return 1; }\n",
+    );
+    let plain_report = build_index(&IndexOptions::new(&plain_root, &plain_idx)).unwrap();
+    let plain_gen = plain_report.generation.clone();
+    let (plain_port, plain_server) = start_default_router(&plain_idx, &plain_gen, None).await;
+    let plain_opt = format!(
+        "/api/v1/search?q=plain_scope_helper&snapshot_id={}&mount=src&scope_evidence=1",
+        query_encode(&plain_gen)
+    );
+    let (status, _, error, _) = http_json(plain_port, "GET", &plain_opt).await;
+    assert_error_envelope(status, &error, 409, "mount_search_catalog_unavailable");
+    assert!(error.get("mount").is_none());
+    let plain_old = search_url_with_mount(None, Some(&plain_gen), "plain_scope_helper", None, None);
+    let (status, _, old_payload, _) = http_json(plain_port, "GET", &plain_old).await;
+    assert_eq!(status, 200, "{old_payload}");
+    assert_search_shape(&old_payload);
+    assert!(old_payload.get("mount").is_none());
+    stop_router(plain_server).await;
 }

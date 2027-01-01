@@ -81,6 +81,7 @@ SCHEMA_REGISTRY = Registry().with_resources(
 SCHEMAS = {
     "error": load_schema("error.schema.json"),
     "search": load_schema("search-response.schema.json"),
+    "search_scope": load_schema("search-scope-response.schema.json"),
     "search_ast": load_schema("search-ast-response.schema.json"),
     "file": load_schema("file-response.schema.json"),
     "file_find": load_schema("file-find-response.schema.json"),
@@ -1677,26 +1678,71 @@ class ApiSchemaTest(unittest.TestCase):
             "unchanged (no scope echo)",
         ):
             self.assertIn(needle, mount_desc, needle)
+        self.assertIn("scope_evidence", search_params)
+        self.assertEqual(
+            search_params["scope_evidence"]["schema"], {"type": "string", "enum": ["1"]}
+        )
+        self.assertIs(search_params["scope_evidence"].get("required", False), False)
+        scope_desc = " ".join(search_params["scope_evidence"]["description"].split())
+        for needle in (
+            "scope_evidence=1",
+            "nine-field",
+            "search-scope-response.schema.json",
+            "evaluator-resolved",
+            "canonical",
+            "empty hits",
+            "complete=false",
+            "400 bad_request",
+            "wrong pin 409",
+            "Omitting scope_evidence",
+        ):
+            self.assertIn(needle, scope_desc, needle)
         search_return = search_op["responses"]["200"]["content"]["application/json"][
             "schema"
-        ]["$ref"]
-        self.assertEqual(search_return, "./schemas/search-response.schema.json")
+        ]
         self.assertEqual(
-            set(SCHEMAS["search"]["required"]),
-            {
-                "snapshot_id",
-                "hits",
-                "next_offset",
-                "complete",
-                "truncated",
-                "candidate_files",
-                "scanned_files",
-                "full_scan",
-            },
+            [branch["$ref"] for branch in search_return["oneOf"]],
+            [
+                "./schemas/search-response.schema.json",
+                "./schemas/search-scope-response.schema.json",
+            ],
         )
+        old_search_fields = {
+            "snapshot_id",
+            "hits",
+            "next_offset",
+            "complete",
+            "truncated",
+            "candidate_files",
+            "scanned_files",
+            "full_scan",
+        }
+        self.assertEqual(set(SCHEMAS["search"]["required"]), old_search_fields)
+        self.assertEqual(set(SCHEMAS["search"]["properties"]), old_search_fields)
         self.assertIs(SCHEMAS["search"]["additionalProperties"], False)
         self.assertNotIn("mount", SCHEMAS["search"]["properties"])
         self.assertNotIn("scope", SCHEMAS["search"]["properties"])
+        scoped_search_fields = old_search_fields | {"mount"}
+        self.assertEqual(
+            set(SCHEMAS["search_scope"]["required"]), scoped_search_fields
+        )
+        self.assertEqual(
+            set(SCHEMAS["search_scope"]["properties"]), scoped_search_fields
+        )
+        self.assertIs(SCHEMAS["search_scope"]["additionalProperties"], False)
+        scope_mount_schema = SCHEMAS["search_scope"]["properties"]["mount"]
+        basename_mount_schema = SCHEMAS["file_basename_mount"]["properties"]["mount"]
+        for key in ("type", "minLength", "maxLength", "pattern"):
+            self.assertEqual(scope_mount_schema[key], basename_mount_schema[key], key)
+        for field in old_search_fields:
+            self.assertEqual(
+                SCHEMAS["search_scope"]["properties"][field],
+                SCHEMAS["search"]["properties"][field],
+                field,
+            )
+        self.assertEqual(
+            SCHEMAS["search_scope"]["$defs"], SCHEMAS["search"]["$defs"]
+        )
         self.assertEqual(
             search_op["responses"]["404"]["content"]["application/json"]["schema"]
             ["allOf"][1]["properties"]["code"]["const"],
@@ -82341,6 +82387,224 @@ class MountBlameSchemaContractTest(unittest.TestCase):
             self.assertEqual(len(payload["limits"]), 76)
 
 
+SEARCH_SCOPE_RESPONSE_CONTRACT_FIELDS = frozenset(
+    {
+        "snapshot_id",
+        "mount",
+        "hits",
+        "next_offset",
+        "complete",
+        "truncated",
+        "candidate_files",
+        "scanned_files",
+        "full_scan",
+    }
+)
+
+
+def check_search_scope_data_semantics(
+    payload: object,
+    *,
+    expected_snapshot_id: str | None = None,
+    expected_mount: str | None = None,
+    requested_mount: object = None,
+    catalog_mounts: list[str] | None = None,
+    selected_mounts: list[str] | None = None,
+    expected_hits: list | None = None,
+) -> None:
+    """Independent semantic checker for #309 opt-in scoped search response."""
+    if not isinstance(payload, dict):
+        raise AssertionError("search scope payload must be an object")
+    if set(payload) != SEARCH_SCOPE_RESPONSE_CONTRACT_FIELDS:
+        raise AssertionError(
+            f"search scope top-level fields mismatch: missing={sorted(SEARCH_SCOPE_RESPONSE_CONTRACT_FIELDS - set(payload))} extra={sorted(set(payload) - SEARCH_SCOPE_RESPONSE_CONTRACT_FIELDS)}"
+        )
+    mount = payload["mount"]
+    if not isinstance(mount, str):
+        raise AssertionError(f"search scope mount must be a string: {mount!r}")
+    try:
+        mount_bytes = mount.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise AssertionError(f"search scope mount must be UTF-8 encodable: {mount!r}") from exc
+    if not _file_basename_mount_is_valid(mount):
+        raise AssertionError(
+            f"search scope mount must be a canonical normalized workspace-relative mount identity: {mount!r}"
+        )
+    if len(mount_bytes) > 4096:
+        raise AssertionError("search scope mount exceeds 4096 UTF-8 bytes")
+    if expected_mount is not None and mount != expected_mount:
+        raise AssertionError(
+            f"search scope mount {mount!r} != expected evaluator-resolved mount {expected_mount!r}"
+        )
+    if requested_mount is not None:
+        if not isinstance(requested_mount, str) or not requested_mount:
+            raise AssertionError(f"requested_mount must be a non-empty string: {requested_mount!r}")
+        if mount != requested_mount:
+            raise AssertionError(
+                f"search scope mount {mount!r} != requested canonical mount {requested_mount!r}"
+            )
+    if catalog_mounts is not None and mount not in catalog_mounts:
+        raise AssertionError(f"search scope mount {mount!r} not in catalog {catalog_mounts!r}")
+    if selected_mounts is not None and mount not in selected_mounts:
+        raise AssertionError(f"search scope mount {mount!r} not in selected mounts {selected_mounts!r}")
+    old = {key: payload[key] for key in SEARCH_SCOPE_RESPONSE_CONTRACT_FIELDS if key != "mount"}
+    try:
+        VALIDATORS["search"].validate(old)
+    except ValidationError as exc:
+        raise AssertionError(f"search scope old eight fields do not satisfy old schema: {exc}") from exc
+    if expected_snapshot_id is not None and payload["snapshot_id"] != expected_snapshot_id:
+        raise AssertionError(
+            f"search scope snapshot_id {payload['snapshot_id']!r} != expected {expected_snapshot_id!r}"
+        )
+    hits = payload["hits"]
+    if not isinstance(hits, list):
+        raise AssertionError("search scope hits must be a list")
+    for hit in hits:
+        if not isinstance(hit, dict) or not isinstance(hit.get("path"), str):
+            raise AssertionError(f"search scope hit missing path: {hit!r}")
+        path = hit["path"]
+        if not (path == mount or path.startswith(mount + "/")):
+            raise AssertionError(
+                f"search scope hit path {path!r} is outside resolved mount {mount!r}"
+            )
+    if expected_hits is not None and hits != expected_hits:
+        raise AssertionError("search scope hits differ from independent oracle")
+
+
+class SearchScopeEvidenceSchemaContractTest(unittest.TestCase):
+    """Closed #309 opt-in search scope schema and semantic helper controls."""
+
+    OLD_FIELDS = {
+        "snapshot_id",
+        "hits",
+        "next_offset",
+        "complete",
+        "truncated",
+        "candidate_files",
+        "scanned_files",
+        "full_scan",
+    }
+
+    def _sample(self) -> dict:
+        return {
+            "snapshot_id": "gen-scope",
+            "mount": "z target+100% 中文 空格",
+            "hits": [],
+            "next_offset": None,
+            "complete": True,
+            "truncated": False,
+            "candidate_files": 0,
+            "scanned_files": 0,
+            "full_scan": False,
+        }
+
+    def test_old_and_scoped_schema_are_strict_and_disjoint(self) -> None:
+        old_schema = SCHEMAS["search"]
+        scoped_schema = SCHEMAS["search_scope"]
+        self.assertEqual(set(old_schema["required"]), self.OLD_FIELDS)
+        self.assertEqual(set(old_schema["properties"]), self.OLD_FIELDS)
+        self.assertIs(old_schema["additionalProperties"], False)
+        self.assertNotIn("mount", old_schema["properties"])
+        self.assertEqual(
+            set(scoped_schema["required"]), self.OLD_FIELDS | {"mount"}
+        )
+        self.assertIs(scoped_schema["additionalProperties"], False)
+        for key in ("type", "minLength", "maxLength", "pattern"):
+            self.assertEqual(
+                scoped_schema["properties"]["mount"][key],
+                SCHEMAS["file_basename_mount"]["properties"]["mount"][key],
+                key,
+            )
+        for field in self.OLD_FIELDS:
+            self.assertEqual(
+                scoped_schema["properties"][field], old_schema["properties"][field]
+            )
+        sample = self._sample()
+        validate("search_scope", sample)
+        check_search_scope_data_semantics(
+            sample,
+            expected_snapshot_id="gen-scope",
+            expected_mount="z target+100% 中文 空格",
+            requested_mount="z target+100% 中文 空格",
+            catalog_mounts=["a", "z target+100% 中文 空格"],
+        )
+        old_empty = {key: sample[key] for key in self.OLD_FIELDS}
+        validate("search", old_empty)
+        with self.assertRaises(ValidationError):
+            VALIDATORS["search_scope"].validate(old_empty)
+        old_hit = dict(old_empty)
+        old_hit["hits"] = [
+            {
+                "path": "z target+100% 中文 空格/src/same.c",
+                "kind": "match",
+                "text": "shared_needle",
+                "start_byte": 0,
+                "end_byte": 13,
+                "start_line": 0,
+                "start_character": 0,
+                "end_line": 0,
+                "end_character": 13,
+                "highlight_start": 0,
+                "highlight_end": 13,
+            }
+        ]
+        old_hit["candidate_files"] = 1
+        old_hit["scanned_files"] = 1
+        validate("search", old_hit)
+        with self.assertRaises(ValidationError):
+            VALIDATORS["search_scope"].validate(old_hit)
+        missing = dict(sample)
+        missing.pop("mount")
+        with self.assertRaises(ValidationError):
+            VALIDATORS["search_scope"].validate(missing)
+        with self.assertRaises(ValidationError):
+            VALIDATORS["search"].validate(sample)
+        wrong_mount = dict(sample)
+        wrong_mount["mount"] = "a"
+        with self.assertRaises(AssertionError):
+            check_search_scope_data_semantics(
+                wrong_mount,
+                expected_mount="z target+100% 中文 空格",
+                requested_mount="z target+100% 中文 空格",
+                catalog_mounts=["a", "z target+100% 中文 空格"],
+            )
+        out_of_scope_hit = dict(sample)
+        out_of_scope_hit["hits"] = old_hit["hits"]
+        with self.assertRaises(AssertionError):
+            check_search_scope_data_semantics(
+                out_of_scope_hit,
+                expected_mount="b",
+                requested_mount="b",
+                catalog_mounts=["b"],
+            )
+        bad_mounts = [
+            "",
+            "/abs",
+            "a/",
+            "a//b",
+            "./a",
+            "a/../b",
+            "a\\b",
+            "a:b",
+            "a\x00b",
+            "x" * 4097,
+        ]
+        for bad in bad_mounts:
+            bad_payload = dict(sample)
+            bad_payload["mount"] = bad
+            with self.assertRaises(AssertionError, msg=bad):
+                check_search_scope_data_semantics(
+                    bad_payload, expected_mount=bad, requested_mount=bad
+                )
+        requested_mismatch = self._sample()
+        with self.assertRaises(AssertionError):
+            check_search_scope_data_semantics(
+                requested_mismatch,
+                expected_mount="z target+100% 中文 空格",
+                requested_mount="z target+100% 中文 空格/",
+            )
+
+
 @unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
 class SearchMountHttpSchemaTest(unittest.TestCase):
     """Real Git/.repo + real TCP GET /api/v1/search explicit mount selector (#273)."""
@@ -82533,6 +82797,7 @@ class SearchMountHttpSchemaTest(unittest.TestCase):
         snapshot_id: str | None = None,
         limit: int | None = None,
         offset: int | None = None,
+        scope_evidence: str | None = None,
     ) -> str:
         parts = [f"q={query_encode(q)}"]
         if snapshot_id is not None:
@@ -82543,6 +82808,8 @@ class SearchMountHttpSchemaTest(unittest.TestCase):
             parts.append(f"offset={offset}")
         if mount is not None:
             parts.append(f"mount={query_encode(mount)}")
+        if scope_evidence is not None:
+            parts.append(f"scope_evidence={scope_evidence}")
         return "/api/v1/search?" + "&".join(parts)
 
     def _assert_error(
@@ -83153,6 +83420,482 @@ class SearchMountHttpSchemaTest(unittest.TestCase):
         status, headers, payload = server.get(uri)
         assert status == 200, (uri, status, payload)
         return status, headers, payload
+
+    def test_search_scope_evidence_opt_in_real_tcp_oracle_pages_errors_and_old_schema(self) -> None:
+        oracle_b = self._expected_hits(
+            self.blobs_b,
+            "shared_needle",
+            case_sensitive=False,
+            allowed=lambda path: self._owner(path) == self.MOUNT_UNICODE,
+        )
+        oracle_b_cs = self._expected_hits(
+            self.blobs_b,
+            "shared_needle",
+            case_sensitive=True,
+            allowed=lambda path: self._owner(path) == self.MOUNT_UNICODE,
+        )
+        manifest_b = workspace_manifest(self.index, self.snap_b)
+        catalog_mounts = [
+            repo["mount"]
+            for repo in manifest_b["workspace_repositories"]["repositories"]
+        ]
+        with XrefServe(self.index, self.workspace) as server_b:
+            old_url = self._uri(
+                "shared_needle",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=3,
+                offset=0,
+            )
+            status, _h, old_page = server_b.get(old_url)
+            self.assertEqual(status, 200, old_page)
+            validate("search", old_page)
+            self.assertNotIn("mount", old_page)
+            scoped_url = self._uri(
+                "shared_needle",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=3,
+                offset=0,
+                scope_evidence="1",
+            )
+            status, _h, scoped_page = server_b.get(scoped_url)
+            self.assertEqual(status, 200, scoped_page)
+            validate("search_scope", scoped_page)
+            check_search_scope_data_semantics(
+                scoped_page,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+                expected_hits=oracle_b[:3],
+            )
+            self.assertEqual(scoped_page["truncated"], True)
+            self.assertEqual(scoped_page["complete"], False)
+            self.assertEqual(scoped_page["next_offset"], 3)
+            self.assertEqual(
+                {k: v for k, v in scoped_page.items() if k != "mount"}, old_page
+            )
+            with self.assertRaises(ValidationError):
+                VALIDATORS["search_scope"].validate(old_page)
+            with self.assertRaises(ValidationError):
+                VALIDATORS["search"].validate(scoped_page)
+
+            encoded = (
+                "/api/v1/search?q=shared_needle&snapshot_id="
+                f"{query_encode(self.snap_b)}"
+                "&mount=z+target%2B100%25+%E4%B8%AD%E6%96%87+%E7%A9%BA%E6%A0%BC"
+                "&%73cope_evidence=%31"
+            )
+            status, _h, encoded_payload = server_b.get(encoded)
+            self.assertEqual(status, 200, encoded_payload)
+            validate("search_scope", encoded_payload)
+            check_search_scope_data_semantics(
+                encoded_payload,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+            )
+            for mount in self.MOUNTS:
+                old_mount = self._uri(
+                    "shared_needle",
+                    mount=mount,
+                    snapshot_id=self.snap_b,
+                    limit=100,
+                )
+                status, _h, old_mount_payload = server_b.get(old_mount)
+                self.assertEqual(status, 200, (mount, old_mount_payload))
+                validate("search", old_mount_payload)
+                scoped_mount = self._uri(
+                    "shared_needle",
+                    mount=mount,
+                    snapshot_id=self.snap_b,
+                    limit=100,
+                    scope_evidence="1",
+                )
+                status, _h, scoped_mount_payload = server_b.get(scoped_mount)
+                self.assertEqual(status, 200, (mount, scoped_mount_payload))
+                validate("search_scope", scoped_mount_payload)
+                check_search_scope_data_semantics(
+                    scoped_mount_payload,
+                    expected_snapshot_id=self.snap_b,
+                    expected_mount=mount,
+                    requested_mount=mount,
+                    catalog_mounts=catalog_mounts,
+                )
+                self.assertEqual(
+                    {k: v for k, v in scoped_mount_payload.items() if k != "mount"},
+                    old_mount_payload,
+                )
+                for hit in scoped_mount_payload["hits"]:
+                    self.assertEqual(self._owner(hit["path"]), mount)
+
+            no_hit_old = self._uri(
+                "case:yes no_such_mount_needle_xyz",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=10,
+            )
+            status, _h, no_hit_old_payload = server_b.get(no_hit_old)
+            self.assertEqual(status, 200, no_hit_old_payload)
+            status, _h, no_hit_scoped = server_b.get(
+                no_hit_old + "&scope_evidence=1"
+            )
+            self.assertEqual(status, 200, no_hit_scoped)
+            validate("search_scope", no_hit_scoped)
+            check_search_scope_data_semantics(
+                no_hit_scoped,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+            )
+            self.assertEqual(no_hit_scoped["hits"], [])
+            self.assertTrue(no_hit_scoped["complete"])
+            self.assertEqual(
+                {k: v for k, v in no_hit_scoped.items() if k != "mount"},
+                no_hit_old_payload,
+            )
+            short_old = self._uri(
+                "case:yes qz",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=10,
+            )
+            status, _h, short_old_payload = server_b.get(short_old)
+            self.assertEqual(status, 200, short_old_payload)
+            status, _h, short_scoped = server_b.get(short_old + "&scope_evidence=1")
+            self.assertEqual(status, 200, short_scoped)
+            validate("search_scope", short_scoped)
+            check_search_scope_data_semantics(
+                short_scoped,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+            )
+            self.assertTrue(short_scoped["full_scan"])
+            self.assertEqual(short_scoped["hits"], [])
+            regex_old = self._uri(
+                "case:yes /shared_needle_epsilon/",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=100,
+            )
+            status, _h, regex_old_payload = server_b.get(regex_old)
+            self.assertEqual(status, 200, regex_old_payload)
+            status, _h, regex_scoped = server_b.get(regex_old + "&scope_evidence=1")
+            self.assertEqual(status, 200, regex_scoped)
+            validate("search_scope", regex_scoped)
+            check_search_scope_data_semantics(
+                regex_scoped,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+            )
+            self.assertTrue(regex_scoped["hits"])
+            dirty_old = self._uri(
+                "dirty_scope_only",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=10,
+            )
+            status, _h, dirty_old_payload = server_b.get(dirty_old)
+            self.assertEqual(status, 200, dirty_old_payload)
+            validate("search", dirty_old_payload)
+            self.assertEqual(dirty_old_payload["hits"], [])
+            status, _h, dirty_scoped_payload = server_b.get(dirty_old + "&scope_evidence=1")
+            self.assertEqual(status, 200, dirty_scoped_payload)
+            validate("search_scope", dirty_scoped_payload)
+            check_search_scope_data_semantics(
+                dirty_scoped_payload,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+            )
+            self.assertEqual(dirty_scoped_payload["hits"], [])
+            self.assertEqual(
+                {k: v for k, v in dirty_scoped_payload.items() if k != "mount"},
+                dirty_old_payload,
+            )
+            page2_old = self._uri(
+                "shared_needle",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=3,
+                offset=3,
+            )
+            status, _h, page2_old_payload = server_b.get(page2_old)
+            self.assertEqual(status, 200, page2_old_payload)
+            status, _h, page2_scoped = server_b.get(page2_old + "&scope_evidence=1")
+            self.assertEqual(status, 200, page2_scoped)
+            validate("search_scope", page2_scoped)
+            check_search_scope_data_semantics(
+                page2_scoped,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+                expected_hits=oracle_b[3:6],
+            )
+            self.assertEqual(page2_scoped["next_offset"], 6)
+            self.assertFalse(page2_scoped["complete"])
+            self.assertEqual(
+                {k: v for k, v in page2_scoped.items() if k != "mount"},
+                page2_old_payload,
+            )
+            deep_old = self._uri(
+                "shared_needle",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=3,
+                offset=10000,
+            )
+            status, _h, deep_old_payload = server_b.get(deep_old)
+            self.assertEqual(status, 200, deep_old_payload)
+            status, _h, deep_scoped = server_b.get(deep_old + "&scope_evidence=1")
+            self.assertEqual(status, 200, deep_scoped)
+            validate("search_scope", deep_scoped)
+            check_search_scope_data_semantics(
+                deep_scoped,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+            )
+            self.assertEqual(deep_scoped["hits"], [])
+            self.assertTrue(deep_scoped["complete"])
+            global_k = self._uri(
+                "case:yes shared_needle",
+                snapshot_id=self.snap_b,
+                limit=3,
+            )
+            status, _h, global_payload = server_b.get(global_k)
+            self.assertEqual(status, 200, global_payload)
+            self.assertTrue(
+                all(hit["path"] == "a/src/same.c" for hit in global_payload["hits"])
+            )
+            scoped_k = self._uri(
+                "case:yes shared_needle",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=3,
+                scope_evidence="1",
+            )
+            status, _h, scoped_k_payload = server_b.get(scoped_k)
+            self.assertEqual(status, 200, scoped_k_payload)
+            validate("search_scope", scoped_k_payload)
+            check_search_scope_data_semantics(
+                scoped_k_payload,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+                expected_hits=oracle_b_cs[:3],
+            )
+            self.assertTrue(scoped_k_payload["truncated"])
+            self.assertEqual(scoped_k_payload["next_offset"], 3)
+
+            old_unknown = (
+                "/api/v1/search?q=shared_needle&snapshot_id="
+                f"{query_encode(self.snap_b)}&mount={query_encode(self.MOUNT_UNICODE)}"
+                "&foo=bar"
+            )
+            status, _h, old_unknown_payload = server_b.get(old_unknown)
+            self.assertEqual(status, 200, old_unknown_payload)
+            validate("search", old_unknown_payload)
+            self.assertNotIn("mount", old_unknown_payload)
+            mount_q = query_encode(self.MOUNT_UNICODE)
+            pin_q = query_encode(self.snap_b)
+            for uri, expected_status, expected_code in [
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=0",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=true",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=null",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=01",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=1&scope_evidence=1",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&%73cope_evidence=1&scope_evidence=1",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=1&foo=bar",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=%ZZ",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&scope_evidence=1",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&mount={mount_q}&scope_evidence=1",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=1&snapshot_id={pin_q}",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id=wrong&mount={mount_q}&scope_evidence=0",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount={mount_q}&scope_evidence=1&foo=bar",
+                    400,
+                    "bad_request",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id=wrong&mount={mount_q}&scope_evidence=1",
+                    409,
+                    "snapshot_mismatch",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={query_encode(self.snap_a)}&mount={mount_q}&scope_evidence=1",
+                    409,
+                    "snapshot_mismatch",
+                ),
+                (
+                    "/api/v1/search?q=shared_needle&snapshot_id=wrong&scope_evidence=1",
+                    409,
+                    "snapshot_mismatch",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount=missing&scope_evidence=1",
+                    404,
+                    "not_found",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount=a%2F&scope_evidence=1",
+                    400,
+                    "bad_request",
+                ),
+            ]:
+                status, _h, error = server_b.get(uri)
+                self._assert_error(error, status, expected_status, expected_code)
+                self.assertNotIn("mount", error)
+            for mount in ("a/", "./a", "a//tools", "a/../b", "/a", "a\\tools", "a:b"):
+                status, _h, error = server_b.get(
+                    self._uri(
+                        "shared_needle",
+                        mount=mount,
+                        snapshot_id=self.snap_b,
+                        scope_evidence="1",
+                    )
+                )
+                self._assert_error(error, status, 400, "bad_request")
+                self.assertEqual(
+                    error["error"],
+                    "mount selector must be a non-empty normalized workspace-relative mount identity",
+                )
+                self.assertNotIn("mount", error)
+            for mount in ("A", "a ", "a/src/same.c", "shared/project"):
+                status, _h, error = server_b.get(
+                    self._uri(
+                        "shared_needle",
+                        mount=mount,
+                        snapshot_id=self.snap_b,
+                        scope_evidence="1",
+                    )
+                )
+                self._assert_error(error, status, 404, "not_found")
+                self.assertNotIn("mount", error)
+        with XrefServe(
+            self.plain_index, self.plain_repo
+        ) as plain_server, XrefServe(
+            self.subset_index, self.workspace
+        ) as subset_server, XrefServe(
+            self.unsupported_index, self.workspace
+        ) as unsupported_server:
+            status, _h, err = plain_server.get(
+                self._uri(
+                    "plain_helper",
+                    mount="src",
+                    snapshot_id=self.plain_snap,
+                    scope_evidence="1",
+                )
+            )
+            self._assert_error(err, status, 409, "mount_search_catalog_unavailable")
+            self.assertNotIn("mount", err)
+            status, _h, old_plain = plain_server.get(
+                self._uri("plain_helper", snapshot_id=self.plain_snap)
+            )
+            self.assertEqual(status, 200, old_plain)
+            validate("search", old_plain)
+            status, _h, selected = subset_server.get(
+                self._uri(
+                    "shared_needle",
+                    mount=self.MOUNT_NESTED,
+                    snapshot_id=self.subset_snap,
+                    scope_evidence="1",
+                )
+            )
+            self.assertEqual(status, 200, selected)
+            validate("search_scope", selected)
+            check_search_scope_data_semantics(
+                selected,
+                expected_snapshot_id=self.subset_snap,
+                expected_mount=self.MOUNT_NESTED,
+                requested_mount=self.MOUNT_NESTED,
+                catalog_mounts=[self.MOUNT_NESTED, self.MOUNT_UNICODE],
+                selected_mounts=[self.MOUNT_NESTED, self.MOUNT_UNICODE],
+            )
+            status, _h, err = subset_server.get(
+                self._uri(
+                    "shared_needle",
+                    mount=self.MOUNT_PARENT,
+                    snapshot_id=self.subset_snap,
+                    scope_evidence="1",
+                )
+            )
+            self._assert_error(err, status, 404, "not_found")
+            self.assertNotIn("mount", err)
+            status, _h, err = unsupported_server.get(
+                self._uri(
+                    "shared_needle",
+                    mount=self.MOUNT_UNICODE,
+                    snapshot_id=self.snap_b,
+                    scope_evidence="1",
+                )
+            )
+            self._assert_error(err, status, 409, "mount_search_catalog_unsupported")
+            self.assertNotIn("mount", err)
 
     def test_search_mount_typed_catalog_subset_and_unsupported_errors(self) -> None:
         with XrefServe(

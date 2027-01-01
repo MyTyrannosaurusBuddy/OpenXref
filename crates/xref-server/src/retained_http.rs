@@ -2080,9 +2080,11 @@ async fn retained_v1_search(
     RawQuery(raw): RawQuery,
     ApiQuery(p): ApiQuery<super::V1Search>,
 ) -> Response {
-    if let Err(error) =
-        super::validate_search_mount_query_parameters(raw.as_deref(), p.mount.is_some())
-    {
+    if let Err(error) = super::validate_search_mount_query_parameters(
+        raw.as_deref(),
+        p.mount.is_some(),
+        p.scope_evidence.is_some(),
+    ) {
         return api_error_response(error);
     }
     if let Err(error) = super::validate_retained_mount_scope_pin(&p) {

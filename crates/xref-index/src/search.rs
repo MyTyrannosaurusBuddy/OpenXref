@@ -260,7 +260,7 @@ pub(crate) fn workspace_mount_owner<'a>(path: &str, mounts: &'a [String]) -> Opt
 /// Both `catalog.mounts` and validated `selected_mounts` are strictly sorted
 /// at snapshot load, so selector validation and #278 work accounting share
 /// this deterministic O(log M) probe count.
-fn binary_search_mount_identity_probes(sorted: &[String], target: &str) -> (bool, usize) {
+fn binary_search_mount_identity_probes(sorted: &[String], target: &str) -> (Option<usize>, usize) {
     let mut lo = 0usize;
     let mut hi = sorted.len();
     let mut probes = 0usize;
@@ -270,10 +270,10 @@ fn binary_search_mount_identity_probes(sorted: &[String], target: &str) -> (bool
         match sorted[mid].as_str().cmp(target) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => return (true, probes),
+            std::cmp::Ordering::Equal => return (Some(mid), probes),
         }
     }
-    (false, probes)
+    (None, probes)
 }
 
 fn parse_workspace_selection(
@@ -1891,7 +1891,7 @@ impl Searcher {
         if let Some(selected) = &catalog.selected_mounts {
             let (found, probes) = binary_search_mount_identity_probes(selected, mount);
             selector_validation_probes += probes;
-            if !found {
+            if found.is_none() {
                 return Err(MountScopeSelectorError::NotInCapturedSelection {
                     mount: mount.to_string(),
                     selector_validation_probes,
@@ -1900,15 +1900,19 @@ impl Searcher {
         }
         let (found, probes) = binary_search_mount_identity_probes(&catalog.mounts, mount);
         selector_validation_probes += probes;
-        if !found {
+        let Some(found_index) = found else {
             return Err(MountScopeSelectorError::Unknown {
                 mount: mount.to_string(),
                 selector_validation_probes,
             });
-        }
+        };
+        // The resolved scope always carries the exact canonical mount literal
+        // from the validated catalog slot selected by the binary search, never
+        // a separately echoed request string.
+        let canonical_mount = catalog.mounts[found_index].clone();
         Ok((
             MountSearchScope {
-                mount: mount.to_string(),
+                mount: canonical_mount,
                 catalog,
             },
             selector_validation_probes,
@@ -2021,16 +2025,44 @@ impl Searcher {
         check_deadline: &mut dyn FnMut() -> bool,
         budget: Option<&mut dyn SearchReadBudget>,
     ) -> std::result::Result<SearchOutcome, MountOwnedSearchError> {
-        let scope = self.resolve_mount_search_scope(mount)?;
-        self.search_with_checkpoint_metrics_and_budget(
+        self.search_in_mount_with_checkpoint_and_budget_and_scope(
+            mount,
             q,
             limit,
             check_deadline,
-            None,
             budget,
-            Some(&scope),
         )
-        .map_err(map_mount_search_error)
+        .map(|(outcome, _)| outcome)
+    }
+
+    /// Mount-scoped search variant returning both the unchanged
+    /// [`SearchOutcome`] and the exact canonical mount literal from the
+    /// evaluator-resolved [`MountSearchScope`] (the validated catalog entry
+    /// selected by the binary search), never a separately echoed request
+    /// value (#309). No extra lookup, scan, post-filter or content read is
+    /// performed; the search execution is identical to
+    /// [`Self::search_in_mount_with_checkpoint_and_budget`].
+    pub fn search_in_mount_with_checkpoint_and_budget_and_scope(
+        &self,
+        mount: &str,
+        q: &Query,
+        limit: usize,
+        check_deadline: &mut dyn FnMut() -> bool,
+        budget: Option<&mut dyn SearchReadBudget>,
+    ) -> std::result::Result<(SearchOutcome, String), MountOwnedSearchError> {
+        let scope = self.resolve_mount_search_scope(mount)?;
+        let resolved_mount = scope.mount.clone();
+        let outcome = self
+            .search_with_checkpoint_metrics_and_budget(
+                q,
+                limit,
+                check_deadline,
+                None,
+                budget,
+                Some(&scope),
+            )
+            .map_err(map_mount_search_error)?;
+        Ok((outcome, resolved_mount))
     }
 
     /// Mount-scoped variant of [`Self::search_with_phase_metrics`].

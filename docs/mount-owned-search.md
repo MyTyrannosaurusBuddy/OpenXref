@@ -1,7 +1,12 @@
-# 固定快照 mount-owned 全文检索（#272 库层 API / #273 HTTP selector / #275 Web 薄 UI）
+# 固定快照 mount-owned 全文检索（#272 库层 API / #273 HTTP selector / #275 Web 薄 UI / #309 opt-in scope 证据）
 
 同系列 #278 的固定快照 mount-owned 精确 basename Top-K 库层入口见
-[`mount-owned-basename-top-k.md`](mount-owned-basename-top-k.md)。
+[`mount-owned-basename-top-k.md`](mount-owned-basename-top-k.md)。#309 仅给既有
+HTTP `GET /api/v1/search` 增加显式 `scope_evidence=1` opt-in 闭集 9 字段响应
+证据（`mount` 来自 evaluator-resolved canonical catalog scope）；未 opt-in
+的默认/#273/#275 请求与 8 字段响应完全不变，增加库层
+`search_in_mount_with_checkpoint_and_budget_and_scope` 只返回同一 outcome 与
+resolved mount，无额外扫描/读取。
 
 本切片为已加载的 immutable 固定快照增加**显式精确 mount selector 的全文本检索库层
 API**，复用现有 `Searcher` evaluator。库层 API 本身不改变默认搜索/CLI/MCP/Web，
@@ -10,7 +15,8 @@ API**，复用现有 `Searcher` evaluator。库层 API 本身不改变默认搜�
 支持。#273 仅将该库层 evaluator 接入既有 `GET /api/v1/search` 的显式可选
 `mount` 参数（默认/retained 共用 `V1Search`/shared HTTP search core），
 HTTP 请求/错误映射与范围见 `docs/api-v1.md` §3 和 `docs/api/openapi-v1.yaml`；
-不新增响应字段或 context/MCP/CLI 接口。#275 仅增加 Web 全文搜索的薄 UI 接入：
+#273/#275 本身不新增响应字段或 context/MCP/CLI 接口（#309 的显式 opt-in
+闭集 9 字段响应见下）。#275 仅增加 Web 全文搜索的薄 UI 接入：
 从前一固定快照的既有 `GET /api/v1/workspace` 发现可选 mount、只在 Full 全文搜索
 显式选择后附加 `mount` 与 exact `snapshot_id`；不新增/修改任何后端 HTTP、查询语言、
 索引、预算、context/MCP/CLI 或其它 Web 搜索模式。`validate_mount_search_selector`
@@ -237,5 +243,42 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   mount 内子目录/文件、不支持未捕获 mount。
 - 不新增 repo manifest 方言、自动 topology 发现、linked-worktree 新布局、全树索引、
   跨项目搜索、query-language `repo:`、生产配置或授权语义；除 #273 的显式 `mount`
-  HTTP 选择器与 #275 的 Web Full 全文搜索薄 selector 外不新增 CLI/MCP 接口、
-  context 字段或额外响应字段；不宣称性能优化。
+  HTTP 选择器、#275 的 Web Full 全文搜索薄 selector 与 #309 的显式
+  `scope_evidence=1` opt-in 闭集 `search-scope-response.schema.json`（仅 HTTP，
+  含 evaluator-resolved canonical `mount`）外不新增 CLI/MCP/context 接口或
+  额外响应字段；不宣称性能优化或客户端已修复。
+
+## HTTP opt-in scope evidence（#309）
+
+- **opt-in**：`GET /api/v1/search` 仅当 raw query 含 decoded key
+  `scope_evidence` 且一次严格 form/percent/UTF-8 decode 后值为精确 `1` 时进入
+  新分支；必须同时提供显式非空 `snapshot_id` 与 `mount`。opt-in 分支严格
+  闭集 query whitelist 与一次 decode；空/其他值、null-like、畸形编码、重复
+  decoded key（含 `%73cope_evidence` 变体）与未知额外参数为 400；缺/空 pin
+  400；非空错/padded/CURRENT pin 409 优先于 missing mount/selector 语义；缺/空
+  mount 400；selector/catalog/selection 错误沿 #273 固定安全映射（非法 400、
+  unknown/unselected 404、legacy unavailable/unsupported 409）。旧未 opt-in
+  请求（unscoped/#273/#275 Web/context/MCP/CLI）保持原 8 字段响应与 query
+  行为逐字段/字节不变。
+- **响应**：opt-in 成功 200 使用新闭集 9 字段
+  `docs/api/schemas/search-scope-response.schema.json`；原 8 字段保持同 pin/
+  同 mount 非 opt-in 响应逐字段相等，仅新增 `mount` = #272 evaluator-resolved
+  `MountSearchScope` 返回的 validated catalog canonical mount literal（不是
+  HTTP 外层 echo 请求值）。空命中、`complete=false`/`truncated`/`next_offset`
+  后续页、full scan、regex 与无 finite candidate 等所有成功 200 都带 `mount`；
+  400/404/409/504 失败响应绝不伪造证据；不做 post-filter/第二遍扫描/额外
+  source read/本地预算重算。默认与 retained 固定代 router 共用同一 core，
+  保留 queue/lease/HEAD GET fallback/h2c cancel/deadline 504；不新增
+  endpoint/capability/feature/limit/索引格式，不改 MCP/Web/CLI/context。
+- **库层与测试**：新增 `Searcher::search_in_mount_with_checkpoint_and_budget_and_scope`
+  返回 `(SearchOutcome, String)`，字符串取自 selector 二分验证后的 catalog
+  slot；outcome 与既有方法一致且无额外读取/扫描。旧 `search-response.schema.json`
+  仍只接受 8 字段并验证旧响应；新 scoped validator 必须拒绝实际旧响应（普通
+  命中/空命中/缺字段/错 mount），schema 通过本身不宣称 scope 生效。真实
+  Git A/B `.repo` 多 mount（同名/父嵌套/邻居/Unicode/+/% /subset）、默认与
+  retained 真实 TCP、raw Git blob/UTF-16 oracle、scope K vs global K、多页/
+  offset/无命中/literal+regex/full scan、dirty 隔离、错误矩阵与 504 无证据、
+  旧 8 字段逐字段对拍与旧响应 fixture 负控见
+  `crates/xref-index/tests/mount_owned_search.rs`、
+  `crates/xref-server/tests/search_mount_selector.rs` 与
+  `tools/test_api_v1_schema.py`。

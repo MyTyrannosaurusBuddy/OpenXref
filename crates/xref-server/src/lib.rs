@@ -2788,6 +2788,10 @@ struct V1Search {
     /// Explicit optional fixed-snapshot mount-owned search selector (#273).
     /// Absent keeps the existing unscoped path byte-for-byte unchanged.
     mount: Option<String>,
+    /// Explicit opt-in scope evidence literal (`scope_evidence=1`, #309).
+    /// Absent keeps the closed eight-field response and all old clients
+    /// byte-for-byte unchanged.
+    scope_evidence: Option<String>,
 }
 
 /// True when the raw query pair has an explicit mount parameter after one
@@ -2803,18 +2807,81 @@ fn search_query_has_explicit_mount(raw: &str) -> bool {
     })
 }
 
+/// True when the raw query carries an explicit scope-evidence opt-in key after
+/// one strict form/percent decoding of its key (#309). Absent keys keep every
+/// old request's unknown/malformed decoding policy unchanged.
+fn search_query_has_explicit_scope_evidence(raw: &str) -> bool {
+    raw.split('&').any(|pair| {
+        if pair.is_empty() {
+            return false;
+        }
+        let raw_key = pair.split_once('=').map_or(pair, |(key, _)| key);
+        raw_key == "scope_evidence"
+            || percent_decode_query_component(raw_key).as_deref() == Some("scope_evidence")
+    })
+}
+
+/// Closed strict once-decoded query validation for the explicit #309
+/// `scope_evidence=1` opt-in branch. Only runs when the opt-in key is present:
+/// old unscoped/mount-only requests keep their exact existing policy.
+fn validate_search_scope_evidence_query_parameters(raw: &str) -> Result<(), ApiError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        let value = percent_decode_query_component(raw_value).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            ))
+        })?;
+        if !matches!(
+            key.as_str(),
+            "q" | "snapshot_id" | "limit" | "offset" | "mount" | "scope_evidence"
+        ) {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted with scope_evidence=1 on /api/v1/search; only q, snapshot_id, limit, offset, mount and scope_evidence are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted with scope_evidence=1 on /api/v1/search"
+            )));
+        }
+        if key == "scope_evidence" && value != "1" {
+            return Err(ApiError::bad_request(
+                "scope_evidence must be exactly 1".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Strict once-decoded validation for mount-scoped GET /api/v1/search (#273).
-/// Only runs when an explicit `mount` selector is present: absent selectors
-/// keep the existing default query decoding/validation policy unchanged.
-/// Decoded duplicate `mount`/`snapshot_id` keys and malformed percent/UTF-8 in
-/// any pair of a scoped request are rejected before admission/candidate reads.
+/// Only runs when an explicit `mount` selector or the #309 `scope_evidence`
+/// opt-in is present: absent selectors keep the existing default query
+/// decoding/validation policy unchanged. Decoded duplicate `mount`/
+/// `snapshot_id` keys and malformed percent/UTF-8 in any pair of a #273 scoped
+/// request are rejected before admission/candidate reads; the #309 opt-in
+/// branch validates its closed once-decoded query shape.
 fn validate_search_mount_query_parameters(
     raw: Option<&str>,
     mount_present: bool,
+    scope_evidence_present: bool,
 ) -> Result<(), ApiError> {
     let Some(raw) = raw else {
         return Ok(());
     };
+    if scope_evidence_present || search_query_has_explicit_scope_evidence(raw) {
+        return validate_search_scope_evidence_query_parameters(raw);
+    }
     let scoped = mount_present || search_query_has_explicit_mount(raw);
     if !scoped {
         return Ok(());
@@ -2867,7 +2934,7 @@ fn validate_search_mount_query_parameters(
 /// any non-empty mismatch (including padded/CURRENT/old pin) is the existing
 /// 409 snapshot_mismatch before mount selector semantics are checked.
 fn validate_search_scope_pin(searcher: &Searcher, p: &V1Search) -> Result<(), ApiError> {
-    if p.mount.is_some() {
+    if p.mount.is_some() || p.scope_evidence.is_some() {
         match p.snapshot_id.as_deref() {
             None | Some("") => Err(ApiError::bad_request(
                 "mount-scoped full-text search requires an explicit non-empty snapshot_id"
@@ -2880,8 +2947,31 @@ fn validate_search_scope_pin(searcher: &Searcher, p: &V1Search) -> Result<(), Ap
     }
 }
 
+/// Validate and classify the #309 `scope_evidence=1` opt-in. A literal other
+/// than exactly `1`, or missing/empty `mount`, is a request-level 400 before
+/// any evaluator/fanout work; explicit pin presence/match keeps #273's
+/// pin-first priority (wrong pin 409 before selector/opt-in semantics).
+fn validate_search_scope_evidence_options(p: &V1Search) -> Result<bool, ApiError> {
+    let Some(value) = p.scope_evidence.as_deref() else {
+        return Ok(false);
+    };
+    if value != "1" {
+        return Err(ApiError::bad_request(
+            "scope_evidence must be exactly 1".to_string(),
+        ));
+    }
+    if matches!(p.mount.as_deref(), None | Some("")) {
+        return Err(ApiError::bad_request(
+            "scope_evidence=1 requires an explicit non-empty mount selector".to_string(),
+        ));
+    }
+    Ok(true)
+}
+
 fn validate_retained_mount_scope_pin(p: &V1Search) -> Result<(), ApiError> {
-    if p.mount.is_some() && matches!(p.snapshot_id.as_deref(), None | Some("")) {
+    if (p.mount.is_some() || p.scope_evidence.is_some())
+        && matches!(p.snapshot_id.as_deref(), None | Some(""))
+    {
         return Err(ApiError::bad_request(
             "mount-scoped full-text search requires an explicit non-empty snapshot_id".to_string(),
         ));
@@ -2912,7 +3002,11 @@ async fn v1_search(
     ApiQuery(p): ApiQuery<V1Search>,
     OptionalH2SearchCancel(h2_cancel): OptionalH2SearchCancel,
 ) -> Result<Json<Value>, ApiError> {
-    validate_search_mount_query_parameters(raw.as_deref(), p.mount.is_some())?;
+    validate_search_mount_query_parameters(
+        raw.as_deref(),
+        p.mount.is_some(),
+        p.scope_evidence.is_some(),
+    )?;
     if let Some(cancel) = h2_cancel {
         // #182 explicit opt-in h2c only: the flag is armed strictly by the
         // per-stream RST_STREAM(CANCEL) adapter before it drops the handler
@@ -2952,6 +3046,7 @@ fn search_early_cancel_precheck(
         return Ok(());
     }
     validate_search_scope_pin(searcher, p)?;
+    validate_search_scope_evidence_options(p)?;
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = paged_offset(p.offset)?;
     let _want = limit
@@ -3074,8 +3169,30 @@ fn full_search_json_with_deadline_cancel_and_budget(
     offset: usize,
     deadline: Option<Instant>,
     cancel: Option<&SearchCancelFlag>,
+    budget: Option<&mut ContextWorkBudget>,
+    mount: Option<&str>,
+) -> anyhow::Result<Value> {
+    full_search_json_with_deadline_cancel_and_budget_scoped(
+        searcher, q, limit, offset, deadline, cancel, budget, mount, false,
+    )
+}
+
+/// Shared full-text search core with the #309 optional scope-evidence field.
+/// `scope_evidence=true` is only reachable from the closed opt-in HTTP branch:
+/// the mount value in the response is the exact canonical mount returned by
+/// the #272 evaluator-resolved scope, never a request query echo, and is added
+/// only on a successful 200 outcome (including empty/complete=false pages).
+#[allow(clippy::too_many_arguments)]
+fn full_search_json_with_deadline_cancel_and_budget_scoped(
+    searcher: &Searcher,
+    q: &str,
+    limit: usize,
+    offset: usize,
+    deadline: Option<Instant>,
+    cancel: Option<&SearchCancelFlag>,
     mut budget: Option<&mut ContextWorkBudget>,
     mount: Option<&str>,
+    scope_evidence: bool,
 ) -> anyhow::Result<Value> {
     if limit == 0 || limit > MAX_SEARCH_LIMIT {
         return Err(QueryError(format!("limit must be between 1 and {MAX_SEARCH_LIMIT}")).into());
@@ -3114,19 +3231,25 @@ fn full_search_json_with_deadline_cancel_and_budget(
     let search_budget = budget
         .as_deref_mut()
         .map(|budget| budget as &mut dyn SearchReadBudget);
-    let out = match mount {
-        None => searcher
-            .search_with_checkpoint_and_budget(&query, want, &mut checkpoint, search_budget)
-            .map_err(|error| map_search_checkpoint_error(stop_cause.get(), error))?,
-        Some(mount) => searcher
-            .search_in_mount_with_checkpoint_and_budget(
-                mount,
-                &query,
-                want,
-                &mut checkpoint,
-                search_budget,
-            )
-            .map_err(|error| map_mount_search_checkpoint_error(stop_cause.get(), error))?,
+    let (out, resolved_mount) = match mount {
+        None => (
+            searcher
+                .search_with_checkpoint_and_budget(&query, want, &mut checkpoint, search_budget)
+                .map_err(|error| map_search_checkpoint_error(stop_cause.get(), error))?,
+            None,
+        ),
+        Some(mount) => {
+            let (out, resolved_mount) = searcher
+                .search_in_mount_with_checkpoint_and_budget_and_scope(
+                    mount,
+                    &query,
+                    want,
+                    &mut checkpoint,
+                    search_budget,
+                )
+                .map_err(|error| map_mount_search_checkpoint_error(stop_cause.get(), error))?;
+            (out, Some(resolved_mount))
+        }
     };
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut hits = Vec::new();
@@ -3168,7 +3291,7 @@ fn full_search_json_with_deadline_cancel_and_budget(
     let has_more = out.hits.len() > offset + hits.len();
     let next_offset = next_page(offset, hits.len(), has_more);
     let complete = !out.truncated && !has_more;
-    Ok(json!({
+    let mut response = json!({
         "snapshot_id": searcher.snapshot_id(),
         "hits": hits,
         "next_offset": next_offset,
@@ -3177,7 +3300,19 @@ fn full_search_json_with_deadline_cancel_and_budget(
         "candidate_files": out.candidate_files,
         "scanned_files": out.scanned_files,
         "full_scan": out.full_scan,
-    }))
+    });
+    if scope_evidence {
+        let Some(resolved_mount) = resolved_mount else {
+            return Err(
+                QueryError("scope_evidence=1 requires an explicit mount selector".into()).into(),
+            );
+        };
+        response
+            .as_object_mut()
+            .expect("search response is an object")
+            .insert("mount".to_string(), Value::String(resolved_mount));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -3196,19 +3331,23 @@ fn v1_search_in_with_deadline_and_cancel(
     cancel: Option<&SearchCancelFlag>,
 ) -> Result<Json<Value>, ApiError> {
     validate_search_scope_pin(searcher, &p)?;
+    let scope_evidence = validate_search_scope_evidence_options(&p)?;
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_SEARCH_LIMIT);
     let offset = paged_offset(p.offset)?;
     let deadline = Instant::now().checked_add(search_deadline);
-    Ok(Json(full_search_json_with_deadline_cancel_and_budget(
-        searcher,
-        &p.q,
-        limit,
-        offset,
-        deadline,
-        cancel,
-        None,
-        p.mount.as_deref(),
-    )?))
+    Ok(Json(
+        full_search_json_with_deadline_cancel_and_budget_scoped(
+            searcher,
+            &p.q,
+            limit,
+            offset,
+            deadline,
+            cancel,
+            None,
+            p.mount.as_deref(),
+            scope_evidence,
+        )?,
+    ))
 }
 
 /// Default/maximum AST page item count (a hit or an empty-hit matched file is
@@ -13597,6 +13736,7 @@ mod tests {
                 limit: None,
                 offset: None,
                 mount: None,
+                scope_evidence: None,
             },
             Duration::ZERO,
         )
@@ -13622,6 +13762,7 @@ mod tests {
                 limit: None,
                 offset: None,
                 mount: None,
+                scope_evidence: None,
             }),
             OptionalH2SearchCancel(None),
         )
@@ -13674,6 +13815,7 @@ mod tests {
                         limit: None,
                         offset: None,
                         mount: None,
+                        scope_evidence: None,
                     }),
                     OptionalH2SearchCancel(None),
                 )
@@ -13734,6 +13876,7 @@ mod tests {
                 limit: None,
                 offset: None,
                 mount: None,
+                scope_evidence: None,
             }),
             OptionalH2SearchCancel(None),
         )
@@ -17624,6 +17767,7 @@ mod tests {
                 limit: None,
                 offset: None,
                 mount: None,
+                scope_evidence: None,
             },
         )
         .await
@@ -18520,6 +18664,7 @@ mod tests {
                 limit: None,
                 offset: None,
                 mount: None,
+                scope_evidence: None,
             };
             async move { v1_search_test_with_cancel_flag(&st, p, cancel).await }
         };
@@ -18628,6 +18773,7 @@ mod tests {
             limit: None,
             offset: None,
             mount: None,
+            scope_evidence: None,
         };
         let error = v1_search_test_with_cancel_flag(&zero_st, p, cancelled.clone())
             .await
@@ -18739,6 +18885,7 @@ mod tests {
             limit: None,
             offset: None,
             mount: mount.map(str::to_string),
+            scope_evidence: None,
         };
 
         // Valid scoped request with an already-cancelled flag: admitted but not
@@ -18933,6 +19080,286 @@ mod tests {
         assert_eq!(mapped.status, StatusCode::NOT_FOUND);
         assert_eq!(mapped.code, "not_found");
         assert!(!mapped.message.contains("missing"));
+    }
+
+    #[test]
+    fn search_scope_evidence_raw_query_validation_is_closed_once_decoded_and_opt_in_only() {
+        for raw in [
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&%73cope_evidence=%31",
+            "q=x&snapshot_id=s&mount=z+target%2B100%25+%E4%B8%AD%E6%96%87+%E7%A9%BA%E6%A0%BC&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&limit=0&offset=10000&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1",
+        ] {
+            validate_search_mount_query_parameters(Some(raw), true, true)
+                .unwrap_or_else(|error| panic!("{raw}: {}: {}", error.code, error.message));
+            validate_search_mount_query_parameters(Some(raw), true, false)
+                .unwrap_or_else(|error| panic!("{raw}: {}: {}", error.code, error.message));
+        }
+        assert!(validate_search_mount_query_parameters(None, false, false).is_ok());
+
+        for raw in [
+            "q=x&snapshot_id=s&mount=m&scope_evidence=",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=0",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=true",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=null",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=01",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1+",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=%31%20",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=%ZZ",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=%FF",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1&%73cope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1&foo=bar",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1&%66oo=bar",
+            "q=x&q=x&snapshot_id=s&mount=m&scope_evidence=1",
+            "q=x&%71=x&snapshot_id=s&mount=m&scope_evidence=1",
+            "q=x&snapshot_id=s&snapshot_id=s&mount=m&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&mount=m&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&limit=1&limit=2&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&offset=0&offset=1&scope_evidence=1",
+            "q=%ZZ&snapshot_id=s&mount=m&scope_evidence=1",
+            "q=%FF&snapshot_id=s&mount=m&scope_evidence=1",
+            "q=x&snapshot_id=%ZZ&mount=m&scope_evidence=1",
+            "q=x&snapshot_id=%FF&mount=m&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=%ZZ&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=%FF&scope_evidence=1",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1&%ZZ=1",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=1&%FF=1",
+            "q=x&snapshot_id=s&mount=m&scope_evidence=%ZZ",
+        ] {
+            for present in [true, false] {
+                let error =
+                    validate_search_mount_query_parameters(Some(raw), true, present).unwrap_err();
+                assert_eq!(error.status, StatusCode::BAD_REQUEST, "{raw}");
+                assert_eq!(error.code, "bad_request", "{raw}");
+                assert!(raw.is_empty() || !error.message.contains(&raw.to_string()));
+            }
+        }
+
+        // Old unscoped requests (including malformed unknown parameters) keep
+        // their exact permissive policy; #273 mount-only requests keep their
+        // existing selector validation (which also validates every pair's
+        // percent/UTF-8 decoding) and ignore well-formed unknown parameters.
+        for raw in ["q=x&future=%ZZ&future=%FF", "q=x&%ZZ=1", "q=x"] {
+            validate_search_mount_query_parameters(Some(raw), false, false)
+                .unwrap_or_else(|error| panic!("{raw}: {}: {}", error.code, error.message));
+        }
+        for raw in [
+            "q=x&mount=m&snapshot_id=s&foo=bar",
+            "q=x&mount=m&snapshot_id=s&future=ok",
+        ] {
+            validate_search_mount_query_parameters(Some(raw), true, false)
+                .unwrap_or_else(|error| panic!("{raw}: {}: {}", error.code, error.message));
+        }
+        for raw in [
+            "q=x&mount=m&snapshot_id=s&future=%ZZ",
+            "q=x&mount=m&mount=m&snapshot_id=s",
+            "q=x&mount=m&m%6Funt=m&snapshot_id=s",
+            "q=x&mount=%ZZ&snapshot_id=s",
+            "q=x&mount=m&snapshot_id=%FF",
+        ] {
+            let error = validate_search_mount_query_parameters(Some(raw), true, false).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{raw}");
+            assert_eq!(error.code, "bad_request", "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_scope_evidence_precheck_priority_core_projection_and_deadline() {
+        let (root, idx, snapshot) = build_mount_search_fixture();
+        let st = AppState::with_limits(
+            xref_index::search::SearcherPool::open(idx.path(), 1).unwrap(),
+            1,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let cancelled = SearchCancelFlag::new();
+        cancelled.cancel();
+        let p = |snapshot_id: Option<&str>,
+                 mount: Option<&str>,
+                 scope_evidence: Option<&str>,
+                 q: &str| V1Search {
+            q: q.to_string(),
+            snapshot_id: snapshot_id.map(str::to_string),
+            limit: None,
+            offset: None,
+            mount: mount.map(str::to_string),
+            scope_evidence: scope_evidence.map(str::to_string),
+        };
+
+        // Valid opt-in with an already-cancelled flag is admitted but never
+        // started; independent metric and no execution started.
+        let error = v1_search_test_with_cancel_flag(
+            &st,
+            p(Some(&snapshot), Some("a"), Some("1"), "mount_needle"),
+            cancelled.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status.as_u16(), 499);
+        assert_eq!(error.code, "search_cancelled_before_start");
+        let health = v1_health(State(Arc::clone(&st))).await.0;
+        assert_eq!(health["admission"]["executions_started_total"], 0);
+        assert_eq!(
+            health["admission"]["search_cancelled_before_start_total"],
+            1
+        );
+
+        // Pin priority: wrong pin 409 before missing/invalid mount or opt-in
+        // value; missing/empty pin 400.
+        for mount in [Some("missing"), Some("a/"), Some(""), None] {
+            let error = v1_search_test_with_cancel_flag(
+                &st,
+                p(Some("wrong-pin"), mount, Some("1"), "mount_needle"),
+                cancelled.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, StatusCode::CONFLICT, "{mount:?}");
+            assert_eq!(error.code, "snapshot_mismatch", "{mount:?}");
+        }
+        for snapshot_id in [None, Some("")] {
+            let error = v1_search_test_with_cancel_flag(
+                &st,
+                p(snapshot_id, Some("a"), Some("1"), "mount_needle"),
+                cancelled.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{snapshot_id:?}");
+            assert_eq!(error.code, "bad_request", "{snapshot_id:?}");
+        }
+
+        // Opt-in literal and mandatory mount validation before selector/query.
+        for scope in [Some("0"), Some("true"), Some(""), Some("01")] {
+            let error = v1_search_test_with_cancel_flag(
+                &st,
+                p(Some(&snapshot), Some("a"), scope, "mount_needle"),
+                cancelled.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{scope:?}");
+            assert_eq!(error.code, "bad_request", "{scope:?}");
+            assert_eq!(error.message, "scope_evidence must be exactly 1");
+        }
+        for mount in [None, Some("")] {
+            let error = v1_search_test_with_cancel_flag(
+                &st,
+                p(Some(&snapshot), mount, Some("1"), "mount_needle"),
+                cancelled.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{mount:?}");
+            assert_eq!(error.code, "bad_request", "{mount:?}");
+            assert_eq!(
+                error.message,
+                "scope_evidence=1 requires an explicit non-empty mount selector"
+            );
+        }
+        for mount in ["a/", "missing"] {
+            let error = v1_search_test_with_cancel_flag(
+                &st,
+                p(Some(&snapshot), Some(mount), Some("1"), "mount_needle"),
+                cancelled.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.status,
+                if mount == "a/" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+            assert_eq!(
+                error.code,
+                if mount == "a/" {
+                    "bad_request"
+                } else {
+                    "not_found"
+                }
+            );
+        }
+
+        // Direct shared core: opt-in adds only the evaluator-resolved mount
+        // over the exact old eight-field projection; explicit opt-in without
+        // a mount is a typed query error; expired deadline keeps 504.
+        let searcher = Searcher::open(root.path(), idx.path()).unwrap();
+        let old = full_search_json_with_deadline_cancel_and_budget(
+            &searcher,
+            "mount_needle",
+            100,
+            0,
+            None,
+            None,
+            None,
+            Some("a"),
+        )
+        .unwrap();
+        assert!(old.get("mount").is_none());
+        let scoped = full_search_json_with_deadline_cancel_and_budget_scoped(
+            &searcher,
+            "mount_needle",
+            100,
+            0,
+            None,
+            None,
+            None,
+            Some("a"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(scoped["mount"], "a");
+        let mut old_eight = scoped.as_object().unwrap().clone();
+        old_eight.remove("mount");
+        assert_eq!(Value::Object(old_eight), old);
+        let scoped_off = full_search_json_with_deadline_cancel_and_budget_scoped(
+            &searcher,
+            "mount_needle",
+            100,
+            0,
+            None,
+            None,
+            None,
+            Some("a"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(scoped_off, old);
+        let error = full_search_json_with_deadline_cancel_and_budget_scoped(
+            &searcher,
+            "mount_needle",
+            100,
+            0,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<QueryError>().is_some());
+        assert_eq!(ApiError::from(error).status, StatusCode::BAD_REQUEST);
+
+        let zero_st = AppState::with_limits(
+            xref_index::search::SearcherPool::open(idx.path(), 1).unwrap(),
+            1,
+            Duration::from_secs(5),
+            Duration::ZERO,
+        );
+        let error = v1_search_test_with_cancel_flag(
+            &zero_st,
+            p(Some(&snapshot), Some("a"), Some("1"), "mount_needle"),
+            cancelled.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.code, "search_deadline_exceeded");
     }
 
     // -----------------------------------------------------------------------

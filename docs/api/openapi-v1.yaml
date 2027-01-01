@@ -112,7 +112,14 @@ info:
     evaluator in the shared HTTP search core; unchanged closed
     search-response.schema.json shape and no scope echo, no context field,
     MCP tool, CLI, Web UI, query-language repo:, federation, deployment/GC or
-    permission extension). #300 documents the explicit optional `mount`
+    permission extension). #309 adds only the explicit opt-in `scope_evidence=1`
+    query flag to that same route: omitting it keeps the exact old eight-field
+    search-response.schema.json response (including #273 mount-scoped requests);
+    when present with explicit non-empty snapshot_id and mount it returns the
+    closed nine-field search-scope-response.schema.json adding mount from the
+    evaluator-resolved canonical catalog scope (never an HTTP query echo), on
+    every successful 200 including empty/complete=false pages, with no new
+    endpoint, capability bit, MCP/Web/CLI/context change or index format. #300 documents the explicit optional `mount`
     selector on the existing GET /api/v1/files/basename route (reusing the #278
     fixed-snapshot mount-owned exact-basename Top-K evaluator directly in the
     shared HTTP core; unscoped five-field response schema is unchanged and
@@ -208,7 +215,25 @@ paths:
         unknown parameters except that strict once-decoded mount/pin validation
         rejects duplicate decoded `mount`/`snapshot_id` keys and malformed
         percent/UTF-8 in a scoped request's query pairs with 400 bad_request;
-        unscoped requests keep the existing decoding policy. Selector and
+        unscoped requests keep the existing decoding policy. #309 adds an
+        opt-in only: when raw query contains decoded key `scope_evidence` its
+        value after one strict form/UTF-8 decode must be exactly `1` (empty,
+        null-like/other values, malformed percent/UTF-8, duplicate decoded
+        known keys including q/snapshot_id/limit/offset/mount/scope_evidence
+        and any unknown query parameter in this opt-in branch are 400
+        bad_request before admission/candidate reads); explicit non-empty
+        snapshot_id and mount are required. Missing/empty pin is 400; any
+        non-empty wrong/padded/CURRENT pin is 409 snapshot_mismatch before
+        missing-mount/selector semantics; missing/empty mount is 400 before
+        catalog/selector errors; unknown/unselected mount is 404, unavailable
+        or unsupported catalog is 409 as below. The opt-in 200 response uses
+        closed nine-field search-scope-response.schema.json: the original eight
+        fields are field-equal to the same-pin/same-mount response without
+        opt-in, plus `mount` from the evaluator-resolved canonical catalog
+        scope; evidence is present for empty hits and complete=false pages and
+        is never fabricated on error/deadline. Omitting scope_evidence leaves
+        every old request/shape/limit/offset/sort/budget/Web/context/MCP/CLI
+        behavior byte-compatible. Selector and
         scoped requests are validated/rejected before candidate content reads
         in the shared HTTP search core, which calls the #272
         search_in_mount_with_checkpoint_and_budget evaluator (not post-filtering
@@ -222,10 +247,13 @@ paths:
         selection; 409 mount_search_catalog_unavailable for snapshots without
         an explicit workspace mount catalog (legacy/single-repo/unknown) and
         409 mount_search_catalog_unsupported for malformed/unsupported catalog
-        metadata (unscoped search stays unchanged). This is HTTP selector only:
-        no response schema field, context item field, MCP tool, CLI flag/command,
-        Web UI, query-language repo:, remote federation, deployment/GC or
-        permission extension. Default and opt-in retained fixed-generation
+        metadata (unscoped search stays unchanged). Without scope_evidence=1
+        this is HTTP selector only: no response schema field, context item
+        field, MCP tool, CLI flag/command, Web UI, query-language repo:, remote
+        federation, deployment/GC or permission extension; with scope_evidence=1
+        only the closed scoped search response schema adds evaluator-resolved
+        mount evidence (no new endpoint/context/MCP/Web/CLI/capability).
+        Default and opt-in retained fixed-generation
         adapters share the same V1Search/v1_search_in_with_deadline_and_cancel
         path, keeping reader/lease/queue ownership, HEAD GET fallback and
         opt-in h2c cancel semantics unchanged.
@@ -262,9 +290,10 @@ paths:
           required: false
           description: >-
             Optional exact loaded-snapshot pin for unscoped search; when
-            `mount` is present it is required, must be literally non-empty and
-            exact (no trim), and wrong/padded/CURRENT/other-generation pins are
-            409 snapshot_mismatch before mount selector semantics.
+            `mount` or opt-in `scope_evidence=1` is present it is required,
+            must be literally non-empty and exact (no trim), and
+            wrong/padded/CURRENT/other-generation pins are 409 snapshot_mismatch
+            before missing-mount/mount selector semantics.
           schema:
             type: string
         - name: mount
@@ -284,18 +313,48 @@ paths:
             duplicate decoded mount/pin or malformed percent/UTF-8 on a scoped
             request are 400 bad_request; unknown/not selected mount is 404
             not_found. Errors are fixed safe typed messages with no host path or
-            manifest metadata echo. Response shape is unchanged (no scope echo);
-            no context/MCP/CLI/Web/query-language repo: extension is added.
+            manifest metadata echo. Without scope_evidence=1 the response shape
+            is unchanged (no scope echo); with scope_evidence=1 the closed
+            nine-field search-scope-response.schema.json returns the evaluator
+            resolved canonical `mount` evidence. No context/MCP/CLI/Web/
+            query-language repo: extension is added.
           schema:
             type: string
             minLength: 1
+        - name: scope_evidence
+          in: query
+          required: false
+          description: >-
+            Explicit #309 opt-in literal only `1` after one strict form/UTF-8
+            decode (e.g. scope_evidence=1 or scope_evidence=%31); empty, `0`,
+            `true`, `null`, other strings, malformed percent/UTF-8, duplicate
+            decoded key and any unknown query parameter in this opt-in branch
+            are 400 bad_request before admission. Requires explicit non-empty
+            snapshot_id and mount (wrong pin 409 wins first; missing/empty mount
+            400; unknown/unselected/legacy catalog follow #273 typed errors).
+            With opt-in the successful 200 response is the closed nine-field
+            search-scope-response.schema.json adding evaluator-resolved
+            canonical `mount` evidence on every 200 including empty hits and
+            complete=false/next_offset pages; errors/504 never fabricate
+            evidence. Omitting scope_evidence keeps the old exact eight-field
+            search-response.schema.json response and old query behavior.
+          schema:
+            type: string
+            enum: ["1"]
       responses:
         "200":
-          description: Search hits and bounded scan metadata.
+          description: >-
+            Search hits and bounded scan metadata. Without scope_evidence=1 the
+            closed eight-field search-response.schema.json response is
+            unchanged; with scope_evidence=1 the closed nine-field
+            search-scope-response.schema.json response adds the
+            evaluator-resolved canonical mount evidence.
           content:
             application/json:
               schema:
-                $ref: "./schemas/search-response.schema.json"
+                oneOf:
+                  - $ref: "./schemas/search-response.schema.json"
+                  - $ref: "./schemas/search-scope-response.schema.json"
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":

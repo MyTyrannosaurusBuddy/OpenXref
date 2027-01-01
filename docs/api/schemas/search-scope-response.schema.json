@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/search-scope-response.schema.json",
+  "title": "OpenXref API v1 opt-in mount-scoped search response with evaluator scope evidence",
+  "description": "Closed opt-in nine-field response for GET /api/v1/search when the explicit query opt-in scope_evidence=1 is accompanied by explicit non-empty snapshot_id and mount selectors (#309; thin HTTP wrapper over the #272 search_in_mount_with_checkpoint_and_budget_and_scope evaluator). Omitting scope_evidence keeps the original closed eight-field search-response.schema.json shape byte-for-byte unchanged (including #273 mount-scoped requests without opt-in and #275 Web/context/MCP/CLI clients). The old eight fields snapshot_id/hits/next_offset/complete/truncated/candidate_files/scanned_files/full_scan are identical in meaning and value to the same-pin/same-mount #273 response; the only added field is mount: the exact canonical workspace-relative mount literal returned by the evaluator-resolved MountSearchScope (validated catalog entry selected by selector binary search, never a separately echoed request query parameter). Scope evidence is present on every successful HTTP 200 opt-in response, including empty hits and complete=false/truncated/next_offset pages, but never on 400/404/409/504/500 errors (deadline/cancellation/failure never fabricates success evidence). The scoped response does not expose host paths, catalog metadata, private configuration, or hit-derived scope guesses, and performs no post-filtering, second scan or extra content read. The old eight-field schema remains strict and does not accept mount; this scoped schema remains strict and requires mount.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "mount",
+    "hits",
+    "next_offset",
+    "complete",
+    "truncated",
+    "candidate_files",
+    "scanned_files",
+    "full_scan"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "mount": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?!/)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*[\\\\:\\u0000-\\u001F\\u007F-\\u009F])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Exact canonical mount literal returned by the #272 evaluator-resolved scope (the validated workspace_repositories catalog entry selected by binary search), not an HTTP outer-layer echo of the request parameter. Non-empty normalized workspace-relative mount identity (not absolute; no leading/trailing/empty, '.' or '..' segments; no backslash, colon, NUL or Unicode control characters; at most 4096 UTF-8 bytes enforced by semantic helper while schema maxLength bounds code points). Literal spaces, Unicode, NFC/NFD spellings, '+' and '%' are preserved byte-for-byte: once form/percent decoded, never trimmed, case-folded, Unicode-normalized or treated as glob/regex/project name/subdirectory."
+    },
+    "hits": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/searchHit"
+      }
+    },
+    "next_offset": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "candidate_files": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "scanned_files": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "full_scan": {
+      "type": "boolean"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": true
+          }
+        },
+        "required": [
+          "complete"
+        ]
+      },
+      "then": {
+        "properties": {
+          "truncated": {
+            "const": false
+          },
+          "next_offset": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "truncated": {
+            "const": true
+          }
+        },
+        "required": [
+          "truncated"
+        ]
+      },
+      "then": {
+        "properties": {
+          "complete": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "next_offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "next_offset"
+        ]
+      },
+      "then": {
+        "properties": {
+          "complete": {
+            "const": false
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "searchHit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "text",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_character",
+        "end_line",
+        "end_character",
+        "highlight_start",
+        "highlight_end"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "start_byte": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_byte": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "start_character": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_character": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "highlight_start": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "highlight_end": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

@@ -7,7 +7,10 @@ a change to any response:
 - `GET /api/v1/search` → `search-response.schema.json` (unchanged closed
   eight-field response; #273 adds only the explicit optional `mount` query
   selector contract below without altering the response shape or adding a scope
-  echo)
+  echo; #309 adds the explicit opt-in `scope_evidence=1` branch returning the
+  separate closed nine-field `search-scope-response.schema.json` with
+  evaluator-resolved canonical `mount` evidence while omitting the opt-in keeps
+  the old eight-field shape byte-compatible)
 - `GET /api/v1/file` → `file-response.schema.json`
 - `GET /api/v1/file/find` → `file-find-response.schema.json` (#156)
 - `GET /api/v1/file/blame` → `file-blame-response.schema.json` (#217; closed
@@ -365,7 +368,8 @@ query/read side effects.
 `GET /api/v1/search` retains its closed eight-field
 `search-response.schema.json` shape (`snapshot_id`, `hits`, `next_offset`,
 `complete`, `truncated`, `candidate_files`, `scanned_files`, `full_scan`), with
-no added scope/echo field. When `mount` is absent the request, defaults
+no added scope/echo field unless the separate #309 `scope_evidence=1` opt-in
+is present. When `mount` is absent the request, defaults
 (`limit=100`, `offset=0`), limit clamp `1..=200`, offset bound `0..=10000`,
 decoding policy, response bytes, error priority and context/MCP/CLI behavior
 are unchanged. When `mount` is present:
@@ -404,9 +408,69 @@ are unchanged. When `mount` is present:
 - Default and opt-in retained fixed-generation adapters share the same
   `V1Search`/`v1_search_in_with_deadline_and_cancel`/shared core path, pin
   selection, queue/lease/reader ownership, HEAD GET fallback and #182 h2c cancel
-  behavior. Scope remains HTTP selector only: no response schema field, context
-  item field, MCP tool, CLI, Web UI, query-language `repo:`, federation,
-  deployment/GC or permission extension.
+  behavior. Without #309 opt-in, scope remains HTTP selector only: no response
+  schema field, context item field, MCP tool, CLI, Web UI, query-language
+  `repo:`, federation, deployment/GC or permission extension.
+
+## Opt-in `GET /api/v1/search` response scope evidence (#309)
+
+`GET /api/v1/search` adds only an explicit opt-in query flag
+`scope_evidence=1` (the raw query has a once-decoded key `scope_evidence`
+whose strictly once form/percent/UTF-8 decoded value is exactly `1`). Without
+that key every old request (unscoped, #273 mount-scoped, #275 Web, context/
+MCP/CLI) keeps its request validation policy, closed eight-field
+`search-response.schema.json` response byte-for-byte and limit/offset/sort/
+budget behavior unchanged; no new endpoint, capability bit, feature, limit or
+index format is added.
+
+When opt-in is present the request requires both an explicit non-empty exact
+`snapshot_id` and an explicit non-empty exact `mount` selector. The opt-in
+branch uses a closed strict once-decoded query whitelist (`q`, `snapshot_id`,
+`limit`, `offset`, `mount`, `scope_evidence`): malformed percent/UTF-8 in any
+key/value, duplicate decoded keys (including encoded key variants), unknown
+query parameters, and any opt-in value other than exactly `1` (empty, `0`,
+`true`, `null`, `01`, etc.) are request-level 400 `bad_request` before
+admission/candidate reads. Error priority is: strict query structure 400;
+missing/empty explicit pin 400; any non-empty wrong/padded/CURRENT/old pin 409
+`snapshot_mismatch` before missing-mount/mount semantics; missing/empty mount
+400; #273 selector/catalog/selection errors (invalid selector 400, unknown or
+unselected mount 404, legacy/unavailable or unsupported catalog 409); then
+existing query/limit/offset/deadline behavior. Failure/504 responses never
+include a successful scope evidence field.
+
+The successful 200 response uses the new closed nine-field
+`search-scope-response.schema.json`: the original eight fields
+(`snapshot_id`, `hits`, `next_offset`, `complete`, `truncated`,
+`candidate_files`, `scanned_files`, `full_scan`) retain identical values and
+the only added field is `mount`, the exact canonical mount literal returned by
+the #272 evaluator-resolved `MountSearchScope` (`Searcher::
+search_in_mount_with_checkpoint_and_budget_and_scope` selects the validated
+catalog slot via the existing binary-search probes), never an HTTP outer-layer
+echo of the request parameter. Scope evidence is present on every 200
+including empty hits, `complete=false`/`truncated`/`next_offset` later pages,
+short literal full scans and regex/no-finite-candidate results; it does not
+depend on hit count or infer scope from hits. No post-filter, second scan,
+extra source read or local budget recomputation is performed; default and
+opt-in retained fixed-generation routers share the same `V1Search`/
+`v1_search_in_with_deadline_and_cancel` core and preserve admission/queue/lease,
+HEAD GET fallback, #182 h2c cancellation and 504 behavior.
+
+Schema/validation boundaries are explicit: old strict `search-response.schema.json`
+does not accept `mount` and continues validating all old responses; new strict
+`search-scope-response.schema.json` requires `mount` and rejects actual old
+eight-field responses (normal hit, empty hit and missing-field controls). The
+semantic helper `check_search_scope_data_semantics` validates closed fields,
+canonical mount constraints/catalog membership/requested-token equality, old
+eight-field schema conformance, snapshot echo and hit path ownership under the
+resolved mount. Real Git A/B multi-mount fixtures, raw Git blob/UTF-16 oracle,
+default/retained TCP parity, scope K vs global K, dirty/live isolation,
+error/deadline matrix and old-shape negative controls live in
+`crates/xref-server/tests/search_mount_selector.rs` and
+`tools/test_api_v1_schema.py`; the library resolved-scope method is tested in
+`crates/xref-index/tests/mount_owned_search.rs`. Actual old-binary verification
+is not claimed when no safe old binary is available through the redacted
+history; the actual old-shape response fixture is used and explicitly marked
+as such in the delivery.
 
 Coordinates are 0-based UTF-16 line/character pairs and 0-based byte offsets;
 response objects are closed (`additionalProperties: false`) to the current
