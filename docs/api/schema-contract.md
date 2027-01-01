@@ -1449,9 +1449,19 @@ stricter MCP local tool schema:
   required u32 `line`/`character`, optional null/string `origin`), `refs`
   (`symbol_id` i64, optional null/string `origin`), `relationships`
   (`symbol_id` i64, required string `direction`, optional null/string
-  `origin`, optional null/usize `limit`), #263 `search` (required string
-  `q`, optional null/usize `limit`; item `snapshot_id`/`root`/`offset`/`cursor`
-  or any other field is request-level 400; no batch continuation) and #270
+  `origin`, optional null/usize `limit`), #263/#311 `search` (required string
+  `q`, optional null/usize `limit`, and #311 optional omitted-only literal
+  string `mount`: omitted keeps the legacy unscoped eight-field item/response
+  unchanged; explicit JSON null/number/bool/array/object `mount`, item-level
+  `snapshot_id`/`root`/`offset`/`cursor`/pin or any other field is request-level
+  400 before any item work; a present string including empty/non-normalized/
+  Unicode/space/`+`/`%` is byte-literal, never trimmed/percent-decoded/Unicode-
+  normalized, and validated by the same #272/#309 backend mount selector/
+  catalog/selection semantics as item-local typed 400/404/409 preserving
+  siblings; scoped success data is the closed nine-field search-scope-response
+  shape with evaluator-resolved canonical mount evidence field-equal to GET
+  /api/v1/search?scope_evidence=1 for the same pin/mount/limit/offset=0; no
+  batch continuation, no new kind/work counter) and #270
   `symbol_location` (required signed i64 JSON `symbol_id` only; item
   `snapshot_id`/`root`/`path`/`origin`/`offset`/`cursor`/extra fields and
   missing/non-integer/float/out-of-i64/wrong-type values are request-level
@@ -1546,6 +1556,18 @@ stricter MCP local tool schema:
   and its `clamp(1..=200)` limit behavior). Context search `limit` is strict
   1..=200 without clamp (default 100): explicit 0/>200 are item-local
   `bad_request`; negative/float/wrong-type/out-of-range are request-level 400.
+  #311 explicit-mount search item actual item-local error priority is the
+  existing batch deadline entry check first (already-expired deadline reports
+  `batch_deadline_exceeded` with zero reads), then strict `limit` 0/>200
+  `bad_request` before explicit mount selector/catalog/selection semantics (empty/non-normalized mount 400 `bad_request`; unknown/not in
+  captured `selected_mounts` 404 `not_found`; legacy/unavailable catalog 409
+  `mount_search_catalog_unavailable`; malformed/unsupported catalog 409
+  `mount_search_catalog_unsupported`), all before query business validation and
+  any candidate source read; wrong top-level batch pin remains 409
+  `snapshot_mismatch` before any item, and outer request-structure 400 precedes
+  pin. `context-item-error.schema.json` adds the two mount catalog codes with
+  the same closed retryable=false no-data item-error shape. No-mount items keep
+  their old error order/behavior unchanged.
   #270 `symbol_location` legal i64 `symbol_id <= 0` is item-local typed
   `bad_request`; positive unknown identity is item-local `not_found`; known
   `no_readable_location` is a successful independent status with no
@@ -1612,11 +1634,19 @@ stricter MCP local tool schema:
   `xref-response.schema.json`, #187 requires kind=refs success data to match
   the shared `refs-response.schema.json`, #189 requires kind=relationships
   success data to match the shared `relationships-response.schema.json`,
-  #263 requires kind=search success data to match the shared
-  `search-response.schema.json` (fixed-pin GET `/api/v1/search` first page at
-  offset=0, including candidate/scanned/full_scan/next_offset/complete/
-  truncated and UTF-16/byte ranges; budget/deadline exhaustion is an item
-  error, not a partial success shape), and #270 requires kind=symbol_location
+  #263/#311 require kind=search success data to match either the shared closed
+  eight-field `search-response.schema.json` (legacy/unscoped or omitted-mount
+  item; fixed-pin GET `/api/v1/search` first page at offset=0, including
+  candidate/scanned/full_scan/next_offset/complete/truncated and UTF-16/byte
+  ranges) or the mutually disjoint shared closed nine-field
+  `search-scope-response.schema.json` (#311 explicit-mount item with
+  evaluator-resolved canonical mount evidence matching GET
+  `/api/v1/search?scope_evidence=1` with same pin/mount/limit/offset=0; missing/
+  wrong/extra mount evidence cannot masquerade as scoped and the old strict
+  schema still rejects the new nine-field shape; budget/deadline exhaustion is
+  an item error with no data, not a partial success shape, and
+  `work.search_items_ok` counts both unscoped and scoped successful search
+  items with no new counter), and #270 requires kind=symbol_location
   success data to match the shared `symbol-location-response.schema.json`
   (same closed located/no_readable_location shapes as GET
   `/api/v1/symbols/location`, with no_readable_location having no location
@@ -1678,21 +1708,33 @@ stricter MCP local tool schema:
   0..n-1 order, `limit_status.used` per-kind semantics, and `complete`/
   `limit_status` coupling) are verified by the real HTTP harness, not claimed
   expressible in standard JSON Schema.
-- **#263 search budget hook and coverage**: candidate verification reads in
-  `Searcher::search_with_checkpoint_and_budget` and coordinate-render reads
-  in the shared full-search core both pass through the same
-  `ContextWorkBudget` `SearchReadBudget` hook (deadline check + `content_length`
-  pre-admission before the real content read, then actual byte charge); the
-  same 8 MiB work budget, 2 MiB output budget, 16-item limit and fixed 5 s
-  batch deadline apply across search and all sibling kinds, with no reset or
-  nested permit. `crates/xref-index` unit tests observe deterministic
-  before/after read counts; `crates/xref-server/tests/context_search.rs`
-  verifies exact scan + render byte accounting and pre-read stop; real
-  Git/TCP coverage is in `crates/xref-cli/tests/context_search_serve.rs` and
-  retained-router parity/expired-deadline coverage in
-  `crates/xref-server/tests/retained_http_context_batch.rs`. Real TCP schema
-  tests in `tools/test_api_v1_schema.py` cover search parity, strict limits,
-  schema validation and a 4.3 MB render-reread pre-admission rejection.
+- **#263/#311 search budget hook and coverage**: candidate verification reads
+  in `Searcher::search_with_checkpoint_and_budget` (including
+  `search_in_mount_with_checkpoint_and_budget_and_scope` for #311) and
+  coordinate-render reads in the shared full-search core both pass through the
+  same `ContextWorkBudget` `SearchReadBudget` hook (deadline check +
+  `content_length` pre-admission before the real content read, then actual byte
+  charge); the same 8 MiB work budget, 2 MiB output budget, 16-item limit and
+  fixed 5 s batch deadline apply across search and all sibling kinds, with no
+  reset or nested permit. Both read phases are charged by actual source blob
+  length even for no-hit/Unicode-superset/short-literal full-scan/regex
+  queries; only the selected mount's candidates/hits are read and charged,
+  metadata/graph/response output bytes are never source work, and a zero-source
+  legal sibling at the exact 8 MiB boundary still succeeds before the next
+  positive read returns typed `batch_limit_exceeded` with no data and a skipped
+  tail. `crates/xref-index` unit tests observe deterministic before/after read
+  counts; `crates/xref-server/tests/context_search.rs` verifies exact scan +
+  render byte accounting, pre-read stop, request-structure/mount errors and the
+  real 2×2 MiB exact 8 MiB boundary; `search_mount_selector.rs` covers the real
+  Git `.repo` A/B multi-mount scoped context item, raw Git blob oracle, dirty
+  live isolation, global top-K negative, direct GET `scope_evidence=1` parity,
+  mixed scoped/unscoped batch/work accounting, subset/unsupported/legacy
+  errors and default/retained context router parity; real Git/TCP coverage is
+  also in `crates/xref-cli/tests/context_search_serve.rs` and retained
+  expired-deadline coverage in `retained_http_context_batch.rs`. Real TCP
+  schema tests in `tools/test_api_v1_schema.py` cover search parity, strict
+  limits, schema validation, scoped context parity/errors/mixed batches and a
+  4.3 MB render-reread pre-admission rejection.
 - **#307 symbol_details coverage**: `crates/xref-server/tests/symbol_details.rs`
   extends the existing real temporary Git/SCIP A/B + dirty C fixture with
   `symbol_details_context_batch_real_git_scip_shared_work_and_parity`,

@@ -5830,6 +5830,8 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                     check_relationship_neighborhood_data_semantics(item["data"])
                 if item["kind"] == "symbol_details":
                     check_symbol_details_data_semantics(item["data"])
+                if item["kind"] == "search" and "mount" in item["data"]:
+                    check_search_scope_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -9457,6 +9459,8 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                     check_relationship_neighborhood_data_semantics(item["data"])
                 if item["kind"] == "symbol_details":
                     check_symbol_details_data_semantics(item["data"])
+                if item["kind"] == "search" and "mount" in item["data"]:
+                    check_search_scope_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -13557,6 +13561,8 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
                     check_relationship_neighborhood_data_semantics(item["data"])
                 if item["kind"] == "symbol_details":
                     check_symbol_details_data_semantics(item["data"])
+                if item["kind"] == "search" and "mount" in item["data"]:
+                    check_search_scope_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -17317,6 +17323,22 @@ class ContextBatchContractTest(unittest.TestCase):
             {
                 "snapshot_id": "gen-a",
                 "items": [
+                    {"kind": "search", "q": "needle", "mount": ""},
+                    {
+                        "kind": "search",
+                        "q": "needle",
+                        "limit": 200,
+                        "mount": "z target+100% 中文 空格",
+                    },
+                    {"kind": "search", "q": "needle", "mount": "a/"},
+                ],
+            },
+            "search #311 explicit mount wire-legal strings",
+        )
+        legal(
+            {
+                "snapshot_id": "gen-a",
+                "items": [
                     {
                         "kind": "relationship_neighborhood",
                         "symbol_id": -9223372036854775808,
@@ -17465,6 +17487,15 @@ class ContextBatchContractTest(unittest.TestCase):
             ("search limit string", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "limit": "10"}]}),
             ("search limit bool", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "limit": True}]}),
             ("search limit huge", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "limit": 18446744073709551616}]}),
+            ("search mount null", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": None}]}),
+            ("search mount number", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": 1}]}),
+            ("search mount bool", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": True}]}),
+            ("search mount array", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": []}]}),
+            ("search mount object", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": {}}]}),
+            ("search mount extra snapshot", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": "a", "snapshot_id": "gen-a"}]}),
+            ("search mount extra root", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": "a", "root": "/tmp"}]}),
+            ("search mount extra offset", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": "a", "offset": 0}]}),
+            ("search mount extra cursor", {"snapshot_id": "gen-a", "items": [{"kind": "search", "q": "x", "mount": "a", "cursor": "x"}]}),
             ("symbol_location missing symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_location"}]}),
             ("symbol_location string symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_location", "symbol_id": "1"}]}),
             ("symbol_location float symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_location", "symbol_id": 1.5}]}),
@@ -17612,6 +17643,70 @@ class ContextBatchContractTest(unittest.TestCase):
             search_items_ok=1,
         )
         validator.validate(search_payload)
+
+        # #311 explicit-mount scoped search success data uses the closed
+        # nine-field search-scope-response shape, while the legacy no-mount
+        # eight-field shape stays valid and strictly disjoint.
+        scoped_search_data = dict(search_data)
+        scoped_search_data["mount"] = "z target+100% 中文 空格"
+        scoped_search_data["hits"] = [dict(search_hit, path="z target+100% 中文 空格/a.c")]
+        check_search_scope_data_semantics(
+            scoped_search_data,
+            expected_snapshot_id="gen-contract",
+            expected_mount="z target+100% 中文 空格",
+            requested_mount="z target+100% 中文 空格",
+        )
+        scoped_search_payload = copy.deepcopy(search_payload)
+        scoped_search_payload["items"] = [
+            {
+                "index": 0,
+                "kind": "search",
+                "ok": True,
+                "data": scoped_search_data,
+            }
+        ]
+        validator.validate(scoped_search_payload)
+        with self.assertRaises(ValidationError):
+            VALIDATORS["search_scope"].validate(search_data)
+        with self.assertRaises(ValidationError):
+            VALIDATORS["search"].validate(scoped_search_data)
+        for label, mutate in (
+            (
+                "scoped search missing mount becomes old shape not scoped",
+                lambda p: p["items"][0]["data"].pop("mount"),
+            ),
+            (
+                "scoped search empty mount",
+                lambda p: p["items"][0]["data"].update(mount=""),
+            ),
+            (
+                "scoped search non-normalized mount",
+                lambda p: p["items"][0]["data"].update(mount="./a"),
+            ),
+            (
+                "scoped search mount wrong type",
+                lambda p: p["items"][0]["data"].update(mount=1),
+            ),
+            (
+                "scoped search extra field",
+                lambda p: p["items"][0]["data"].update(extra=1),
+            ),
+        ):
+            bad = copy.deepcopy(scoped_search_payload)
+            mutate(bad)
+            if label.startswith("scoped search missing mount"):
+                # Without mount the data is exactly the legacy eight-field
+                # schema, so JSON Schema cannot know it came from a scoped
+                # request; semantic checking rejects it as scoped evidence.
+                validator.validate(bad)
+                with self.assertRaises(AssertionError):
+                    check_search_scope_data_semantics(bad["items"][0]["data"])
+            else:
+                expect_invalid_for_search = label
+                with self.assertRaises(
+                    ValidationError, msg=expect_invalid_for_search
+                ):
+                    validator.validate(bad)
 
         # #270 symbol_location success data reuses the closed shared #233
         # symbol-location-response schema (located + no_readable_location).
@@ -18250,14 +18345,28 @@ class ContextBatchContractTest(unittest.TestCase):
         ]
         self.assertEqual(len(search_branch), 1)
         self.assertEqual(
-            search_branch[0]["then"]["properties"]["data"]["$ref"],
-            "./search-response.schema.json",
+            search_branch[0]["then"]["properties"]["data"]["oneOf"],
+            [
+                {"$ref": "./search-response.schema.json"},
+                {"$ref": "./search-scope-response.schema.json"},
+            ],
         )
         search_request = SCHEMAS["context_request"]["$defs"]["searchItem"]
         self.assertEqual(search_request["required"], ["kind", "q"])
         self.assertEqual(search_request["properties"]["kind"]["const"], "search")
         self.assertEqual(search_request["properties"]["q"]["type"], "string")
+        self.assertEqual(search_request["properties"]["limit"]["oneOf"][1]["$ref"], "#/$defs/usize")
+        self.assertEqual(search_request["properties"]["mount"]["type"], "string")
         self.assertEqual(search_request["additionalProperties"], False)
+        for code in (
+            "mount_search_catalog_unavailable",
+            "mount_search_catalog_unsupported",
+        ):
+            self.assertIn(
+                code,
+                SCHEMAS["context_item_error"]["properties"]["code"]["enum"],
+            )
+        self.assertIn("#311", op["description"])
         self.assertIn(
             {"$ref": "#/$defs/searchItem"},
             SCHEMAS["context_request"]["$defs"]["item"]["oneOf"],
@@ -84111,6 +84220,281 @@ class SearchMountHttpSchemaTest(unittest.TestCase):
             )
             self.assertEqual(status, 200, unscoped_unsupported)
             validate("search", unscoped_unsupported)
+
+    def test_context_search_scoped_real_tcp_parity_errors_budget_and_schema(self) -> None:
+        oracle_b = self._expected_hits(
+            self.blobs_b,
+            "shared_needle",
+            case_sensitive=False,
+            allowed=lambda path: self._owner(path) == self.MOUNT_UNICODE,
+        )
+        manifest_b = workspace_manifest(self.index, self.snap_b)
+        catalog_mounts = [
+            repo["mount"]
+            for repo in manifest_b["workspace_repositories"]["repositories"]
+        ]
+        with XrefServe(self.index, self.workspace) as server_b:
+            old_scoped_url = self._uri(
+                "shared_needle",
+                mount=self.MOUNT_UNICODE,
+                snapshot_id=self.snap_b,
+                limit=3,
+                offset=0,
+            )
+            status, _h, old_page = server_b.get(old_scoped_url)
+            self.assertEqual(status, 200, old_page)
+            validate("search", old_page)
+            scoped_url = old_scoped_url + "&scope_evidence=1"
+            status, _h, scoped_page = server_b.get(scoped_url)
+            self.assertEqual(status, 200, scoped_page)
+            validate("search_scope", scoped_page)
+            check_search_scope_data_semantics(
+                scoped_page,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+                expected_hits=oracle_b[:3],
+            )
+            self.assertEqual(
+                {k: v for k, v in scoped_page.items() if k != "mount"},
+                old_page,
+            )
+            with self.assertRaises(ValidationError):
+                VALIDATORS["search_scope"].validate(old_page)
+            with self.assertRaises(ValidationError):
+                VALIDATORS["search"].validate(scoped_page)
+
+            old_unscoped_url = self._uri(
+                "shared_needle", snapshot_id=self.snap_b, limit=3, offset=0
+            )
+            status, _h, unscoped_page = server_b.get(old_unscoped_url)
+            self.assertEqual(status, 200, unscoped_page)
+            validate("search", unscoped_page)
+            self.assertNotIn("mount", unscoped_page)
+
+            status, _h, global_one = server_b.get(
+                self._uri(
+                    "shared_needle", snapshot_id=self.snap_b, limit=1, offset=0
+                )
+            )
+            self.assertEqual(status, 200, global_one)
+            self.assertEqual(global_one["hits"][0]["path"], "a/src/same.c")
+            status, _h, scoped_one = server_b.get(
+                self._uri(
+                    "shared_needle",
+                    mount=self.MOUNT_UNICODE,
+                    snapshot_id=self.snap_b,
+                    limit=1,
+                    offset=0,
+                    scope_evidence="1",
+                )
+            )
+            self.assertEqual(status, 200, scoped_one)
+            validate("search_scope", scoped_one)
+            check_search_scope_data_semantics(
+                scoped_one,
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+                expected_hits=oracle_b[:1],
+            )
+            self.assertEqual(scoped_one["hits"], [oracle_b[0]])
+            self.assertTrue(
+                scoped_one["hits"][0]["path"].startswith(
+                    self.MOUNT_UNICODE + "/"
+                )
+            )
+
+            items = [
+                {
+                    "kind": "search",
+                    "q": "shared_needle",
+                    "limit": 3,
+                    "mount": self.MOUNT_UNICODE,
+                },
+                {"kind": "search", "q": "shared_needle", "limit": 3},
+                {"kind": "search", "q": "shared_needle", "mount": ""},
+                {"kind": "search", "q": "shared_needle", "mount": "a/"},
+                {
+                    "kind": "search",
+                    "q": "shared_needle",
+                    "mount": "shared/project",
+                },
+                {
+                    "kind": "search",
+                    "q": "dirty_only",
+                    "mount": self.MOUNT_UNICODE,
+                },
+                {
+                    "kind": "search",
+                    "q": "shared_needle",
+                    "limit": 1,
+                    "mount": self.MOUNT_UNICODE,
+                },
+            ]
+            request = {"snapshot_id": self.snap_b, "items": items}
+            VALIDATORS["context_request"].validate(request)
+            status, raw, batch = http_post_json(
+                server_b.port, "/api/v1/context", request
+            )
+            self.assertEqual(status, 200, batch)
+            validate("context_response", batch)
+            self.assertEqual(batch["response_bytes"], len(raw))
+            self.assertLessEqual(batch["response_bytes"], 2097152)
+            self.assertTrue(batch["complete"], batch)
+            out = batch["items"]
+            self.assertTrue(out[0]["ok"], out[0])
+            self.assertEqual(out[0]["data"], scoped_page)
+            self.assertTrue(out[1]["ok"], out[1])
+            self.assertEqual(out[1]["data"], unscoped_page)
+            self.assertNotIn("mount", out[1]["data"])
+            for index, code in ((2, "bad_request"), (3, "bad_request"), (4, "not_found")):
+                self.assertFalse(out[index]["ok"], out[index])
+                self.assertEqual(out[index]["error"]["code"], code, out[index])
+                self.assertNotIn("data", out[index])
+                self.assertFalse(out[index]["error"]["retryable"], out[index])
+                VALIDATORS["context_item_error"].validate(out[index]["error"])
+            self.assertTrue(out[5]["ok"], out[5])
+            validate("search_scope", out[5]["data"])
+            check_search_scope_data_semantics(
+                out[5]["data"],
+                expected_snapshot_id=self.snap_b,
+                expected_mount=self.MOUNT_UNICODE,
+                requested_mount=self.MOUNT_UNICODE,
+                catalog_mounts=catalog_mounts,
+            )
+            self.assertEqual(out[5]["data"]["hits"], [])
+            self.assertTrue(out[6]["ok"], out[6])
+            self.assertEqual(out[6]["data"], scoped_one)
+            self.assertEqual(batch["work"]["search_items_ok"], 4)
+            self.assertEqual(batch["work"]["successful_items"], 4)
+            self.assertEqual(batch["work"]["failed_items"], 3)
+            self.assertEqual(batch["work"]["skipped_items"], 0)
+            self.assertGreater(batch["work"]["file_bytes_read"], 0)
+
+            for mount in (None, 1, True, [], {"mount": "a"}):
+                payload = {
+                    "snapshot_id": self.snap_b,
+                    "items": [
+                        {"kind": "search", "q": "shared_needle", "mount": mount}
+                    ],
+                }
+                status, _raw, err = http_post_json(
+                    server_b.port, "/api/v1/context", payload
+                )
+                self.assertEqual(status, 400, err)
+                self.assertEqual(err["code"], "bad_request", err)
+                self.assertNotIn("items", err)
+
+            status, _raw, wrong = http_post_json(
+                server_b.port,
+                "/api/v1/context",
+                {
+                    "snapshot_id": "wrong-pin",
+                    "items": [
+                        {
+                            "kind": "search",
+                            "q": "shared_needle",
+                            "mount": "",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(status, 409, wrong)
+            self.assertEqual(wrong["code"], "snapshot_mismatch", wrong)
+            self.assertNotIn("items", wrong)
+
+        with XrefServe(self.subset_index, self.workspace) as subset_server, XrefServe(
+            self.unsupported_index, self.workspace
+        ) as unsupported_server, XrefServe(self.plain_index, self.plain_repo) as plain_server:
+            status, _raw, subset = http_post_json(
+                subset_server.port,
+                "/api/v1/context",
+                {
+                    "snapshot_id": self.subset_snap,
+                    "items": [
+                        {
+                            "kind": "search",
+                            "q": "shared_needle",
+                            "mount": self.MOUNT_PARENT,
+                        },
+                        {
+                            "kind": "search",
+                            "q": "shared_needle",
+                            "limit": 10,
+                            "mount": self.MOUNT_NESTED,
+                        },
+                    ],
+                },
+            )
+            self.assertEqual(status, 200, subset)
+            validate("context_response", subset)
+            self.assertEqual(subset["items"][0]["error"]["code"], "not_found", subset)
+            self.assertTrue(subset["items"][1]["ok"], subset)
+            validate("search_scope", subset["items"][1]["data"])
+            check_search_scope_data_semantics(
+                subset["items"][1]["data"],
+                expected_snapshot_id=self.subset_snap,
+                expected_mount=self.MOUNT_NESTED,
+                requested_mount=self.MOUNT_NESTED,
+                catalog_mounts=[self.MOUNT_NESTED, self.MOUNT_UNICODE],
+                selected_mounts=[self.MOUNT_NESTED, self.MOUNT_UNICODE],
+            )
+            self.assertEqual(subset["work"]["search_items_ok"], 1)
+
+            status, _raw, unsupported = http_post_json(
+                unsupported_server.port,
+                "/api/v1/context",
+                {
+                    "snapshot_id": self.snap_b,
+                    "items": [
+                        {
+                            "kind": "search",
+                            "q": "shared_needle",
+                            "mount": self.MOUNT_UNICODE,
+                        },
+                        {"kind": "search", "q": "shared_needle", "limit": 2},
+                    ],
+                },
+            )
+            self.assertEqual(status, 200, unsupported)
+            validate("context_response", unsupported)
+            self.assertEqual(
+                unsupported["items"][0]["error"]["code"],
+                "mount_search_catalog_unsupported",
+                unsupported,
+            )
+            self.assertTrue(unsupported["items"][1]["ok"], unsupported)
+            self.assertNotIn("mount", unsupported["items"][1]["data"])
+            self.assertEqual(unsupported["work"]["search_items_ok"], 1)
+
+            status, _raw, plain = http_post_json(
+                plain_server.port,
+                "/api/v1/context",
+                {
+                    "snapshot_id": self.plain_snap,
+                    "items": [
+                        {
+                            "kind": "search",
+                            "q": "plain_helper",
+                            "mount": "src",
+                        },
+                        {"kind": "search", "q": "plain_helper"},
+                    ],
+                },
+            )
+            self.assertEqual(status, 200, plain)
+            validate("context_response", plain)
+            self.assertEqual(
+                plain["items"][0]["error"]["code"],
+                "mount_search_catalog_unavailable",
+                plain,
+            )
+            self.assertTrue(plain["items"][1]["ok"], plain)
+            self.assertNotIn("mount", plain["items"][1]["data"])
+            self.assertEqual(plain["work"]["search_items_ok"], 1)
 
 
 class MountFileDiffSchemaContractTest(unittest.TestCase):

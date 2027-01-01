@@ -7434,6 +7434,22 @@ where
     usize::deserialize(deserializer).map(Some)
 }
 
+/// Present-only optional string for the #311 search item explicit `mount`
+/// selector. Omitted keeps the legacy eight-field search item unchanged;
+/// present JSON null/number/bool/array/object values are request-level 400
+/// before any item work (never treated as absent or as an item-local mount
+/// error). The string itself is accepted verbatim (including empty/invalid/
+/// Unicode/space/`+`/`%` forms) and validated item-locally by the same #272/
+/// #309 evaluator scope semantics as GET /api/v1/search.
+fn deserialize_context_present_option_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// Legacy context refs `limit` keeps the old `Option<usize>` schema:
 /// absent/null => default clamp, and invalid JSON values reject the whole
 /// request before any item work.
@@ -7551,13 +7567,21 @@ enum ContextItem {
         limit: Option<usize>,
     },
     /// Bounded first page of full-text search in the batch's pinned snapshot
-    /// (#263). Only `q` and optional strict `limit` (default 100, hard max 200,
-    /// never clamped) are accepted; no item snapshot_id/root/offset/cursor.
-    /// Continuation stays on GET /api/v1/search with the explicit pin/offset.
+    /// (#263). Only `q`, optional strict `limit` (default 100, hard max 200,
+    /// never clamped) and optional omitted-only literal string `mount` (#311;
+    /// absent keeps the legacy eight-field unscoped response unchanged) are
+    /// accepted; no item snapshot_id/root/offset/cursor. Continuation stays on
+    /// GET /api/v1/search with the explicit pin/offset (and scope_evidence=1
+    /// plus mount for scoped continuation).
     Search {
         q: String,
         #[serde(default)]
         limit: Option<usize>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_context_present_option_string"
+        )]
+        mount: Option<String>,
     },
     /// Fixed-snapshot identity location evidence for an existing symbol in
     /// the batch's pinned snapshot (#270). Reuses the accepted
@@ -8005,9 +8029,14 @@ pub(crate) fn v1_context_in_with_deadline(
                 *limit,
                 &mut work_budget,
             ),
-            ContextItem::Search { q, limit } => {
-                context_search_item_json(searcher, q, *limit, deadline, &mut work_budget)
-            }
+            ContextItem::Search { q, limit, mount } => context_search_item_json(
+                searcher,
+                q,
+                *limit,
+                mount.as_deref(),
+                deadline,
+                &mut work_budget,
+            ),
             ContextItem::SymbolLocation { symbol_id } => context_symbol_location_item_json(
                 searcher,
                 &p.snapshot_id,
@@ -11045,16 +11074,29 @@ fn context_refs_exact_path_item_json(
 /// render; both candidate verification reads and hit coordinate-render reads
 /// go through the same shared batch work/deadline hook. No automatic paging;
 /// continuation remains GET /api/v1/search with explicit pin/offset.
+///
+/// #311 explicit mount scoped branch: when `mount` is present (already
+/// structurally validated as a JSON string by request parsing), the exact
+/// same shared core is invoked with the #272 evaluator scope selector and the
+/// #309 scope-evidence projection. This reuses `search_in_mount_with_checkpoint_
+/// and_budget_and_scope` (candidate ownership filtering before ordering/read/
+/// match/limit, no post-filter/global search/second evaluator), returns the
+/// closed nine-field response with the evaluator-resolved canonical mount
+/// literal (never the request echo), and maps #273/#309 mount selector/catalog/
+/// selection errors through the existing item-local typed error path preserving
+/// siblings. Absent `mount` still uses `mount=None, scope_evidence=false`
+/// keeping the strict eight-field response byte-for-byte compatible.
 fn context_search_item_json(
     searcher: &Searcher,
     q: &str,
     limit: Option<usize>,
+    mount: Option<&str>,
     deadline: Instant,
     budget: &mut ContextWorkBudget,
 ) -> Result<Value, SourceReadError> {
     budget.check_deadline()?;
     let limit = limit.unwrap_or(100);
-    match full_search_json_with_deadline_cancel_and_budget(
+    match full_search_json_with_deadline_cancel_and_budget_scoped(
         searcher,
         q,
         limit,
@@ -11062,7 +11104,8 @@ fn context_search_item_json(
         Some(deadline),
         None,
         Some(budget),
-        None,
+        mount,
+        mount.is_some(),
     ) {
         Ok(data) => Ok(data),
         Err(error) => {
@@ -15557,6 +15600,7 @@ mod tests {
             items: vec![ContextItem::Search {
                 q: "needle".into(),
                 limit: None,
+                mount: None,
             }],
         };
         let Json(v) =
@@ -15569,12 +15613,34 @@ mod tests {
         assert_eq!(v["items"][0]["error"]["code"], "batch_deadline_exceeded");
         assert_eq!(v["items"][0]["error"]["retryable"], true);
 
+        // The existing batch deadline entry check precedes even #311
+        // item-local strict limit/mount/q validation (zero reads).
+        let expired = Instant::now() - Duration::from_millis(1);
+        let p_mount = V1ContextRequest {
+            snapshot_id: searcher.snapshot_id().to_string(),
+            items: vec![ContextItem::Search {
+                q: String::new(),
+                limit: Some(0),
+                mount: Some(String::new()),
+            }],
+        };
+        let Json(expired_mount) = v1_context_in_with_deadline(&searcher, p_mount, expired).unwrap();
+        assert_eq!(
+            expired_mount["items"][0]["error"]["code"],
+            "batch_deadline_exceeded"
+        );
+        assert_eq!(expired_mount["work"]["file_bytes_read"], 0);
+
         // Direct expired budget: the search content-read hook rejects before
         // any candidate read and leaves the shared byte count unchanged.
-        let expired = Instant::now() - Duration::from_millis(1);
         let mut budget = ContextWorkBudget::with_deadline(expired);
-        let err =
-            context_search_item_json(&searcher, "needle", None, expired, &mut budget).unwrap_err();
+        let err = context_search_item_json(&searcher, "needle", None, None, expired, &mut budget)
+            .unwrap_err();
+        assert!(matches!(err, SourceReadError::DeadlineExceeded));
+        assert_eq!(budget.used, 0);
+        let mut budget = ContextWorkBudget::with_deadline(expired);
+        let err = context_search_item_json(&searcher, "", Some(0), Some(""), expired, &mut budget)
+            .unwrap_err();
         assert!(matches!(err, SourceReadError::DeadlineExceeded));
         assert_eq!(budget.used, 0);
 
@@ -15584,8 +15650,8 @@ mod tests {
         let future = Instant::now() + Duration::from_secs(60);
         let mut budget = ContextWorkBudget::with_deadline(future);
         budget.used = MAX_CONTEXT_WORK_FILE_BYTES;
-        let err =
-            context_search_item_json(&searcher, "needle", None, future, &mut budget).unwrap_err();
+        let err = context_search_item_json(&searcher, "needle", None, None, future, &mut budget)
+            .unwrap_err();
         match err {
             SourceReadError::WorkLimit(used) => {
                 assert_eq!(used, MAX_CONTEXT_WORK_FILE_BYTES);
@@ -15597,8 +15663,9 @@ mod tests {
         // Strict limit errors are item-local typed bad_request and perform no
         // source reads.
         let mut budget = ContextWorkBudget::with_deadline(future);
-        let err = context_search_item_json(&searcher, "needle", Some(201), future, &mut budget)
-            .unwrap_err();
+        let err =
+            context_search_item_json(&searcher, "needle", Some(201), None, future, &mut budget)
+                .unwrap_err();
         match err {
             SourceReadError::Api(error) => {
                 assert_eq!(error.code, "bad_request");
@@ -15607,6 +15674,129 @@ mod tests {
             }
             other => panic!("expected Api bad_request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn context_search_explicit_mount_parse_and_plain_catalog_error_priority() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "needle content\n").unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let searcher = Searcher::open(Path::new(""), idx.path()).unwrap();
+        let snap = searcher.snapshot_id().to_string();
+
+        let parse = |item: Value| {
+            serde_json::from_value::<V1ContextRequest>(json!({
+                "snapshot_id": snap,
+                "items": [item],
+            }))
+        };
+        // Omitted mount keeps the legacy shape; a present literal string is
+        // accepted verbatim (including empty/Unicode/space/+/%) for item-local
+        // validation, while null/wrong JSON types and extra fields are
+        // request-level parse errors before any item work.
+        let V1ContextRequest { items, .. } =
+            parse(json!({"kind": "search", "q": "needle"})).unwrap();
+        assert!(matches!(&items[0], ContextItem::Search { mount: None, .. }));
+        for raw in ["", " z target+100% 中文 空格 ", "a/", "missing"] {
+            let V1ContextRequest { items, .. } =
+                parse(json!({"kind": "search", "q": "needle", "mount": raw})).unwrap();
+            match &items[0] {
+                ContextItem::Search { mount, .. } => {
+                    assert_eq!(mount.as_deref(), Some(raw));
+                }
+                _ => panic!("expected search item"),
+            }
+        }
+        for bad in [
+            Value::Null,
+            json!(1),
+            json!(true),
+            json!(["a"]),
+            json!({"mount": "a"}),
+        ] {
+            assert!(
+                parse(json!({"kind": "search", "q": "needle", "mount": bad})).is_err(),
+                "mount {bad} must be request-level rejected"
+            );
+        }
+        for extra in [
+            json!({"kind": "search", "q": "needle", "mount": "a", "offset": 1}),
+            json!({"kind": "search", "q": "needle", "mount": "a", "cursor": "x"}),
+            json!({"kind": "search", "q": "needle", "mount": "a", "snapshot_id": snap}),
+            json!({"kind": "search", "q": "needle", "mount": "a", "root": "/tmp"}),
+        ] {
+            assert!(
+                parse(extra.clone()).is_err(),
+                "extra field must be request-level rejected: {extra}"
+            );
+        }
+
+        let future = Instant::now() + Duration::from_secs(60);
+        // Explicit scope errors map through the #273/#309 ApiError mapping as
+        // item-local typed errors and consume no source reads.
+        for (mount, expected_code, expected_fragment) in [
+            ("", "bad_request", "mount selector must be a non-empty"),
+            ("a/", "bad_request", "mount selector must be a non-empty"),
+            (
+                "missing",
+                "mount_search_catalog_unavailable",
+                "no explicit workspace mount catalog",
+            ),
+        ] {
+            let mut budget = ContextWorkBudget::with_deadline(future);
+            let err = context_search_item_json(
+                &searcher,
+                "needle",
+                None,
+                Some(mount),
+                future,
+                &mut budget,
+            )
+            .unwrap_err();
+            match err {
+                SourceReadError::Api(error) => {
+                    assert_eq!(error.code, expected_code, "mount {mount:?}");
+                    assert!(error.message.contains(expected_fragment), "{error:?}");
+                    assert_eq!(budget.used, 0, "scope errors must read no source");
+                }
+                other => panic!("expected Api {expected_code} for {mount:?}, got {other:?}"),
+            }
+        }
+        // Actual item-local order: strict limit validation precedes explicit
+        // mount selector semantics, which precede query business validation.
+        let mut budget = ContextWorkBudget::with_deadline(future);
+        let err =
+            context_search_item_json(&searcher, "needle", Some(0), Some(""), future, &mut budget)
+                .unwrap_err();
+        match err {
+            SourceReadError::Api(error) => {
+                assert_eq!(error.code, "bad_request");
+                assert!(error.message.contains("limit"), "{error:?}");
+                assert!(!error.message.contains("mount"), "{error:?}");
+            }
+            other => panic!("expected limit bad_request, got {other:?}"),
+        }
+        let mut budget = ContextWorkBudget::with_deadline(future);
+        let err =
+            context_search_item_json(&searcher, "", None, Some("missing"), future, &mut budget)
+                .unwrap_err();
+        match err {
+            SourceReadError::Api(error) => {
+                assert_eq!(error.code, "mount_search_catalog_unavailable");
+            }
+            other => panic!("expected catalog unavailable, got {other:?}"),
+        }
+        // Absent mount keeps the legacy eight-field success unchanged.
+        let mut budget = ContextWorkBudget::with_deadline(future);
+        let data =
+            context_search_item_json(&searcher, "needle", None, None, future, &mut budget).unwrap();
+        let object = data.as_object().unwrap();
+        assert!(!object.contains_key("mount"));
+        assert_eq!(object.len(), 8, "{data}");
+        assert!(budget.used > 0);
     }
 
     #[test]

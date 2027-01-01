@@ -23,8 +23,9 @@ use xref_index::search::SearcherPool;
 use xref_index::RetainedPoolRegistryOptions;
 use xref_server::{
     retained_file_xref_history_refs_blame_search_router,
-    retained_file_xref_history_refs_blame_search_router_with_deadline, FileHistoryPagesOptions,
-    RetainedService, RetainedServiceOptions,
+    retained_file_xref_history_refs_blame_search_router_with_deadline,
+    retained_file_xref_history_refs_blame_search_symbols_files_tree_include_file_symbols_xref_spans_relationships_tree_descendants_file_find_files_prefix_files_basename_files_basename_prefix_symbols_name_prefix_symbols_location_symbols_name_substring_symbols_name_qualified_file_history_directory_history_file_diff_directory_history_pages_search_ast_context_batch_router as retained_context_batch_router,
+    FileHistoryPagesOptions, RetainedService, RetainedServiceOptions,
 };
 
 const MOUNT_PARENT: &str = "a";
@@ -648,6 +649,38 @@ async fn http_json(
         })
     };
     (status, headers, value, body)
+}
+
+async fn http_post_json(
+    port: u16,
+    target: &str,
+    payload: &Value,
+) -> (u16, Vec<(String, String)>, Value, Vec<u8>) {
+    let body = serde_json::to_vec(payload).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let headers = format!(
+            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let (status, headers, body) = parse_http_response("POST", &raw);
+        let value = serde_json::from_slice(&body).unwrap_or_else(|error| {
+            panic!(
+                "invalid JSON ({error}) for POST {target}: {}",
+                String::from_utf8_lossy(&body)
+            )
+        });
+        (status, headers, value, body)
+    })
+    .await
+    .expect("HTTP POST timed out")
 }
 
 fn assert_error_envelope(status: u16, body: &Value, expected_status: u16, expected_code: &str) {
@@ -2574,4 +2607,403 @@ async fn scope_evidence_opt_in_real_tcp_default_retained_schema_pages_errors_and
     assert_search_shape(&old_payload);
     assert!(old_payload.get("mount").is_none());
     stop_router(plain_server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_search_explicit_mount_real_git_ab_oracle_errors_and_retained_parity() {
+    let mut fx = fixture();
+    let commit_b = fx.advance_target_to_b();
+    assert_eq!(commit_b, TARGET_B_SHA);
+    let gen_a = fx.generation_a.clone();
+    let gen_b = fx.generation_b.clone().unwrap();
+    let blobs_b = fx.blobs(&gen_b);
+    let oracle_unicode = oracle_literal_hits(&blobs_b, "shared_needle", false, |path| {
+        owner_from_fixture_catalog(path) == Some(MOUNT_UNICODE)
+    });
+    let oracle_parent = oracle_literal_hits(&blobs_b, "shared_needle", false, |path| {
+        owner_from_fixture_catalog(path) == Some(MOUNT_PARENT)
+    });
+    assert!(!oracle_unicode.is_empty());
+    assert!(!oracle_parent.is_empty());
+
+    // Unsupported catalog copy and explicit mount subset index are prepared
+    // before the dirty/untracked live file is written.
+    let unsupported_idx = fx.base.path().join("index-context-unsupported");
+    copy_dir_all(&fx.idx, &unsupported_idx);
+    let unsupported_manifest_path = unsupported_idx
+        .join("generations")
+        .join(&gen_b)
+        .join("manifest.json");
+    let mut unsupported_manifest: Value =
+        serde_json::from_slice(&fs::read(&unsupported_manifest_path).unwrap()).unwrap();
+    unsupported_manifest["workspace_repositories"]["unexpected_internal_field"] = Value::from(true);
+    fs::write(
+        &unsupported_manifest_path,
+        serde_json::to_vec_pretty(&unsupported_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let subset_idx = fx.base.path().join("index-context-subset");
+    let mut subset_opts = IndexOptions::new(&fx.root, &subset_idx);
+    subset_opts.selected_mounts = Some(vec![MOUNT_NESTED.to_string(), MOUNT_UNICODE.to_string()]);
+    let subset_report = build_index(&subset_opts).unwrap();
+    let subset_gen = subset_report.generation.clone();
+
+    let plain_root = fx.base.path().join("plain-context-root");
+    let plain_idx = fx.base.path().join("plain-context-index");
+    write(
+        &plain_root,
+        "src/main.c",
+        "int plain_context_helper(void) { return 1; }\n",
+    );
+    let plain_report = build_index(&IndexOptions::new(&plain_root, &plain_idx)).unwrap();
+    let plain_gen = plain_report.generation.clone();
+
+    // Live dirty/untracked content under the scoped mount after fixed B index
+    // build must not leak into either scoped context items or direct GET.
+    write(
+        &fx.mount_dir(MOUNT_UNICODE),
+        "src/dirty_context_scope.txt",
+        "dirty_context_scope shared_needle\n",
+    );
+
+    let service = RetainedService::new(
+        &fx.idx,
+        &fx.root,
+        service_options(2, 4, Duration::from_secs(2)),
+    )
+    .unwrap();
+    drop(service.initialize_default(&gen_a).unwrap());
+    drop(service.pin_generation(&gen_b).unwrap());
+    service.switch_default(&gen_a, &gen_b).unwrap();
+    let (retained_port, retained_server) =
+        start_router(retained_context_batch_router(Arc::clone(&service), &gen_a, &gen_b).unwrap())
+            .await;
+    let (port_b, server_b) = start_default_router(&fx.idx, &gen_b, None).await;
+
+    let scope_url = |mount: &str, q: &str, limit: Option<usize>| {
+        format!(
+            "{}&scope_evidence=1",
+            search_url_with_mount(Some(mount), Some(&gen_b), q, limit, Some(0))
+        )
+    };
+    let old_url = search_url_with_mount(
+        Some(MOUNT_UNICODE),
+        Some(&gen_b),
+        "shared_needle",
+        Some(100),
+        Some(0),
+    );
+    let (status, _, old_mount_data, _) = http_json(port_b, "GET", &old_url).await;
+    assert_eq!(status, 200, "{old_mount_data}");
+    assert_search_shape(&old_mount_data);
+    let unscoped_old_url =
+        search_url_with_mount(None, Some(&gen_b), "shared_needle", Some(100), Some(0));
+    let (status, _, old_unscoped_data, _) = http_json(port_b, "GET", &unscoped_old_url).await;
+    assert_eq!(status, 200, "{old_unscoped_data}");
+    assert_search_shape(&old_unscoped_data);
+
+    let (status, _, unicode_scoped, _) = http_json(
+        port_b,
+        "GET",
+        &scope_url(MOUNT_UNICODE, "shared_needle", Some(100)),
+    )
+    .await;
+    assert_eq!(status, 200, "{unicode_scoped}");
+    assert_scope_search_shape(&unicode_scoped, MOUNT_UNICODE);
+    assert_eq!(unicode_scoped["hits"], json!(oracle_unicode));
+    let mut unicode_old_eight = unicode_scoped.as_object().unwrap().clone();
+    unicode_old_eight.remove("mount");
+    assert_eq!(Value::Object(unicode_old_eight), old_mount_data);
+
+    let (status, _, unicode_page1, _) = http_json(
+        port_b,
+        "GET",
+        &scope_url(MOUNT_UNICODE, "shared_needle", Some(1)),
+    )
+    .await;
+    assert_eq!(status, 200, "{unicode_page1}");
+    assert_scope_search_shape(&unicode_page1, MOUNT_UNICODE);
+    assert_eq!(unicode_page1["hits"], json!(oracle_unicode[..1]));
+    assert_eq!(unicode_page1["complete"], false);
+    assert_eq!(unicode_page1["truncated"], true);
+    assert_eq!(unicode_page1["next_offset"], 1);
+    // Global unscoped top-K is owned by another mount, while the scoped K
+    // still returns the selected mount's real first hit.
+    let (status, _, global_k, _) = http_json(
+        port_b,
+        "GET",
+        &search_url_with_mount(None, Some(&gen_b), "shared_needle", Some(1), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{global_k}");
+    assert_eq!(
+        global_k["hits"][0]["path"],
+        format!("{MOUNT_PARENT}/src/same.c")
+    );
+    assert_eq!(
+        unicode_page1["hits"][0]["path"],
+        oracle_unicode[0]["path"].as_str().unwrap()
+    );
+
+    let mut direct_items = Vec::new();
+    let mut expected_direct = Vec::new();
+    for (mount, q, limit) in [
+        (MOUNT_UNICODE, "shared_needle", Some(100)),
+        (MOUNT_UNICODE, "shared_needle", Some(3)),
+        (MOUNT_UNICODE, "shared_needle", Some(1)),
+        (MOUNT_UNICODE, "case:yes qz", Some(10)),
+        (MOUNT_UNICODE, "case:yes /shared_needle_epsilon/", Some(100)),
+        (MOUNT_UNICODE, "dirty_context_scope", Some(10)),
+        (MOUNT_PARENT, "shared_needle", Some(100)),
+    ] {
+        direct_items.push(json!({"kind": "search", "q": q, "limit": limit, "mount": mount}));
+        let url = scope_url(mount, q, limit);
+        let (status, _, data, _) = http_json(port_b, "GET", &url).await;
+        assert_eq!(status, 200, "{url}: {data}");
+        assert_scope_search_shape(&data, mount);
+        expected_direct.push(data);
+    }
+    assert!(expected_direct[3]["full_scan"].as_bool().unwrap());
+    assert_eq!(expected_direct[3]["hits"], json!([]));
+    assert_eq!(expected_direct[4]["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(expected_direct[5]["hits"], json!([]));
+    assert_eq!(expected_direct[6]["hits"], json!(oracle_parent));
+    for data in &expected_direct {
+        let mount = data["mount"].as_str().unwrap();
+        for hit in data["hits"].as_array().unwrap() {
+            let path = hit["path"].as_str().unwrap();
+            assert!(
+                path == mount || path.starts_with(&format!("{mount}/")),
+                "scoped hit {path:?} outside {mount:?}"
+            );
+        }
+    }
+
+    // A scoped item must read/charge only the selected mount's source. Mount
+    // `a/tools` has one small owned candidate NESTED_SAME; query `shared_needle`
+    // scans it once and renders its one hit once, so the shared work must be
+    // exactly 2 * NESTED_SAME bytes (never other mounts' larger blobs).
+    let (status, _, single_scoped, _) = http_post_json(
+        port_b,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": gen_b,
+            "items": [{
+                "kind": "search",
+                "q": "shared_needle",
+                "limit": 100,
+                "mount": MOUNT_NESTED
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{single_scoped}");
+    assert_eq!(single_scoped["items"][0]["ok"], true, "{single_scoped}");
+    assert_eq!(
+        single_scoped["items"][0]["data"]["mount"], MOUNT_NESTED,
+        "{single_scoped}"
+    );
+    assert_eq!(
+        single_scoped["work"]["file_bytes_read"].as_u64().unwrap(),
+        (2 * NESTED_SAME.len()) as u64,
+        "scoped item must charge scan+render only for its selected mount: {single_scoped}"
+    );
+    assert_eq!(
+        single_scoped["work"]["search_items_ok"], 1,
+        "{single_scoped}"
+    );
+
+    let mut items = vec![
+        json!({"kind": "search", "q": "shared_needle"}),
+        json!({"kind": "search", "q": "shared_needle", "limit": 100, "mount": MOUNT_UNICODE}),
+        json!({"kind": "search", "q": "shared_needle", "limit": 3, "mount": MOUNT_UNICODE}),
+        json!({"kind": "search", "q": "shared_needle", "limit": 1, "mount": MOUNT_UNICODE}),
+    ];
+    items.extend(direct_items[3..].iter().cloned());
+    items.extend([
+        json!({"kind": "search", "q": "shared_needle", "mount": ""}),
+        json!({"kind": "search", "q": "shared_needle", "mount": "a/"}),
+        json!({"kind": "search", "q": "shared_needle", "mount": "shared/project"}),
+        json!({"kind": "search", "q": "shared_needle", "mount": "a/src/same.c"}),
+        json!({"kind": "search", "q": "shared_needle"}),
+    ]);
+    assert_eq!(items.len(), 13);
+    let body = json!({"snapshot_id": gen_b, "items": items});
+    let (status, headers, batch, raw) = http_post_json(port_b, "/api/v1/context", &body).await;
+    assert_eq!(status, 200, "{batch}");
+    assert_eq!(
+        header_value(&headers, "content-type"),
+        Some("application/json")
+    );
+    assert_eq!(
+        batch["response_bytes"].as_u64().unwrap() as usize,
+        raw.len()
+    );
+    assert_eq!(batch["complete"], true, "{batch}");
+    let out = batch["items"].as_array().unwrap();
+    assert_eq!(out[0]["data"], old_unscoped_data);
+    assert!(out[0]["data"].get("mount").is_none());
+    assert_eq!(out[1]["data"], expected_direct[0]);
+    assert_eq!(out[2]["data"], expected_direct[1]);
+    let expected_k = unicode_page1.clone();
+    assert_eq!(expected_k["mount"], MOUNT_UNICODE);
+    assert_eq!(out[3]["data"], expected_k);
+    for (expected_index, data) in (4..).zip(expected_direct[3..].iter()) {
+        assert_eq!(out[expected_index]["ok"], true, "{}", out[expected_index]);
+        assert_eq!(out[expected_index]["data"], *data);
+    }
+    assert_eq!(out[8]["ok"], false, "{}", out[8]);
+    assert_eq!(out[8]["error"]["code"], "bad_request", "{}", out[8]);
+    assert_eq!(out[9]["error"]["code"], "bad_request", "{}", out[9]);
+    assert_eq!(out[10]["error"]["code"], "not_found", "{}", out[10]);
+    assert_eq!(out[11]["error"]["code"], "not_found", "{}", out[11]);
+    for item in &out[8..12] {
+        assert!(item.get("data").is_none(), "{item}");
+        assert_eq!(item["error"]["retryable"], false, "{item}");
+    }
+    assert_eq!(out[12]["ok"], true, "{}", out[12]);
+    assert_eq!(out[12]["data"], old_unscoped_data);
+    assert_eq!(batch["work"]["search_items_ok"], 9, "{batch}");
+    assert_eq!(batch["work"]["successful_items"], 9, "{batch}");
+    assert_eq!(batch["work"]["failed_items"], 4, "{batch}");
+    assert_eq!(batch["work"]["skipped_items"], 0, "{batch}");
+    assert!(batch["work"]["file_bytes_read"].as_u64().unwrap() > 0);
+
+    // Structural mount type errors are request-level 400 with zero item work;
+    // wrong top-level pin is batch 409 snapshot_mismatch before item errors.
+    for (label, mount) in [
+        ("null", json!(null)),
+        ("number", json!(1)),
+        ("bool", json!(true)),
+        ("array", json!(["a"])),
+        ("object", json!({"mount": "a"})),
+    ] {
+        let (status, _, error, _) = http_post_json(
+            port_b,
+            "/api/v1/context",
+            &json!({
+                "snapshot_id": gen_b,
+                "items": [{"kind": "search", "q": "shared_needle", "mount": mount}]
+            }),
+        )
+        .await;
+        assert_error_envelope(status, &error, 400, "bad_request");
+        assert!(error.get("items").is_none(), "{label}: {error}");
+    }
+    let (status, _, wrong, _) = http_post_json(
+        port_b,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": "wrong-pin",
+            "items": [{"kind": "search", "q": "shared_needle", "mount": ""}]
+        }),
+    )
+    .await;
+    assert_error_envelope(status, &wrong, 409, "snapshot_mismatch");
+    assert!(wrong.get("items").is_none(), "{wrong}");
+
+    // Retained fixed-generation context router reuses the same evaluator,
+    // budget and response bytes as the default fixed-generation router.
+    let parity_body = json!({
+        "snapshot_id": gen_b,
+        "items": [
+            {"kind": "search", "q": "shared_needle", "limit": 3, "mount": MOUNT_UNICODE},
+            {"kind": "search", "q": "shared_needle", "limit": 2},
+            {"kind": "search", "q": "shared_needle", "mount": "missing"}
+        ]
+    });
+    let (default_status, _, default_batch, default_raw) =
+        http_post_json(port_b, "/api/v1/context", &parity_body).await;
+    let (retained_status, _, retained_batch, retained_raw) =
+        http_post_json(retained_port, "/api/v1/context", &parity_body).await;
+    assert_eq!(default_status, 200, "{default_batch}");
+    assert_eq!(retained_status, 200, "{retained_batch}");
+    assert_eq!(
+        retained_raw, default_raw,
+        "retained/default scoped context bytes differ"
+    );
+    assert_eq!(retained_batch["items"][0]["data"], expected_direct[1]);
+    assert_eq!(retained_batch["items"][2]["error"]["code"], "not_found");
+    assert_eq!(retained_batch["work"]["search_items_ok"], 2);
+
+    stop_router(retained_server).await;
+    stop_router(server_b).await;
+
+    // Unsupported catalog maps to item-local 409 and preserves siblings.
+    let (unsupported_port, unsupported_server) =
+        start_default_router(&unsupported_idx, &gen_b, None).await;
+    let (status, _, unsupported, _) = http_post_json(
+        unsupported_port,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": gen_b,
+            "items": [
+                {"kind": "search", "q": "shared_needle", "mount": MOUNT_UNICODE},
+                {"kind": "search", "q": "shared_needle"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{unsupported}");
+    assert_eq!(
+        unsupported["items"][0]["error"]["code"], "mount_search_catalog_unsupported",
+        "{unsupported}"
+    );
+    assert_eq!(unsupported["items"][1]["ok"], true, "{unsupported}");
+    assert_eq!(unsupported["work"]["search_items_ok"], 1, "{unsupported}");
+    stop_router(unsupported_server).await;
+
+    // Explicit mount subset: selected mount succeeds with evidence; an
+    // unselected catalog mount is item-local 404 preserving siblings.
+    let (subset_port, subset_server) = start_default_router(&subset_idx, &subset_gen, None).await;
+    let (status, _, subset, _) = http_post_json(
+        subset_port,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": subset_gen,
+            "items": [
+                {"kind": "search", "q": "shared_needle", "mount": MOUNT_PARENT},
+                {"kind": "search", "q": "shared_needle", "limit": 10, "mount": MOUNT_NESTED}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{subset}");
+    assert_eq!(subset["items"][0]["error"]["code"], "not_found", "{subset}");
+    assert_eq!(subset["items"][1]["ok"], true, "{subset}");
+    assert_eq!(
+        subset["items"][1]["data"]["mount"], MOUNT_NESTED,
+        "{subset}"
+    );
+    assert_eq!(subset["work"]["search_items_ok"], 1, "{subset}");
+    stop_router(subset_server).await;
+
+    // Legacy plain single-repo catalog: explicit mount is item-local 409
+    // unavailable; unscoped sibling stays byte-shape compatible.
+    let (plain_port, plain_server) = start_default_router(&plain_idx, &plain_gen, None).await;
+    let (status, _, plain, _) = http_post_json(
+        plain_port,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": plain_gen,
+            "items": [
+                {"kind": "search", "q": "plain_context_helper", "mount": "src"},
+                {"kind": "search", "q": "plain_context_helper"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{plain}");
+    assert_eq!(
+        plain["items"][0]["error"]["code"], "mount_search_catalog_unavailable",
+        "{plain}"
+    );
+    assert_eq!(plain["items"][1]["ok"], true, "{plain}");
+    assert!(plain["items"][1]["data"].get("mount").is_none(), "{plain}");
+    assert_eq!(plain["work"]["search_items_ok"], 1, "{plain}");
+    stop_router(plain_server).await;
+
+    assert_eq!(service.history_stats().active_sessions, 0);
+    assert_eq!(service.history_stats().pending_initial, 0);
 }

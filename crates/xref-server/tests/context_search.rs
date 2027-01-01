@@ -573,6 +573,308 @@ async fn context_search_charges_candidate_and_render_reads_against_shared_work_b
 }
 
 #[tokio::test]
+async fn context_search_explicit_mount_request_errors_plain_catalog_and_item_local_isolation() {
+    let f = fixture(&[("a.c", "int foo(void) { return 0; }\nneedle\n")]);
+    let snap = f.snapshot.as_str();
+    let old_direct = search_get(&f.app, snap, "needle", None).await;
+    assert_eq!(old_direct.as_object().unwrap().len(), 8);
+    assert!(old_direct.get("mount").is_none());
+
+    // Explicit mount is an omitted-only JSON string. Null/number/bool/array/
+    // object and unknown item fields are request-level typed 400 with zero
+    // item work (no items array in the error response).
+    for (label, mount) in [
+        ("null", json!(null)),
+        ("number", json!(7)),
+        ("bool", json!(true)),
+        ("array", json!(["a"])),
+        ("object", json!({"mount": "a"})),
+    ] {
+        let (status, raw) = post_json_raw(
+            &f.app,
+            "/api/v1/context",
+            serde_json::to_vec(&json!({
+                "snapshot_id": snap,
+                "items": [{"kind": "search", "q": "needle", "mount": mount}]
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["code"], "bad_request", "{label}: {v}");
+        assert!(v.get("items").is_none(), "{label}: {v}");
+    }
+    for (label, item) in [
+        (
+            "offset",
+            json!({"kind": "search", "q": "needle", "mount": "", "offset": 0}),
+        ),
+        (
+            "cursor",
+            json!({"kind": "search", "q": "needle", "mount": "", "cursor": "x"}),
+        ),
+        (
+            "item pin",
+            json!({"kind": "search", "q": "needle", "mount": "", "snapshot_id": snap}),
+        ),
+        (
+            "root",
+            json!({"kind": "search", "q": "needle", "mount": "", "root": "/tmp"}),
+        ),
+    ] {
+        let (status, v) = post_json(
+            &f.app,
+            "/api/v1/context",
+            &json!({"snapshot_id": snap, "items": [item]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {v}");
+        assert_eq!(v["code"], "bad_request", "{label}: {v}");
+        assert!(v.get("items").is_none(), "{label}: {v}");
+    }
+
+    // On a plain single-repo snapshot (no explicit workspace mount catalog),
+    // valid mount strings are item-local 409 mount_search_catalog_unavailable;
+    // empty/non-normalized strings remain item-local 400 bad_request. Both
+    // preserve legal siblings and count only successful search items in
+    // work.search_items_ok (no new kind/counter).
+    let (status, batch) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": snap,
+            "items": [
+                {"kind": "search", "q": "needle"},
+                {"kind": "search", "q": "needle", "mount": ""},
+                {"kind": "search", "q": "needle", "mount": "a/"},
+                {"kind": "search", "q": "needle", "mount": "missing"},
+                {"kind": "search", "q": "needle", "mount": ""},
+                {"kind": "search", "q": "needle"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    assert_eq!(batch["complete"], true, "{batch}");
+    let out = batch["items"].as_array().unwrap();
+    assert_eq!(out[0]["ok"], true, "{}", out[0]);
+    assert_eq!(out[0]["data"], old_direct);
+    assert_eq!(out[1]["ok"], false, "{}", out[1]);
+    assert_eq!(out[1]["error"]["code"], "bad_request", "{}", out[1]);
+    assert_eq!(out[1]["error"]["retryable"], false, "{}", out[1]);
+    assert_eq!(out[2]["error"]["code"], "bad_request", "{}", out[2]);
+    assert_eq!(
+        out[3]["error"]["code"], "mount_search_catalog_unavailable",
+        "{}",
+        out[3]
+    );
+    assert_eq!(out[3]["error"]["retryable"], false, "{}", out[3]);
+    assert_eq!(out[4]["error"]["code"], "bad_request", "{}", out[4]);
+    assert!(out
+        .iter()
+        .all(|item| item["ok"] == true || item.get("data").is_none()));
+    assert_eq!(out[5]["ok"], true, "{}", out[5]);
+    assert_eq!(out[5]["data"], old_direct);
+    assert_eq!(batch["work"]["search_items_ok"], 2);
+    assert_eq!(batch["work"]["successful_items"], 2);
+    assert_eq!(batch["work"]["failed_items"], 4);
+    assert_eq!(batch["work"]["skipped_items"], 0);
+
+    // Actual item-local error order: strict limit before explicit mount
+    // selector semantics; explicit mount selector/catalog errors before query
+    // business validation. Wrong top-level pin still wins at batch 409.
+    let (status, order) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": snap,
+            "items": [
+                {"kind": "search", "q": "needle", "limit": 0, "mount": ""},
+                {"kind": "search", "q": "", "mount": "missing"},
+                {"kind": "search", "q": ""}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{order}");
+    assert_eq!(order["items"][0]["error"]["code"], "bad_request", "{order}");
+    assert!(order["items"][0]["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("limit"));
+    assert!(order["items"][0]["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("1 and 200"));
+    assert_eq!(
+        order["items"][1]["error"]["code"], "mount_search_catalog_unavailable",
+        "{order}"
+    );
+    assert_eq!(order["items"][2]["error"]["code"], "bad_request", "{order}");
+    assert!(order["items"][2]["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("query"));
+    assert_eq!(order["work"]["search_items_ok"], 0);
+
+    let (status, wrong) = post_json(
+        &f.app,
+        "/api/v1/context",
+        &json!({
+            "snapshot_id": "wrong-pin",
+            "items": [{"kind": "search", "q": "needle", "mount": ""}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{wrong}");
+    assert_eq!(wrong["code"], "snapshot_mismatch", "{wrong}");
+    assert!(wrong.get("items").is_none(), "{wrong}");
+}
+
+#[tokio::test]
+async fn context_search_exact_8mib_boundary_zero_source_sibling_scope_errors_and_skipped_tail() {
+    // Two 2 MiB text files both match the short literal "ab" (full scan via
+    // path filter); one search item reads both files for candidate verification
+    // and re-reads both for UTF-16 coordinate rendering: 2 * (2 MiB + 2 MiB) =
+    // 8 MiB exactly. A tiny separate C source only supplies the zero-source
+    // relationships sibling symbol and is filtered out before any source read.
+    let per_file = 2 * 1024 * 1024usize;
+    let make = |header: &str| {
+        let mut content = String::with_capacity(per_file);
+        content.push_str(header);
+        while content.len() + 65 <= per_file {
+            content.push_str(&"x".repeat(64));
+            content.push('\n');
+        }
+        let remaining = per_file - content.len();
+        content.push_str(&"x".repeat(remaining));
+        assert_eq!(content.len(), per_file);
+        content
+    };
+    let source_a = make("ab\n");
+    let source_b = make("ab\n");
+    let symbol_source = "int foo(void) { return 0; }\n";
+    let f = fixture(&[
+        ("big_a.txt", &source_a),
+        ("big_b.txt", &source_b),
+        ("sym.c", symbol_source),
+    ]);
+    let snap = f.snapshot.as_str();
+    let (status, syms) = get(&f.app, "/api/v1/symbols?name=foo&role=definition").await;
+    assert_eq!(status, StatusCode::OK, "{syms}");
+    let foo_id = syms["symbols"][0]["symbol_id"].as_i64().unwrap();
+    let q = "file:big ab";
+    let direct = search_get(&f.app, snap, q, None).await;
+    assert_eq!(direct["full_scan"], true, "{direct}");
+    assert_eq!(direct["candidate_files"], 3, "{direct}");
+    assert_eq!(direct["scanned_files"], 2, "{direct}");
+    assert_eq!(direct["hits"].as_array().unwrap().len(), 2, "{direct}");
+
+    // At the exact 8 MiB boundary (no budget reset, no epsilon): item-local
+    // explicit-mount 400/409 errors perform no reads and preserve the exact
+    // used count; a zero-source sibling succeeds; the next positive search
+    // read is rejected typed batch_limit_exceeded with no data and the tail is
+    // skipped.
+    let (status, raw) = post_json_raw(
+        &f.app,
+        "/api/v1/context",
+        serde_json::to_vec(&json!({
+            "snapshot_id": snap,
+            "items": [
+                {"kind": "search", "q": q},
+                {"kind": "search", "q": q, "mount": ""},
+                {"kind": "search", "q": q, "mount": "missing"},
+                {"kind": "relationships", "symbol_id": foo_id, "direction": "outgoing"},
+                {"kind": "search", "q": q},
+                {"kind": "relationships", "symbol_id": foo_id, "direction": "outgoing"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let batch: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        batch["response_bytes"].as_u64().unwrap() as usize,
+        raw.len()
+    );
+    let out = batch["items"].as_array().unwrap();
+    assert_eq!(out.len(), 6, "{batch}");
+    assert_eq!(out[0]["ok"], true, "{}", out[0]);
+    assert_eq!(out[0]["data"], direct);
+    assert_eq!(
+        batch["work"]["file_bytes_read"].as_u64().unwrap(),
+        (2 * 2 * per_file) as u64,
+        "candidate scan + coordinate render must charge exactly 2*(2 MiB+2 MiB): {batch}"
+    );
+    assert_eq!(out[1]["ok"], false, "{}", out[1]);
+    assert_eq!(out[1]["error"]["code"], "bad_request", "{}", out[1]);
+    assert!(out[1].get("data").is_none(), "{}", out[1]);
+    assert_eq!(out[2]["ok"], false, "{}", out[2]);
+    assert_eq!(
+        out[2]["error"]["code"], "mount_search_catalog_unavailable",
+        "{}",
+        out[2]
+    );
+    assert!(out[2].get("data").is_none(), "{}", out[2]);
+    assert_eq!(out[3]["ok"], true, "{}", out[3]);
+    assert_eq!(
+        out[3]["kind"], "relationships",
+        "zero-source legal sibling at exact boundary must succeed: {}",
+        out[3]
+    );
+    assert_eq!(out[4]["ok"], false, "{}", out[4]);
+    assert!(out[4].get("data").is_none(), "{}", out[4]);
+    assert_eq!(
+        out[4]["error"]["code"], "batch_limit_exceeded",
+        "{}",
+        out[4]
+    );
+    assert_eq!(out[4]["error"]["retryable"], false, "{}", out[4]);
+    assert_eq!(
+        out[4]["error"]["limit"]["kind"], "request_work_bytes",
+        "{}",
+        out[4]
+    );
+    assert_eq!(
+        out[4]["error"]["limit"]["limit"],
+        8 * 1024 * 1024,
+        "{}",
+        out[4]
+    );
+    assert_eq!(
+        out[4]["error"]["limit"]["used"],
+        8 * 1024 * 1024,
+        "{}",
+        out[4]
+    );
+    assert_eq!(out[5]["ok"], false, "{}", out[5]);
+    assert_eq!(
+        out[5]["error"]["code"], "batch_limit_exceeded",
+        "{}",
+        out[5]
+    );
+    assert!(out[5]["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not processed"));
+    assert_eq!(batch["complete"], false, "{batch}");
+    assert_eq!(batch["limit_status"]["hit"], true, "{batch}");
+    assert_eq!(
+        batch["limit_status"]["kind"], "request_work_bytes",
+        "{batch}"
+    );
+    assert_eq!(batch["limit_status"]["used"], 8 * 1024 * 1024, "{batch}");
+    assert_eq!(batch["work"]["file_bytes_read"], 8 * 1024 * 1024, "{batch}");
+    assert_eq!(batch["work"]["items_processed"], 5, "{batch}");
+    assert_eq!(batch["work"]["successful_items"], 2, "{batch}");
+    assert_eq!(batch["work"]["failed_items"], 3, "{batch}");
+    assert_eq!(batch["work"]["skipped_items"], 1, "{batch}");
+    assert_eq!(batch["work"]["search_items_ok"], 1, "{batch}");
+}
+
+#[tokio::test]
 async fn context_search_response_byte_budget_is_typed_and_never_silently_truncated() {
     // Large escaped snippets and a long path make each 200-hit search page
     // large enough that repeated search items cross the shared 2 MiB output

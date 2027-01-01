@@ -4041,20 +4041,66 @@ symbol_location 位置证据）。
     `batch_limit_exceeded`（`limit.kind="response_bytes"`）且无 `data`，后续
     items 按既有 `not processed` 契约结算；每个 item 仍受单跳 `limit<=100`
     限制，不能借批处理放大单条上限）。
-- `search`（#263 HTTP `POST /api/v1/context`；#264 既有 MCP 工具薄适配见 §12）：字段**只有** `q`
-  （必填字符串）与可选 `limit`（默认 100、硬上限 200，严格 `1..=200`
-  **不 clamp**）；`snapshot_id`/`root`/`offset`/`cursor` 均为未知字段并在
-  请求解析阶段 400，不读取任何 item，不做 item 级续页/自动翻页。继承整个
-  batch 的 top-level exact pin（错 pin 批级 409，不 fallback/repin），
-  固定首屏 `offset=0`，复用已验 `parse_query` /
-  `Searcher::search_with_checkpoint_and_budget` /
+- `search`（#263 HTTP `POST /api/v1/context`；#264 既有 MCP 工具薄适配见 §12；#311 仅 HTTP 增加显式 `mount`）：字段为 `q`
+  （必填字符串）、可选 `limit`（默认 100、硬上限 200，严格 `1..=200`
+  **不 clamp**）以及 #311 可选 omitted-only 字面字符串 `mount`；`mount` 显式
+  JSON null/数字/bool/数组/对象或 `snapshot_id`/`root`/`offset`/`cursor`/
+  `pin` 等未知字段均为请求级闭集结构错误 400（`mount` 只有省略或 JSON string
+  两种合法结构，不把 null 当 absent），不读取任何 item，不新增 kind（仍八种）/
+  work counter/endpoint/capability/独立搜索算法。**`mount` 缺省**时原 #263
+  item/request/data 闭集 8 字段、schema/排序/limit/offset=0/错误优先级与预算
+  行为逐字段不变，不新增 scope 默认字段；继承整个 batch 的 top-level exact
+  pin（错 pin 批级 409，不 fallback/repin），固定首屏 `offset=0`，复用已验
+  `parse_query` / `search_with_checkpoint_and_budget` /
   `full_search_json_with_deadline_cancel_and_budget`（GET search 传
-  `None`，语义/生产参数/响应完全不变）与既有 UTF-16/byte coordinate
-  render；合法项 `data` 与同 pin 直接
+  `None`，语义/生产参数/响应完全不变）与既有 UTF-16/byte coordinate render；
+  合法项 `data` 与同 pin 直接
   `GET /api/v1/search?snapshot_id=...&q=...&limit=...&offset=0` 首屏逐字段
   一致（`snapshot_id`/`hits[]`/`next_offset`/`complete`/`truncated`/
   `candidate_files`/`scanned_files`/`full_scan`，含 Unicode UTF-16 与
   byte ranges）；后续页仍由已有 GET explicit pin/offset 完成，绝不自动续页。
+  **显式 `mount`（#311，仅 HTTP，MCP/Web/CLI 不变）**：present 字符串原字面
+  进入 item（不 trim、不做一次/二次 percent 解码、不 Unicode NFC/NFD 归一化、
+  不改大小写、不当 project name/glob/子目录或正则），含空串/非规范/Unicode/
+  空格/`+`/`%2B`/字面 `%` 均保留原字节。复用 #272
+  `search_in_mount_with_checkpoint_and_budget_and_scope`（与 #309 同一 evaluator
+  与已解析 catalog scope；candidate owning 过滤先于排序/过滤/内容读取/匹配/
+  limit，不全局搜索再后置过滤、不重复 evaluator、不额外 GET、不跨 item 缓存）
+  和同一 `ContextWorkBudget`，成功 `data` 为闭集 9 字段（原 8 字段 +
+  evaluator-resolved canonical `mount` 证据，绝不回显请求或按 hits 猜 scope）；
+  与同 pin/同 mount/同 q/同 limit、固定 `offset=0` 的
+  `GET /api/v1/search?scope_evidence=1&...` 逐字段等价（无共享预算触发时），
+  空命中/partial/`next_offset`/regex/短 literal full-scan/Unicode superset 同语义；
+  首屏续页仍只能走原显式 GET `scope_evidence=1` + pin/mount/offset，绝不自动
+  续页。**实际错误优先级**：外层请求闭集结构错误 400（零 item work）→ batch
+  top-level exact pin 错配 409 `snapshot_mismatch`（先于任何 item mount/
+  business）→ 既有 batch deadline 入口检查（已过期先报 `batch_deadline_exceeded`、
+  零读取）→ item-local 严格 `limit` 0/>200 `bad_request` → 显式 mount
+  selector/catalog/selection 语义：空/非规范 mount 400 `bad_request`、未知/
+  不在捕获 `selected_mounts` 的 mount 404 `not_found`、legacy/无 catalog 409
+  `mount_search_catalog_unavailable`、畸形/不支持 catalog 409
+  `mount_search_catalog_unsupported`（均在候选源码读取之前，保留合法 sibling
+  且不污染顶层 `complete`）→ 既有 q business 校验（空/仅 filter/`sym:`/非法
+  regex 为 item-local 400）→ 实际源读取期间的共享预算/期限错误；未带 mount
+  的旧 item 保持既有 limit/q 顺序，不改无关契约。`context-item-error.schema.json`
+  闭集新增上述两个 409 mount code，错误对象仍 `retryable=false`、无 `data`。
+  **共享预算守恒**：候选验证扫描（`search.rs`）与命中后 coordinate render
+  文本读取（shared core）两处真实 source read 都经同一 `ContextWorkBudget`
+  `SearchReadBudget` hook 在读取前按长度做 deadline + 8 MiB 准入、读取后按
+  实际字节计费并计入 `work.file_bytes_read`；no-hit/Unicode superset/短 literal
+  full-scan/regex 同样按实际读取 source 计费，绝不把 metadata/graph/response
+  output bytes 当源码；只读取/计费所选 mount 的候选与命中源码，不读取其它
+  mount 源码，不把其它 mount 候选源码计入预算；item 内 render 路径缓存命中不
+  重读，跨 item 不共享缓存。达到精确 8 MiB 边界后零-source 合法 sibling
+  （如 relationships/relationship_neighborhood）仍可成功；下一个正读取返回
+  typed `batch_limit_exceeded`（`limit.kind="request_work_bytes"`）且无 `data`，
+  后续项按既有 not processed skipped 结算；完整 data 仍受共享 2 MiB response
+  字节/16 items/5 s deadline 限制，不截断假成功。`work.search_items_ok` 保持
+  既有语义（成功 search item 数，混合 batch 中 scoped/unscoped 均计入，无新
+  counter）；响应 schema `context-response.schema.json` 的 kind=search 分支为
+  严格互斥 `oneOf`：旧闭集 8 字段 `search-response.schema.json`（无 mount）或
+  新闭集 9 字段 `search-scope-response.schema.json`（需合法 canonical mount），
+  缺 evidence/错误 mount 的旧 8 字段响应不能被当 scoped 成功。
   与旧 GET 的显式边界差异（旧 GET 不改）：旧 GET 对 `limit` 仍
   `clamp(1..=200)`（0→1、>200→200），context `search` 严格拒绝 0/>200 为
   item-local typed `bad_request`（不 clamp）；旧 GET 的空 q/仅 filter/
@@ -4491,7 +4537,28 @@ symbol_location 位置证据）。
   `cargo test --locked -p xref-index --lib symbol_location_budget_admission -- --nocapture`、
   `cargo test --locked -p xref-server --test retained_http_context_batch retained_http_context_symbol_location -- --nocapture`、
   `XREF_BIN=$PWD/target/release/xref python3 tools/test_api_v1_schema.py ContextBatchContractTest -v`。
-- #263 search item 测试：`crates/xref-server/tests/context_search.rs` **4 passed**
+- #311 search 显式 mount 测试：`crates/xref-server/tests/search_mount_selector.rs`
+  新增 `context_search_explicit_mount_real_git_ab_oracle_errors_and_retained_parity`
+  （真实 Git/.repo A/B 多 mount/父子嵌套/近邻/同 project/Unicode/空格/`+`/`%`/
+  dirty live，raw `git show` blob/UTF-16 oracle、global top-K 被别的 mount
+  占满 scoped K 正确、#309 direct GET `scope_evidence=1` data 逐字段对拍、
+  空命中/regex/full-scan/partial/next_offset、混合 scoped/unscoped batch、
+  item-local 404/409/400 保留 sibling、subset 未选中 404、unsupported 409、
+  legacy 409、默认与 retained fixed context router 响应字节一致）；
+  `crates/xref-server/tests/context_search.rs` 新增
+  `context_search_explicit_mount_request_errors_plain_catalog_and_item_local_isolation`
+  与 `context_search_exact_8mib_boundary_zero_source_sibling_scope_errors_and_skipped_tail`
+  （真实 2×2 MiB source：scan+render 独立按 blob 长度核算恰好 8 MiB，精确边界
+  上 scope 400/409 零读取、零-source relationships sibling 成功、下一正读取
+  typed `batch_limit_exceeded` 无 data、尾项 skipped、真实 `response_bytes`）；
+  `crates/xref-server/src/lib.rs` 单测
+  `context_search_explicit_mount_parse_and_plain_catalog_error_priority` 覆盖
+  omitted-only 解析、结构 400、实际 item 错误顺序与旧 8 字段兼容；
+  `tools/test_api_v1_schema.py` 更新 request/response/item-error schema 语义与
+  `ContextBatchContractTest`，并在 `SearchMountHttpSchemaTest` 新增
+  `test_context_search_scoped_real_tcp_parity_errors_budget_and_schema` 真实
+  TCP 对拍/oracle/错误/混合 batch schema 验证。
+- #263/#311 search item 测试：`crates/xref-server/tests/context_search.rs` **6 passed**（原 4 项 + #311 新增 2 项）
   （mixed file/xref/refs/relationships/search 与 GET 首屏逐字段对拍、重复/空/
   无命中/Unicode CRLF UTF-16 与 byte ranges、默认 100/显式 200/limit 0/201
   严格 item-local 与 unknown 字段/缺失或错型 q/负/浮点 limit 请求级 400、

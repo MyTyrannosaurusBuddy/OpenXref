@@ -1,4 +1,4 @@
-# 固定快照 mount-owned 全文检索（#272 库层 API / #273 HTTP selector / #275 Web 薄 UI / #309 opt-in scope 证据）
+# 固定快照 mount-owned 全文检索（#272 库层 API / #273 HTTP selector / #275 Web 薄 UI / #309 opt-in scope 证据 / #311 context item 显式 mount）
 
 同系列 #278 的固定快照 mount-owned 精确 basename Top-K 库层入口见
 [`mount-owned-basename-top-k.md`](mount-owned-basename-top-k.md)。#309 仅给既有
@@ -247,8 +247,9 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   `scope_evidence=1` opt-in 闭集 `search-scope-response.schema.json`
   （含 evaluator-resolved canonical `mount`；#310 仅在既有 MCP
   `openxref_search` 显式 `mount` 时薄适配该 HTTP opt-in 并校验证据，不新增
-  工具/endpoint）外不新增 CLI/context 接口或额外响应字段；不宣称性能优化或
-  客户端已修复。
+  工具/endpoint），以及 #311 仅给既有 context `kind=search` 增加 optional
+  `mount` 并复用同 evaluator/9 字段证据外，不新增 CLI/context 其它接口或额外
+  响应字段；不宣称性能优化或客户端已修复。
 
 ## HTTP opt-in scope evidence（#309）
 
@@ -292,3 +293,45 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   `crates/xref-index/tests/mount_owned_search.rs`、
   `crates/xref-server/tests/search_mount_selector.rs` 与
   `tools/test_api_v1_schema.py`。
+
+## Context search item 显式 mount（#311，仅 HTTP）
+
+- **请求边界**：仅既有 HTTP `POST /api/v1/context` 的 `kind=search` 增加可选
+  omitted-only 字面 JSON 字符串 `mount`；不新增 kind（仍八种）、work counter/
+  endpoint/capability/独立算法，不改 MCP/Web/CLI（MCP `openxref_context` 的
+  search 本地闭集分支仍只收 `q`/`limit`）。`mount` 缺省保持 #263 旧 8 字段
+  item/response/错误/预算逐字段不变且不新增默认 scope 字段；显式 JSON null/
+  number/bool/array/object 或 item 级 `snapshot_id`/`root`/`offset`/`cursor`/
+  `pin`/未知字段是外层请求结构 400 且零 item work。present 字符串含空/非规范/
+  空格/Unicode NFC/NFD/`+`/`%` 保留原字节，不 trim/解码/归一化。
+- **执行与响应**：沿用 batch top-level exact pin（错 pin 批级 409 先于 mount/
+  business；结构 400 仍最优先），item-local 实际顺序为既有 batch deadline
+  入口检查（已过期先报 `batch_deadline_exceeded` 零读取）→ 严格 `limit` 0/>200 →
+  显式 mount #272/#309 selector/catalog/selection 错误（400/404/409，候选读取
+  之前）→ q business → 源读取期间共享预算/期限。显式 mount 直接走 #272
+  `search_in_mount_with_checkpoint_and_budget_and_scope`（与 #309 同一 evaluator
+  与 canonical scope，不全局搜索后过滤、不做第二遍/额外 GET/跨 item 缓存），
+  成功 data 使用闭集 9 字段 `search-scope-response.schema.json`，`mount` 来自
+  evaluator-resolved canonical catalog slot 而非请求 echo；与同 pin/mount/q/
+  limit、固定 `offset=0` 的 GET `scope_evidence=1` 响应逐字段等价（无共享预算
+  触发时），空命中/partial/`next_offset` 同语义；续页仍用显式 GET
+  `scope_evidence=1`+pin/mount/offset。`context-response.schema.json` 的
+  kind=search data 为严格互斥旧 8 字段 `search-response` 或新 9 字段
+  `search-scope-response` `oneOf`；`context-item-error.schema.json` 增加
+  `mount_search_catalog_unavailable`/`mount_search_catalog_unsupported`。
+- **共享预算**：候选扫描与 coordinate render 两处实际 source 读取都经同一
+  `ContextWorkBudget` 前后 hook（读前 deadline + 长度准入，读后按实际字节计
+  入 `work.file_bytes_read`）；no-hit/Unicode superset/短 literal full-scan/
+  regex 也按实际 source 计费，不把 graph/metadata/response bytes 当源码，只读
+  取/计费所选 mount 候选/命中、不读其它 mount 源码。精确 8 MiB 边界上零-source
+  合法 sibling 仍成功，后继正读取 typed `batch_limit_exceeded` 无 data、尾项
+  skipped；2 MiB response/16 items/5 s deadline 与 `work.search_items_ok`
+  兼容不变。默认与 retained 固定代 context router 共用同一 parser/
+  `v1_context_in_with_deadline` 预算/evaluator/lease 与错误/退化约定。真实 Git/
+  `.repo` A/B 多 mount/父子嵌套/近邻/Unicode/`+`/`%`/dirty/raw blob UTF-16
+  oracle、global top-K 负控、direct GET scope_evidence 对拍、subset/unsupported/
+  legacy 错误与 retained parity 见 `crates/xref-server/tests/search_mount_selector.rs`；
+  真实 2×2 MiB 精确 8 MiB 边界与 request 结构矩阵见
+  `crates/xref-server/tests/context_search.rs`；真实 TCP schema 与语义见
+  `tools/test_api_v1_schema.py`。本票不涉及 context 续页、全树或 Android17
+  测量/MCP scope item。

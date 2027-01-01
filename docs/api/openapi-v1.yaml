@@ -257,7 +257,11 @@ paths:
         field, MCP tool, CLI flag/command, Web UI, query-language repo:, remote
         federation, deployment/GC or permission extension; with scope_evidence=1
         only the closed scoped search response schema adds evaluator-resolved
-        mount evidence (no new endpoint/context/MCP/Web/CLI/capability).
+        mount evidence (no new endpoint/context/MCP/Web/CLI/capability). #311
+        later adds only an optional explicit `mount` field to the existing
+        POST /api/v1/context kind=search item, reusing this same evaluator
+        scope and nine-field evidence without adding a context query parameter
+        to GET /api/v1/search or changing any other route/tool.
         Default and opt-in retained fixed-generation
         adapters share the same V1Search/v1_search_in_with_deadline_and_cancel
         path, keeping reader/lease/queue ownership, HEAD GET fallback and
@@ -4657,7 +4661,8 @@ paths:
         Existing bounded read-only mixed context batch (file window, point
         xref, refs with optional exact_path and optional explicit v2 cursor
         continuation, first-page one-hop relationships, #263 bounded
-        first-page search, and #270 fixed-snapshot symbol_location). Request
+        first-page search with #311 optional explicit mount scope, and #270
+        fixed-snapshot symbol_location). Request
         and HTTP 200 response/item-wrapper shapes are the closed Draft2020-12
         context-request.schema.json and context-response.schema.json models;
         item error objects reuse context-item-error.schema.json (which adds
@@ -4823,10 +4828,48 @@ paths:
         GET or cross-snapshot switch exists. Without exact_path, any present
         cursor stays request-level 400. Search kind accepts only q and optional strict
         limit (default 100, hard max 200, never clamped; old GET keeps its
-        clamp), inherits the batch exact pin and fixed deadline, uses the same
-        shared search work/response budgets and returns offset=0 first-page
-        data identical to GET /api/v1/search for the same fixed pin. No
-        automatic paging, graph traversal, or
+        clamp), optional omitted-only literal string mount (#311), inherits
+        the batch exact pin and fixed deadline, uses the same shared search
+        work/response budgets and returns offset=0 first-page data identical
+        to GET /api/v1/search for the same fixed pin. #311 adds only this
+        optional mount field to the existing kind=search item (still eight
+        kinds, no new work counter/endpoint/capability/evaluator; MCP
+        openxref_context remains the unchanged q/limit local schema). Absent
+        mount keeps the legacy eight-field item/response and all old order/
+        limit/budget behavior byte-compatible. Present JSON null/number/bool/
+        array/object mount or item-level snapshot_id/root/offset/cursor/pin/
+        unknown fields are request-level 400 before any item work. Wrong
+        top-level batch pin stays 409 snapshot_mismatch before item mount/
+        business; actual item-local order is existing batch deadline entry check
+        (expired deadline reports batch_deadline_exceeded with zero reads),
+        then strict limit 0/>200 bad_request, then explicit mount #272/#309
+        selector/catalog/selection semantics
+        (empty/non-normalized mount 400 bad_request, unknown/not-selected
+        mount 404 not_found, unavailable catalog 409
+        mount_search_catalog_unavailable, unsupported catalog 409
+        mount_search_catalog_unsupported) before q business validation and any
+        candidate source read, preserving legal siblings in HTTP 200 batch.
+        Present mount string is never trimmed/percent-decoded/Unicode-
+        normalized/case-folded; scoped execution calls the same
+        search_in_mount_with_checkpoint_and_budget_and_scope evaluator core
+        (candidate ownership filtering before ordering/filter/read/match/limit,
+        no post-filter/global search/second evaluator/extra GET/cross-item
+        cache), returns the closed nine-field search-scope-response shape with
+        evaluator-resolved canonical mount evidence (never request echo) and
+        is field-equal to same-pin/mount/q/limit GET /api/v1/search
+        scope_evidence=1 at offset=0 when the shared batch budget is not
+        exhausted; empty/partial/next_offset semantics match and continuation
+        stays explicit GET scope_evidence=1+pin/mount/offset. Both candidate
+        scan and coordinate-render actual source reads pass through the same
+        ContextWorkBudget before/after hooks (no-hit/Unicode-superset/short-
+        literal full-scan/regex all charge actual source bytes, never metadata/
+        graph/response output bytes; only the selected mount's reads are
+        charged, no other-mount source read). At the exact 8 MiB boundary a
+        zero-source legal sibling still succeeds; the next positive source read
+        returns typed batch_limit_exceeded with no data and skipped tail. Full
+        data still consumes the shared 2 MiB response cap; work.search_items_ok
+        counts both unscoped and scoped successful search items unchanged.
+        No automatic paging, graph traversal, or
         public proxy exposure is added; public HTTP1 proxy still returns 405.
         MCP openxref_context (#264/#269/#274/#306 thin adapter in the
         existing tool; still 27 tools) advertises/supports seven local item
@@ -4872,7 +4915,12 @@ paths:
             Successful file/xref/refs/relationships/search/symbol_location/
             relationship_neighborhood/symbol_details item data uses the shared
             GET file/xref/refs/relationships/search/symbol-location/
-            relationship-neighborhood/symbol-details schemas.
+            relationship-neighborhood/symbol-details schemas. For kind=search
+            data the closed shared search-response (legacy no-mount eight
+            fields) and search-scope-response (#311 explicit mount nine fields
+            with evaluator-resolved canonical mount) branches are strictly
+            disjoint; missing/wrong mount evidence cannot masquerade as scoped
+            success.
           content:
             application/json:
               schema:
@@ -4882,7 +4930,9 @@ paths:
             Typed request-level 400 bad_request (retryable=false): invalid or
             unsupported context JSON/body shape, unknown top-level/item field,
             missing/blank snapshot_id, 0 or 17+ items, legacy (no exact_path)
-            refs wrong-type limit/offset/cursor, symbol_location missing/
+            refs wrong-type limit/offset/cursor, search explicit null/non-string
+            mount or mount plus item-level snapshot_id/root/offset/cursor/extra
+            fields, symbol_location missing/
             non-integer/out-of-i64/wrong-type symbol_id or item-level
             snapshot_id/root/path/origin/offset/cursor/extra fields,
             relationship_neighborhood missing/non-integer/float/out-of-i64/
