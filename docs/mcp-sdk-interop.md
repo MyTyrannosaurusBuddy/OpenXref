@@ -44,8 +44,11 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   occurrence 触发既有 refs evidence budget partial（不修改 fixture 以外的任何
   行为）。
 - 官方 SDK `initialize()` 协议协商记录（SDK 1.27.0 请求 `2025-11-25`，现有
-  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 二十七工具精确
-  列表/annotations/inputSchema（含 workspace mode、context 六分支（#264 新增
+  adapter 按既有契约回退 `2024-11-05`，两者均记录）、`tools/list` 二十七工具
+  按固定 discovery 顺序精确列表（当前末尾为 `openxref_mount_file_diff`、
+  `openxref_mount_file_history`、`openxref_mount_file_blame`；A/B 两次真实
+  发现均严格等序且拒绝重复/缺失/额外/重排，重排即失败）、
+  annotations/inputSchema（含 workspace mode、context 六分支（#264 新增
   `search` required string `q` + optional strict integer `limit` 1..=200
   default 100，无 item 级 `snapshot_id`/`root`/`offset`/`cursor`；#269 refs
   branch 新增 optional string `cursor` 并以 `allOf` condition 在缺 `exact_path`

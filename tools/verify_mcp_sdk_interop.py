@@ -71,8 +71,8 @@ REQUIRED_TOOLS = (
     "openxref_symbol_details",
     "openxref_relationship_neighborhood",
     "openxref_mount_file_diff",
-    "openxref_mount_file_blame",
     "openxref_mount_file_history",
+    "openxref_mount_file_blame",
 )
 # Literal top-level path outside src/ so intermediate fixture commits do not
 # perturb the #174 directory-history checks for src/ while exercising real
@@ -3035,18 +3035,16 @@ async def verify_interop(
             "instructions_mentions_all_tools": True,
         }
 
-        # 2. tools/list via official SDK; verify exact nineteen tools/schema/annotations.
+        # 2. tools/list via official SDK; verify twenty-seven tools in the fixed discovery order, schema, and annotations.
         tools_a = await client_a.list_tools_raw()
         tools_b = await client_b.list_tools_raw()
         deadline.check("tools/list completion")
         names_a = [t.name for t in tools_a]
         names_b = [t.name for t in tools_b]
         check(
-            sorted(names_a) == sorted(REQUIRED_TOOLS)
-            and sorted(names_b) == sorted(REQUIRED_TOOLS)
-            and len(names_a) == len(REQUIRED_TOOLS),
+            names_a == list(REQUIRED_TOOLS) and names_b == list(REQUIRED_TOOLS),
             "schema_failed",
-            f"unexpected tools/list names: {names_a} / {names_b}",
+            f"unexpected tools/list names or discovery order: {names_a} / {names_b}",
         )
         check(
             isinstance(tools_a[0], mcp_module.types.Tool),

@@ -92,6 +92,14 @@ class FixtureAndOracleTest(unittest.TestCase):
         self.assertIn("openxref_symbol_details", M.REQUIRED_TOOLS)
         self.assertIn("openxref_relationship_neighborhood", M.REQUIRED_TOOLS)
         self.assertIn("openxref_mount_file_diff", M.REQUIRED_TOOLS)
+        self.assertEqual(
+            M.REQUIRED_TOOLS[-3:],
+            (
+                "openxref_mount_file_diff",
+                "openxref_mount_file_history",
+                "openxref_mount_file_blame",
+            ),
+        )
         self.assertIn("openxref_mount_file_blame", M.REQUIRED_TOOLS)
         self.assertIn("openxref_mount_file_history", M.REQUIRED_TOOLS)
         self.assertEqual(M.HISTORY_PAGES_PATH, M.HISTORY_PAGES_DIR + "/file.txt")
