@@ -222,11 +222,16 @@ paths:
         known keys including q/snapshot_id/limit/offset/mount/scope_evidence
         and any unknown query parameter in this opt-in branch are 400
         bad_request before admission/candidate reads); explicit non-empty
-        snapshot_id and mount are required. Missing/empty pin is 400; any
-        non-empty wrong/padded/CURRENT pin is 409 snapshot_mismatch before
-        missing-mount/selector semantics; missing/empty mount is 400 before
-        catalog/selector errors; unknown/unselected mount is 404, unavailable
-        or unsupported catalog is 409 as below. The opt-in 200 response uses
+        snapshot_id and mount are required. Error order: strict raw query
+        structure/literal 400 (so wrong pin + scope_evidence=true is 400);
+        missing/empty pin 400; any non-empty wrong/padded/CURRENT pin is 409
+        snapshot_mismatch before mount/offset/selector semantics; opt-in only
+        missing/empty mount 400 (without opt-in this check does not run and an
+        empty/invalid mount is rejected at selector validation after offset);
+        limit is clamped 1..=200 (never a 400); offset>10000 is 400 before
+        selector/catalog/selection on both opt-in and #273 paths; unknown/
+        unselected mount is 404 and unavailable or unsupported catalog is 409
+        as below. The opt-in 200 response uses
         closed nine-field search-scope-response.schema.json: the original eight
         fields are field-equal to the same-pin/same-mount response without
         opt-in, plus `mount` from the evaluator-resolved canonical catalog
@@ -330,9 +335,13 @@ paths:
             `true`, `null`, other strings, malformed percent/UTF-8, duplicate
             decoded key and any unknown query parameter in this opt-in branch
             are 400 bad_request before admission. Requires explicit non-empty
-            snapshot_id and mount (wrong pin 409 wins first; missing/empty mount
-            400; unknown/unselected/legacy catalog follow #273 typed errors).
-            With opt-in the successful 200 response is the closed nine-field
+            snapshot_id and mount (wrong pin 409 snapshot_mismatch wins over
+            missing mount/offset/selector, but invalid literal 400 precedes pin;
+            opt-in missing/empty mount 400 precedes limit clamp and offset hard
+            bound; limit is clamped without error and offset>10000 is 400 before
+            selector/catalog/selection; unknown/unselected/legacy catalog follow
+            #273 typed errors). With opt-in the successful 200 response is the
+            closed nine-field
             search-scope-response.schema.json adding evaluator-resolved
             canonical `mount` evidence on every 200 including empty hits and
             complete=false/next_offset pages; errors/504 never fabricate

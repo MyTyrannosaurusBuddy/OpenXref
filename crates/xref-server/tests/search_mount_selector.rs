@@ -1971,6 +1971,115 @@ async fn scope_evidence_opt_in_real_tcp_default_retained_schema_pages_errors_and
         );
     }
 
+    // Retained compound-invalid order: raw literal 400 before pin, pin 409
+    // before mount/offset, opt-in mount 400 before offset, limit clamp is not
+    // an error, and offset>10000 400 precedes selector/catalog/selection (old
+    // non-opt-in requests keep exact #273 parity, including empty mount).
+    let retained_compound: Vec<(String, u16, &str, Option<&str>)> = vec![
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=10001&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("offset 10001 exceeds the server limit of 10000"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=100&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&limit=999999&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+        (
+            "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001&scope_evidence=1"
+                .to_string(),
+            409,
+            "snapshot_mismatch",
+            None,
+        ),
+        (
+            "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001&scope_evidence=true"
+                .to_string(),
+            400,
+            "bad_request",
+            Some("scope_evidence must be exactly 1"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&offset=10001&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("scope_evidence=1 requires an explicit non-empty mount selector"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=10001",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("offset 10001 exceeds the server limit of 10000"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=100",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=&offset=10001",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("offset 10001 exceeds the server limit of 10000"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&limit=999999",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+    ];
+    for (uri, expected_status, expected_code, expected_error) in retained_compound {
+        let (status, _, error, _) = http_json(retained_port, "GET", &uri).await;
+        assert_error_envelope(status, &error, expected_status, expected_code);
+        if let Some(expected_error) = expected_error {
+            assert_eq!(error["error"], expected_error, "{uri}: {error}");
+        }
+        assert!(error.get("mount").is_none(), "{uri}: {error}");
+        assert_safe_error(
+            &error,
+            &[
+                &fx.root.to_string_lossy(),
+                &fx.idx.to_string_lossy(),
+                "workspace_repositories",
+            ],
+        );
+    }
+
     // Every mount returns the exact evaluator-resolved canonical literal in
     // mount, including nested/sibling/Unicode/+/% mounts, and old 8 fields
     // are field-equal to the same non-opt-in request.
@@ -2208,6 +2317,131 @@ async fn scope_evidence_opt_in_real_tcp_default_retained_schema_pages_errors_and
         let (status, _, error, _) = http_json(port_b, "GET", &uri).await;
         assert_error_envelope(status, &error, 404, "not_found");
         assert!(error.get("mount").is_none());
+        assert_safe_error(
+            &error,
+            &[
+                &fx.root.to_string_lossy(),
+                &fx.idx.to_string_lossy(),
+                "workspace_repositories",
+            ],
+        );
+    }
+
+    // Default-router compound-invalid order (same boundaries as retained):
+    // literal 400 before pin, pin 409 before mount/offset, opt-in mount 400
+    // before offset, limit clamp never 400, offset hard bound 400 before
+    // selector/catalog/selection; old non-opt-in requests keep #273 parity.
+    let default_compound: Vec<(String, u16, &str, Option<&str>)> = vec![
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=10001&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("offset 10001 exceeds the server limit of 10000"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=a%2F&offset=10001&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("offset 10001 exceeds the server limit of 10000"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=100&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&limit=999999&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+        (
+            "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001&scope_evidence=1"
+                .to_string(),
+            409,
+            "snapshot_mismatch",
+            None,
+        ),
+        (
+            "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001&scope_evidence=true"
+                .to_string(),
+            400,
+            "bad_request",
+            Some("scope_evidence must be exactly 1"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&offset=10001&scope_evidence=1",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("scope_evidence=1 requires an explicit non-empty mount selector"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=10001",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("offset 10001 exceeds the server limit of 10000"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&offset=100",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=&offset=10001",
+                query_encode(&gen_b)
+            ),
+            400,
+            "bad_request",
+            Some("offset 10001 exceeds the server limit of 10000"),
+        ),
+        (
+            format!(
+                "/api/v1/search?q=shared_needle&snapshot_id={}&mount=missing&limit=999999",
+                query_encode(&gen_b)
+            ),
+            404,
+            "not_found",
+            Some("mount selector is not present in this snapshot's workspace mount catalog"),
+        ),
+        (
+            "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001"
+                .to_string(),
+            409,
+            "snapshot_mismatch",
+            None,
+        ),
+    ];
+    for (uri, expected_status, expected_code, expected_error) in default_compound {
+        let (status, _, error, _) = http_json(port_b, "GET", &uri).await;
+        assert_error_envelope(status, &error, expected_status, expected_code);
+        if let Some(expected_error) = expected_error {
+            assert_eq!(error["error"], expected_error, "{uri}: {error}");
+        }
+        assert!(error.get("mount").is_none(), "{uri}: {error}");
         assert_safe_error(
             &error,
             &[

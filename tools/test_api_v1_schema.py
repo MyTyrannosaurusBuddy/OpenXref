@@ -83836,6 +83836,130 @@ class SearchMountHttpSchemaTest(unittest.TestCase):
                 )
                 self._assert_error(error, status, 404, "not_found")
                 self.assertNotIn("mount", error)
+            compound_cases = [
+                (
+                    self._uri(
+                        "shared_needle",
+                        mount="missing",
+                        snapshot_id=self.snap_b,
+                        offset=10001,
+                        scope_evidence="1",
+                    ),
+                    400,
+                    "bad_request",
+                    "offset 10001 exceeds the server limit of 10000",
+                ),
+                (
+                    self._uri(
+                        "shared_needle",
+                        mount="a/",
+                        snapshot_id=self.snap_b,
+                        offset=10001,
+                        scope_evidence="1",
+                    ),
+                    400,
+                    "bad_request",
+                    "offset 10001 exceeds the server limit of 10000",
+                ),
+                (
+                    self._uri(
+                        "shared_needle",
+                        mount="missing",
+                        snapshot_id=self.snap_b,
+                        offset=100,
+                        scope_evidence="1",
+                    ),
+                    404,
+                    "not_found",
+                    "mount selector is not present in this snapshot's workspace mount catalog",
+                ),
+                (
+                    self._uri(
+                        "shared_needle",
+                        mount="missing",
+                        snapshot_id=self.snap_b,
+                        limit=999999,
+                        scope_evidence="1",
+                    ),
+                    404,
+                    "not_found",
+                    "mount selector is not present in this snapshot's workspace mount catalog",
+                ),
+                (
+                    "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001&scope_evidence=1",
+                    409,
+                    "snapshot_mismatch",
+                    None,
+                ),
+                (
+                    "/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001&scope_evidence=true",
+                    400,
+                    "bad_request",
+                    "scope_evidence must be exactly 1",
+                ),
+                (
+                    self._uri(
+                        "shared_needle",
+                        snapshot_id=self.snap_b,
+                        offset=10001,
+                        scope_evidence="1",
+                    ),
+                    400,
+                    "bad_request",
+                    "scope_evidence=1 requires an explicit non-empty mount selector",
+                ),
+                (
+                    self._uri(
+                        "shared_needle",
+                        mount="missing",
+                        snapshot_id=self.snap_b,
+                        offset=10001,
+                    ),
+                    400,
+                    "bad_request",
+                    "offset 10001 exceeds the server limit of 10000",
+                ),
+                (
+                    self._uri(
+                        "shared_needle",
+                        mount="missing",
+                        snapshot_id=self.snap_b,
+                        offset=100,
+                    ),
+                    404,
+                    "not_found",
+                    "mount selector is not present in this snapshot's workspace mount catalog",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id={pin_q}&mount=&offset=10001",
+                    400,
+                    "bad_request",
+                    "offset 10001 exceeds the server limit of 10000",
+                ),
+                (
+                    self._uri(
+                        "shared_needle",
+                        mount="missing",
+                        snapshot_id=self.snap_b,
+                        limit=999999,
+                    ),
+                    404,
+                    "not_found",
+                    "mount selector is not present in this snapshot's workspace mount catalog",
+                ),
+                (
+                    f"/api/v1/search?q=shared_needle&snapshot_id=wrong&mount=missing&offset=10001",
+                    409,
+                    "snapshot_mismatch",
+                    None,
+                ),
+            ]
+            for uri, expected_status, expected_code, expected_error in compound_cases:
+                status, _h, error = server_b.get(uri)
+                self._assert_error(error, status, expected_status, expected_code)
+                if expected_error is not None:
+                    self.assertEqual(error["error"], expected_error, uri)
+                self.assertNotIn("mount", error)
         with XrefServe(
             self.plain_index, self.plain_repo
         ) as plain_server, XrefServe(

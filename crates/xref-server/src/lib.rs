@@ -19285,6 +19285,67 @@ mod tests {
             );
         }
 
+        // Early-cancel precheck keeps the exact structural order: pin 409
+        // before opt-in mount/offset, opt-in mount 400 before offset, and
+        // offset>10000 400 before selector validation (limit only clamps).
+        for (pin, mount, scope, offset, expected_status, expected_code, message) in [
+            (
+                "wrong-pin",
+                "missing",
+                "1",
+                10001usize,
+                StatusCode::CONFLICT,
+                "snapshot_mismatch",
+                "snapshot",
+            ),
+            (
+                snapshot.as_str(),
+                "",
+                "1",
+                10001,
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "scope_evidence=1 requires an explicit non-empty mount selector",
+            ),
+            (
+                snapshot.as_str(),
+                "missing",
+                "1",
+                10001,
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "offset 10001 exceeds the server limit of 10000",
+            ),
+            (
+                snapshot.as_str(),
+                "missing",
+                "1",
+                100,
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "mount selector is not present in this snapshot's workspace mount catalog",
+            ),
+        ] {
+            let p = V1Search {
+                q: "mount_needle".to_string(),
+                snapshot_id: Some(pin.to_string()),
+                limit: None,
+                offset: Some(offset),
+                mount: Some(mount.to_string()),
+                scope_evidence: Some(scope.to_string()),
+            };
+            let error = v1_search_test_with_cancel_flag(&st, p, cancelled.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, expected_status, "{mount}: {}", error.message);
+            assert_eq!(error.code, expected_code, "{mount}: {}", error.message);
+            assert!(
+                error.message.contains(message),
+                "{mount}: {}",
+                error.message
+            );
+        }
+
         // Direct shared core: opt-in adds only the evaluator-resolved mount
         // over the exact old eight-field projection; explicit opt-in without
         // a mount is a typed query error; expired deadline keeps 504.

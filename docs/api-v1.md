@@ -763,13 +763,21 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   旧请求（unscoped、#273 mount-only、#275 Web）保持原未知/畸形 query 政策、
   8 字段响应逐字段与字节行为完全不变。
 - **必填与错误优先级**：必须同时提供显式非空 exact `snapshot_id` 与显式
-  非空 `mount`。顺序：strict query 结构校验（上述 400）→ 显式 pin 缺失/空
-  400 → 非空但不精确匹配 pin（含 padded/`CURRENT`/旧代）409
-  `snapshot_mismatch`（优先于 missing mount/selector 语义）→ missing/empty
-  mount 400 → #273 原 selector/catalog/selection 错误（空/非规范 400、未知/
-  未选中 404、legacy/unavailable 或 unsupported catalog 409）→ q/limit/offset
-  既有语义。HTTP fail 路径（400/404/409/504/500）绝不返回成功 scope 证据或
-  伪造 `mount`。
+  非空 `mount`。HTTP 错误优先级为：raw query strict 校验（闭集 whitelist、
+  一次 form/percent/UTF-8 decode、未知参数/重复 decoded key/畸形编码，以及
+  opt-in 字面值不是精确 `1`）400 → 显式 pin 缺失/空 400，非空但不精确匹配
+  pin（含 padded/`CURRENT`/旧代）409 `snapshot_mismatch`（字面值 400 在 pin
+  之前，因此错 pin + `scope_evidence=true` 为 400；错 pin + 合法
+  `scope_evidence=1` + 非法 offset 或 unknown mount 为 409）→ opt-in 下缺/空
+  mount 400（仅 opt-in 分支执行；未 opt-in 时空/非法 mount 延后到 selector
+  阶段）→ `limit` clamp `1..=200`（永不因大值报错）→ `offset` hard bound
+  `0..=10000`（`offset>10000` 返回 400 `bad_request`，先于 selector/catalog/
+  selection，opt-in 与未 opt-in 的 #273 路径一致）→ #273 原 selector/catalog/
+  selection 错误（空/非规范 mount 400、未知/未选中 mount 404、legacy/unavailable
+  或 unsupported catalog 409）→ query parse/deadline 等既有语义。early cancel
+  precheck 保持同一结构顺序（pin → opt-in 校验 → limit clamp → offset bound
+  → selector → query → deadline）。HTTP fail 路径（400/404/409/504/500）绝不
+  返回成功 scope 证据或伪造 `mount`。
 - **响应闭集 9 字段**：成功 200 使用新闭集
   `docs/api/schemas/search-scope-response.schema.json`：原 8 字段
   `snapshot_id/hits/next_offset/complete/truncated/candidate_files/scanned_files/
@@ -788,8 +796,11 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   命中、空命中、错 mount、缺字段等均失败），旧 strict validator 也拒绝带
   `mount` 的新 scoped 响应；schema 通过本身不证明 scope 生效，必须结合真实
   evaluator 应用、逐字段 projection parity、raw Git blob/SQLite/UTF-16 oracle
-  与 #273 错误矩阵。真实旧 binary 无法由安全脱敏当前历史提供时，交付使用
-  实际旧 shape 响应 fixture 明示该负控（不假称旧 binary 实测）。
+  与 #273 错误矩阵。安全脱敏当前历史中的直接父提交可重建真实旧 binary：同
+  固定 index/pin/mount 的 `scope_evidence=1` 请求仍被旧进程忽略未知参数并按
+  #273 selector 筛选，正常命中与空尾页均返回旧 8 字段（等于新 opt-in 9 字段
+  去掉 `mount`），且不能通过新 scoped schema；实际旧 8 字段响应与字面旧 shape
+  fixture 也保留为负控，不假称旧 binary 具备新证据。
 - **范围/回归**：仅既有 `GET /api/v1/search` 的 opt-in HTTP 响应证据；不新增
   endpoint/capability 位/feature/limit、不改 #273 默认/未 opt-in/Web
   (#275)/context/MCP/CLI/索引格式/权限；默认与 retained 固定代 router 共用
@@ -803,7 +814,9 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   （真实 Git A/B `.repo` 多 mount/Unicode/+/%/nested/sibling、默认+retained
   TCP 对拍、旧 8 字段相等、空命中/后续页/regex/full scan/global top-K 负控、
   strict query/重复 decoded key/缺 mount/pin/错 pin 优先/unknown/unselected/
-  legacy catalog 错误矩阵、zero deadline 504 无证据、HEAD GET fallback）；
+  legacy catalog 错误矩阵、compound-invalid（limit clamp、offset hard bound 先于
+  selector、错 pin 与字面值/offset 的不同优先级、未 opt-in parity）、zero deadline
+  504 无证据、HEAD GET fallback）；
   `tools/test_api_v1_schema.py` 新增 `SearchScopeEvidenceSchemaContractTest`、
   `check_search_scope_data_semantics` 与 `SearchMountHttpSchemaTest` 真实 TCP
   opt-in oracle/pages/错误/旧响应负控；`docs/api/openapi-v1.yaml`、

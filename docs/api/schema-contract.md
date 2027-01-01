@@ -430,13 +430,20 @@ branch uses a closed strict once-decoded query whitelist (`q`, `snapshot_id`,
 key/value, duplicate decoded keys (including encoded key variants), unknown
 query parameters, and any opt-in value other than exactly `1` (empty, `0`,
 `true`, `null`, `01`, etc.) are request-level 400 `bad_request` before
-admission/candidate reads. Error priority is: strict query structure 400;
-missing/empty explicit pin 400; any non-empty wrong/padded/CURRENT/old pin 409
-`snapshot_mismatch` before missing-mount/mount semantics; missing/empty mount
-400; #273 selector/catalog/selection errors (invalid selector 400, unknown or
-unselected mount 404, legacy/unavailable or unsupported catalog 409); then
-existing query/limit/offset/deadline behavior. Failure/504 responses never
-include a successful scope evidence field.
+admission/candidate reads. Error priority is: HTTP raw query strict structure
+and opt-in literal (`scope_evidence` must decode to exactly `1`) 400; missing/
+empty explicit pin 400 and any non-empty wrong/padded/CURRENT/old pin 409
+`snapshot_mismatch` (literal-400 precedes pin, while pin mismatch precedes
+opt-in mount/pagination/selector; wrong pin + `scope_evidence=true` is 400,
+wrong pin + valid `scope_evidence=1` + `offset>10000` or unknown mount is 409);
+opt-in missing/empty mount 400 (this check does not run without opt-in, so an
+empty/invalid non-opt-in mount reaches the later selector check after offset);
+`limit` clamp `1..=200` (never a 400); `offset` hard bound `0..=10000`
+(`offset>10000` is 400 before selector/catalog/selection on both opt-in and
+#273 paths); #273 selector/catalog/selection errors (invalid selector 400,
+unknown or unselected mount 404, legacy/unavailable or unsupported catalog
+409); then query/deadline behavior. Failure/504 responses never include a
+successful scope evidence field.
 
 The successful 200 response uses the new closed nine-field
 `search-scope-response.schema.json`: the original eight fields
@@ -467,10 +474,14 @@ default/retained TCP parity, scope K vs global K, dirty/live isolation,
 error/deadline matrix and old-shape negative controls live in
 `crates/xref-server/tests/search_mount_selector.rs` and
 `tools/test_api_v1_schema.py`; the library resolved-scope method is tested in
-`crates/xref-index/tests/mount_owned_search.rs`. Actual old-binary verification
-is not claimed when no safe old binary is available through the redacted
-history; the actual old-shape response fixture is used and explicitly marked
-as such in the delivery.
+`crates/xref-index/tests/mount_owned_search.rs`. The real previous binary can
+be rebuilt from the safe direct parent commit in the current redacted history:
+it ignores the unknown `scope_evidence=1` query parameter, still applies the
+#273 mount selector, and returns the old eight-field response for both normal
+and empty-tail results (equal to the new nine-field response minus `mount`),
+which fails the new scoped schema and lacks scope evidence. Actual old eight-
+field responses and literal old-shape fixtures remain negative controls; no
+claim is made that the old binary supports the new evidence.
 
 Coordinates are 0-based UTF-16 line/character pairs and 0-based byte offsets;
 response objects are closed (`additionalProperties: false`) to the current

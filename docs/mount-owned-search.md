@@ -254,12 +254,16 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   `scope_evidence` 且一次严格 form/percent/UTF-8 decode 后值为精确 `1` 时进入
   新分支；必须同时提供显式非空 `snapshot_id` 与 `mount`。opt-in 分支严格
   闭集 query whitelist 与一次 decode；空/其他值、null-like、畸形编码、重复
-  decoded key（含 `%73cope_evidence` 变体）与未知额外参数为 400；缺/空 pin
-  400；非空错/padded/CURRENT pin 409 优先于 missing mount/selector 语义；缺/空
-  mount 400；selector/catalog/selection 错误沿 #273 固定安全映射（非法 400、
-  unknown/unselected 404、legacy unavailable/unsupported 409）。旧未 opt-in
-  请求（unscoped/#273/#275 Web/context/MCP/CLI）保持原 8 字段响应与 query
-  行为逐字段/字节不变。
+  decoded key（含 `%73cope_evidence` 变体）与未知额外参数为 400，外层 raw query
+  字面值/结构 400 先于 pin（错 pin + `scope_evidence=true` 为 400，而错 pin +
+  合法 `scope_evidence=1` + `offset>10000`/unknown mount 为 409）；缺/空 pin
+  400；非空错/padded/CURRENT pin 409；opt-in 下缺/空 mount 400（未 opt-in 不
+  执行该检查，空/非法 mount 到 selector 阶段才拒）→ `limit` clamp `1..=200`
+  （不报错）→ `offset>10000` hard bound 400（先于 selector/catalog/selection，
+  opt-in 与未 opt-in 一致）→ selector/catalog/selection 错误沿 #273 固定安全
+  映射（非法 400、unknown/unselected 404、legacy unavailable/unsupported 409）
+  → query/deadline。旧未 opt-in 请求（unscoped/#273/#275 Web/context/MCP/CLI）
+  保持原 8 字段响应与 query 行为逐字段/字节不变。
 - **响应**：opt-in 成功 200 使用新闭集 9 字段
   `docs/api/schemas/search-scope-response.schema.json`；原 8 字段保持同 pin/
   同 mount 非 opt-in 响应逐字段相等，仅新增 `mount` = #272 evaluator-resolved
@@ -277,8 +281,10 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   命中/空命中/缺字段/错 mount），schema 通过本身不宣称 scope 生效。真实
   Git A/B `.repo` 多 mount（同名/父嵌套/邻居/Unicode/+/% /subset）、默认与
   retained 真实 TCP、raw Git blob/UTF-16 oracle、scope K vs global K、多页/
-  offset/无命中/literal+regex/full scan、dirty 隔离、错误矩阵与 504 无证据、
-  旧 8 字段逐字段对拍与旧响应 fixture 负控见
+  offset/无命中/literal+regex/full scan、dirty 隔离、错误矩阵与 compound-invalid
+  优先级、504 无证据、旧 8 字段逐字段对拍、旧响应 fixture 与安全脱敏历史直接
+  父提交重建的旧 binary（忽略未知 `scope_evidence=1` 仍按 #273 selector 筛选并
+  返回旧 8 字段，不能通过新 scoped schema）负控见
   `crates/xref-index/tests/mount_owned_search.rs`、
   `crates/xref-server/tests/search_mount_selector.rs` 与
   `tools/test_api_v1_schema.py`。
