@@ -248,7 +248,9 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   （含 evaluator-resolved canonical `mount`；#310 仅在既有 MCP
   `openxref_search` 显式 `mount` 时薄适配该 HTTP opt-in 并校验证据，不新增
   工具/endpoint），以及 #311 仅给既有 context `kind=search` 增加 optional
-  `mount` 并复用同 evaluator/9 字段证据外，不新增 CLI/context 其它接口或额外
+  `mount` 并复用同 evaluator/9 字段证据（#312 仅在既有 MCP `openxref_context`
+  search item 薄适配该 HTTP 分支并按请求 index/kind/pin/mount 绑定响应证据，
+  不新增工具/kind/endpoint/counter）外，不新增 CLI/context 其它接口或额外
   响应字段；不宣称性能优化或客户端已修复。
 
 ## HTTP opt-in scope evidence（#309）
@@ -294,16 +296,18 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   `crates/xref-server/tests/search_mount_selector.rs` 与
   `tools/test_api_v1_schema.py`。
 
-## Context search item 显式 mount（#311，仅 HTTP）
+## Context search item 显式 mount（#311 HTTP；#312 MCP 薄适配）
 
 - **请求边界**：仅既有 HTTP `POST /api/v1/context` 的 `kind=search` 增加可选
   omitted-only 字面 JSON 字符串 `mount`；不新增 kind（仍八种）、work counter/
-  endpoint/capability/独立算法，不改 MCP/Web/CLI（MCP `openxref_context` 的
-  search 本地闭集分支仍只收 `q`/`limit`）。`mount` 缺省保持 #263 旧 8 字段
-  item/response/错误/预算逐字段不变且不新增默认 scope 字段；显式 JSON null/
-  number/bool/array/object 或 item 级 `snapshot_id`/`root`/`offset`/`cursor`/
-  `pin`/未知字段是外层请求结构 400 且零 item work。present 字符串含空/非规范/
-  空格/Unicode NFC/NFD/`+`/`%` 保留原字节，不 trim/解码/归一化。
+  endpoint/capability/独立算法，不改 Web/CLI，HTTP evaluator/预算不变（#312
+  仅在既有 MCP `openxref_context` search item 本地闭集 schema 增 optional
+  `mount`、双 parser 等价校验、单次同 pin POST 原值转发与响应 index/kind/pin/
+  mount 绑定，不新增工具/kind/endpoint/counter/续页）。`mount` 缺省保持 #263 旧
+  8 字段 item/response/错误/预算逐字段不变且不新增默认 scope 字段；显式 JSON
+  null/number/bool/array/object 或 item 级 `snapshot_id`/`root`/`offset`/
+  `cursor`/`pin`/未知字段是外层请求结构 400 且零 item work。present 字符串含
+  空/非规范/空格/Unicode NFC/NFD/`+`/`%` 保留原字节，不 trim/解码/归一化。
 - **执行与响应**：沿用 batch top-level exact pin（错 pin 批级 409 先于 mount/
   business；结构 400 仍最优先），item-local 实际顺序为既有 batch deadline
   入口检查（已过期先报 `batch_deadline_exceeded` 零读取）→ 严格 `limit` 0/>200 →
@@ -326,12 +330,18 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   取/计费所选 mount 候选/命中、不读其它 mount 源码。精确 8 MiB 边界上零-source
   合法 sibling 仍成功，后继正读取 typed `batch_limit_exceeded` 无 data、尾项
   skipped；2 MiB response/16 items/5 s deadline 与 `work.search_items_ok`
-  兼容不变。默认与 retained 固定代 context router 共用同一 parser/
+  兼容不变。#312 MCP 只透传该 HTTP response/work/budget，不本地重算预算；
+  无 mount 成功必须保持旧严格 8 字段、显式 mount 成功必须为严格 9 字段且
+  `mount`/`snapshot_id` 与请求 item/pin 绑定，畸形/错位/错 mount/错 pin 的
+  200 success fail-closed typed internal，旧 server 批级 400 原样保留。
+  默认与 retained 固定代 context router 共用同一 parser/
   `v1_context_in_with_deadline` 预算/evaluator/lease 与错误/退化约定。真实 Git/
   `.repo` A/B 多 mount/父子嵌套/近邻/Unicode/`+`/`%`/dirty/raw blob UTF-16
   oracle、global top-K 负控、direct GET scope_evidence 对拍、subset/unsupported/
   legacy 错误与 retained parity 见 `crates/xref-server/tests/search_mount_selector.rs`；
   真实 2×2 MiB 精确 8 MiB 边界与 request 结构矩阵见
   `crates/xref-server/tests/context_search.rs`；真实 TCP schema 与语义见
-  `tools/test_api_v1_schema.py`。本票不涉及 context 续页、全树或 Android17
-  测量/MCP scope item。
+  `tools/test_api_v1_schema.py`。HTTP 契约不涉及 context 续页、全树或
+  Android17 测量；#312 仅在既有 MCP `openxref_context` search item 薄适配本
+  HTTP 分支与响应 evidence 绑定，不自动续页（续页仍走既有单独
+  `openxref_search`/GET），不新增工具/kind/endpoint/counter。

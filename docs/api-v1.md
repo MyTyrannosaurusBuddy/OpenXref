@@ -4059,7 +4059,8 @@ symbol_location 位置证据）。
   一致（`snapshot_id`/`hits[]`/`next_offset`/`complete`/`truncated`/
   `candidate_files`/`scanned_files`/`full_scan`，含 Unicode UTF-16 与
   byte ranges）；后续页仍由已有 GET explicit pin/offset 完成，绝不自动续页。
-  **显式 `mount`（#311，仅 HTTP，MCP/Web/CLI 不变）**：present 字符串原字面
+  **显式 `mount`（#311 HTTP；#312 仅在既有 MCP `openxref_context` 薄适配，
+  Web/CLI 不变）**：present 字符串原字面
   进入 item（不 trim、不做一次/二次 percent 解码、不 Unicode NFC/NFD 归一化、
   不改大小写、不当 project name/glob/子目录或正则），含空串/非规范/Unicode/
   空格/`+`/`%2B`/字面 `%` 均保留原字节。复用 #272
@@ -8825,7 +8826,8 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     clean binary 接受新工具集合。
   - `openxref_context`（#132；#264 薄适配 search；#269 薄适配 exact_path refs
     v2 cursor；#274 薄适配第六分支 symbol_location；#306 薄适配第七分支
-    relationship_neighborhood；#308 薄适配第八分支 symbol_details）：唯一显式只读 context
+    relationship_neighborhood；#308 薄适配第八分支 symbol_details；#312 薄适配
+    search item 显式 mount 与 #311 scope 证据绑定）：唯一显式只读 context
     batch 工具，必填非空 `snapshot_id` 与 `items`（JSON Schema
     `minItems=1`/`maxItems=16`，每个 item `oneOf` 八种 typed item：`file`
     必填 `path`、可选 `start_line`/`end_line`；`xref` 必填
@@ -8837,7 +8839,10 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `relationships` 必填 `symbol_id`/`direction`（`incoming`/`outgoing`）、可选
     `origin`/`limit`（1..=100）；#264 `search` 必填字符串 `q`、可选严格整数
     `limit`（类型 integer，1..=200，默认 100，硬上限 200，不 clamp，首屏固定
-    offset=0；schema 不接受 item 级 `snapshot_id`/`root`/`offset`/`cursor`）；
+    offset=0；#312 新增 optional omitted-only literal string `mount`
+    `{"type":"string"}` 无 minLength/maxLength，仍 required `["kind","q"]`、
+    `additionalProperties=false`；schema 不接受 item 级
+    `snapshot_id`/`root`/`offset`/`cursor`/`pin`/额外字段）；
     #274 `symbol_location` 必填 signed i64 JSON integer `symbol_id`（schema
     `required=["kind","symbol_id"]`、`additionalProperties=false`、仅
     `kind`/`symbol_id` 两属性，`type=integer`，`minimum=-9223372036854775808`，
@@ -8912,10 +8917,21 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     snapshot_id=...&q=...&limit=...&offset=0` 首屏逐字段一致，
     `next_offset`/`complete=false`/`truncated` 只显式返回，后续页必须由调用方
     显式调用 `openxref_search`；MCP 绝不自动 GET、不把 context search item
-    改成一个独立 GET search。输入 item 本地严格 typed 反序列化后原样序列化为
-    一次 `Content-Type: application/json` 的 `POST /api/v1/context`（保留
-    Unicode/空格等原值；固定 loopback backend 与固定路径，不提供通用 POST/
-    任意方法或路径）；200 响应校验 `snapshot_id`、items 长度/对象形状、
+    改成一个独立 GET search。#312 起无 mount 的 search success `data` 必须
+    是旧严格八字段 shape（返回 mount/九字段拒绝，不凭响应升级为 scoped）；
+    显式 mount 的 success `data` 必须是 #311 严格九字段 scoped shape，mount
+    为 evaluator-resolved canonical 字面且与请求原始字面字节相等、snapshot_id
+    同 batch pin，hits/空命中/partial/next_offset/scanned/candidate/limit 耦合
+    均按 #309 规则校验；响应按请求 item index/kind/pin 绑定（错 index/kind/
+    额外/缺字段/错 mount/错 pin 或畸形 success 返回 typed internal，200 错 pin
+    保持 409 snapshot_mismatch；不猜/回显/补造 mount、不从 hits 推导 scope、
+    不重试/不第二次 POST）；结构合法 item-local 错误（无 data）与共享
+    budget/skipped/partial/response_bytes/work.search_items_ok 原样保留，旧
+    server 对新 scoped 请求整批 typed 400 直接透传不降级。输入 item 本地严格
+    typed 反序列化后原样序列化为一次 `Content-Type: application/json` 的
+    `POST /api/v1/context`（保留 Unicode/空格等原值；固定 loopback backend 与
+    固定路径，不提供通用 POST/任意方法或路径）；200 响应校验 `snapshot_id`、
+    items 长度/对象形状、
     `complete`、`partial_reason`、`limit_status`、`response_bytes` 与 `work`
     计账字段，不一致返回 typed internal，不冒充成功；错误不回落 CURRENT，旧
     format-22 origin 错误保持 item-local typed
@@ -9104,6 +9120,54 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     零请求、语义业务错误 sibling、wrong pin 409）并同步 121 checks / A=152,
     B=144 proxy 计数；`tools/test_verify_mcp_sdk_interop.py` 同步报告期望；
     官方 SDK 1.27.0 真实 27 tools 原始顺序/8 分支 schema/新 checks 验证。
+  - **#312 `openxref_context` search item 显式 `mount` 与 scope 证据绑定**：
+    仅对既有 `openxref_context` 的 search item 新增 omitted-only literal string
+    `mount` 薄映射 #311 HTTP `POST /api/v1/context` `kind=search` 显式 scope
+    分支；不新增 tool（仍 27 tools/原顺序）、kind（仍八分支）、counter/
+    endpoint/capability/evaluator，不改 HTTP/Web/CLI search，不实现 item
+    continuation/自动翻页，父 #33/#42 路线保持 open。本地闭集 search item
+    保持 required string `q`、optional strict `limit` 1..=200 default 100 旧
+    行为；`mount` 仅省略或 JSON string 合法，显式 null/number/bool/array/object、
+    unknown field、item 级 `offset`/`cursor`/`snapshot_id`/`root`/`pin`/extra
+    均本地结构 typed 400 bad_request 且零后端 POST，普通严格 parser 与同批
+    `refs.exact_path`/cursor raw-forwarding parser 等价（既有 exact i64 等其它
+    kind 不回归）。present string（含空/非规范/Unicode/NFC/NFD/空格/`+`/
+    `%2B`/字面 `%`）不 trim/解码/归一化，原 JSON 字符串逐字转发给 #311 后端
+    按 item-local typed 400/404/409 保留 siblings；合法 batch 仅发一次同 pin
+    `POST /api/v1/context`，无额外 GET/capabilities/catalog preflight、无 retry/
+    fallback、无本地搜索/预算实现（`work`/shared budget 原样来自 HTTP）。响应
+    按请求 item index/kind/pin 绑定：仅请求 search item 做窄绑定校验，response
+    同 index/kind 必须匹配；无 mount success 必须是旧严格八字段（返回 mount/九
+    字段拒绝，不能凭返回 mount 把 unscoped 改成 scoped）；有 mount success 必须
+    是严格九字段 scoped shape 且 evaluator-resolved mount 精确等于请求字面、
+    snapshot_id 同 batch pin，空 hits/partial/next_offset/scope 证据同样必验；
+    旧八字段/另一合法 mount/错类型/额外或缺失字段/错 pin/错 index 或 kind/
+    畸形 success 均 fail-closed typed error（200 错 pin 保持 409
+    snapshot_mismatch），不猜/回显/补造 mount、不根据 hits 推导 scope、不发送
+    第二次请求；结构合法 item-local 错误（无 data）与共同预算/skipped/partial/
+    response_bytes/work.search_items_ok 原样保留，旧 server 接收新 scoped 请求
+    整批 typed 400 直接保留不降级，旧请求旧 response 保持兼容。真实测试：
+    `crates/xref-cli/tests/mcp_stdio.rs` 受控 mock 覆盖本地 schema 双 parser、
+    旧 8/scoped 9 正反控、正常与空命中 synthetic response-shape 负控、item-local
+    错误/sibling/work/partial 保留、旧 server 400 与单 POST 零 retry；新增
+    `crates/xref-cli/tests/mcp_context_search_mount_serve.rs` 真实 `.repo` 多
+    mount Git A/B（父/嵌套/邻居/同名 project/Unicode/空格/`+`/`%` NFC/NFD/
+    dirty live/子集/legacy）、MCP stdio→记录完整 raw TCP→原 POST body 直发
+    HTTP 逐字段与 response_bytes 原始字节对拍、混合 scoped/unscoped、未知/未选/
+    空/legacy mount sibling 隔离、真实短 literal no-hit 与 hit scan+render、
+    真实 8 MiB 共享预算（7×1 MiB no-hit 后 hit scan 达 cap 但 render 拒绝仍
+    计费、0-source sibling 在精确 cap 后成功、下一次正读取拒绝、尾项
+    skipped）、dense 500/501 首屏 scope+next_offset 且续页仅走既有单独
+    `openxref_search`/GET（不自动继续）、合法 batch 含 exact_path cursor +
+    large i64 回归及 local invalid 零 POST；官方 SDK 1.27.0
+    `tools/verify_mcp_sdk_interop.py` 更新 schema 断言并新增
+    `context_search_mount` / `context_search_mount_local_validation_and_typed_
+    errors`（真实多 mount server 经既有 `client_mount_basename` 单 POST/实际
+    HTTP body 逐字节与字段对拍、mixed 10-item 含空/partial/Unicode/dirty/
+    item-local errors、local 20 类结构错误零 POST、exact_path cursor+large i64
+    batch、wrong pin 409、受控旧 server 整批 400），checks 123→125、A/B
+    proxy 计数保持 152/144；`tools/test_verify_mcp_sdk_interop.py` 同步 report
+    期望；历史报告不重写。不宣称生产/全树/Android17 性能提升。
   - **#153 `openxref_symbols_qualified`**：薄映射既有
     `GET /api/v1/symbols/name-qualified`（#119），只读一页固定快照全限定符号
     精确 Top-K。必填显式非空 `snapshot_id`、独立字面 `container` 与 `name`，

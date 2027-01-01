@@ -434,6 +434,9 @@ class RecordingProxyTest(unittest.TestCase):
             self.assertEqual(requests[1]["target"], "/api/v1/context")
             self.assertEqual(requests[1]["content_type"], "application/json")
             self.assertEqual(requests[1]["body_bytes"], len(encoded))
+            self.assertEqual(requests[1]["body_text"], encoded.decode("utf-8"))
+            self.assertEqual(requests[1]["body_json"], payload)
+            self.assertIsNone(requests[0]["body_json"])
         finally:
             proxy.stop()
             upstream.shutdown()
@@ -554,7 +557,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
         self.assertEqual(report["tools"]["count"], 27)
-        self.assertEqual(len(report["checks"]), 123)
+        self.assertEqual(len(report["checks"]), 125)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
@@ -577,6 +580,8 @@ class RealBinarySmokeTest(unittest.TestCase):
             "search",
             "search_mount",
             "search_mount_local_validation_and_typed_errors",
+            "context_search_mount",
+            "context_search_mount_local_validation_and_typed_errors",
             "search_ast",
             "search_ast_cursor_continuation",
             "search_ast_wrong_pin_409",
@@ -1009,6 +1014,54 @@ class RealBinarySmokeTest(unittest.TestCase):
             ],
             True,
         )
+        ctx_search_mount = checks["context_search_mount"]
+        self.assertEqual(ctx_search_mount["item_count"], 10)
+        self.assertEqual(ctx_search_mount["scoped_success_count"], 6)
+        self.assertEqual(ctx_search_mount["unscoped_success_count"], 1)
+        self.assertEqual(ctx_search_mount["error_item_count"], 3)
+        self.assertEqual(ctx_search_mount["closed_fields"], 9)
+        self.assertEqual(ctx_search_mount["unscoped_fields"], 8)
+        self.assertEqual(ctx_search_mount["hit_fields"], 11)
+        self.assertIs(ctx_search_mount["mixed_scoped_unscoped"], True)
+        self.assertIs(ctx_search_mount["empty_hit_carries_mount"], True)
+        self.assertIs(ctx_search_mount["partial_next_offset_retained"], True)
+        self.assertIs(
+            ctx_search_mount["item_local_errors_preserve_siblings"], True
+        )
+        self.assertIs(ctx_search_mount["unicode_query_mount_scope"], True)
+        self.assertIs(ctx_search_mount["live_dirty_isolated"], True)
+        self.assertIs(ctx_search_mount["actual_http_body_parity"], True)
+        self.assertIs(ctx_search_mount["response_matches_direct_http"], True)
+        self.assertIs(ctx_search_mount["exactly_one_post"], True)
+        self.assertIs(ctx_search_mount["automatic_continuation"], False)
+        ctx_search_mount_errors = checks[
+            "context_search_mount_local_validation_and_typed_errors"
+        ]
+        self.assertEqual(ctx_search_mount_errors["local_case_count"], 20)
+        self.assertEqual(ctx_search_mount_errors["local_http_requests"], 0)
+        self.assertEqual(
+            ctx_search_mount_errors[
+                "exact_path_cursor_large_i64_batch_http_requests"
+            ],
+            1,
+        )
+        self.assertIs(
+            ctx_search_mount_errors["exact_path_cursor_forwarded"], True
+        )
+        self.assertIs(ctx_search_mount_errors["large_i64_forwarded"], True)
+        self.assertIs(ctx_search_mount_errors["scoped_search_sibling_ok"], True)
+        self.assertIs(
+            ctx_search_mount_errors["item_local_errors_preserved"], True
+        )
+        self.assertIs(
+            ctx_search_mount_errors["item_local_limit_0_and_201"], True
+        )
+        self.assertIs(ctx_search_mount_errors["wrong_pin_409"], True)
+        self.assertIs(ctx_search_mount_errors["hint_mentions_repin"], True)
+        self.assertIs(ctx_search_mount_errors["old_server_typed_400"], True)
+        self.assertIs(ctx_search_mount_errors["retryable"], False)
+        self.assertIs(ctx_search_mount_errors["automatic_retry"], False)
+        self.assertIs(ctx_search_mount_errors["actual_http_body_parity"], True)
         self.assertEqual(checks["symbol_details"]["steps"], 2)
         self.assertIs(checks["symbol_details"]["explicit_pin_each_step"], True)
         self.assertEqual(checks["symbol_details"]["closed_fields"], 24)

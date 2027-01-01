@@ -3058,11 +3058,12 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
     assert_eq!(search_branch["additionalProperties"], false);
     assert_eq!(search_branch["required"], json!(["kind", "q"]));
     let search_props = search_branch["properties"].as_object().unwrap();
-    assert_eq!(search_props.len(), 3);
+    assert_eq!(search_props.len(), 4);
     assert!(search_props.contains_key("kind"));
     assert!(search_props.contains_key("q"));
     assert!(search_props.contains_key("limit"));
-    for forbidden in ["snapshot_id", "root", "offset", "cursor"] {
+    assert!(search_props.contains_key("mount"));
+    for forbidden in ["snapshot_id", "root", "offset", "cursor", "pin"] {
         assert!(
             !search_props.contains_key(forbidden),
             "search branch must not accept item-level {forbidden}"
@@ -3073,10 +3074,30 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
     assert_eq!(search_props["limit"]["minimum"], 1);
     assert_eq!(search_props["limit"]["maximum"], 200);
     assert_eq!(search_props["limit"]["default"], 100);
+    assert_eq!(search_props["mount"]["type"], "string");
+    assert!(search_props["mount"].get("minLength").is_none());
+    assert!(search_props["mount"].get("maxLength").is_none());
+    let mount_desc = search_props["mount"]["description"].as_str().unwrap();
+    for needle in [
+        "omitted-only",
+        "literal",
+        "zero backend request",
+        "400 bad_request",
+        "no trim",
+        "nine-field",
+        "eight-field",
+        "index/kind/pin",
+        "no retry",
+        "openxref_search GET",
+        "scope_evidence=1",
+    ] {
+        assert!(mount_desc.contains(needle), "{needle}: {mount_desc}");
+    }
     let search_desc = format!(
-        "{} {}",
+        "{} {} {}",
         search_props["q"]["description"].as_str().unwrap(),
-        search_props["limit"]["description"].as_str().unwrap()
+        search_props["limit"]["description"].as_str().unwrap(),
+        mount_desc
     );
     for needle in [
         "first-page",
@@ -4546,12 +4567,16 @@ fn mcp_stdio_context_search_single_post_no_follow_local_schema_and_http_truth() 
                         "snapshot_id": snapshot,
                         "hits": [{
                             "path": "src/a.c",
+                            "kind": "match",
+                            "text": "needle",
                             "start_byte": 0,
                             "end_byte": 6,
                             "start_line": 0,
                             "start_character": 0,
                             "end_line": 0,
-                            "end_character": 6
+                            "end_character": 6,
+                            "highlight_start": 0,
+                            "highlight_end": 6
                         }],
                         "next_offset": 1,
                         "complete": false,
@@ -4578,11 +4603,25 @@ fn mcp_stdio_context_search_single_post_no_follow_local_schema_and_http_truth() 
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
+                    let data = if item["kind"] == "search" {
+                        json!({
+                            "snapshot_id": snapshot,
+                            "hits": [],
+                            "next_offset": null,
+                            "complete": true,
+                            "truncated": false,
+                            "candidate_files": 0,
+                            "scanned_files": 0,
+                            "full_scan": true
+                        })
+                    } else {
+                        json!({"stub": true})
+                    };
                     json!({
                         "index": index,
                         "kind": item["kind"],
                         "ok": true,
-                        "data": {"stub": true}
+                        "data": data
                     })
                 })
                 .collect()
@@ -4866,6 +4905,875 @@ fn mcp_stdio_context_search_single_post_no_follow_local_schema_and_http_truth() 
     drop(mock);
 }
 
+fn mock_context_search_hit(path: &str) -> Value {
+    json!({
+        "path": path,
+        "kind": "match",
+        "text": "needle",
+        "start_byte": 0,
+        "end_byte": 6,
+        "start_line": 0,
+        "start_character": 0,
+        "end_line": 0,
+        "end_character": 6,
+        "highlight_start": 0,
+        "highlight_end": 6,
+    })
+}
+
+#[test]
+fn mcp_stdio_context_search_mount_schema_binding_parsers_and_errors() {
+    let mock = MockBackend::start(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/api/v1/context");
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let snapshot = body["snapshot_id"].as_str().unwrap_or("");
+        if snapshot == "old-server-pin" {
+            return mock_json_response(
+                400,
+                "Bad Request",
+                &json!({
+                    "error": "unknown field `mount`",
+                    "code": "bad_request",
+                    "retryable": false
+                }),
+            );
+        }
+        if snapshot == "blocked-pin" {
+            return mock_json_response(
+                409,
+                "Conflict",
+                &json!({
+                    "error": "snapshot mismatch: blocked-pin is not loaded",
+                    "code": "snapshot_mismatch",
+                    "retryable": false
+                }),
+            );
+        }
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        let mut response_items = Vec::with_capacity(items.len());
+        let mut search_items_ok = 0u64;
+        let mut skipped_items = 0u64;
+        let mut batch_limit_hit = false;
+        let mut batch_deadline_hit = false;
+        for (index, item) in items.iter().enumerate() {
+            let kind = item["kind"].as_str().unwrap_or("");
+            if kind != "search" {
+                response_items.push(json!({
+                    "index": index,
+                    "kind": kind,
+                    "ok": true,
+                    "data": {"stub": true}
+                }));
+                continue;
+            }
+            let q = item["q"].as_str().unwrap_or("");
+            let mount = item.get("mount").and_then(Value::as_str);
+            if q == "item_error" {
+                let code = match mount {
+                    Some("") => "bad_request",
+                    Some("unknown") => "not_found",
+                    _ => "mount_search_catalog_unavailable",
+                };
+                response_items.push(json!({
+                    "index": index,
+                    "kind": "search",
+                    "ok": false,
+                    "error": {
+                        "error": "item-local search mount/query error",
+                        "code": code,
+                        "retryable": false
+                    }
+                }));
+                continue;
+            }
+            if q == "deadline_error" {
+                batch_deadline_hit = true;
+                response_items.push(json!({
+                    "index": index,
+                    "kind": "search",
+                    "ok": false,
+                    "error": {
+                        "error": "context batch deadline exceeded",
+                        "code": "batch_deadline_exceeded",
+                        "retryable": true,
+                        "limit": {"kind": "deadline", "limit": 5000, "used": 5000}
+                    }
+                }));
+                continue;
+            }
+            if q == "batch_limit_error" {
+                batch_limit_hit = true;
+                response_items.push(json!({
+                    "index": index,
+                    "kind": "search",
+                    "ok": false,
+                    "error": {
+                        "error": "cumulative actual source-file read work budget exceeded before reading a required file",
+                        "code": "batch_limit_exceeded",
+                        "retryable": false,
+                        "limit": {"kind": "request_work_bytes", "limit": 8388608, "used": 8388608}
+                    }
+                }));
+                continue;
+            }
+            if q == "skipped" {
+                skipped_items += 1;
+                batch_limit_hit = true;
+                response_items.push(json!({
+                    "index": index,
+                    "kind": "search",
+                    "ok": false,
+                    "error": {
+                        "error": "item was not processed because an earlier item exhausted the shared batch budget",
+                        "code": "batch_limit_exceeded",
+                        "retryable": false,
+                        "limit": {"kind": "request_work_bytes", "limit": 8388608, "used": 8388608}
+                    }
+                }));
+                continue;
+            }
+            if q == "error_with_data" {
+                response_items.push(json!({
+                    "index": index,
+                    "kind": "search",
+                    "ok": false,
+                    "data": {"snapshot_id": snapshot},
+                    "error": {
+                        "error": "item error",
+                        "code": "bad_request",
+                        "retryable": false
+                    }
+                }));
+                continue;
+            }
+            let empty = q == "empty" || q.starts_with("empty") || q.contains("_empty");
+            let hit_path = match mount {
+                Some(mount) => format!("{mount}/src/a.c"),
+                None => "src/a.c".to_string(),
+            };
+            let hit = mock_context_search_hit(&hit_path);
+            let mut data = json!({
+                "snapshot_id": snapshot,
+                "hits": if empty { json!([]) } else { json!([hit.clone()]) },
+                "next_offset": Value::Null,
+                "complete": true,
+                "truncated": false,
+                "candidate_files": if empty { 0 } else { 1 },
+                "scanned_files": if empty { 0 } else { 1 },
+                "full_scan": false
+            });
+            if let Some(mount) = mount {
+                data["mount"] = json!(mount);
+            }
+            match q {
+                "old8_hit" | "old8_empty" | "missing_mount_hit" | "missing_mount_empty" => {
+                    data.as_object_mut().unwrap().remove("mount");
+                }
+                "null_mount_hit" | "null_mount_empty" => {
+                    data["mount"] = Value::Null;
+                }
+                "wrong_mount_hit" | "wrong_mount_empty" => {
+                    data["mount"] = json!("b");
+                }
+                "wrong_pin_hit"
+                | "wrong_pin_empty"
+                | "unscoped_wrong_pin_hit"
+                | "unscoped_wrong_pin_empty" => {
+                    data["snapshot_id"] = json!("other-pin");
+                }
+                "extra_top_hit"
+                | "extra_top_empty"
+                | "unscoped_extra_hit"
+                | "unscoped_extra_empty" => {
+                    data["extra"] = json!(true);
+                }
+                "missing_field_hit" | "missing_field_empty" => {
+                    data.as_object_mut().unwrap().remove("full_scan");
+                }
+                "unscoped_scoped9_hit" | "unscoped_scoped9_empty" => {
+                    data["mount"] = json!("a");
+                }
+                "hits_not_array" => {
+                    data["hits"] = json!({});
+                }
+                "hit_extra_hit" => {
+                    data["hits"][0]["extra"] = json!(true);
+                }
+                "hit_missing_hit" => {
+                    data["hits"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("highlight_start");
+                }
+                "hit_bad_path" => {
+                    data["hits"][0]["path"] = json!(7);
+                }
+                "hit_bad_kind" => {
+                    data["hits"][0]["kind"] = Value::Null;
+                }
+                "hit_bad_text" => {
+                    data["hits"][0]["text"] = json!([]);
+                }
+                "hit_bad_coord_negative" => {
+                    data["hits"][0]["start_byte"] = json!(-1);
+                }
+                "hit_bad_coord_float" => {
+                    data["hits"][0]["end_byte"] = json!(7.5);
+                }
+                "hit_bad_coord_string" => {
+                    data["hits"][0]["start_line"] = json!("0");
+                }
+                "hit_bad_coord_null" => {
+                    data["hits"][0]["start_character"] = Value::Null;
+                }
+                "hit_bad_highlight_negative" => {
+                    data["hits"][0]["highlight_start"] = json!(-1);
+                }
+                "hit_bad_highlight_string" => {
+                    data["hits"][0]["highlight_end"] = json!("7");
+                }
+                "neighbor_path" => {
+                    let mount = mount.unwrap_or("a");
+                    data["hits"] = json!([mock_context_search_hit(&format!("{mount}2/src/a.c"))]);
+                }
+                "hits_over_limit" => {
+                    data["hits"] = json!([hit, mock_context_search_hit(&hit_path)]);
+                }
+                "complete_true_truncated_true" => {
+                    data["truncated"] = json!(true);
+                }
+                "complete_true_next_numeric" => {
+                    data["next_offset"] = json!(1);
+                }
+                "next_wrong_value" => {
+                    data["complete"] = json!(false);
+                    data["truncated"] = json!(false);
+                    data["next_offset"] = json!(2);
+                }
+                "empty_numeric_next" => {
+                    data["complete"] = json!(false);
+                    data["truncated"] = json!(false);
+                    data["next_offset"] = json!(0);
+                }
+                "scanned_gt_candidate" => {
+                    data["candidate_files"] = json!(1);
+                    data["scanned_files"] = json!(2);
+                }
+                "hits_scanned_zero" => {
+                    data["candidate_files"] = json!(1);
+                    data["scanned_files"] = json!(0);
+                }
+                "candidate_negative" => {
+                    data["candidate_files"] = json!(-1);
+                }
+                "full_scan_not_bool" => {
+                    data["full_scan"] = json!("false");
+                }
+                "next_type_bad" => {
+                    data["next_offset"] = json!("1");
+                }
+                "complete_not_bool" => {
+                    data["complete"] = json!("true");
+                }
+                "truncated_not_bool" => {
+                    data["truncated"] = json!(0);
+                }
+                "partial_scoped" => {
+                    data["hits"] = json!([mock_context_search_hit(&hit_path)]);
+                    data["complete"] = json!(false);
+                    data["truncated"] = json!(true);
+                    data["next_offset"] = json!(1);
+                    data["candidate_files"] = json!(1);
+                    data["scanned_files"] = json!(1);
+                }
+                _ => {}
+            }
+            match q {
+                "wrong_index" => {
+                    response_items.push(json!({
+                        "index": index + 1,
+                        "kind": "search",
+                        "ok": true,
+                        "data": data
+                    }));
+                    continue;
+                }
+                "wrong_kind" => {
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": "file",
+                        "ok": true,
+                        "data": data
+                    }));
+                    continue;
+                }
+                "ok_missing" => {
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": "search",
+                        "data": data
+                    }));
+                    continue;
+                }
+                "ok_wrong_type" => {
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": "search",
+                        "ok": "true",
+                        "data": data
+                    }));
+                    continue;
+                }
+                "data_not_object" => {
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": "search",
+                        "ok": true,
+                        "data": Value::Null
+                    }));
+                    continue;
+                }
+                _ => {}
+            }
+            search_items_ok += 1;
+            response_items.push(json!({
+                "index": index,
+                "kind": "search",
+                "ok": true,
+                "data": data
+            }));
+        }
+        let requested = items.len() as u64;
+        let failed = response_items
+            .iter()
+            .filter(|item| item["ok"] == false)
+            .count() as u64;
+        let successful = requested - failed;
+        let complete = !batch_limit_hit && !batch_deadline_hit;
+        let partial_reason = if batch_deadline_hit {
+            json!("deadline")
+        } else if batch_limit_hit {
+            json!("request_work_bytes")
+        } else {
+            Value::Null
+        };
+        let limit_status = if batch_deadline_hit {
+            json!({"hit": true, "kind": "deadline", "limit": 5000, "used": 5000})
+        } else if batch_limit_hit {
+            json!({"hit": true, "kind": "request_work_bytes", "limit": 8388608, "used": 8388608})
+        } else {
+            json!({"hit": false, "kind": null, "limit": null, "used": null})
+        };
+        let response = json!({
+            "schema_version": 1,
+            "snapshot_id": snapshot,
+            "items": response_items,
+            "complete": complete,
+            "partial_reason": partial_reason,
+            "limit_status": limit_status,
+            "response_bytes": 512,
+            "work": {
+                "items_requested": requested,
+                "items_processed": requested - skipped_items,
+                "successful_items": successful,
+                "failed_items": failed,
+                "skipped_items": skipped_items,
+                "file_items_ok": 0,
+                "xref_items_ok": 0,
+                "refs_items_ok": 0,
+                "relationships_items_ok": 0,
+                "search_items_ok": search_items_ok,
+                "file_bytes_read": 12345,
+                "budget": {
+                    "items": 16,
+                    "request_bytes": 262144,
+                    "response_bytes": 2097152,
+                    "work_file_bytes": 8388608,
+                    "deadline_ms": 5000
+                }
+            }
+        });
+        mock_json_response(200, "OK", &response)
+    });
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut client = McpClient::start(binary, &mock.url());
+    let init = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-search-mount-mock", "version": "1.0"}
+        }),
+    );
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    for needle in [
+        "openxref_context",
+        "optional omitted-only literal string mount",
+        "strict nine-field",
+        "strict legacy eight-field",
+        "index/kind/pin",
+        "old server whole-batch 400",
+    ] {
+        assert!(instructions.contains(needle), "{needle}: {instructions}");
+    }
+    client.notify("notifications/initialized", json!({}));
+
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 27);
+    let context_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_context")
+        .unwrap();
+    let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(branches.len(), 8);
+    let search_branch = branches
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "search")
+        .unwrap();
+    assert_eq!(search_branch["required"], json!(["kind", "q"]));
+    assert_eq!(search_branch["additionalProperties"], false);
+    assert_eq!(search_branch["properties"]["mount"]["type"], "string");
+    assert!(search_branch["properties"]["mount"]
+        .get("minLength")
+        .is_none());
+    assert!(search_branch["properties"]["mount"]
+        .get("maxLength")
+        .is_none());
+    let context_description = context_tool["description"].as_str().unwrap();
+    for needle in [
+        "optional omitted-only literal string mount",
+        "strict legacy eight-field",
+        "closed nine-field",
+        "index/kind/pin",
+        "zero backend request",
+        "no second request",
+    ] {
+        assert!(
+            context_description.contains(needle),
+            "{needle}: {context_description}"
+        );
+    }
+
+    // Local structural errors are identical for the normal strict parser and
+    // the exact_path raw-forwarding parser, always typed 400 with zero POSTs.
+    let huge_limit: Value = serde_json::from_str("18446744073709551616").unwrap();
+    let invalid_search_items = [
+        json!({"kind": "search", "q": "needle", "mount": null}),
+        json!({"kind": "search", "q": "needle", "mount": true}),
+        json!({"kind": "search", "q": "needle", "mount": 7}),
+        json!({"kind": "search", "q": "needle", "mount": 1.5}),
+        json!({"kind": "search", "q": "needle", "mount": []}),
+        json!({"kind": "search", "q": "needle", "mount": {}}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "offset": 1}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "cursor": "x"}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "snapshot_id": "mock-pin"}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "root": "/tmp"}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "pin": "mock-pin"}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "extra": 1}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "limit": -1}),
+        json!({"kind": "search", "q": "needle", "mount": "a", "limit": huge_limit}),
+        json!({"kind": "search", "q": null, "mount": "a"}),
+    ];
+    for invalid_item in &invalid_search_items {
+        for batch in [
+            json!({"snapshot_id": "mock-pin", "items": [invalid_item]}),
+            json!({
+                "snapshot_id": "mock-pin",
+                "items": [
+                    {"kind": "refs", "symbol_id": 1, "exact_path": "src/a.c", "cursor": "refs1:raw"},
+                    invalid_item
+                ]
+            }),
+        ] {
+            let result = client.call_tool("openxref_context", batch.clone());
+            assert_eq!(result["result"]["isError"], true, "{batch}: {result}");
+            let error = &result["result"]["structuredContent"];
+            assert_eq!(error["code"], "bad_request", "{batch}: {result}");
+            assert_eq!(error["retryable"], false, "{batch}: {result}");
+            assert!(error.get("response").is_none(), "{batch}: {result}");
+            assert_eq!(
+                result["result"]["_meta"]["http_status"], 400,
+                "{batch}: {result}"
+            );
+        }
+    }
+    assert!(
+        mock.requests().is_empty(),
+        "local structural mount errors must send zero POSTs"
+    );
+
+    // Valid mixed scoped/unscoped batch: one POST, raw mount strings forwarded
+    // byte-literally (NFC/NFD/space/+/%2B/%/empty), item-local errors preserve
+    // siblings, empty/partial scoped success validated, work/budget preserved.
+    let special_nfc = "z café+100% 空格";
+    let special_nfd = "z cafe\u{0301}+50% 空格";
+    let special_encoded = "z %2B+ 空格";
+    let mixed_args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {"kind": "search", "q": "valid_unscoped_hit", "limit": 2},
+            {"kind": "search", "q": "valid_scoped_hit", "limit": 2, "mount": "a"},
+            {"kind": "search", "q": "empty", "mount": special_nfc},
+            {"kind": "search", "q": "empty", "mount": special_nfd},
+            {"kind": "search", "q": "item_error", "mount": ""},
+            {"kind": "search", "q": "item_error", "mount": "unknown"},
+            {"kind": "search", "q": "partial_scoped", "limit": 1, "mount": "a"},
+            {"kind": "file", "path": "src/a.c"},
+            {"kind": "search", "q": "empty", "mount": special_encoded}
+        ]
+    });
+    let mixed = client.call_tool("openxref_context", mixed_args.clone());
+    assert_eq!(mixed["result"]["isError"], false, "{mixed}");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1, "valid batch must be exactly one POST");
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, "/api/v1/context");
+    assert!(requests[0]
+        .headers
+        .to_ascii_lowercase()
+        .contains("content-type: application/json"));
+    let content_length = requests[0]
+        .headers
+        .split("\r\n")
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(content_length, requests[0].body.len());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&requests[0].body).unwrap(),
+        mixed_args
+    );
+    let body_text = std::str::from_utf8(&requests[0].body).unwrap();
+    for literal in [special_nfc, special_nfd, special_encoded] {
+        assert!(
+            body_text.contains(&serde_json::to_string(literal).unwrap()),
+            "{literal}: {body_text}"
+        );
+    }
+    assert!(body_text.contains(r#""mount":"""#), "{body_text}");
+    let structured = &mixed["result"]["structuredContent"];
+    assert_eq!(structured["requested"]["items"], mixed_args["items"]);
+    assert_eq!(structured["provenance"]["endpoint"], "/api/v1/context");
+    assert_eq!(structured["provenance"]["snapshot_id"], "mock-pin");
+    assert_eq!(structured["limits"]["complete"], true);
+    assert_eq!(structured["limits"]["file_bytes_read"], 12345);
+    assert_eq!(
+        structured["limits"]["budget"]["work_file_bytes"],
+        8 * 1024 * 1024
+    );
+    let out = structured["response"]["items"].as_array().unwrap();
+    assert_eq!(out.len(), 9);
+    assert_eq!(out[0]["data"].as_object().unwrap().len(), 8);
+    assert!(out[0]["data"].get("mount").is_none());
+    assert_eq!(out[1]["data"].as_object().unwrap().len(), 9);
+    assert_eq!(out[1]["data"]["mount"], "a");
+    assert_eq!(out[2]["data"]["hits"], json!([]));
+    assert_eq!(out[2]["data"]["mount"], special_nfc);
+    assert_eq!(out[3]["data"]["hits"], json!([]));
+    assert_eq!(out[3]["data"]["mount"], special_nfd);
+    assert_eq!(out[4]["ok"], false);
+    assert_eq!(out[4]["error"]["code"], "bad_request");
+    assert!(out[4].get("data").is_none());
+    assert_eq!(out[5]["ok"], false);
+    assert_eq!(out[5]["error"]["code"], "not_found");
+    assert!(out[5].get("data").is_none());
+    assert_eq!(out[6]["data"]["complete"], false);
+    assert_eq!(out[6]["data"]["truncated"], true);
+    assert_eq!(out[6]["data"]["next_offset"], 1);
+    assert_eq!(out[6]["data"]["mount"], "a");
+    assert_eq!(out[8]["data"]["mount"], special_encoded);
+    assert_eq!(structured["response"]["work"]["search_items_ok"], 6);
+    assert_eq!(structured["limits"]["successful_items"], 7);
+    assert_eq!(structured["limits"]["failed_items"], 2);
+    assert_eq!(structured["limits"]["items_requested"], 9);
+    assert_eq!(structured["limits"]["response_bytes"], 512);
+    let text = mixed["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
+
+    // Exact_path raw-forwarding parser accepts valid scoped/unscoped search
+    // items, existing exact cursor and large signed i64 siblings in one POST.
+    let big_positive = 9_007_199_254_740_993i64;
+    let exact_args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {
+                "kind": "refs",
+                "symbol_id": big_positive,
+                "exact_path": "src/a.c",
+                "limit": 1,
+                "cursor": "refs1:raw-token"
+            },
+            {"kind": "search", "q": "valid_scoped_hit", "limit": 2, "mount": special_nfd},
+            {"kind": "search", "q": "valid_unscoped_hit"},
+            {"kind": "symbol_location", "symbol_id": i64::MIN},
+            {"kind": "symbol_location", "symbol_id": i64::MAX}
+        ]
+    });
+    let before = mock.requests().len();
+    let exact = client.call_tool("openxref_context", exact_args.clone());
+    assert_eq!(exact["result"]["isError"], false, "{exact}");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), before + 1);
+    assert_eq!(requests.last().unwrap().method, "POST");
+    assert_eq!(requests.last().unwrap().target, "/api/v1/context");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&requests.last().unwrap().body).unwrap(),
+        exact_args
+    );
+    let exact_body = std::str::from_utf8(&requests.last().unwrap().body).unwrap();
+    for raw in [
+        "\"cursor\":\"refs1:raw-token\"",
+        "-9223372036854775808",
+        "9223372036854775807",
+    ] {
+        assert!(exact_body.contains(raw), "{raw}: {exact_body}");
+    }
+    assert_eq!(
+        exact["result"]["structuredContent"]["requested"]["items"],
+        exact_args["items"]
+    );
+
+    // Synthetic response shape negatives for both normal hit and empty hit:
+    // request/response index/kind/pin/mount/shape must bind fail-closed with
+    // exactly one POST and no retry/fallback.
+    for (q, expected_code, expected_status) in [
+        ("old8_hit", "internal", None),
+        ("old8_empty", "internal", None),
+        ("missing_mount_hit", "internal", None),
+        ("missing_mount_empty", "internal", None),
+        ("null_mount_hit", "internal", None),
+        ("null_mount_empty", "internal", None),
+        ("wrong_mount_hit", "internal", None),
+        ("wrong_mount_empty", "internal", None),
+        ("wrong_pin_hit", "snapshot_mismatch", Some(409)),
+        ("wrong_pin_empty", "snapshot_mismatch", Some(409)),
+        ("extra_top_hit", "internal", None),
+        ("extra_top_empty", "internal", None),
+        ("missing_field_hit", "internal", None),
+        ("missing_field_empty", "internal", None),
+        ("hits_not_array", "internal", None),
+        ("hit_extra_hit", "internal", None),
+        ("hit_missing_hit", "internal", None),
+        ("hit_bad_path", "internal", None),
+        ("hit_bad_kind", "internal", None),
+        ("hit_bad_text", "internal", None),
+        ("hit_bad_coord_negative", "internal", None),
+        ("hit_bad_coord_float", "internal", None),
+        ("hit_bad_coord_string", "internal", None),
+        ("hit_bad_coord_null", "internal", None),
+        ("hit_bad_highlight_negative", "internal", None),
+        ("hit_bad_highlight_string", "internal", None),
+        ("neighbor_path", "internal", None),
+        ("hits_over_limit", "internal", None),
+        ("complete_true_truncated_true", "internal", None),
+        ("complete_true_next_numeric", "internal", None),
+        ("next_wrong_value", "internal", None),
+        ("empty_numeric_next", "internal", None),
+        ("scanned_gt_candidate", "internal", None),
+        ("hits_scanned_zero", "internal", None),
+        ("candidate_negative", "internal", None),
+        ("full_scan_not_bool", "internal", None),
+        ("next_type_bad", "internal", None),
+        ("complete_not_bool", "internal", None),
+        ("truncated_not_bool", "internal", None),
+        ("wrong_index", "internal", None),
+        ("wrong_kind", "internal", None),
+        ("ok_missing", "internal", None),
+        ("ok_wrong_type", "internal", None),
+        ("data_not_object", "internal", None),
+        ("error_with_data", "internal", None),
+    ] {
+        let args = json!({
+            "snapshot_id": "mock-pin",
+            "items": [{
+                "kind": "search",
+                "q": q,
+                "limit": 1,
+                "mount": "a"
+            }]
+        });
+        let before = mock.requests().len();
+        let result = client.call_tool("openxref_context", args);
+        assert_eq!(result["result"]["isError"], true, "{q}: {result}");
+        assert_eq!(
+            mock.requests().len(),
+            before + 1,
+            "{q}: exactly one POST and no retry"
+        );
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], expected_code, "{q}: {result}");
+        assert_eq!(error["retryable"], false, "{q}: {result}");
+        assert!(error.get("response").is_none(), "{q}: {result}");
+        if let Some(status) = expected_status {
+            assert_eq!(
+                result["result"]["_meta"]["http_status"], status,
+                "{q}: {result}"
+            );
+        }
+        if expected_code == "snapshot_mismatch" {
+            assert!(result["result"]["_meta"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("re-pin"));
+        }
+        let message = error["error"].as_str().unwrap();
+        assert!(
+            !message.contains("/src/") && !message.contains("src/a.c"),
+            "{q}: internal error must not echo response paths: {result}"
+        );
+    }
+
+    // Reverse trap and unscoped fails closed for both normal hit and empty hit:
+    // a request without mount must require strict old eight-field data and can
+    // never be upgraded to scoped success by a returned legal mount.
+    for (q, expected_code, expected_status) in [
+        ("unscoped_scoped9_hit", "internal", None),
+        ("unscoped_scoped9_empty", "internal", None),
+        ("unscoped_extra_hit", "internal", None),
+        ("unscoped_extra_empty", "internal", None),
+        ("unscoped_wrong_pin_hit", "snapshot_mismatch", Some(409)),
+        ("unscoped_wrong_pin_empty", "snapshot_mismatch", Some(409)),
+    ] {
+        let args = json!({
+            "snapshot_id": "mock-pin",
+            "items": [{"kind": "search", "q": q, "limit": 2}]
+        });
+        let before = mock.requests().len();
+        let result = client.call_tool("openxref_context", args);
+        assert_eq!(result["result"]["isError"], true, "{q}: {result}");
+        assert_eq!(mock.requests().len(), before + 1, "{q}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], expected_code, "{q}: {result}");
+        assert_eq!(error["retryable"], false, "{q}: {result}");
+        assert!(error.get("response").is_none(), "{q}: {result}");
+        if let Some(status) = expected_status {
+            assert_eq!(
+                result["result"]["_meta"]["http_status"], status,
+                "{q}: {result}"
+            );
+        }
+    }
+
+    // Structurally valid item-local errors (no data) and batch budget/skipped
+    // partial envelope/work/response_bytes/search_items_ok pass through.
+    let partial_args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {"kind": "search", "q": "valid_scoped_hit", "mount": "a"},
+            {"kind": "search", "q": "batch_limit_error", "mount": "a"},
+            {"kind": "search", "q": "skipped", "mount": "a"}
+        ]
+    });
+    let before = mock.requests().len();
+    let partial = client.call_tool("openxref_context", partial_args.clone());
+    assert_eq!(partial["result"]["isError"], false, "{partial}");
+    assert_eq!(mock.requests().len(), before + 1);
+    let partial_structured = &partial["result"]["structuredContent"];
+    let partial_response = &partial_structured["response"];
+    assert_eq!(partial_response["complete"], false);
+    assert_eq!(partial_response["partial_reason"], "request_work_bytes");
+    assert_eq!(partial_response["limit_status"]["hit"], true);
+    assert_eq!(
+        partial_response["limit_status"]["kind"],
+        "request_work_bytes"
+    );
+    assert_eq!(partial_response["response_bytes"], 512);
+    assert_eq!(partial_response["items"][0]["ok"], true);
+    assert_eq!(partial_response["items"][0]["data"]["mount"], "a");
+    assert_eq!(partial_response["items"][1]["ok"], false);
+    assert_eq!(
+        partial_response["items"][1]["error"]["code"],
+        "batch_limit_exceeded"
+    );
+    assert_eq!(
+        partial_response["items"][1]["error"]["limit"]["used"],
+        8 * 1024 * 1024
+    );
+    assert!(partial_response["items"][1].get("data").is_none());
+    assert_eq!(partial_response["items"][2]["ok"], false);
+    assert_eq!(
+        partial_response["items"][2]["error"]["code"],
+        "batch_limit_exceeded"
+    );
+    assert!(partial_response["items"][2]["error"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not processed"));
+    assert_eq!(partial_response["work"]["search_items_ok"], 1);
+    assert_eq!(partial_response["work"]["skipped_items"], 1);
+    assert_eq!(partial_response["work"]["successful_items"], 1);
+    assert_eq!(partial_response["work"]["failed_items"], 2);
+    assert_eq!(partial_structured["limits"]["complete"], false);
+    assert_eq!(
+        partial_structured["limits"]["limit_status"],
+        partial_response["limit_status"]
+    );
+    assert_eq!(partial_structured["limits"]["file_bytes_read"], 12345);
+    assert_eq!(
+        partial_structured["limits"]["budget"],
+        partial_response["work"]["budget"]
+    );
+
+    // Old server receiving the new scoped request returns a whole-batch typed
+    // 400; preserve it directly with one POST and no downgrade/fallback.
+    let before = mock.requests().len();
+    let old_server = client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "old-server-pin",
+            "items": [{"kind": "search", "q": "needle", "mount": "a"}]
+        }),
+    );
+    assert_eq!(mock.requests().len(), before + 1);
+    assert_eq!(old_server["result"]["isError"], true, "{old_server}");
+    assert_eq!(
+        old_server["result"]["structuredContent"],
+        json!({
+            "error": "unknown field `mount`",
+            "code": "bad_request",
+            "retryable": false
+        })
+    );
+    assert_eq!(old_server["result"]["_meta"]["http_status"], 400);
+    assert_eq!(mock.requests().len(), before + 1);
+
+    // Batch-level wrong pin remains typed 409 with re-pin hint and one POST.
+    let before = mock.requests().len();
+    let blocked = client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "blocked-pin",
+            "items": [{"kind": "search", "q": "needle", "mount": "a"}]
+        }),
+    );
+    assert_eq!(mock.requests().len(), before + 1);
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert_eq!(
+        blocked["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    assert_eq!(blocked["result"]["_meta"]["http_status"], 409);
+    assert!(blocked["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(mock);
+}
+
 #[test]
 fn mcp_stdio_context_symbol_location_mock_single_post_raw_signed_i64_and_local_zero_requests() {
     let mock = MockBackend::start(|request| {
@@ -4958,11 +5866,25 @@ fn mcp_stdio_context_symbol_location_mock_single_post_raw_signed_i64_and_local_z
                     }
                 }
                 other => {
+                    let data = if other == "search" {
+                        json!({
+                            "snapshot_id": snapshot,
+                            "hits": [],
+                            "next_offset": null,
+                            "complete": true,
+                            "truncated": false,
+                            "candidate_files": 0,
+                            "scanned_files": 0,
+                            "full_scan": true
+                        })
+                    } else {
+                        json!({"stub": other})
+                    };
                     response_items.push(json!({
                         "index": index,
                         "kind": other,
                         "ok": true,
-                        "data": {"stub": other}
+                        "data": data
                     }));
                 }
             }
@@ -5418,7 +6340,16 @@ fn mcp_stdio_context_relationship_neighborhood_mock_single_post_raw_options_and_
                         "index": index,
                         "kind": kind,
                         "ok": true,
-                        "data": {"snapshot_id": snapshot, "hits": [], "next_offset": null}
+                        "data": {
+                            "snapshot_id": snapshot,
+                            "hits": [],
+                            "next_offset": null,
+                            "complete": true,
+                            "truncated": false,
+                            "candidate_files": 0,
+                            "scanned_files": 0,
+                            "full_scan": true
+                        }
                     }));
                 }
                 other => {
@@ -5993,7 +6924,16 @@ fn mcp_stdio_context_symbol_details_mock_single_post_raw_options_and_old_respons
                         "index": index,
                         "kind": kind,
                         "ok": true,
-                        "data": {"snapshot_id": snapshot, "hits": [], "next_offset": null}
+                        "data": {
+                            "snapshot_id": snapshot,
+                            "hits": [],
+                            "next_offset": null,
+                            "complete": true,
+                            "truncated": false,
+                            "candidate_files": 0,
+                            "scanned_files": 0,
+                            "full_scan": true
+                        }
                     }));
                 }
                 other => {

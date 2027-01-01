@@ -1663,10 +1663,17 @@ class RecordingProxy:
             def _handle(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 body = self.rfile.read(length) if length else b""
+                body_text = body.decode("utf-8", errors="replace")
+                try:
+                    body_json = json.loads(body_text) if body_text else None
+                except Exception:
+                    body_json = None
                 record = {
                     "method": self.command,
                     "target": self.path,
                     "body_bytes": len(body),
+                    "body_text": body_text,
+                    "body_json": body_json,
                     "content_type": self.headers.get("Content-Type"),
                 }
                 with proxy._lock:
@@ -1787,6 +1794,86 @@ class OldBasenameServer:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(payload)
+                self.close_connection = True
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = int(self.httpd.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        errors: list[str] = []
+        try:
+            self.httpd.shutdown()
+        except Exception as exc:
+            errors.append(f"shutdown:{type(exc).__name__}")
+        try:
+            self.httpd.server_close()
+        except Exception as exc:
+            errors.append(f"server_close:{type(exc).__name__}")
+        try:
+            self.thread.join(timeout=5)
+        except Exception as exc:
+            errors.append(f"join:{type(exc).__name__}")
+        if self.thread.is_alive():
+            errors.append("thread_alive")
+        self.stop_errors = errors
+        self.stopped_ok = not errors and not self.thread.is_alive()
+
+
+class OldContextServer:
+    """Controlled loopback legacy context server: rejects scoped search mount."""
+
+    def __init__(self, timeout: float):
+        self.timeout = timeout
+        self.stop_errors: list[str] = []
+        self.stopped_ok = False
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = self.rfile.read(length) if length else b""
+                try:
+                    parsed = json.loads(body.decode("utf-8")) if body else {}
+                except Exception:
+                    parsed = {}
+                items = parsed.get("items") if isinstance(parsed, dict) else None
+                has_mount = isinstance(items, list) and any(
+                    isinstance(item, dict)
+                    and item.get("kind") == "search"
+                    and "mount" in item
+                    for item in items
+                )
+                if self.path == "/api/v1/context" and has_mount:
+                    payload = json.dumps(
+                        {
+                            "error": "invalid context JSON body: unknown field `mount`",
+                            "code": "bad_request",
+                            "retryable": False,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(400)
+                else:
+                    payload = json.dumps(
+                        {
+                            "error": "legacy controlled context server only implements scoped mount rejection",
+                            "code": "not_found",
+                            "retryable": False,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
                 self.close_connection = True
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -3503,14 +3590,34 @@ async def verify_interop(
                 for condition in ctx_refs_all_of
             )
             and ctx_search_branch.get("required") == ["kind", "q"]
+            and ctx_search_branch.get("additionalProperties") is False
+            and set(ctx_search_props) == {"kind", "q", "limit", "mount"}
             and ctx_search_props.get("q", {}).get("type") == "string"
             and ctx_search_props.get("limit", {}).get("type") == "integer"
             and ctx_search_props.get("limit", {}).get("minimum") == 1
             and ctx_search_props.get("limit", {}).get("maximum") == 200
             and ctx_search_props.get("limit", {}).get("default") == 100
+            and ctx_search_props.get("mount", {}).get("type") == "string"
+            and "minLength" not in ctx_search_props.get("mount", {})
+            and "maxLength" not in ctx_search_props.get("mount", {})
+            and all(
+                token in ctx_search_props.get("mount", {}).get("description", "")
+                for token in (
+                    "omitted-only",
+                    "literal explicit mount selector",
+                    "zero backend request",
+                    "400 bad_request",
+                    "no trim",
+                    "nine-field",
+                    "eight-field",
+                    "index/kind/pin",
+                    "no second request",
+                    "scope_evidence=1",
+                )
+            )
             and all(
                 forbidden not in ctx_search_props
-                for forbidden in ("snapshot_id", "root", "offset", "cursor")
+                for forbidden in ("snapshot_id", "root", "offset", "cursor", "pin")
             )
             and ctx_symbol_location_branch.get("required") == ["kind", "symbol_id"]
             and set(ctx_symbol_location_props.keys()) == {"kind", "symbol_id"}
@@ -3684,7 +3791,12 @@ async def verify_interop(
             and "sixth" in ctx_desc
             and "no_readable_location" in ctx_desc
             and "symbol_location_limit_exceeded" in ctx_desc
-            and "exact_path" in ctx_desc,
+            and "exact_path" in ctx_desc
+            and "optional omitted-only literal string mount" in ctx_desc
+            and "strict legacy eight-field" in ctx_desc
+            and "closed nine-field" in ctx_desc
+            and "per request index/kind/pin" in ctx_desc
+            and "old server whole-batch 400" in ctx_desc,
             "schema_failed",
             "openxref_context schema mismatch",
             {"schema": ctx_schema},
@@ -9719,6 +9831,671 @@ async def verify_interop(
             retryable=False,
             http_offset_before_selector_priority=True,
             http_wrong_pin_before_offset_and_selector_priority=True,
+        )
+
+        # 9j4. #312 optional omitted-only literal string mount on existing
+        # openxref_context kind=search items: real multi-mount server mixed
+        # scoped/unscoped batch, actual HTTP POST body parity, direct HTTP
+        # POST/GET parity, item-local errors preserving siblings, empty/partial
+        # scope evidence, local structural 400 zero POST, exact_path cursor +
+        # large i64 regression, wrong-pin 409 and controlled old-server 400.
+        context_mount_route = "/api/v1/context"
+        context_mount_forbidden = list(search_mount_forbidden)
+        context_mount_items = [
+            {"kind": "search", "q": "shared", "limit": 5},
+            {"kind": "search", "q": "shared", "limit": 5, "mount": "mount-one"},
+            {"kind": "search", "q": "shared", "limit": 5, "mount": "mount-two"},
+            {"kind": "search", "q": "中文函数", "limit": 10, "mount": "mount-one"},
+            {
+                "kind": "search",
+                "q": "no_such_context_mount_token_xyz",
+                "limit": 50,
+                "mount": "mount-one",
+            },
+            {"kind": "search", "q": "gamma", "limit": 10, "mount": "mount-one"},
+            {"kind": "search", "q": "int", "limit": 1, "mount": "mount-one"},
+            {"kind": "search", "q": "shared", "mount": ""},
+            {"kind": "search", "q": "shared", "mount": "missing-mount"},
+            {"kind": "search", "q": "shared", "mount": "mount-one/"},
+        ]
+        context_mount_args = {
+            "snapshot_id": mount_gen_b,
+            "items": context_mount_items,
+        }
+        call = await client_mount_basename.call_raw(
+            "openxref_context", context_mount_args
+        )
+        request = expect_one_request(call, "POST", context_mount_route)
+        expected_ctx_body = json.dumps(
+            context_mount_args,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        check(
+            request["content_type"] is not None
+            and "application/json" in request["content_type"].lower()
+            and request["body_json"] == context_mount_args
+            and request["body_text"] == expected_ctx_body
+            and request["body_bytes"] == len(expected_ctx_body.encode("utf-8")),
+            "request_mismatch",
+            "context search mount actual HTTP POST body parity mismatch",
+            {"request": request, "args": context_mount_args},
+        )
+        direct_ctx_mount = direct_post(
+            server_mount,
+            context_mount_route,
+            request["body_json"],
+            args.timeout,
+        )
+        structured = parity_with_direct(
+            call, mount_gen_b, context_mount_route, direct_ctx_mount
+        )
+        direct_ctx_items = direct_ctx_mount["items"]
+        direct_ctx_work = direct_ctx_mount["work"]
+        check(
+            structured.get("requested") == {"items": context_mount_items}
+            and structured.get("limits")
+            == {
+                "complete": direct_ctx_mount["complete"],
+                "partial_reason": direct_ctx_mount["partial_reason"],
+                "limit_status": direct_ctx_mount["limit_status"],
+                "response_bytes": direct_ctx_mount["response_bytes"],
+                "items_requested": direct_ctx_work["items_requested"],
+                "items_processed": direct_ctx_work["items_processed"],
+                "successful_items": direct_ctx_work["successful_items"],
+                "failed_items": direct_ctx_work["failed_items"],
+                "skipped_items": direct_ctx_work["skipped_items"],
+                "file_bytes_read": direct_ctx_work["file_bytes_read"],
+                "budget": direct_ctx_work["budget"],
+            }
+            and direct_ctx_mount.get("complete") is True
+            and len(direct_ctx_items) == len(context_mount_items)
+            and [item.get("index") for item in direct_ctx_items]
+            == list(range(len(context_mount_items)))
+            and all(item.get("kind") == "search" for item in direct_ctx_items)
+            and [item.get("ok") for item in direct_ctx_items]
+            == [True] * 7 + [False] * 3
+            and direct_ctx_work.get("items_requested") == len(context_mount_items)
+            and direct_ctx_work.get("items_processed") == len(context_mount_items)
+            and direct_ctx_work.get("successful_items") == 7
+            and direct_ctx_work.get("failed_items") == 3
+            and direct_ctx_work.get("skipped_items") == 0
+            and direct_ctx_work.get("search_items_ok") == 7,
+            "parity_failed",
+            "context search mount envelope/work/item status mismatch",
+            {"structured": structured, "direct": direct_ctx_mount},
+        )
+        ctx_eight_fields = {
+            "snapshot_id",
+            "hits",
+            "next_offset",
+            "complete",
+            "truncated",
+            "candidate_files",
+            "scanned_files",
+            "full_scan",
+        }
+
+        def context_search_direct_params(item: dict[str, Any]) -> dict[str, Any]:
+            params: dict[str, Any] = {
+                "snapshot_id": mount_gen_b,
+                "q": item["q"],
+            }
+            if "limit" in item:
+                params["limit"] = item["limit"]
+            if "mount" in item:
+                params["mount"] = item["mount"]
+                params["scope_evidence"] = "1"
+            return params
+
+        for index in range(7):
+            req_item = context_mount_items[index]
+            item_data = direct_ctx_items[index]["data"]
+            direct_search = direct_get(
+                server_mount,
+                "/api/v1/search",
+                context_search_direct_params(req_item),
+                args.timeout,
+            )
+            if "mount" in req_item:
+                check(
+                    item_data == direct_search
+                    and set(item_data) == search_mount_top_fields
+                    and item_data.get("snapshot_id") == mount_gen_b
+                    and item_data.get("mount") == req_item["mount"]
+                    and all(
+                        isinstance(hit, dict)
+                        and set(hit) == search_mount_hit_fields
+                        and (
+                            hit.get("path") == req_item["mount"]
+                            or str(hit.get("path", "")).startswith(
+                                req_item["mount"] + "/"
+                            )
+                        )
+                        for hit in item_data.get("hits", [])
+                    ),
+                    "parity_failed",
+                    "context scoped search item nine-field/direct GET parity mismatch",
+                    {
+                        "index": index,
+                        "item": req_item,
+                        "data": item_data,
+                        "direct": direct_search,
+                    },
+                )
+            else:
+                check(
+                    item_data == direct_search
+                    and set(item_data) == ctx_eight_fields
+                    and "mount" not in item_data
+                    and item_data.get("snapshot_id") == mount_gen_b,
+                    "parity_failed",
+                    "context unscoped search item eight-field/direct GET parity mismatch",
+                    {
+                        "index": index,
+                        "item": req_item,
+                        "data": item_data,
+                        "direct": direct_search,
+                    },
+                )
+        check(
+            direct_ctx_items[1]["data"].get("hits")
+            and all(
+                hit.get("path") == "mount-one/src/same.c"
+                for hit in direct_ctx_items[1]["data"]["hits"]
+            )
+            and direct_ctx_items[2]["data"].get("hits")
+            and all(
+                hit.get("path") == "mount-two/src/same.c"
+                for hit in direct_ctx_items[2]["data"]["hits"]
+            ),
+            "parity_failed",
+            "context scoped search same-project mount isolation mismatch",
+            {
+                "mount_one": direct_ctx_items[1].get("data"),
+                "mount_two": direct_ctx_items[2].get("data"),
+            },
+        )
+        unicode_ws_path = "mount-one/" + SAME_MOUNT_UNICODE_PATH
+        check(
+            any(
+                hit.get("path") == unicode_ws_path
+                and "中文函数" in hit.get("text", "")
+                and isinstance(hit.get("start_character"), int)
+                and isinstance(hit.get("end_character"), int)
+                for hit in direct_ctx_items[3]["data"].get("hits", [])
+            ),
+            "parity_failed",
+            "context scoped search Unicode query/mount mismatch",
+            {"data": direct_ctx_items[3].get("data")},
+        )
+        for index in (4, 5):
+            check(
+                direct_ctx_items[index]["data"].get("hits") == []
+                and direct_ctx_items[index]["data"].get("complete") is True
+                and direct_ctx_items[index]["data"].get("mount") == "mount-one",
+                "parity_failed",
+                "context scoped search empty/live-dirty isolation lost mount evidence",
+                {"index": index, "data": direct_ctx_items[index].get("data")},
+            )
+        partial_data = direct_ctx_items[6]["data"]
+        check(
+            len(partial_data.get("hits", [])) == 1
+            and partial_data.get("truncated") is True
+            and partial_data.get("complete") is False
+            and partial_data.get("next_offset") == 1
+            and partial_data.get("mount") == "mount-one",
+            "parity_failed",
+            "context scoped search partial first-page scope/next_offset mismatch",
+            {"data": partial_data},
+        )
+        for index, expected_code in (
+            (7, "bad_request"),
+            (8, "not_found"),
+            (9, "bad_request"),
+        ):
+            error_item = direct_ctx_items[index]
+            check(
+                error_item.get("ok") is False
+                and error_item.get("error", {}).get("code") == expected_code
+                and error_item.get("error", {}).get("retryable") is False
+                and "data" not in error_item,
+                "parity_failed",
+                "context scoped search item-local error/sibling shape mismatch",
+                {"index": index, "item": error_item},
+            )
+        ctx_mount_rendered = json.dumps(
+            {"structured": structured, "direct": direct_ctx_mount},
+            ensure_ascii=False,
+        )
+        for needle in context_mount_forbidden:
+            check(
+                needle not in ctx_mount_rendered,
+                "redaction_failed",
+                "context search mount response leaked private workspace path",
+            )
+        record(
+            "context_search_mount",
+            item_count=len(context_mount_items),
+            scoped_success_count=6,
+            unscoped_success_count=1,
+            error_item_count=3,
+            closed_fields=9,
+            unscoped_fields=8,
+            hit_fields=11,
+            mixed_scoped_unscoped=True,
+            empty_hit_carries_mount=True,
+            partial_next_offset_retained=True,
+            item_local_errors_preserve_siblings=True,
+            unicode_query_mount_scope=True,
+            live_dirty_isolated=True,
+            actual_http_body_parity=True,
+            response_matches_direct_http=True,
+            exactly_one_post=True,
+            automatic_continuation=False,
+        )
+
+        context_mount_local_bad = [
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [{"kind": "search", "q": "shared", "mount": None}],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [{"kind": "search", "q": "shared", "mount": True}],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [{"kind": "search", "q": "shared", "mount": 7}],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [{"kind": "search", "q": "shared", "mount": 1.5}],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [{"kind": "search", "q": "shared", "mount": []}],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [{"kind": "search", "q": "shared", "mount": {}}],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "offset": 1,
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "cursor": "x",
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "snapshot_id": mount_gen_b,
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "root": "/tmp",
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "pin": mount_gen_b,
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "extra": 1,
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "limit": -1,
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "limit": 1.5,
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "limit": "10",
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "limit": 18446744073709551616,
+                    }
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [{"kind": "search", "mount": "mount-one"}],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {"kind": "search", "q": None, "mount": "mount-one"}
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "refs",
+                        "symbol_id": 1,
+                        "exact_path": "mount-one/src/same.c",
+                        "cursor": "refs1:raw",
+                    },
+                    {"kind": "search", "q": "shared", "mount": None},
+                ],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "items": [
+                    {
+                        "kind": "refs",
+                        "symbol_id": 1,
+                        "exact_path": "mount-one/src/same.c",
+                        "cursor": "refs1:raw",
+                    },
+                    {
+                        "kind": "search",
+                        "q": "shared",
+                        "mount": "mount-one",
+                        "offset": 1,
+                    },
+                ],
+            },
+        ]
+        before_ctx_mount_local = len(proxy_mount_basename.snapshot())
+        for bad_args in context_mount_local_bad:
+            call = await client_mount_basename.call_raw(
+                "openxref_context", bad_args
+            )
+            expect_one_request(call, "POST", context_mount_route, allow_empty=True)
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "context search mount local structural error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_mount_basename.snapshot()) == before_ctx_mount_local,
+            "request_count_mismatch",
+            "context search mount local structural errors must make zero POSTs",
+            {
+                "requests": proxy_mount_basename.snapshot()[
+                    before_ctx_mount_local:
+                ]
+            },
+        )
+
+        ctx_mount_cursor = "refs1:raw-context-mount-cursor-regression"
+        ctx_mount_exact_i64_args = {
+            "snapshot_id": mount_gen_b,
+            "items": [
+                {
+                    "kind": "refs",
+                    "symbol_id": 1,
+                    "exact_path": "mount-one/src/same.c",
+                    "cursor": ctx_mount_cursor,
+                },
+                {
+                    "kind": "search",
+                    "q": "shared",
+                    "limit": 2,
+                    "mount": "mount-one",
+                },
+                {"kind": "symbol_location", "symbol_id": -9223372036854775808},
+                {"kind": "symbol_location", "symbol_id": 9223372036854775807},
+                {
+                    "kind": "search",
+                    "q": "shared",
+                    "limit": 0,
+                    "mount": "mount-one",
+                },
+                {
+                    "kind": "search",
+                    "q": "shared",
+                    "limit": 201,
+                    "mount": "mount-one",
+                },
+                {"kind": "search", "q": "shared", "mount": ""},
+                {
+                    "kind": "search",
+                    "q": "shared",
+                    "mount": "missing-mount",
+                },
+            ],
+        }
+        call = await client_mount_basename.call_raw(
+            "openxref_context", ctx_mount_exact_i64_args
+        )
+        request = expect_one_request(call, "POST", context_mount_route)
+        check(
+            request["body_json"] == ctx_mount_exact_i64_args
+            and request["body_text"]
+            == json.dumps(
+                ctx_mount_exact_i64_args,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            and ctx_mount_cursor in request["body_text"]
+            and "-9223372036854775808" in request["body_text"]
+            and "9223372036854775807" in request["body_text"]
+            and '"exact_path":"mount-one/src/same.c"' in request["body_text"],
+            "request_mismatch",
+            "context search mount exact_path cursor/large i64 body mismatch",
+            {"request": request, "args": ctx_mount_exact_i64_args},
+        )
+        direct_ctx_exact_i64 = direct_post(
+            server_mount,
+            context_mount_route,
+            request["body_json"],
+            args.timeout,
+        )
+        structured_exact_i64 = parity_with_direct(
+            call, mount_gen_b, context_mount_route, direct_ctx_exact_i64
+        )
+        exact_i64_items = direct_ctx_exact_i64["items"]
+        direct_mount_one = direct_get(
+            server_mount,
+            "/api/v1/search",
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "limit": 2,
+                "mount": "mount-one",
+                "scope_evidence": "1",
+            },
+            args.timeout,
+        )
+        check(
+            structured_exact_i64.get("requested")
+            == {"items": ctx_mount_exact_i64_args["items"]}
+            and len(exact_i64_items) == len(ctx_mount_exact_i64_args["items"])
+            and exact_i64_items[1].get("ok") is True
+            and exact_i64_items[1].get("kind") == "search"
+            and exact_i64_items[1].get("data") == direct_mount_one
+            and exact_i64_items[1].get("data", {}).get("mount") == "mount-one"
+            and all(
+                exact_i64_items[index].get("ok") is False
+                and exact_i64_items[index].get("error", {}).get("retryable") is False
+                and "data" not in exact_i64_items[index]
+                for index in (4, 5, 6, 7)
+            )
+            and exact_i64_items[4].get("error", {}).get("code") == "bad_request"
+            and exact_i64_items[5].get("error", {}).get("code") == "bad_request"
+            and exact_i64_items[6].get("error", {}).get("code") == "bad_request"
+            and exact_i64_items[7].get("error", {}).get("code") == "not_found"
+            and direct_ctx_exact_i64["work"].get("search_items_ok") == 1,
+            "parity_failed",
+            "context search mount exact_path cursor/large i64 regression mismatch",
+            {
+                "structured": structured_exact_i64,
+                "direct": direct_ctx_exact_i64,
+                "direct_search": direct_mount_one,
+            },
+        )
+
+        wrong_ctx_mount_args = {
+            "snapshot_id": mount_gen_a,
+            "items": [{"kind": "search", "q": "shared", "mount": "mount-one"}],
+        }
+        call = await client_mount_basename.call_raw(
+            "openxref_context", wrong_ctx_mount_args
+        )
+        request = expect_one_request(call, "POST", context_mount_route)
+        check(
+            request["body_json"] == wrong_ctx_mount_args,
+            "request_mismatch",
+            "context search mount wrong pin body mismatch",
+            {"request": request},
+        )
+        direct_wrong_ctx_mount = direct_post(
+            server_mount,
+            context_mount_route,
+            request["body_json"],
+            args.timeout,
+            expected_status=409,
+        )
+        error = parity_with_direct(
+            call,
+            mount_gen_a,
+            context_mount_route,
+            direct_wrong_ctx_mount,
+            expected_status=409,
+        )
+        check(
+            error["code"] == "snapshot_mismatch"
+            and error["retryable"] is False
+            and call["meta"].get("http_status") == 409
+            and "re-pin" in str(call["meta"].get("hint", "")),
+            "parity_failed",
+            "context search mount wrong pin must stay 409 snapshot_mismatch",
+            {"error": error, "meta": call["meta"]},
+        )
+
+        old_context_server = OldContextServer(args.timeout)
+        servers.append(old_context_server)
+        proxy_context_old = RecordingProxy(old_context_server.url, args.timeout)
+        proxies.append(proxy_context_old)
+        client_context_old = SdkClient(
+            mcp_module,
+            binary,
+            proxy_context_old.url,
+            proxy_context_old,
+            args.timeout,
+            log_dir,
+            "context-old",
+            temp_root,
+            deadline=deadline,
+        )
+        clients.append(client_context_old)
+        await client_context_old.__aenter__()
+        old_ctx_args = {
+            "snapshot_id": mount_gen_b,
+            "items": [{"kind": "search", "q": "shared", "mount": "mount-one"}],
+        }
+        old_ctx_call = await client_context_old.call_raw(
+            "openxref_context", old_ctx_args
+        )
+        old_ctx_request = expect_one_request(
+            old_ctx_call, "POST", context_mount_route
+        )
+        old_ctx_error = check_error_envelope(old_ctx_call, 400, "bad_request")
+        check(
+            old_ctx_request["body_json"] == old_ctx_args
+            and old_ctx_error["retryable"] is False
+            and "response" not in old_ctx_call["structured"]
+            and old_ctx_error.get("code") == "bad_request"
+            and "mount" in old_ctx_error.get("error", ""),
+            "parity_failed",
+            "context search mount old server typed 400 must pass through unchanged",
+            {"call": old_ctx_call, "request": old_ctx_request},
+        )
+        record(
+            "context_search_mount_local_validation_and_typed_errors",
+            local_case_count=len(context_mount_local_bad),
+            local_http_requests=0,
+            exact_path_cursor_large_i64_batch_http_requests=1,
+            exact_path_cursor_forwarded=True,
+            large_i64_forwarded=True,
+            scoped_search_sibling_ok=True,
+            item_local_errors_preserved=True,
+            item_local_limit_0_and_201=True,
+            wrong_pin_409=True,
+            hint_mentions_repin=True,
+            old_server_typed_400=True,
+            retryable=False,
+            automatic_retry=False,
+            actual_http_body_parity=True,
         )
 
         # 9k. #289 openxref_symbol_details: thin GET
