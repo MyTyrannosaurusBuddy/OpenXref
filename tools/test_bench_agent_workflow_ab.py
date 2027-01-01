@@ -1008,6 +1008,111 @@ class SyntheticAdaptiveWorkflowSmokeTest(unittest.TestCase):
             self.assertNotEqual(ev["result_category"], "correct")
 
 
+class ContextWorkflowContractTest(unittest.TestCase):
+    """#307 additive symbol_details_items_ok and symbol_details kind compatibility."""
+
+    def _payload(self, *, work_extra: dict | None = None, item: dict | None = None,
+                 kind: str = "symbol_details") -> tuple[dict, int]:
+        work = {
+            "budget": {"deadline_ms": 5000, "items": 16, "request_bytes": 262144,
+                       "response_bytes": 2097152, "work_file_bytes": 8388608},
+            "failed_items": 0,
+            "file_bytes_read": 0,
+            "file_items_ok": 0,
+            "items_processed": 1,
+            "items_requested": 1,
+            "refs_items_ok": 0,
+            "relationships_items_ok": 0,
+            "relationship_neighborhood_items_ok": 0,
+            "search_items_ok": 0,
+            "skipped_items": 0,
+            "successful_items": 1,
+            "symbol_details_items_ok": 1 if kind == "symbol_details" else 0,
+            "symbol_location_items_ok": 0,
+            "xref_items_ok": 0,
+        }
+        if work_extra:
+            work.update(work_extra)
+        payload = {
+            "schema_version": 1,
+            "snapshot_id": "pin-307",
+            "complete": True,
+            "partial_reason": None,
+            "limit_status": {"hit": False, "kind": None, "limit": None, "used": None},
+            "response_bytes": 0,
+            "items": [item if item is not None else
+                      {"index": 0, "kind": kind, "ok": True, "data": {"snapshot_id": "pin-307"}}],
+            "work": work,
+        }
+        for _ in range(4):
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if payload["response_bytes"] == len(raw):
+                return payload, len(raw)
+            payload["response_bytes"] = len(raw)
+        raise AssertionError("response_bytes did not converge")
+
+    def test_producer_and_verifier_accept_additive_symbol_details_work_and_kind(self):
+        payload, raw_len = self._payload()
+        producer = B.validate_context_batch_envelope(payload, ["symbol_details"], "pin-307", raw_len)
+        self.assertEqual(producer["work"]["symbol_details_items_ok"], 1)
+        verifier = V._validate_context_batch_envelope(payload, ["symbol_details"], "pin-307", raw_len)
+        self.assertEqual(verifier["work"]["symbol_details_items_ok"], 1)
+
+    def test_legacy_neighborhood_and_pre_304_work_shapes_remain_accepted(self):
+        # #304 shape (no symbol_details_items_ok) and pre-#304 legacy shape.
+        payload, raw_len = self._payload(work_extra={"symbol_details_items_ok": 0}, kind="file",
+                                         item={"index": 0, "kind": "file", "ok": True, "data": {}})
+        payload["work"]["symbol_details_items_ok"] = 0
+        # The #307 shape above already validates; build explicit legacy shapes.
+        base = copy.deepcopy(payload)
+        base["work"].pop("symbol_details_items_ok")
+        base["work"].pop("relationship_neighborhood_items_ok")
+        base["work"]["file_items_ok"] = 1
+        for module, fn, extra in (
+            (B, B.validate_context_batch_envelope, None),
+            (V, V._validate_context_batch_envelope, None),
+        ):
+            measured = len(json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            base["response_bytes"] = measured
+            # Recompute until length stabilizes, then call the selected validator.
+            for _ in range(4):
+                raw = json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if base["response_bytes"] == len(raw):
+                    break
+                base["response_bytes"] = len(raw)
+            out = fn(copy.deepcopy(base), ["file"], "pin-307", len(raw))
+            self.assertEqual(out["work"]["file_items_ok"], 1)
+        base304 = copy.deepcopy(base)
+        base304["work"]["relationship_neighborhood_items_ok"] = 0
+        for _ in range(4):
+            raw = json.dumps(base304, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if base304["response_bytes"] == len(raw):
+                break
+            base304["response_bytes"] = len(raw)
+        B.validate_context_batch_envelope(base304, ["file"], "pin-307", len(raw))
+        V._validate_context_batch_envelope(base304, ["file"], "pin-307", len(raw))
+
+    def test_symbol_details_work_count_and_new_error_code_are_enforced(self):
+        bad, raw_len = self._payload(work_extra={"symbol_details_items_ok": 0})
+        with self.assertRaises(B.BenchError) as producer_ctx:
+            B.validate_context_batch_envelope(bad, ["symbol_details"], "pin-307", raw_len)
+        self.assertEqual(producer_ctx.exception.code, "context_batch_invalid")
+        with self.assertRaises(V.VerifyError) as verifier_ctx:
+            V._validate_context_batch_envelope(bad, ["symbol_details"], "pin-307", raw_len)
+        self.assertEqual(verifier_ctx.exception.code, "context_batch_invalid")
+
+        err = {"error": "symbol details metadata exceeds output budget",
+               "code": "symbol_details_output_byte_budget_too_small", "retryable": False}
+        err_payload, err_len = self._payload(
+            kind="file",
+            item={"index": 0, "kind": "file", "ok": False, "error": err},
+            work_extra={"items_processed": 1, "successful_items": 0, "failed_items": 1,
+                        "symbol_details_items_ok": 0},
+        )
+        B.validate_context_batch_envelope(err_payload, ["file"], "pin-307", err_len)
+        V._validate_context_batch_envelope(err_payload, ["file"], "pin-307", err_len)
+
+
 class ReportVerifierPositiveTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

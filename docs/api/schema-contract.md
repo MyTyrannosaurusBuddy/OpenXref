@@ -1394,7 +1394,41 @@ stricter MCP local tool schema:
   too-small is item-local 400 bad_request; unknown non-empty origin is a
   complete root-only success; no CURRENT/cross-origin fallback; success data
   is field-equal to the closed 13-field #293 GET response and reads zero
-  source work). #267 adds
+  source work) and #307 `symbol_details` (HTTP-only eighth item; MCP adapter
+  remains 27 tools/seven branches). #307 requires exact signed i64 JSON
+  `symbol_id` (full signed wire range including >2^53 without floating point;
+  missing/non-integer/float/1.0/exponent/out-of-i64/wrong-type values and
+  item-level snapshot_id/pin/root/path/origin/cursor/extra fields are
+  request-level 400 before item work; legal i64 <=0 is item-local 400
+  bad_request) and optional omitted-only strict JSON unsigned integers
+  `location_limit` 1..=100 default 20, `max_output_bytes` 1..=262144 default
+  262144 and `max_source_read_bytes` 1..=67108864 default 8388608 (explicit
+  null/negative/float/1.0/exponent/string/bool/array/object/out-of-usize is
+  request-level 400; in-wire 0/>max is item-local bad_request without clamp,
+  preserving siblings; omitted delegates to HTTP/library defaults). It
+  inherits the batch exact pin (wrong pin is 409 before any item work, no
+  CURRENT fallback), reuses the same Searcher::symbol_details_with_budget
+  evaluator and #286 closed 24-field `symbol_details_json` projection, and
+  success data is field-equal to the closed 24-field GET
+  /api/v1/symbols/details response for the same pin/effective options
+  (metadata/null, strictly ascending raw locations, 0-based half-open UTF-8
+  byte offsets and 1-based raw byte line/columns, locations_status, partial,
+  work, exact compact core output_bytes). Unknown positive id is item-local
+  404 not_found; metadata larger than max_output_bytes is item-local 500
+  `symbol_details_output_byte_budget_too_small` (never truncated); other #286
+  mappings stay item-local typed errors preserving siblings. Inner
+  max_source_read_bytes exhaustion is a successful item with
+  `partial.reason=source_read_budget` (never swallows siblings or masquerades
+  as a batch error); outer 8 MiB ContextWorkBudget is admitted via the same
+  SearchReadBudget hook before any new pinned-content line-index scan and
+  charged actual bytes afterwards into work.file_bytes_read (same-item
+  same-file line-index cache reuse does not re-read/charge; cross-item calls
+  do not share cache; invalid candidates that actually scanned still charge;
+  unknown/no-stored/metadata-or-option early rejects charge zero). A 64 MiB
+  item cap can never bypass the outer batch cap; batch request_work_bytes or
+  deadline exhaustion is a typed batch_limit_exceeded/batch_deadline_exceeded
+  item error with no data and skipped tail preserving prior siblings, while
+  full item data still consumes the shared 2 MiB response budget). #267 adds
   raw `cursor` to the `refs` branch only when `exact_path` is present: the
   request schema conditional forbids any present `cursor` (and `offset`) when
   `exact_path` is absent while allowing raw values for item-local validation
@@ -1460,7 +1494,15 @@ stricter MCP local tool schema:
   exhaustion becomes typed `batch_limit_exceeded`/`batch_deadline_exceeded`
   with no data and skipped tail, never `no_readable_location`/internal/cap;
   ordinary GET passes no hook, keeping its existing result/unlimited contract.
-  Full data stays inside the shared 2 MiB response budget. #274 updates the
+  Full data stays inside the shared 2 MiB response budget. #307 symbol_details
+  `symbol_id <= 0`, invalid business options and unknown ids follow item-local
+  error isolation while metadata-too-small uses item-local 500
+  `symbol_details_output_byte_budget_too_small`; its internal per-item source
+  cap yields successful `partial.reason=source_read_budget`, precisely distinct
+  from outer batch work/deadline typed errors, and all actual new line-index
+  scans (including invalid candidates that scanned) are charged to the shared
+  batch source budget with same-item cache reuse and cross-item re-scan.
+  #274 updates the
   existing MCP `openxref_context` tool to its sixth local item branch (#306
   adds the seventh `relationship_neighborhood` branch; current 27-tool
   inventory) by thinly mapping this same closed signed i64 item:
@@ -1486,7 +1528,7 @@ stricter MCP local tool schema:
   `items[]` is a closed oneOf of success
   `{index,kind,ok:true,data:<object>}` and error
   `{index,kind,ok:false,error:<context-item-error.schema.json>}` for
-  `file/xref/refs/relationships/search/symbol_location/relationship_neighborhood`, with no `data` on
+  `file/xref/refs/relationships/search/symbol_location/relationship_neighborhood/symbol_details`, with no `data` on
   error and no `error` on success. `data` is always a JSON object; #186
   requires kind=file success data to match the shared
   `file-response.schema.json` and kind=xref success data the shared
@@ -1509,24 +1551,33 @@ stricter MCP local tool schema:
   output_bytes, partial and work; raw metadata reads charge zero source work,
   while full item data still consumes the shared 2 MiB response cap with
   over-budget full serialized items becoming typed `batch_limit_exceeded`, never
-  truncated success). `work` closes
+  truncated success), and #307 requires kind=symbol_details success data to
+  match the shared `symbol-details-response.schema.json` (same closed 24-field
+  GET /api/v1/symbols/details shape including raw metadata/locations/status/
+  partial/work and exact compact output_bytes; item-local errors use
+  `context-item-error.schema.json`, whose closed code enum adds
+  `symbol_details_output_byte_budget_too_small`). `work` closes
   `items_requested/items_processed/successful_items/failed_items/
   skipped_items/file_items_ok/xref_items_ok/refs_items_ok/
   relationships_items_ok/search_items_ok/symbol_location_items_ok/
-  relationship_neighborhood_items_ok/
+  relationship_neighborhood_items_ok/symbol_details_items_ok/
   file_bytes_read/budget`, with fixed
   constants `budget={items:16,request_bytes:262144,response_bytes:2097152,
   work_file_bytes:8388608,deadline_ms:5000}`, counts bounded 0..16 and
   `file_bytes_read` 0..8388608. `work` is closed (`additionalProperties:false`)
-  and #304's additive `relationship_neighborhood_items_ok` is present in **every**
-  HTTP 200 context batch response, including batches containing only pre-#304
-  kinds (value 0). Two client behaviors are explicit: tolerant clients that
-  ignore unknown fields may accept this additive field; strict clients using a
-  pre-#304 closed `context-response.schema.json` reject the new response on
-  `work` (extra property) even when their request contains only old kinds, and
-  must update their local schema version with the server. Old MCP/archive
-  responses lacking the field remain accepted only by the thin MCP passthrough
-  path, not by the current closed HTTP response schema. Item-local failures,
+  and both #304's additive `relationship_neighborhood_items_ok` and #307's
+  additive `symbol_details_items_ok` are present in **every** HTTP 200 context
+  batch response, including batches containing only pre-#304 kinds (value 0).
+  Compatibility is explicit: tolerant clients that ignore unknown fields may
+  accept these additive fields; strict clients using a pre-#304 or pre-#307
+  closed `context-response.schema.json` reject the new response on `work`
+  (extra property) even when their request contains only old kinds, so they
+  must update their local schema version with the server (old strict schemas
+  are not wire-compatible with the new closed response). Old MCP/archive
+  responses lacking one or both additive fields remain accepted only by the
+  thin MCP passthrough path for old-kind requests, not by the current closed
+  HTTP response schema; MCP openxref_context remains 27 tools/seven branches
+  and does not accept symbol_details items. Item-local failures,
   old posting/origin
   unavailability, refs inner page partial (`data.complete=false` /
   `next_cursor`) and search result page partial (`complete=false` /
@@ -1560,6 +1611,48 @@ stricter MCP local tool schema:
   `crates/xref-server/tests/retained_http_context_batch.rs`. Real TCP schema
   tests in `tools/test_api_v1_schema.py` cover search parity, strict limits,
   schema validation and a 4.3 MB render-reread pre-admission rejection.
+- **#307 symbol_details coverage**: `crates/xref-server/tests/symbol_details.rs`
+  extends the existing real temporary Git/SCIP A/B + dirty C fixture with
+  `symbol_details_context_batch_real_git_scip_shared_work_and_parity`,
+  `symbol_details_context_batch_response_cap_typed_error_and_skipped` and
+  `symbol_details_context_large_item_cap_cannot_bypass_batch_8m_boundary`.
+  Real loopback HTTP POST /api/v1/context default/explicit-option items are
+  field-equal to same-pin direct GET /api/v1/symbols/details (closed 24 fields);
+  same-name distinct identities, >2^53 exact high IDs vs neighboring unknown,
+  external/no-stored zero scans, K/K+1 location_limit, compact core output_bytes
+  K/K+1 and metadata-too-small item-local 500 preserving siblings, <=0/business
+  option out-of-range item-local 400 preserving siblings, 16-item boundary,
+  invalid candidate that scanned charging actual bytes while returning
+  no_readable_location, same-item multi-location single scan vs cross-item
+  re-scan/charge, inner max_source_read_bytes=1 successful source_read_budget
+  partial not swallowing a following valid item, and mixed
+  file/search/symbol_location/refs/relationships/relationship_neighborhood +
+  symbol_details batch source-byte conservation are asserted. Request-level
+  400 matrix covers missing/null/string/bool/float/1.0/exponent/out-of-i64/
+  out-of-usize/unknown item fields with no items; wrong pin is batch 409 before
+  item work. A real 4 MiB file fixture proves outer 8 MiB exact accounting: a
+  file item reads 4 MiB, a 64 MiB-item-cap symbol_details succeeds and charges
+  another 4 MiB to reach 8 MiB, the next identical item is rejected at
+  admission as typed batch_limit_exceeded/request_work_bytes with no data and
+  skipped tail, while direct GET and an isolated single 64 MiB item batch still
+  succeed (large item cap cannot bypass the outer batch cap). Another real TCP
+  test repeats a metadata-only ~180 KB signature symbol 16 times to hit the
+  shared 2 MiB response cap: successful prior items equal direct GET, the first
+  over-budget item is typed batch_limit_exceeded/response_bytes with no data and
+  skipped tail, raw response_bytes matches and stays <=2 MiB, and
+  file_bytes_read stays 0. `crates/xref-server/src/lib.rs` unit test
+  `context_symbol_details_deadline_budget_scans_and_zero_source_paths` covers
+  expired deadline zero work, same-item single scan, cross-item re-scan,
+  scanned-invalid charging, no-stored/unknown zero, <=0/business option/
+  metadata errors, internal partial zero scans, and pre-admission rejection of
+  a 64 MiB item when only 1 B of batch budget remains. Python schema tests
+  update request/response/item-error legal/negative controls, work checker,
+  OpenAPI assertions and add a real TCP context symbol_details parity/shared
+  work/error test; workflow producer/report verifier accept pre-#304/#304/#307
+  closed work shapes plus symbol_details kind (tests in
+  `tools/test_bench_agent_workflow_ab.py`). MCP is unchanged at 27 tools/seven
+  branches; old archive/mock responses lacking symbol_details_items_ok still
+  pass through for old-kind requests.
 - **#270 symbol_location coverage**: `crates/xref-server/tests/context_symbol_location.rs`
   uses real temporary Git A/B + two SCIP origins + injected SQLite hard-cap
   candidates + real loopback HTTP to compare direct GET and context item data
@@ -1613,9 +1706,9 @@ stricter MCP local tool schema:
   shared work/output budget rejection with cursor pages; injected expired
   deadline unit tests prove cursor items are skipped before any source read.
 - **Coverage split**: real Git A/B + dirty/Unicode + two-origin SCIP fixed B
-  pin (with stale A pin 409), all seven HTTP legal item kinds (#263 search,
-  #270 symbol_location and #304 relationship_neighborhood added) with
-  direct-route field parity, dirty/future isolation, mixed item-local
+  pin (with stale A pin 409), all eight HTTP legal item kinds (#263 search,
+  #270 symbol_location, #304 relationship_neighborhood and #307 symbol_details
+  added) with direct-route field parity, dirty/future isolation, mixed item-local
   exact raw/null/offset/relationships/range/search errors with sibling
   preservation, legacy wrong-type request 400s, old missing origin-index/
   posting item errors, 1/16/17 item boundaries, 256 KiB body exact/over
@@ -3115,7 +3208,9 @@ storage/internal failures without SQL/local paths/library text, and standard
 and are never labeled complete definitions/declarations; no cursor/session/
 auto-pagination, origin selection, name lookup, live worktree read, CURRENT/
 other-generation fallback, retained/activation behavior, CLI/Web/MCP/context
-or index format/schema migration is added. Capabilities add only
+or index format/schema migration is added (the later #307 HTTP context item is
+a separate additive thin consumer documented in the context section above;
+MCP remains unchanged and capabilities are not extended). Capabilities add only
 `endpoints[]` `/api/v1/symbols/details` (current default 35 endpoints / 33
 features / 76 limits; optional mount routes extend up to 38/36/76), with old feature/
 limit/route semantics unchanged. Real Git+SCIP two-origin A/B/dirty-C/raw

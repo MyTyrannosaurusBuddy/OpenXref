@@ -4123,6 +4123,57 @@ symbol_location 位置证据）。
   适配透传。`/api/v1/capabilities` 与既有接口/旧 item 语义不变，MCP
   inventory 仍 27 工具不变、`openxref_context` 新增第七个薄适配分支（#306，
   见 §12），无新 tool/capability。
+- `symbol_details`（#307 HTTP `POST /api/v1/context` 第八种 item；本次
+  **仅 HTTP**，MCP `openxref_context` 仍 27 工具/七分支不变）：闭集字段仅
+  required `kind` 与 exact signed i64 JSON integer `symbol_id`（wire 整数
+  `-9223372036854775808..=9223372036854775807`，`>2^53` 精确保真；缺失/
+  非整数/`1.0`/指数/超 i64/字符串/bool/null/数组/对象/错型为请求级 400 无
+  item work；合法 i64 `<=0` 进入 item 为 item-local typed `bad_request`
+  保留 sibling），以及 optional omitted-only 严格 JSON 无符号整数
+  `location_limit`（业务 1..=100 默认 20）、`max_output_bytes`
+  （1..=262144 默认 262144）、`max_source_read_bytes`
+  （1..=67108864 默认 8388608）；省略使用库/HTTP 默认值，显式 null/负数/
+  浮点/`1.0`/指数/字符串/bool/数组/对象/超 usize 均为请求级 400，合法 wire
+  整数 0/>max 为 item-local typed `bad_request`（不 clamp），item 内
+  `snapshot_id`/pin/`root`/`path`/`origin`/`cursor`/任何额外字段均为请求级
+  400 在任何 item 工作前整批拒绝。继承 batch 顶层 exact snapshot pin：
+  顶层错 pin 在任何 item 工作前批级 409 `snapshot_mismatch`（含同批语义
+  非法 item），不回落 CURRENT。复用同一个已加载 `Searcher` 与 #284
+  `Searcher::symbol_details_with_budget` 和 #286 闭集 24 字段
+  `symbol_details_json` 投影（不另做 location/坐标/预算引擎，不新增 cursor/
+  自动分页/session）：合法项 `data` 与同 pin 直接
+  `GET /api/v1/symbols/details?snapshot_id=...&symbol_id=...&...` 响应逐字段
+  一致（raw metadata/null、严格升序 raw `locations[]` 的 role/origin/
+  confidence 与 raw 0-based half-open UTF-8 byte 偏移、1-based byte line/col、
+  `locations_status`、nullable `partial`、`work`、精确 compact UTF-8
+  `output_bytes` 与有效 options 回显）。错误隔离复用 #286 映射：unknown
+  正 symbol → item-local 404 `not_found`；metadata-only 投影大于
+  `max_output_bytes` → item-local 500
+  `symbol_details_output_byte_budget_too_small`（绝不截断）；非法业务
+  options/`symbol_id<=0` → item-local 400 `bad_request`；其他内部错误保持
+  脱敏 item-local error 且保留合法 sibling。共享 source work 精确计账：
+  每个 item 内层 `max_source_read_bytes` 先在新建 line-index 扫描前检查，
+  返回成功 item 的 `partial.reason="source_read_budget"`（不吞 sibling）；
+  外层 batch 8 MiB `ContextWorkBudget` 通过同一 `SearchReadBudget` hook 在
+  实际 pinned content 新建 line-index 扫描**前**准入、扫描**后**按真实字节
+  计入 `work.file_bytes_read`（request_work_bytes）；同一 item 同文件
+  line-index cache 命中不重复读/计费，跨 item 不共享假 cache 各自重扫计费；
+  已触发真实扫描但随后坐标校验失败并最终 `no_readable_location` 的 invalid
+  candidate 仍计实际扫描字节；unknown id、no stored locations、metadata/
+  option 过早拒绝与纯 cheap reject 为 0 字节。内层 item cap 绝不能被用来
+  绕过外层 batch 8 MiB（大 item cap 在 batch 只剩少量额度时仍被外层准入
+  拒绝）；外层 `request_work_bytes` 耗尽或 5 s batch deadline 过期返回
+  typed `batch_limit_exceeded`/`batch_deadline_exceeded` item error（无
+  `data`，后续 skipped，保留此前合法 sibling），绝不伪装成 item 的
+  `partial.reason=source_read_budget`/成功或静默截断；完整 `data` 仍进入
+  共享 2 MiB `MAX_CONTEXT_RESPONSE_BYTES` 累计输出预算与真实
+  `response_bytes` 结算。新增 additive per-kind
+  `work.symbol_details_items_ok` 计数**对所有 200 HTTP 批次响应出现**（即使
+  请求只含旧 kind 也返回 `0`）；宽容允许未知字段的客户端可忽略，严格使用
+  #307 前闭集 `context-response.schema.json`（`work.additionalProperties=
+  false`）的消费者必须同步新版 schema；旧 MCP/archive 响应缺该字段仍可由
+  既有 MCP 薄适配对旧 kind 请求原样透传（MCP 本地 schema 仍拒绝
+  `symbol_details` item，不新增工具/能力）。
 - **合并计账（refs 不绕开批次预算）**：`refs` item 为计算 UTF-16 坐标实际
   读取的每个源文件（按 item 内路径缓存，命中不重复读取/计费）都进入与
   `file`/`xref` 相同的 8 MiB `MAX_CONTEXT_WORK_FILE_BYTES` 批次实际源码读取
@@ -4182,23 +4233,27 @@ symbol_location 位置证据）。
   `work:{items_requested,items_processed,successful_items,failed_items,
   skipped_items,file_items_ok,xref_items_ok,refs_items_ok,
   relationships_items_ok,search_items_ok,symbol_location_items_ok,
-  relationship_neighborhood_items_ok,file_bytes_read,budget:{items,
-  request_bytes,response_bytes,work_file_bytes,deadline_ms}}`；旧字段名称/含义
-  与 `schema_version=1` 保持不变，`refs_items_ok`（#66）、
+  relationship_neighborhood_items_ok,symbol_details_items_ok,file_bytes_read,
+  budget:{items,request_bytes,response_bytes,work_file_bytes,deadline_ms}}`；
+  旧字段名称/含义与 `schema_version=1` 保持不变，`refs_items_ok`（#66）、
   `relationships_items_ok`（#128）、`search_items_ok`（#263）、
-  `symbol_location_items_ok`（#270）与
-  `relationship_neighborhood_items_ok`（#304）为 additive 新增计数（对所有
-  200 批次响应出现：仅宽容允许未知字段的客户端可忽略；严格旧闭集 schema
-  消费者须同步新版 schema，即使批次只含旧 kind 也会因该字段被旧
+  `symbol_location_items_ok`（#270）、
+  `relationship_neighborhood_items_ok`（#304）与
+  `symbol_details_items_ok`（#307）为 additive 新增计数（对所有 200 批次
+  响应出现：仅宽容允许未知字段的客户端可忽略；严格旧闭集 schema 消费者须
+  同步新版 schema，即使批次只含旧 kind 也会因该字段被旧
   `work.additionalProperties=false` 拒绝），前五 kind 计数口径不变；
-  `symbol_location` 实际新建 line-index 的固定快照内容扫描字节计入 `file_bytes_read`
-  （unknown/早期拒绝/无候选/同 item cache hit 等确实未执行内容扫描的路径不计；
-  已扫描后才失败并最终 `no_readable_location` 的 invalid candidate 仍计实际字节）。
+  `symbol_location` 与 `symbol_details` 实际新建 line-index 的固定快照内容
+  扫描字节计入 `file_bytes_read`（unknown/早期拒绝/无候选/同 item cache hit
+  等确实未执行内容扫描的路径不计；已扫描后才失败并最终
+  `no_readable_location` 的 invalid candidate 仍计实际字节；跨 item 不共享
+  cache）。
   `context-item-error.schema.json` 闭集新增
-  `relationship_origin_index_missing`（#128）与
-  `symbol_location_limit_exceeded`（#270，只由 symbol_location item 使用），
-  既有 `limit.kind`（`request_work_bytes`/`response_bytes`/`deadline`）
-  不变。
+  `relationship_origin_index_missing`（#128）、
+  `symbol_location_limit_exceeded`（#270，只由 symbol_location item 使用）与
+  `symbol_details_output_byte_budget_too_small`（#307，只由 symbol_details
+  item 使用），既有 `limit.kind`（`request_work_bytes`/`response_bytes`/
+  `deadline`）不变。
   `/api/v1/capabilities` 暴露对应 limits（含 `context_body_read_timeout_ms`、
   `context_batch_deadline_ms`）与 `features.context_batch=true`、
   `features.context_relationships=true`；refs/relationships 限额复用
@@ -4211,7 +4266,9 @@ symbol_location 位置证据）。
   symbol_location（复用 GET 语义、无其它 symbol 扫描/工作树读取/自动 GET）
   及 #304 单 origin 有界双跳原始关系邻域 relationship_neighborhood（复用
   #282/#293 GET 13 字段语义、零源码读取、无第二套图遍历/跨 origin/CURRENT
-  回落/自动分页），
+  回落/自动分页），以及 #307 固定快照单符号有界 symbol_details（复用
+  #284/#286 GET 24 字段语义与共享 source work 精确计账、无第二套查询/坐标
+  引擎/跨代回落/自动分页；仅 HTTP，MCP 仍 27 工具/七分支不变），
   不包含 graph 推理、自动翻页/连续续页
   engine、legacy refs cursor、边推断/跳转、AST/cursor/item 回页；MCP 适配器由 #132 单独
   以固定 `openxref_context` 工具包装此单一 POST 端点（见 §12；#264 在既有
@@ -4233,12 +4290,19 @@ symbol_location 位置证据）。
   #270 新增有界 `kind=symbol_location` 并复用共享
   `symbol-location-response.schema.json`，#304 新增有界 HTTP item
   `kind=relationship_neighborhood`（#306 既有 MCP 薄适配同 item）并复用共享
-  `relationship-neighborhood-response.schema.json`（七种成功 data 静态切片；
-  `work` 闭集新增 `search_items_ok`、`symbol_location_items_ok` 与
-  `relationship_neighborhood_items_ok`；request schema 新增 `searchItem` 仅
-  `q`+严格 `limit`、`symbolLocationItem` 仅必填 signed i64 `symbol_id` 与
-  `relationshipNeighborhoodItem` 必填 `symbol_id`/`origin`/`direction` 及
-  可选严格整数 `depth`/`max_nodes`/`max_edges`/`max_output_bytes`）；#267
+  `relationship-neighborhood-response.schema.json`，#307 新增有界 HTTP item
+  `kind=symbol_details`（仅 HTTP，MCP 仍七分支/27 工具）并复用共享
+  `symbol-details-response.schema.json`（八种成功 data 静态切片；`work` 闭集
+  新增 `search_items_ok`、`symbol_location_items_ok`、
+  `relationship_neighborhood_items_ok` 与 `symbol_details_items_ok`；request
+  schema 新增 `searchItem` 仅 `q`+严格 `limit`、`symbolLocationItem` 仅必填
+  signed i64 `symbol_id`、`relationshipNeighborhoodItem` 必填
+  `symbol_id`/`origin`/`direction` 及可选严格整数
+  `depth`/`max_nodes`/`max_edges`/`max_output_bytes`，以及
+  `symbolDetailsItem` 必填 `kind`/`symbol_id`、可选严格无符号整数
+  `location_limit`/`max_output_bytes`/`max_source_read_bytes`；
+  `context-item-error.schema.json` 新增
+  `symbol_details_output_byte_budget_too_small`）；#267
   request schema 为
   `refsItem` 增加 raw `cursor` 属性并仅在 `exact_path` 在场时放宽原始
   JSON 值，无 `exact_path` 时条件拒绝任何 present cursor；跨字段算式
@@ -4481,6 +4545,50 @@ symbol_location 位置证据）。
   usize/未知字段请求级拒绝）。`tools/test_api_v1_schema.py` 更新 request/
   response schema legal/负控、work checker、shared
   `check_relationship_neighborhood_data_semantics` 与 OpenAPI 断言。
+- #307 `symbol_details` HTTP context item 测试：`crates/xref-server/tests/symbol_details.rs`
+  在既有真实临时 Git/SCIP A/B + dirty C fixture 上新增
+  `symbol_details_context_batch_real_git_scip_shared_work_and_parity`、
+  `symbol_details_context_batch_response_cap_typed_error_and_skipped` 与
+  `symbol_details_context_large_item_cap_cannot_bypass_batch_8m_boundary`：
+  真实 loopback HTTP 默认/explicit option context item 与同 pin 直接 GET
+  `/api/v1/symbols/details` 24 字段逐字段对拍；同名异身份、`>2^53` 精确
+  high ID（`9_007_199_254_740_995`）与相邻 unknown、external/no stored 零
+  扫描、K/K+1 `location_limit`（5 成功/4 partial）、compact core output
+  bytes K/K+1 与 metadata-too-small item-local 500 保留 sibling、<=0/business
+  option 越界 item-local 400 保留 sibling、16-item 达标；invalid candidate
+  真实 line-index 扫描后 `no_readable_location` 仍计实际字节；同 item 多
+  location 复用一次扫描 vs 跨 item 重扫分别计费；item 内层
+  `max_source_read_bytes=1` 成功 `source_read_budget` partial 不吞后续 sibling；
+  混合 file/search/symbol_location/refs/relationships/relationship_neighborhood
+  + symbol_details 批 `file_bytes_read` 等于各 item 独立 bytes 之和；结构
+  缺失/null/字符串/bool/float/1.0/指数/超 i64/越界 usize/未知字段请求级 400
+  无 items，错 pin 批级 409 无 item work；大文件（4 MiB）真实 8 MiB outer
+  cap exact：file item 先读满 4 MiB 后，一个 64 MiB item cap 的
+  symbol_details 成功再计 4 MiB 达到 8 MiB，后续同 item 在 admission 被
+  typed `batch_limit_exceeded/request_work_bytes` 拒绝、无 data、后续
+  skipped，独立 GET 与单独 64 MiB item 批次仍成功，证明大 item cap 不能
+  绕过外层 batch cap。2 MiB 响应预算用例用 ~180KB signature 的 metadata-only
+  symbol_details 16 连发触发共享 `response_bytes`：此前成功 item 逐字段等于
+  直接 GET，首个超预算 item 为 typed `batch_limit_exceeded`（
+  `limit.kind="response_bytes"`）无 data、后续 skipped，`response_bytes` 等于
+  实际原始字节且 `<=2 MiB`，`file_bytes_read=0` 且 `symbol_details_items_ok`
+  等于成功项数。`crates/xref-server/src/lib.rs` 单测
+  `context_symbol_details_deadline_budget_scans_and_zero_source_paths` 覆盖
+  expired deadline、同 item 多 location 一次扫描、跨 item 重扫、scanned
+  invalid candidate 计费、no stored/unknown 0、<=0/业务 option/metadata
+  错误、internal partial 0 扫描、64 MiB item cap 在 batch 仅剩 1 B 时预拒与
+  严格结构解析边界。`tools/test_api_v1_schema.py` 更新 request/response/
+  item-error schema legal/负控、kind/work checker、OpenAPI 断言并新增真实
+  TCP `test_context_symbol_details_real_tcp_parity_shared_work_and_errors`；
+  `tools/bench-agent-workflow-ab.py` 与
+  `tools/verify_agent_workflow_ab_report.py` 同步 additive work 字段
+  （兼容 pre-#304/#304/#307 三种闭集）与 `symbol_details` kind，测试见
+  `tools/test_bench_agent_workflow_ab.py`。复现：
+  `cargo test --locked -p xref-server --lib context_symbol_details -- --nocapture`、
+  `cargo test --locked -p xref-server --test symbol_details -- --nocapture`、
+  `cargo test --locked -p xref-server --test context_symbol_location -- --nocapture`、
+  `XREF_BIN=$PWD/target/release/xref python3 tools/test_api_v1_schema.py ContextBatchContractTest ContextBatchHttpSchemaTest -v`、
+  `python3 tools/test_bench_agent_workflow_ab.py -v`。
 - `crates/xref-server/tests/context_relationships.rs` **3 passed**（#128）：真实
   两 origin SCIP + nullable `source_file` fixture，同一批 mixed file/xref/refs/
   relationships（16 items 上限内）逐项对拍直接路由 `data`，覆盖 incoming/
@@ -8521,7 +8629,11 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `type=integer`/`minimum=0`/`maximum=18446744073709551615` 及带宽范围说明的
     `default` 1/64/100/262144，省略由 HTTP 默认值生效；不接受 item 级
     `snapshot_id`/`root`/`cursor`/pin/额外字段）；各分支
-    `additionalProperties=false`）。#263 新增的 HTTP `kind=search` item
+    `additionalProperties=false`；#307 的 HTTP-only `symbol_details` 第八
+    item 与 `work.symbol_details_items_ok` additive 字段不改变本 MCP 工具，
+    仍 27 工具/七分支，本地 schema 拒绝 `symbol_details` item 为零请求 400，
+    旧 archive/mock 响应缺该 additive 字段仍对既有 kind 请求原样透传）。
+    #263 新增的 HTTP `kind=search` item
     由 #264 在既有工具内薄映射，不新增独立工具（tools/list 仍为 27 个）、
     不修改 HTTP/索引/搜索引擎/生产参数：#264 只做结构校验并把 `q` 按原文字节
     （JSON UTF-8，不 trim/归一化/重写）与可选 `limit` 随同一 batch 顶层 exact

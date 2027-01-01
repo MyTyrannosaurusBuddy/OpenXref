@@ -5771,6 +5771,7 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
             "search": 0,
             "symbol_location": 0,
             "relationship_neighborhood": 0,
+            "symbol_details": 0,
         }
         for index, item in enumerate(payload["items"]):
             self.assertEqual(item["index"], index)
@@ -5781,6 +5782,8 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                     check_symbol_location_data_semantics(item["data"])
                 if item["kind"] == "relationship_neighborhood":
                     check_relationship_neighborhood_data_semantics(item["data"])
+                if item["kind"] == "symbol_details":
+                    check_symbol_details_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -5796,6 +5799,10 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         self.assertEqual(
             work["relationship_neighborhood_items_ok"],
             kind_ok["relationship_neighborhood"],
+        )
+        self.assertEqual(
+            work["symbol_details_items_ok"],
+            kind_ok["symbol_details"],
         )
         self.assertEqual(
             sum(kind_ok.values()), work["successful_items"]
@@ -8385,6 +8392,152 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
         compatible["work"].pop("relationship_neighborhood_items_ok")
         old_validator.validate(compatible)
 
+        # #307 P2: pre-#307 closed work schema (has #304 field but lacks
+        # symbol_details_items_ok) also rejects the new response on that extra
+        # property even for old-kind-only requests; tolerant clients ignoring
+        # unknown fields accept, strict clients must sync their local schema.
+        pre_307_schema = copy.deepcopy(SCHEMAS["context_response"])
+        pre_307_work = pre_307_schema["$defs"]["work"]
+        pre_307_work["properties"].pop("symbol_details_items_ok")
+        pre_307_work["required"].remove("symbol_details_items_ok")
+        pre_307_validator = Draft202012Validator(
+            pre_307_schema, registry=SCHEMA_REGISTRY
+        )
+        errors = sorted(
+            pre_307_validator.iter_errors(batch),
+            key=lambda e: list(e.absolute_path),
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertEqual(list(errors[0].absolute_path), ["work"])
+        self.assertEqual(errors[0].validator, "additionalProperties")
+        self.assertIn("symbol_details_items_ok", errors[0].message)
+        compatible_307 = copy.deepcopy(batch)
+        compatible_307["work"].pop("symbol_details_items_ok")
+        pre_307_validator.validate(compatible_307)
+        self.assertEqual(
+            batch["work"]["symbol_details_items_ok"],
+            0,
+        )
+
+    def test_context_symbol_details_real_tcp_parity_shared_work_and_errors(self) -> None:
+        snap = self.snapshot
+        direct_default = self.get_json_on(
+            self.port,
+            "/api/v1/symbols/details?"
+            + urllib.parse.urlencode({"snapshot_id": snap, "symbol_id": self.helper_symbol}),
+        )
+        self.assertEqual(direct_default[0], 200, direct_default[1])
+        validate("symbol_details", direct_default[1])
+        check_symbol_details_data_semantics(
+            direct_default[1],
+            expected_snapshot_id=snap,
+            expected_symbol_id=self.helper_symbol,
+        )
+
+        status, raw, batch = self.post_context(
+            {
+                "snapshot_id": snap,
+                "items": [
+                    {"kind": "symbol_details", "symbol_id": self.helper_symbol}
+                ],
+            }
+        )
+        self.assertEqual(status, 200, batch)
+        batch = self.assert_context_response(raw, batch, complete=True)
+        self.assertEqual(batch["items"][0]["data"], direct_default[1])
+        self.assertEqual(batch["work"]["symbol_details_items_ok"], 1)
+        self.assertEqual(
+            batch["work"]["file_bytes_read"],
+            batch["items"][0]["data"]["work"]["line_index_bytes_scanned"],
+        )
+        self.assertGreater(batch["work"]["file_bytes_read"], 0)
+
+        # Explicit options echo and same-pin GET parity; an internal item source
+        # cap yields successful source_read_budget partial with zero batch charge.
+        options = {
+            "location_limit": 1,
+            "max_output_bytes": 262144,
+            "max_source_read_bytes": 1,
+        }
+        direct_partial = self.get_json_on(
+            self.port,
+            "/api/v1/symbols/details?"
+            + urllib.parse.urlencode(
+                {"snapshot_id": snap, "symbol_id": self.helper_symbol, **options}
+            ),
+        )
+        self.assertEqual(direct_partial[0], 200, direct_partial[1])
+        validate("symbol_details", direct_partial[1])
+        self.assertEqual(direct_partial[1]["partial"]["reason"], "source_read_budget")
+        status, raw, partial_batch = self.post_context(
+            {
+                "snapshot_id": snap,
+                "items": [
+                    {
+                        "kind": "symbol_details",
+                        "symbol_id": self.helper_symbol,
+                        **options,
+                    }
+                ],
+            }
+        )
+        self.assertEqual(status, 200, partial_batch)
+        partial_batch = self.assert_context_response(raw, partial_batch, complete=True)
+        self.assertEqual(partial_batch["items"][0]["data"], direct_partial[1])
+        self.assertEqual(partial_batch["work"]["file_bytes_read"], 0)
+        self.assertEqual(partial_batch["work"]["symbol_details_items_ok"], 1)
+
+        # Semantic-invalid values and unknown ids stay item-local, metadata too
+        # small keeps its GET error code, and valid siblings survive in one POST.
+        mixed_items = [
+            {"kind": "symbol_details", "symbol_id": 0},
+            {"kind": "symbol_details", "symbol_id": -1},
+            {"kind": "symbol_details", "symbol_id": 999999999},
+            {"kind": "symbol_details", "symbol_id": self.helper_symbol, "location_limit": 0},
+            {"kind": "symbol_details", "symbol_id": self.helper_symbol, "max_output_bytes": 262145},
+            {"kind": "symbol_details", "symbol_id": self.helper_symbol, "max_source_read_bytes": 67108865},
+            {"kind": "symbol_details", "symbol_id": self.helper_symbol, "max_output_bytes": 1},
+            {"kind": "file", "path": "src/a.c", "start_line": 0, "end_line": 34},
+        ]
+        status, raw, mixed = self.post_context(
+            {"snapshot_id": snap, "items": mixed_items}
+        )
+        self.assertEqual(status, 200, mixed)
+        mixed = self.assert_context_response(raw, mixed, complete=True)
+        for index in (0, 1, 3, 4, 5):
+            self.assertFalse(mixed["items"][index]["ok"], mixed["items"][index])
+            self.assertEqual(mixed["items"][index]["error"]["code"], "bad_request")
+            self.assertNotIn("data", mixed["items"][index])
+        self.assertEqual(mixed["items"][2]["error"]["code"], "not_found")
+        self.assertEqual(
+            mixed["items"][6]["error"]["code"],
+            "symbol_details_output_byte_budget_too_small",
+        )
+        self.assertNotIn("data", mixed["items"][6])
+        self.assertTrue(mixed["items"][7]["ok"], mixed["items"][7])
+        self.assertEqual(mixed["work"]["symbol_details_items_ok"], 0)
+        self.assertGreater(mixed["work"]["file_bytes_read"], 0)
+
+        # Wrong pin is batch-level 409 before any item work even for semantic
+        # invalid symbol_details items; structural request errors are 400.
+        wrong = {
+            "snapshot_id": "wrong-pin",
+            "items": [{"kind": "symbol_details", "symbol_id": 0, "location_limit": 0}],
+        }
+        status, raw, err = self.post_context(wrong)
+        self.assertEqual(status, 409, err)
+        self.assertEqual(err["code"], "snapshot_mismatch")
+        self.assertNotIn("items", err)
+        status, raw, err = self.post_context(
+            {
+                "snapshot_id": snap,
+                "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": None}],
+            }
+        )
+        self.assertEqual(status, 400, err)
+        self.assertEqual(err["code"], "bad_request")
+        self.assertNotIn("items", err)
+
     def test_context_relationship_neighborhood_real_tcp_parity_errors_and_work(self) -> None:
         snap = self.snapshot
         source = self.relationship_source
@@ -8792,6 +8945,7 @@ class ContextBatchHttpSchemaTest(unittest.TestCase):
                 "search_items_ok": 0,
                 "symbol_location_items_ok": 0,
                 "relationship_neighborhood_items_ok": 0,
+                "symbol_details_items_ok": 0,
                 "file_bytes_read": 0,
                 "budget": {
                     "items": 16,
@@ -9244,6 +9398,7 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
             "search": 0,
             "symbol_location": 0,
             "relationship_neighborhood": 0,
+            "symbol_details": 0,
         }
         for index, item in enumerate(batch["items"]):
             self.assertEqual(item["index"], index)
@@ -9254,6 +9409,8 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
                     check_symbol_location_data_semantics(item["data"])
                 if item["kind"] == "relationship_neighborhood":
                     check_relationship_neighborhood_data_semantics(item["data"])
+                if item["kind"] == "symbol_details":
+                    check_symbol_details_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -9269,6 +9426,10 @@ class RefsDataContractHttpSchemaTest(unittest.TestCase):
         self.assertEqual(
             work["relationship_neighborhood_items_ok"],
             kind_ok["relationship_neighborhood"],
+        )
+        self.assertEqual(
+            work["symbol_details_items_ok"],
+            kind_ok["symbol_details"],
         )
         self.assertEqual(sum(kind_ok.values()), work["successful_items"])
         self.assertIs(batch["complete"], complete)
@@ -13338,6 +13499,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             "search": 0,
             "symbol_location": 0,
             "relationship_neighborhood": 0,
+            "symbol_details": 0,
         }
         for index, item in enumerate(batch["items"]):
             self.assertEqual(item["index"], index)
@@ -13347,6 +13509,8 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
                     check_symbol_location_data_semantics(item["data"])
                 if item["kind"] == "relationship_neighborhood":
                     check_relationship_neighborhood_data_semantics(item["data"])
+                if item["kind"] == "symbol_details":
+                    check_symbol_details_data_semantics(item["data"])
                 kind_ok[item["kind"]] += 1
             else:
                 self.assertNotIn("data", item)
@@ -13362,6 +13526,10 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
         self.assertEqual(
             work["relationship_neighborhood_items_ok"],
             kind_ok["relationship_neighborhood"],
+        )
+        self.assertEqual(
+            work["symbol_details_items_ok"],
+            kind_ok["symbol_details"],
         )
         self.assertIs(batch["complete"], complete)
         if complete:
@@ -16982,6 +17150,7 @@ class ContextBatchContractTest(unittest.TestCase):
                 "search_items_ok": 0,
                 "symbol_location_items_ok": 0,
                 "relationship_neighborhood_items_ok": 0,
+                "symbol_details_items_ok": 0,
                 "file_bytes_read": 0,
                 "budget": {
                     "items": 16,
@@ -17293,6 +17462,23 @@ class ContextBatchContractTest(unittest.TestCase):
             ("relationship_neighborhood extra pin", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "pin": "gen-a"}]}),
             ("relationship_neighborhood extra graph", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "graph": {}}]}),
             ("relationship_neighborhood extra field", {"snapshot_id": "gen-a", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "extra": 1}]}),
+            ("symbol_details missing symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details"}]}),
+            ("symbol_details null symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": None}]}),
+            ("symbol_details float symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1.5}]}),
+            ("symbol_details string symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": "1"}]}),
+            ("symbol_details bool symbol", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": True}]}),
+            ("symbol_details >i64", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 9223372036854775808}]}),
+            ("symbol_details <i64", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": -9223372036854775809}]}),
+            ("symbol_details null location_limit", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": None}]}),
+            ("symbol_details negative max_output", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "max_output_bytes": -1}]}),
+            ("symbol_details float max_source", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "max_source_read_bytes": 1.5}]}),
+            ("symbol_details string max_source", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "max_source_read_bytes": "1"}]}),
+            ("symbol_details out-of-usize", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": 18446744073709551616}]}),
+            ("symbol_details extra snapshot", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "snapshot_id": "gen-a"}]}),
+            ("symbol_details extra root", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "root": "/tmp"}]}),
+            ("symbol_details extra path", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "path": "a.c"}]}),
+            ("symbol_details extra cursor", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "cursor": "x"}]}),
+            ("symbol_details extra field", {"snapshot_id": "gen-a", "items": [{"kind": "symbol_details", "symbol_id": 1, "extra": 1}]}),
         ):
             invalid(payload, label)
 
@@ -17547,6 +17733,135 @@ class ContextBatchContractTest(unittest.TestCase):
             mutate(bad)
             expect_invalid(label, bad)
 
+        # #307 symbol_details success data reuses the closed shared #286
+        # symbol-details-response schema and additive work count.
+        details_location_sample = {
+            "location_id": 1,
+            "file_id": 2,
+            "path": "src/中文 空格+%2B😀.c",
+            "role": "definition",
+            "origin": "l1",
+            "confidence": "heuristic",
+            "start_byte": 0,
+            "end_byte": 3,
+            "line": 1,
+            "col": 1,
+            "end_line": 1,
+            "end_col": 4,
+        }
+        details_sample = {
+            "snapshot_id": "gen-contract",
+            "symbol_id": 1,
+            "scheme": "scip",
+            "key": "k",
+            "raw_symbol": "cxx . a/ f#",
+            "lang": "c",
+            "name": "f",
+            "kind": "function",
+            "container": None,
+            "signature": None,
+            "params": None,
+            "scope": None,
+            "origin": "producer@1",
+            "confidence": "heuristic",
+            "is_local": False,
+            "internal_linkage": False,
+            "locations": [details_location_sample],
+            "locations_status": "located",
+            "partial": None,
+            "work": {
+                "algorithm": "sqlite_symbol_details_locations_index",
+                "symbol_rows_accessed": 1,
+                "location_rows_accessed": 1,
+                "candidate_rows_read": 1,
+                "invalid_location_rows_skipped": 0,
+                "locations_returned": 1,
+                "has_more_location_rows": False,
+                "line_indexes_built": 1,
+                "line_index_bytes_scanned": 3,
+                "sqlite_vm_steps": 10,
+                "output_bytes": 0,
+            },
+            "output_bytes": 0,
+            "location_limit": 20,
+            "max_output_bytes": 262144,
+            "max_source_read_bytes": 8388608,
+        }
+        details_bytes = symbol_details_core_json_bytes(details_sample)
+        details_sample["output_bytes"] = details_bytes
+        details_sample["work"]["output_bytes"] = details_bytes
+        check_symbol_details_data_semantics(
+            details_sample, expected_snapshot_id="gen-contract", expected_status="located"
+        )
+        details_payload = self._valid_response()
+        details_payload["items"] = [
+            {
+                "index": 0,
+                "kind": "symbol_details",
+                "ok": True,
+                "data": details_sample,
+            },
+            {
+                "index": 1,
+                "kind": "symbol_details",
+                "ok": False,
+                "error": {
+                    "error": "symbol 999 does not exist in this snapshot",
+                    "code": "not_found",
+                    "retryable": False,
+                },
+            },
+        ]
+        details_payload["work"].update(
+            items_requested=2,
+            items_processed=2,
+            successful_items=1,
+            failed_items=1,
+            skipped_items=0,
+            file_items_ok=0,
+            xref_items_ok=0,
+            refs_items_ok=0,
+            relationships_items_ok=0,
+            search_items_ok=0,
+            symbol_location_items_ok=0,
+            relationship_neighborhood_items_ok=0,
+            symbol_details_items_ok=1,
+        )
+        validator.validate(details_payload)
+        for label, mutate in (
+            (
+                "symbol_details data missing locations",
+                lambda p: p["items"][0]["data"].pop("locations"),
+            ),
+            (
+                "symbol_details data extra field",
+                lambda p: p["items"][0]["data"].update(extra=1),
+            ),
+            (
+                "symbol_details wrong status",
+                lambda p: p["items"][0]["data"].update(locations_status="other"),
+            ),
+            (
+                "symbol_details wrong output_bytes",
+                lambda p: p["items"][0]["data"].update(output_bytes=-1),
+            ),
+            (
+                "symbol_details missing work count",
+                lambda p: p["work"].pop("symbol_details_items_ok"),
+            ),
+            (
+                "symbol_details work count type",
+                lambda p: p["work"].update(symbol_details_items_ok="1"),
+            ),
+            (
+                "symbol_details kind with relationship_neighborhood data",
+                lambda p: p["items"][0].update(data=neighborhood_sample),
+            ),
+        ):
+            bad = copy.deepcopy(details_payload)
+            mutate(bad)
+            expect_invalid(label, bad)
+
         for label, mutate in (
             ("search data missing hits", lambda p: p["items"][0]["data"].pop("hits")),
             ("search data extra field", lambda p: p["items"][0]["data"].update(extra=1)),
@@ -17745,6 +18060,8 @@ class ContextBatchContractTest(unittest.TestCase):
             ("symbol_location_items_ok", -1),
             ("relationship_neighborhood_items_ok", 17),
             ("relationship_neighborhood_items_ok", -1),
+            ("symbol_details_items_ok", 17),
+            ("symbol_details_items_ok", -1),
             ("file_bytes_read", -1),
             ("file_bytes_read", 8388609),
             ("file_bytes_read", "0"),
@@ -18031,6 +18348,65 @@ class ContextBatchContractTest(unittest.TestCase):
         self.assertIn("seven local branches", op["description"])
         self.assertIn("relationship_neighborhood_items_ok", op["description"])
         self.assertIn("relationship_neighborhood", bad_400)
+        # #307 symbol_details item reuses closed #286 response schema and adds
+        # additive symbol_details_items_ok on every HTTP 200 context batch.
+        self.assertIn(
+            "symbol_details",
+            SCHEMAS["context_response"]["$defs"]["kind"]["enum"],
+        )
+        self.assertIn(
+            "symbol_details_items_ok",
+            SCHEMAS["context_response"]["$defs"]["work"]["required"],
+        )
+        symbol_details_success_branch = [
+            branch
+            for branch in success_item["allOf"]
+            if branch["if"]["properties"]["kind"]["const"] == "symbol_details"
+        ]
+        self.assertEqual(len(symbol_details_success_branch), 1)
+        self.assertEqual(
+            symbol_details_success_branch[0]["then"]["properties"]["data"]["$ref"],
+            "./symbol-details-response.schema.json",
+        )
+        symbol_details_request = SCHEMAS["context_request"]["$defs"][
+            "symbolDetailsItem"
+        ]
+        self.assertEqual(
+            symbol_details_request["required"], ["kind", "symbol_id"]
+        )
+        self.assertEqual(
+            symbol_details_request["properties"]["kind"]["const"], "symbol_details"
+        )
+        self.assertEqual(
+            symbol_details_request["properties"]["symbol_id"]["$ref"],
+            "#/$defs/i64",
+        )
+        for field in (
+            "location_limit",
+            "max_output_bytes",
+            "max_source_read_bytes",
+        ):
+            self.assertEqual(
+                symbol_details_request["properties"][field]["$ref"],
+                "#/$defs/usize",
+            )
+            self.assertIn(
+                "item-local",
+                symbol_details_request["properties"][field]["description"],
+            )
+        self.assertEqual(symbol_details_request["additionalProperties"], False)
+        self.assertIn(
+            {"$ref": "#/$defs/symbolDetailsItem"},
+            SCHEMAS["context_request"]["$defs"]["item"]["oneOf"],
+        )
+        self.assertIn(
+            "symbol_details_output_byte_budget_too_small",
+            SCHEMAS["context_item_error"]["properties"]["code"]["enum"],
+        )
+        self.assertIn("#307", op["description"])
+        self.assertIn("symbol_details", op["description"])
+        self.assertIn("symbol_details_items_ok", op["description"])
+        self.assertIn("symbol_details", bad_400)
 
 
 CAPABILITIES_INDEX_FORMAT = 22

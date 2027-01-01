@@ -7462,6 +7462,26 @@ enum ContextItem {
         #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
         max_output_bytes: Option<usize>,
     },
+    /// Fixed-snapshot selected-symbol details (#307) reusing the #284/#286
+    /// bounded details evaluator and closed 24-field JSON projection. Required
+    /// signed i64 `symbol_id` (positive semantically; <=0 is item-local typed
+    /// bad_request), optional omitted-only strict unsigned integers
+    /// `location_limit` (1..=100 default 20), `max_output_bytes` (1..=262144
+    /// default 262144) and `max_source_read_bytes` (1..=67108864 default
+    /// 8388608). The per-item source cap is checked by #284 before the shared
+    /// batch hook; outer admission/accounting uses the same `ContextWorkBudget`
+    /// so actual new pinned-content line-index scans are charged, invalid
+    /// candidates that scanned still charge, metadata-only/unknown/no-stored
+    /// paths charge zero, and the item cap can never bypass the batch 8 MiB cap.
+    SymbolDetails {
+        symbol_id: i64,
+        #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
+        location_limit: Option<usize>,
+        #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
+        max_output_bytes: Option<usize>,
+        #[serde(default, deserialize_with = "deserialize_context_present_option_usize")]
+        max_source_read_bytes: Option<usize>,
+    },
 }
 
 fn context_error_item(index: usize, kind: &str, error: &ApiError) -> Value {
@@ -7704,6 +7724,7 @@ pub(crate) fn v1_context_in_with_deadline(
     let mut search_ok = 0usize;
     let mut symbol_location_ok = 0usize;
     let mut relationship_neighborhood_ok = 0usize;
+    let mut symbol_details_ok = 0usize;
     let mut work_budget = ContextWorkBudget::with_deadline(deadline);
     let mut used_items: usize = 0;
     let mut limit_hit = false;
@@ -7720,6 +7741,7 @@ pub(crate) fn v1_context_in_with_deadline(
             ContextItem::Search { .. } => "search",
             ContextItem::SymbolLocation { .. } => "symbol_location",
             ContextItem::RelationshipNeighborhood { .. } => "relationship_neighborhood",
+            ContextItem::SymbolDetails { .. } => "symbol_details",
         };
         if limit_hit {
             skipped_items += 1;
@@ -7873,6 +7895,20 @@ pub(crate) fn v1_context_in_with_deadline(
                 *max_output_bytes,
                 &mut work_budget,
             ),
+            ContextItem::SymbolDetails {
+                symbol_id,
+                location_limit,
+                max_output_bytes,
+                max_source_read_bytes,
+            } => context_symbol_details_item_json(
+                searcher,
+                &p.snapshot_id,
+                *symbol_id,
+                *location_limit,
+                *max_output_bytes,
+                *max_source_read_bytes,
+                &mut work_budget,
+            ),
         };
         match outcome {
             Ok(data) => {
@@ -7915,6 +7951,7 @@ pub(crate) fn v1_context_in_with_deadline(
                     "search" => search_ok += 1,
                     "symbol_location" => symbol_location_ok += 1,
                     "relationship_neighborhood" => relationship_neighborhood_ok += 1,
+                    "symbol_details" => symbol_details_ok += 1,
                     _ => {}
                 }
                 results.push(item_value);
@@ -8084,6 +8121,7 @@ pub(crate) fn v1_context_in_with_deadline(
             "search_items_ok": search_ok,
             "symbol_location_items_ok": symbol_location_ok,
             "relationship_neighborhood_items_ok": relationship_neighborhood_ok,
+            "symbol_details_items_ok": symbol_details_ok,
             "file_bytes_read": work_budget.used,
             "budget": {
                 "items": MAX_CONTEXT_ITEMS,
@@ -10967,6 +11005,60 @@ fn context_symbol_location_item_json(
         Err(error) => return Err(SourceReadError::Api(symbol_location_api_error(error))),
     };
     Ok(symbol_location_resolution_json(resolution))
+}
+
+/// Context `symbol_details` item (#307): fixed-snapshot selected-symbol
+/// details reusing the exact #284/#286 evaluator and 24-field JSON
+/// projection. The item's own `max_source_read_bytes` is checked by #284
+/// before any actual new line-index scan; the shared batch 8 MiB
+/// `ContextWorkBudget` is passed as the external `SearchReadBudget` hook so
+/// admission happens before scanning and actual bytes are charged after
+/// scanning. Unknown ids, metadata-only/no-stored paths and cheap pre-scan
+/// rejects charge zero; invalid candidates that really built a line index still
+/// charge actual bytes. An external batch `WorkLimit`/deadline maps to typed
+/// batch errors, while #284's internal source cap yields a successful item with
+/// `partial.reason="source_read_budget"` and preserves siblings.
+#[allow(clippy::too_many_arguments)]
+fn context_symbol_details_item_json(
+    searcher: &Searcher,
+    snapshot_id: &str,
+    symbol_id: i64,
+    location_limit: Option<usize>,
+    max_output_bytes: Option<usize>,
+    max_source_read_bytes: Option<usize>,
+    budget: &mut ContextWorkBudget,
+) -> Result<Value, SourceReadError> {
+    budget.check_deadline()?;
+    if symbol_id <= 0 {
+        return Err(SourceReadError::Api(ApiError::bad_request(format!(
+            "invalid symbol_id {symbol_id}: expected a positive decimal integer"
+        ))));
+    }
+    let options = SymbolDetailsOptions {
+        location_limit: location_limit.unwrap_or(DEFAULT_SYMBOL_DETAILS_LOCATION_LIMIT),
+        max_output_bytes: max_output_bytes.unwrap_or(DEFAULT_SYMBOL_DETAILS_OUTPUT_BYTES),
+        max_source_read_bytes: max_source_read_bytes
+            .map(|value| value as u64)
+            .unwrap_or(DEFAULT_SYMBOL_DETAILS_MAX_SOURCE_READ_BYTES),
+    };
+    let result = searcher.symbol_details_with_budget(
+        snapshot_id,
+        symbol_id,
+        options,
+        Some(budget as &mut dyn SearchReadBudget),
+    );
+    budget.check_deadline()?;
+    let details = match result {
+        Ok(details) => details,
+        Err(SymbolDetailsQueryError::Budget(SearchReadBudgetError::WorkLimit { used })) => {
+            return Err(SourceReadError::WorkLimit(used));
+        }
+        Err(SymbolDetailsQueryError::Budget(SearchReadBudgetError::DeadlineExceeded)) => {
+            return Err(SourceReadError::DeadlineExceeded);
+        }
+        Err(error) => return Err(SourceReadError::Api(symbol_details_api_error(error))),
+    };
+    Ok(symbol_details_json(&details))
 }
 
 /// Context `relationships` item (#128): bounded one-hop stored relationship
@@ -15859,6 +15951,442 @@ mod tests {
             json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "pin": "gen-a"}),
             json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "graph": {}}),
             json!({"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "o", "direction": "outgoing", "extra": 1}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn context_symbol_details_deadline_budget_scans_and_zero_source_paths() {
+        use xref_index::pipeline::{build_index, IndexOptions};
+        use xref_index::store::Store;
+
+        let content = "int loc_symbol(void) { return 1; }\n";
+        let file_len = content.len() as u64;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.c"), content).unwrap();
+        let idx = tempfile::tempdir().unwrap();
+        build_index(&IndexOptions::new(root.path(), idx.path())).unwrap();
+        let generation = std::fs::read_to_string(idx.path().join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let db = idx
+            .path()
+            .join("generations")
+            .join(&generation)
+            .join("index.sqlite");
+        let (symbol_id, invalid_id, no_stored_id) = {
+            let store = Store::open_rw(&db).unwrap();
+            let conn = store.conn();
+            let symbol_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM symbols WHERE name='loc_symbol' ORDER BY id LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let (file_id, start_byte, end_byte, line, col, end_line, end_col): (
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+            ) = conn
+                .query_row(
+                    "SELECT file_id,start_byte,end_byte,line,col,end_line,end_col
+                     FROM symbol_locations WHERE symbol_id=?1 ORDER BY id LIMIT 1",
+                    rusqlite::params![symbol_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            // Same-item duplicate location row in the same file: one line-index
+            // build/charge serves both rows.
+            conn.execute(
+                "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin,confidence)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'declaration','l1','heuristic')",
+                rusqlite::params![
+                    symbol_id,
+                    file_id,
+                    start_byte,
+                    end_byte,
+                    line,
+                    col,
+                    end_line,
+                    end_col
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence,is_local,internal_linkage)
+                 VALUES('scip','fixture::invalid_scan',NULL,'c','invalid_scan','function','fixture','heuristic',0,0)",
+                [],
+            )
+            .unwrap();
+            let invalid_id = conn.last_insert_rowid();
+            // Valid file ownership and byte range, but contradictory stored
+            // line/col: line-index scanning happens, then the candidate is
+            // invalid and skipped while actual scan bytes remain charged.
+            conn.execute(
+                "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin,confidence)
+                 VALUES(?1,?2,?3,?4,999,999,1000,1,'definition','fixture','exact')",
+                rusqlite::params![invalid_id, file_id, start_byte, end_byte],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence,is_local,internal_linkage)
+                 VALUES('l1','fixture::no_stored',NULL,'c','no_stored','function','tree-sitter','heuristic',0,0)",
+                [],
+            )
+            .unwrap();
+            let no_stored_id = conn.last_insert_rowid();
+            (symbol_id, invalid_id, no_stored_id)
+        };
+        let searcher = Searcher::open(Path::new(""), idx.path()).unwrap();
+        let pin = searcher.snapshot_id().to_string();
+        let future = Instant::now() + Duration::from_secs(60);
+
+        // Expired batch deadline skips before any query/read and charges zero.
+        let expired_request = V1ContextRequest {
+            snapshot_id: pin.clone(),
+            items: vec![ContextItem::SymbolDetails {
+                symbol_id,
+                location_limit: None,
+                max_output_bytes: None,
+                max_source_read_bytes: None,
+            }],
+        };
+        let Json(expired) = v1_context_in_with_deadline(
+            &searcher,
+            expired_request,
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap();
+        assert_eq!(expired["complete"], false, "{expired}");
+        assert_eq!(expired["limit_status"]["kind"], "deadline", "{expired}");
+        assert_eq!(expired["work"]["symbol_details_items_ok"], 0, "{expired}");
+        assert_eq!(expired["work"]["file_bytes_read"], 0, "{expired}");
+        assert_eq!(expired["work"]["items_processed"], 0, "{expired}");
+        assert_eq!(expired["work"]["skipped_items"], 1, "{expired}");
+        assert_eq!(
+            expired["items"][0]["error"]["code"], "batch_deadline_exceeded",
+            "{expired}"
+        );
+        let mut expired_budget =
+            ContextWorkBudget::with_deadline(Instant::now() - Duration::from_millis(1));
+        let err = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            symbol_id,
+            None,
+            None,
+            None,
+            &mut expired_budget,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SourceReadError::DeadlineExceeded));
+        assert_eq!(expired_budget.used, 0);
+
+        // Valid item scans the shared-line-index file once (duplicate row in
+        // the same item reuses it), charges actual file bytes, and matches GET.
+        let mut budget = ContextWorkBudget::with_deadline(future);
+        let data = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            symbol_id,
+            None,
+            None,
+            None,
+            &mut budget,
+        )
+        .unwrap();
+        let get_parity = symbol_details_json(
+            &searcher
+                .symbol_details(&pin, symbol_id, SymbolDetailsOptions::default())
+                .unwrap(),
+        );
+        assert_eq!(data, get_parity);
+        assert_eq!(data["locations"].as_array().unwrap().len(), 2, "{data}");
+        assert_eq!(data["work"]["line_indexes_built"], 1, "{data}");
+        assert_eq!(
+            data["work"]["line_index_bytes_scanned"].as_u64().unwrap(),
+            file_len,
+            "{data}"
+        );
+        assert_eq!(budget.used, file_len);
+
+        // Cross-item calls do not share line-index cache: the second item
+        // re-scans and charges the same file again.
+        let second = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            symbol_id,
+            None,
+            None,
+            None,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(second, get_parity);
+        assert_eq!(budget.used, 2 * file_len);
+
+        // Invalid candidate that actually built a line index still charges the
+        // real scan bytes; the item remains a successful partial result.
+        let mut invalid_budget = ContextWorkBudget::with_deadline(future);
+        let invalid = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            invalid_id,
+            None,
+            None,
+            None,
+            &mut invalid_budget,
+        )
+        .unwrap();
+        assert_eq!(invalid["locations_status"], "no_readable_location");
+        assert!(invalid["locations"].as_array().unwrap().is_empty());
+        assert_eq!(invalid["partial"]["reason"], "invalid_location_rows");
+        assert_eq!(invalid["work"]["line_indexes_built"], 1, "{invalid}");
+        assert_eq!(
+            invalid["work"]["line_index_bytes_scanned"]
+                .as_u64()
+                .unwrap(),
+            file_len,
+            "{invalid}"
+        );
+        assert_eq!(invalid_budget.used, file_len);
+
+        // Known no-stored and unknown paths do not scan/charge.
+        let mut zero_budget = ContextWorkBudget::with_deadline(future);
+        let no_stored = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            no_stored_id,
+            None,
+            None,
+            None,
+            &mut zero_budget,
+        )
+        .unwrap();
+        assert_eq!(no_stored["locations_status"], "no_stored_locations");
+        assert_eq!(zero_budget.used, 0);
+        let err = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            i64::MAX,
+            None,
+            None,
+            None,
+            &mut zero_budget,
+        )
+        .unwrap_err();
+        match err {
+            SourceReadError::Api(error) => {
+                assert_eq!(error.code, "not_found", "{error:?}");
+                assert_eq!(zero_budget.used, 0);
+            }
+            other => panic!("expected not_found, got {other:?}"),
+        }
+
+        // Legal signed i64 <=0 is item-local bad_request with no scan; illegal
+        // business option values are item-local bad_request and metadata fit
+        // failure keeps its GET error code. None read source.
+        for bad_symbol in [0i64, -1, i64::MIN] {
+            let mut budget = ContextWorkBudget::with_deadline(future);
+            let err = context_symbol_details_item_json(
+                &searcher,
+                &pin,
+                bad_symbol,
+                None,
+                None,
+                None,
+                &mut budget,
+            )
+            .unwrap_err();
+            match err {
+                SourceReadError::Api(error) => {
+                    assert_eq!(error.code, "bad_request");
+                    assert_eq!(budget.used, 0);
+                }
+                other => panic!("expected bad_request for {bad_symbol}, got {other:?}"),
+            }
+        }
+        for (location_limit, max_output, max_source, code) in [
+            (Some(0), None, None, "bad_request"),
+            (Some(101), None, None, "bad_request"),
+            (None, Some(0), None, "bad_request"),
+            (None, Some(262_145), None, "bad_request"),
+            (None, None, Some(0), "bad_request"),
+            (None, None, Some(67_108_865), "bad_request"),
+        ] {
+            let mut budget = ContextWorkBudget::with_deadline(future);
+            let err = context_symbol_details_item_json(
+                &searcher,
+                &pin,
+                symbol_id,
+                location_limit,
+                max_output,
+                max_source,
+                &mut budget,
+            )
+            .unwrap_err();
+            match err {
+                SourceReadError::Api(error) => {
+                    assert_eq!(error.code, code);
+                    assert_eq!(budget.used, 0);
+                }
+                other => panic!("expected {code}, got {other:?}"),
+            }
+        }
+        let mut meta_budget = ContextWorkBudget::with_deadline(future);
+        let err = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            no_stored_id,
+            None,
+            Some(1),
+            None,
+            &mut meta_budget,
+        )
+        .unwrap_err();
+        match err {
+            SourceReadError::Api(error) => {
+                assert_eq!(error.code, "symbol_details_output_byte_budget_too_small");
+                assert_eq!(meta_budget.used, 0);
+            }
+            other => panic!("expected output budget error, got {other:?}"),
+        }
+
+        // Internal item source cap yields a successful partial (not a batch
+        // error) and rejects before external batch admission/charging.
+        let mut partial_budget = ContextWorkBudget::with_deadline(future);
+        let partial = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            symbol_id,
+            None,
+            None,
+            Some(1),
+            &mut partial_budget,
+        )
+        .unwrap();
+        assert_eq!(partial["partial"]["reason"], "source_read_budget");
+        assert!(partial["locations"].as_array().unwrap().is_empty());
+        assert_eq!(partial_budget.used, 0);
+
+        // A 64 MiB item cap can never bypass the outer batch 8 MiB admission.
+        let mut exhausted_budget = ContextWorkBudget::with_deadline(future);
+        exhausted_budget.used = MAX_CONTEXT_WORK_FILE_BYTES - 1;
+        let err = context_symbol_details_item_json(
+            &searcher,
+            &pin,
+            symbol_id,
+            None,
+            None,
+            Some(MAX_SYMBOL_DETAILS_MAX_SOURCE_READ_BYTES as usize),
+            &mut exhausted_budget,
+        )
+        .unwrap_err();
+        match err {
+            SourceReadError::WorkLimit(used) => {
+                assert_eq!(used, MAX_CONTEXT_WORK_FILE_BYTES - 1);
+                assert_eq!(exhausted_budget.used, MAX_CONTEXT_WORK_FILE_BYTES - 1);
+            }
+            other => panic!("expected WorkLimit, got {other:?}"),
+        }
+
+        // Structural request parsing: omitted options -> None; wire range
+        // values including >2^53 and semantically out-of-range business values
+        // parse so HTTP can return item-local errors; null/negative/float/
+        // string/unknown fields/pin/root/cursor are request-level parse errors.
+        let parse = |item: Value| -> Result<V1ContextRequest, serde_json::Error> {
+            serde_json::from_value(json!({
+                "snapshot_id": "gen-a",
+                "items": [item]
+            }))
+        };
+        let ok = parse(json!({
+            "kind": "symbol_details",
+            "symbol_id": 9_007_199_254_740_995i64,
+            "location_limit": 0,
+            "max_output_bytes": 18446744073709551615u64,
+            "max_source_read_bytes": 18446744073709551615u64
+        }))
+        .unwrap();
+        match &ok.items[0] {
+            ContextItem::SymbolDetails {
+                symbol_id,
+                location_limit,
+                max_output_bytes,
+                max_source_read_bytes,
+            } => {
+                assert_eq!(*symbol_id, 9_007_199_254_740_995i64);
+                assert_eq!(*location_limit, Some(0));
+                assert_eq!(*max_output_bytes, Some(usize::MAX));
+                assert_eq!(*max_source_read_bytes, Some(usize::MAX));
+            }
+            _ => panic!("unexpected item"),
+        }
+        let omitted = parse(json!({"kind": "symbol_details", "symbol_id": 1})).unwrap();
+        match &omitted.items[0] {
+            ContextItem::SymbolDetails {
+                location_limit,
+                max_output_bytes,
+                max_source_read_bytes,
+                ..
+            } => {
+                assert_eq!(*location_limit, None);
+                assert_eq!(*max_output_bytes, None);
+                assert_eq!(*max_source_read_bytes, None);
+            }
+            _ => panic!("unexpected item"),
+        }
+        let huge = serde_json::from_str::<Value>("18446744073709551616").unwrap();
+        for field in [
+            "location_limit",
+            "max_output_bytes",
+            "max_source_read_bytes",
+        ] {
+            for bad in [
+                json!(null),
+                json!(-1),
+                json!(1.5),
+                json!("1"),
+                json!(true),
+                json!([1]),
+                json!({"v": 1}),
+                huge.clone(),
+            ] {
+                let mut item = json!({"kind": "symbol_details", "symbol_id": 1});
+                item[field] = bad.clone();
+                assert!(parse(item).is_err(), "{field}={bad}");
+            }
+        }
+        for bad in [
+            json!({"kind": "symbol_details"}),
+            json!({"kind": "symbol_details", "symbol_id": null}),
+            json!({"kind": "symbol_details", "symbol_id": 1.0}),
+            json!({"kind": "symbol_details", "symbol_id": "1"}),
+            json!({"kind": "symbol_details", "symbol_id": true}),
+            json!({"kind": "symbol_details", "symbol_id": 9223372036854775808u64}),
+            json!({"kind": "symbol_details", "symbol_id": 1, "snapshot_id": "gen-a"}),
+            json!({"kind": "symbol_details", "symbol_id": 1, "root": "/tmp"}),
+            json!({"kind": "symbol_details", "symbol_id": 1, "cursor": "x"}),
+            json!({"kind": "symbol_details", "symbol_id": 1, "pin": "gen-a"}),
+            json!({"kind": "symbol_details", "symbol_id": 1, "path": "a.c"}),
+            json!({"kind": "symbol_details", "symbol_id": 1, "extra": 1}),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }

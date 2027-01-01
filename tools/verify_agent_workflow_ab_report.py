@@ -470,14 +470,16 @@ CONTEXT_WORK_FIELDS_LEGACY = {
     "file_items_ok", "xref_items_ok", "refs_items_ok", "relationships_items_ok",
     "search_items_ok", "symbol_location_items_ok", "file_bytes_read", "budget",
 }
-CONTEXT_WORK_FIELDS = CONTEXT_WORK_FIELDS_LEGACY | {"relationship_neighborhood_items_ok"}
+CONTEXT_WORK_FIELDS_NEIGHBORHOOD = CONTEXT_WORK_FIELDS_LEGACY | {"relationship_neighborhood_items_ok"}
+CONTEXT_WORK_FIELDS = CONTEXT_WORK_FIELDS_NEIGHBORHOOD | {"symbol_details_items_ok"}
 CONTEXT_BUDGET = {"items": 16, "request_bytes": 262144, "response_bytes": 2097152, "work_file_bytes": 8388608, "deadline_ms": 5000}
-CONTEXT_KINDS = ("file", "xref", "refs", "relationships", "search", "symbol_location", "relationship_neighborhood")
+CONTEXT_KINDS = ("file", "xref", "refs", "relationships", "search", "symbol_location", "relationship_neighborhood", "symbol_details")
 CONTEXT_LIMIT_CONSTANTS = {"deadline": 5000, "request_work_bytes": 8388608, "response_bytes": 2097152}
 CONTEXT_ITEM_ERROR_CODES = {
     "bad_request", "not_found", "internal", "busy", "snapshot_mismatch",
     "relationship_origin_index_missing", "refs_exact_path_unavailable",
-    "symbol_location_limit_exceeded", "response_too_large", "request_too_large",
+    "symbol_location_limit_exceeded", "symbol_details_output_byte_budget_too_small",
+    "response_too_large", "request_too_large",
     "batch_limit_exceeded", "batch_deadline_exceeded",
 }
 CONTEXT_NO_LIMIT_STATUS = {"hit": False, "kind": None, "limit": None, "used": None}
@@ -595,7 +597,7 @@ def _validate_context_batch_envelope(parsed: Any, expected_kinds: list[str], pin
                     f"context items[{index}] error wrapper invalid")
             _validate_context_item_error(item.get("error"), f"context items[{index}]")
     work = parsed.get("work")
-    require(isinstance(work, dict) and set(work) in (CONTEXT_WORK_FIELDS_LEGACY, CONTEXT_WORK_FIELDS),
+    require(isinstance(work, dict) and set(work) in (CONTEXT_WORK_FIELDS_LEGACY, CONTEXT_WORK_FIELDS_NEIGHBORHOOD, CONTEXT_WORK_FIELDS),
             "context_batch_invalid", "context work object fields differ from closed contract")
     require(work.get("budget") == CONTEXT_BUDGET, "context_batch_invalid",
             "context work.budget differs from fixed contract constants", work.get("budget"))
@@ -604,12 +606,11 @@ def _validate_context_batch_envelope(parsed: Any, expected_kinds: list[str], pin
                 "file_items_ok", "xref_items_ok", "refs_items_ok", "relationships_items_ok",
                 "search_items_ok", "symbol_location_items_ok"):
         counts[key] = _ctx_int(work.get(key), f"work.{key}", 0, 16)
-    if "relationship_neighborhood_items_ok" in work:
-        counts["relationship_neighborhood_items_ok"] = _ctx_int(
-            work.get("relationship_neighborhood_items_ok"),
-            "work.relationship_neighborhood_items_ok", 0, 16)
-    else:
-        counts["relationship_neighborhood_items_ok"] = 0
+    for additive in ("relationship_neighborhood_items_ok", "symbol_details_items_ok"):
+        if additive in work:
+            counts[additive] = _ctx_int(work.get(additive), f"work.{additive}", 0, 16)
+        else:
+            counts[additive] = 0
     _ctx_int(work.get("file_bytes_read"), "work.file_bytes_read", 0, 8388608)
     require(counts["items_requested"] == len(items), "context_batch_invalid", "work.items_requested must equal len(items)")
     require(counts["successful_items"] + counts["failed_items"] + counts["skipped_items"] == counts["items_requested"],
@@ -621,6 +622,7 @@ def _validate_context_batch_envelope(parsed: Any, expected_kinds: list[str], pin
         ("relationships_items_ok", "relationships"), ("search_items_ok", "search"),
         ("symbol_location_items_ok", "symbol_location"),
         ("relationship_neighborhood_items_ok", "relationship_neighborhood"),
+        ("symbol_details_items_ok", "symbol_details"),
     ):
         require(counts[key] == kind_ok[kind], "context_batch_invalid",
                 f"work.{key} must equal successful items of kind {kind}",

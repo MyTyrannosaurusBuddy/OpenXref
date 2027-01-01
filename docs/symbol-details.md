@@ -271,7 +271,9 @@ Searcher pin 调用、`SymbolDetails` 完整字段序列化与 typed error 映�
   `/api/v1/symbols/details` endpoint（#286 仅新增 endpoint 无新 feature/limit；
   当前默认 35/33/76，可选 mount 路由同时启用最多 38/36/76），不暴露 roots/mappings。不扩展
   retained/activation、不自动切换代、不读工作树/CURRENT，无 CLI/Web/MCP/
-  context、导入、索引格式/schema migration、graph/call 推断或部署变更。
+  context（#307 后仅新增 HTTP POST /api/v1/context `symbol_details` item，
+  见文末；MCP/Web 不变）、导入、索引格式/schema migration、graph/call
+  推断或部署变更。
 - **测试与验证**：新增 `crates/xref-server/tests/symbol_details.rs`（真实
   Git 固定 A/B commits `f6fef6912b21729f6dd0eef1e84066bfbd2e7c9f` /
   `a1a873174c3b96e3cf8b9ac68e19f35183d4e3e1` + L1/SCIP 两 origins +
@@ -286,9 +288,9 @@ Searcher pin 调用、`SymbolDetails` 完整字段序列化与 typed error 映�
   复现命令见 `docs/api-v1.md` §8.5.1；本机 Windows 实跑与 Linux/macOS CI
   覆盖三平台。限制：仅固定快照单符号有界详情 HTTP/default 只读；不返回
   未持久化文档/推断图/调用，不做 origin filter/cursor/session/自动分页/
-  跨代 fallback/retained/CLI/Web/MCP/context，partial 结果不代表完整定义/
-  声明集合；fixture 为公开临时 Git+SCIP 夹具与合成注入边界，不含私有路径
-  或生产语料。
+  跨代 fallback/retained/CLI/Web/MCP/context（#307 后仅新增 HTTP context
+  item），partial 结果不代表完整定义/声明集合；fixture 为公开临时 Git+SCIP
+  夹具与合成注入边界，不含私有路径或生产语料。
 
 ## 测试与实跑
 
@@ -370,8 +372,9 @@ Git 仓库创建/提交 + 现有 L1/SCIP index/import 路径，不依赖 Git bla
 - 库层切片 `xref-index` 语义不变；#286 仅在 `xref-server` 接通默认只读
   HTTP sibling `GET /api/v1/symbols/details`（不改 #104/#105、库层 SQL/
   投影或 CLI/Web/MCP/context/retained/`INDEX_FORMAT`/图数据库/授权/导入
-  重构），不保存未持久化的 documentation/签名/推断调用，不改 #278/#279/
-  #280/#281/#282/#283/#284 行为。
+  重构；#307 后仅新增 HTTP context item 薄消费者），不保存未持久化的
+  documentation/签名/推断调用，不改 #278/#279/#280/#281/#282/#283/#284
+  行为。
 - 本切片无 origin filter（逐条列所有已存 origin 的真实 location 行并标
   origin）；无 cursor/session/自动续页，结果只是 bounded deterministic list，
   不称完整所有 locations。优先单 location API `symbol_location_by_id` 保持
@@ -424,3 +427,49 @@ work/options，并绑定请求生命周期避免迟到响应覆盖。仅 Web 读
 测试，不改 API/索引/授权/MCP/graph。详见 `docs/web-symbol-details.md`；
 hermetic `web/tests/web-symbol-details.spec.ts` 与真实 Git/SCIP 两 origins
 `web/tests/web-symbol-details-real.e2e.ts` 覆盖。
+
+## HTTP context batch item（#307，`POST /api/v1/context` `symbol_details`）
+
+#307 仅扩展既有 HTTP `POST /api/v1/context`，新增第八种闭集 item
+`symbol_details`；MCP `openxref_context` 仍 27 工具/七分支、Web/retained/
+独立 GET `/api/v1/symbols/details`、权限/索引/capabilities 均不变。字段只有
+required `kind="symbol_details"` + exact signed i64 JSON integer `symbol_id`
+（wire 范围全有符号 i64，`>2^53` 不浮点舍入；缺失/非整数/`1.0`/指数/超 i64/
+字符串/bool/null/数组/对象/错型请求级 400 无 item work；合法 i64 `<=0` 为
+item-local 400 `bad_request` 保留 sibling），以及 optional omitted-only 严格
+JSON 无符号整数 `location_limit`（1..=100 默认 20）、`max_output_bytes`
+（1..=262144 默认 262144）、`max_source_read_bytes`（1..=67108864 默认
+8388608）；显式 null/负数/浮点/`1.0`/指数/字符串/bool/数组/对象/超 usize/
+未知字段（含 item 级 pin/`snapshot_id`/`root`/`path`/`origin`/`cursor`）
+请求级 400，合法 wire 越业务界限/item `symbol_id<=0` 为 item-local
+`bad_request` 不 clamp。继承 batch 顶层 exact pin（错 pin 批级 409
+`snapshot_mismatch` 优先，无 CURRENT fallback），复用
+`Searcher::symbol_details_with_budget` 与 #286 闭集 24 字段 JSON 投影；成功
+`data` 与同 pin 同 options 的直接 GET 逐字段一致（含 metadata/null、raw
+locations/UTF-8 byte 列、status/partial/work、compact core `output_bytes`），
+unknown id 为 item-local 404 `not_found`，metadata 超过 `max_output_bytes`
+为 item-local 500 `symbol_details_output_byte_budget_too_small`（不截断），
+其他 #286 错误映射保持 item-local 并保留 sibling。
+
+共享 source work：item 内层 `max_source_read_bytes` 先检查，耗尽返回成功 item
+且 `partial.reason="source_read_budget"`（不吞 sibling）；外层 batch 8 MiB
+`ContextWorkBudget` 通过同一 `SearchReadBudget` hook 在实际 pinned content
+新建 line-index 扫描前准入、扫描后按真实字节计入 `work.file_bytes_read`。
+同 item 同文件 cache hit 不重复读/计费，跨 item 各自重扫计费；已扫描后才
+invalid 并最终 `no_readable_location` 的候选仍计实际字节；unknown/
+no stored/metadata 过早拒绝为 0 字节。大 item cap（如 64 MiB）不能绕过外层
+8 MiB：外层 admission 拒绝返回 typed
+`batch_limit_exceeded(request_work_bytes)` 无 data、后续 skipped，保留此前
+合法 sibling；外层 deadline 同样保持独立 typed `batch_deadline_exceeded`。
+完整 `data` 进入共享 2 MiB 响应预算。新增 additive
+`work.symbol_details_items_ok` 对所有 HTTP 200 context 响应出现；宽容客户端
+可忽略，严格旧闭集 `context-response.schema.json` 消费者须同步新版 schema，
+旧 MCP/archive 响应缺该字段仍可由既有 MCP 薄适配对旧 kind 请求透传。测试见
+`crates/xref-server/tests/symbol_details.rs`
+（`symbol_details_context_batch_real_git_scip_shared_work_and_parity`、
+`symbol_details_context_batch_response_cap_typed_error_and_skipped`、
+`symbol_details_context_large_item_cap_cannot_bypass_batch_8m_boundary`）、
+`crates/xref-server/src/lib.rs` 单测
+`context_symbol_details_deadline_budget_scans_and_zero_source_paths`、
+`tools/test_api_v1_schema.py` 真实 TCP/ schema 用例及
+`tools/test_bench_agent_workflow_ab.py` 报告验证回归。

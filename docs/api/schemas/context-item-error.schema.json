@@ -19,6 +19,7 @@
         "relationship_origin_index_missing",
         "refs_exact_path_unavailable",
         "symbol_location_limit_exceeded",
+        "symbol_details_output_byte_budget_too_small",
         "response_too_large",
         "request_too_large",
         "batch_limit_exceeded",
