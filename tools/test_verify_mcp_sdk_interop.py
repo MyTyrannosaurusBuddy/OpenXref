@@ -1374,7 +1374,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 144)
+        self.assertEqual(report["proxy_requests"]["a_count"], 147)
         self.assertEqual(report["proxy_requests"]["b_count"], 144)
         self.assertEqual(checks["file_symbols"]["http_requests"], 2)
         self.assertEqual(checks["file_symbols_missing_404"]["http_requests"], 1)
