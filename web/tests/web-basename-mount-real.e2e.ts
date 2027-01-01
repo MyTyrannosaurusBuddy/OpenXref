@@ -1807,5 +1807,44 @@ test.describe.serial('real Git/TCP/Chromium Web exact-basename explicit mount se
     expect(sent.at(-1)!.url.searchParams.get('mount')).toBe(MOUNT_NESTED)
     expect(sent.at(-1)!.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
     expect(sent.at(-1)!.url.searchParams.get('basename')).toBe('shared.c')
+
+    // Missing exact pin must stay fail-closed through an explicit mount
+    // replacement: only the literal mount changes, snapshot_id is not
+    // synthesized, the unresolved prompt remains, reload preserves the
+    // missing pin intent, and Enter/submit sends zero basename requests.
+    const beforeMissingPin = sent.length
+    await page.goto(
+      `${serverB!.url}/?mode=basename&mount=${encodeURIComponent(MOUNT_PARENT)}`,
+    )
+    const missingPinPrompt = page.locator('.basename-mount-unavailable')
+    await expect(missingPinPrompt).toBeVisible()
+    await expect(missingPinPrompt).toContainText('snapshot_id')
+    await expect(page.locator('#search-mount')).toBeVisible()
+    await page.locator('#search-mount').selectOption(MOUNT_OTHER)
+    await expect(missingPinPrompt).toBeVisible()
+    await expect(missingPinPrompt).toContainText('snapshot_id')
+    await page.waitForTimeout(120)
+    expect(recordsOf(records, '/api/v1/files/basename')).toHaveLength(
+      beforeMissingPin,
+    )
+    replaced = new URL(page.url())
+    expect(replaced.searchParams.get('mode')).toBe('basename')
+    expect(replaced.searchParams.get('mount')).toBe(MOUNT_OTHER)
+    expect(replaced.searchParams.has('snapshot_id')).toBe(false)
+    expect(replaced.searchParams.has('q')).toBe(false)
+    await page.reload()
+    await expect(page.locator('.basename-mount-unavailable')).toBeVisible()
+    await expect(page.locator('.basename-mount-unavailable')).toContainText(
+      'snapshot_id',
+    )
+    expect(new URL(page.url()).searchParams.get('mount')).toBe(MOUNT_OTHER)
+    expect(new URL(page.url()).searchParams.has('snapshot_id')).toBe(false)
+    await page.locator('#search').fill('shared.c')
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(120)
+    expect(recordsOf(records, '/api/v1/files/basename')).toHaveLength(
+      beforeMissingPin,
+    )
+    await expect(page.locator('.basename-hit')).toHaveCount(0)
   })
 })

@@ -5075,12 +5075,14 @@ function userSelectBasenameMount(next: string | null) {
     // mount + exact pin, never leave the old URL to resurrect on reload and
     // never clear an unresolved prompt into an unscoped welcome. No basename
     // request is sent before the user submits a query.
+    // An existing pending/unresolved literal intent owns its exact pin status,
+    // including an explicit missing pin (null): never synthesize the loaded
+    // snapshot id for a URL that omitted snapshot_id. Only a verified scoped
+    // URL without an active intent reads its literal snapshot_id parameter.
     const requestedPin =
-      pendingBefore?.pin ??
-      unresolvedBefore?.pin ??
-      (currentParams.get('snapshot_id') || null) ??
-      viewPinnedSnapshotId ??
-      (snapshotId || null)
+      pendingBefore !== null || unresolvedBefore !== null
+        ? (pendingBefore?.pin ?? unresolvedBefore?.pin ?? null)
+        : currentParams.get('snapshot_id') || null
     const replacementUrlState: UrlState = {
       mode: 'basename',
       mount: next,
@@ -5109,9 +5111,10 @@ function userSelectBasenameMount(next: string | null) {
       return
     }
     // Exact pin is still missing or unavailable: keep the new literal mount and
-    // existing exact pin intent in the URL/reason and keep the explicit
-    // unresolved state rather than silently degrading to unscoped.
-    if (requestedPin !== null) recordState(replacementUrlState, 'push')
+    // existing exact pin intent (including absence of snapshot_id) in the
+    // URL/reason and keep the explicit unresolved state rather than silently
+    // synthesizing the loaded snapshot or degrading to unscoped.
+    recordState(replacementUrlState, 'push')
     showBasenameMountScopeUnavailable({
       q: '',
       mount: next,

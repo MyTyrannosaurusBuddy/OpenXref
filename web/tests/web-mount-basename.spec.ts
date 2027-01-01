@@ -1829,4 +1829,35 @@ test('empty-query scoped URL replacement atomically records new literal mount + 
   expect(sent.at(-1)!.searchParams.get('mount')).toBe('a/tools')
   expect(sent.at(-1)!.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
   expect(sent.at(-1)!.searchParams.get('basename')).toBe('needle.c')
+
+  // 3) Missing exact pin must stay fail-closed: selecting a captured mount on
+  // an empty-query URL without snapshot_id updates only the literal mount and
+  // preserves the missing-pin unresolved prompt; never synthesize the loaded
+  // snapshot id or send a scoped/unscoped basename request.
+  const beforeMissingPin = basenameRequests(requests).length
+  await page.goto('./?mode=basename&mount=a')
+  const missingPinPrompt = page.locator('.basename-mount-unavailable')
+  await expect(missingPinPrompt).toBeVisible()
+  await expect(missingPinPrompt).toContainText('snapshot_id')
+  await expect(page.locator('#search-mount')).toBeVisible()
+  await page.locator('#search-mount').selectOption('b')
+  await expect(missingPinPrompt).toBeVisible()
+  await expect(missingPinPrompt).toContainText('snapshot_id')
+  await page.waitForTimeout(100)
+  expect(basenameRequests(requests)).toHaveLength(beforeMissingPin)
+  replaced = new URL(page.url())
+  expect(replaced.searchParams.get('mode')).toBe('basename')
+  expect(replaced.searchParams.get('mount')).toBe('b')
+  expect(replaced.searchParams.has('snapshot_id')).toBe(false)
+  expect(replaced.searchParams.has('q')).toBe(false)
+  await page.reload()
+  await expect(page.locator('.basename-mount-unavailable')).toBeVisible()
+  await expect(page.locator('.basename-mount-unavailable')).toContainText('snapshot_id')
+  expect(new URL(page.url()).searchParams.get('mount')).toBe('b')
+  expect(new URL(page.url()).searchParams.has('snapshot_id')).toBe(false)
+  await page.locator('#search').fill('needle.c')
+  await page.locator('#search').press('Enter')
+  await page.waitForTimeout(100)
+  expect(basenameRequests(requests)).toHaveLength(beforeMissingPin)
+  await expect(page.locator('.basename-hit')).toHaveCount(0)
 })
