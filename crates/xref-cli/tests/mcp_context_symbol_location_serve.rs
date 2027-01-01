@@ -809,6 +809,22 @@ impl McpClient {
         }
     }
 
+    fn send_raw_expect_response(&mut self, line: &str) {
+        self.expected_responses += 1;
+        let stdin = self.stdin.as_mut().expect("mcp stdin open");
+        writeln!(stdin, "{line}").expect("write MCP request");
+        stdin.flush().expect("flush MCP request");
+    }
+
+    fn read_line(&mut self) -> String {
+        let line = self
+            .rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for MCP stdout response");
+        self.seen.push(line.clone());
+        line
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
@@ -1228,8 +1244,8 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
     assert!(proxy_a.take_requests().is_empty());
     assert!(proxy_b.take_requests().is_empty());
 
-    // 27-tool discovery remains unchanged; openxref_context declares seven local
-    // item branches including the sixth symbol_location and seventh relationship_neighborhood branches.
+    // 27-tool discovery remains unchanged; openxref_context declares eight local
+    // item branches including symbol_location, relationship_neighborhood and symbol_details.
     let listed = client_b.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 27);
@@ -1240,7 +1256,7 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
     let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(branches.len(), 7);
+    assert_eq!(branches.len(), 8);
     let kinds: Vec<&str> = branches
         .iter()
         .map(|branch| branch["properties"]["kind"]["const"].as_str().unwrap())
@@ -1254,7 +1270,8 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
             "relationships",
             "search",
             "symbol_location",
-            "relationship_neighborhood"
+            "relationship_neighborhood",
+            "symbol_details"
         ]
     );
     let branch = &branches[5];
@@ -2204,6 +2221,613 @@ fn mcp_context_symbol_location_large_file_10_repeats_shared_file_and_search_budg
         assert_eq!(early_response["items"][index]["error"]["retryable"], false);
         assert!(early_response["items"][index].get("data").is_none());
     }
+
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(server);
+}
+
+fn details_uri(snapshot_id: &str, symbol_id: i64, extra: &str) -> String {
+    format!(
+        "/api/v1/symbols/details?snapshot_id={}&symbol_id={}{extra}",
+        query_encode(snapshot_id),
+        symbol_id
+    )
+}
+
+#[test]
+fn mcp_context_symbol_details_real_git_scip_ab_parity_errors_cursor_and_pins() {
+    let fx = Fixture::new();
+    let high_odd_id: i64 = 9_007_199_254_740_993;
+    let invalid_scan_id: i64 = {
+        let conn = Connection::open(db_path(&fx.index, &fx.gen_b)).unwrap();
+        conn.execute(
+            "INSERT INTO symbols(id,scheme,key,raw_symbol,lang,name,kind,container,signature,params,scope,origin,confidence,is_local,internal_linkage)
+             VALUES(?1,'scip','fixture::high_odd',NULL,'c','high_odd','function',NULL,NULL,NULL,NULL,'fixture','heuristic',0,0)",
+            params![high_odd_id],
+        )
+        .unwrap();
+        // Same-file duplicate plus cross-file raw location for the real odd high ID.
+        for (role, origin) in [
+            ("definition", "high-origin-a"),
+            ("declaration", "high-origin-b"),
+        ] {
+            conn.execute(
+                "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin)
+                 SELECT ?1,file_id,start_byte,end_byte,line,col,end_line,end_col,?3,?4
+                 FROM symbol_locations WHERE symbol_id=?2 ORDER BY id LIMIT 1",
+                params![high_odd_id, fx.gen_symbol_id, role, origin],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin)
+             SELECT ?1,file_id,start_byte,end_byte,line,col,end_line,end_col,'declaration','high-many'
+             FROM symbol_locations WHERE symbol_id=?2 ORDER BY id LIMIT 1",
+            params![high_odd_id, fx.many_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols(scheme,key,raw_symbol,lang,name,kind,origin,confidence,is_local,internal_linkage)
+             VALUES('scip','fixture::invalid_scan',NULL,'c','invalid_scan','function','fixture','heuristic',0,0)",
+            [],
+        )
+        .unwrap();
+        let invalid_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin)
+             SELECT ?1,file_id,start_byte,end_byte,line+100,col,end_line+100,end_col,'definition','invalid-scan'
+             FROM symbol_locations WHERE symbol_id=?2 ORDER BY id LIMIT 1",
+            params![invalid_id, fx.gen_symbol_id],
+        )
+        .unwrap();
+        invalid_id
+    };
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port_a = free_port();
+    let server_a = start_server(binary, &fx.repo, &fx.index_a, port_a);
+    assert_eq!(snapshot_of(port_a), fx.gen_a);
+    let port_b = free_port();
+    let server_b = start_server(binary, &fx.repo, &fx.index, port_b);
+    assert_eq!(snapshot_of(port_b), fx.gen_b);
+    let proxy_a = RecordingProxy::start(port_a);
+    let proxy_b = RecordingProxy::start(port_b);
+    let mut client_a = McpClient::start(binary, &proxy_a.url());
+    let mut client_b = McpClient::start(binary, &proxy_b.url());
+    client_a.init("mcp-context-symbol-details-a");
+    client_b.init("mcp-context-symbol-details-b");
+    assert!(proxy_a.take_requests().is_empty());
+    assert!(proxy_b.take_requests().is_empty());
+
+    // 27-tool discovery order/tail pin unchanged; openxref_context declares 8 branches.
+    let listed = client_b.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 27);
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &tool_names[tool_names.len() - 3..],
+        &[
+            "openxref_mount_file_diff",
+            "openxref_mount_file_history",
+            "openxref_mount_file_blame"
+        ]
+    );
+    let context_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_context")
+        .unwrap();
+    let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(branches.len(), 8);
+    let details_branch = branches
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "symbol_details")
+        .unwrap();
+    assert_eq!(details_branch["additionalProperties"], false);
+    assert_eq!(details_branch["required"], json!(["kind", "symbol_id"]));
+    assert_eq!(
+        details_branch["properties"]["location_limit"]["default"],
+        20
+    );
+    assert_eq!(
+        details_branch["properties"]["max_output_bytes"]["default"],
+        262144
+    );
+    assert_eq!(
+        details_branch["properties"]["max_source_read_bytes"]["default"],
+        8388608
+    );
+
+    let direct_details = |port: u16, gen: &str, id: i64, extra: &str| {
+        let (status, body) = http_get(port, &details_uri(gen, id, extra));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let gen_a_get = direct_details(port_a, &fx.gen_a, fx.gen_symbol_id, "");
+    let gen_b_get = direct_details(port_b, &fx.gen_b, fx.gen_symbol_id, "");
+    let high_default = direct_details(port_b, &fx.gen_b, high_odd_id, "");
+    let high_limit2 = direct_details(port_b, &fx.gen_b, high_odd_id, "&location_limit=2");
+    let high_limit3 = direct_details(port_b, &fx.gen_b, high_odd_id, "&location_limit=3");
+    let external_get = direct_details(port_b, &fx.gen_b, fx.external_id, "");
+    let invalid_get = direct_details(port_b, &fx.gen_b, invalid_scan_id, "");
+    assert_eq!(high_default["locations"].as_array().unwrap().len(), 3);
+    assert_eq!(high_default["locations_status"], "located");
+    assert!(high_default["raw_symbol"].is_null());
+    assert!(high_default["container"].is_null());
+    assert!(high_default["signature"].is_null());
+    assert_eq!(high_limit2["partial"]["reason"], "location_limit");
+    assert!(high_limit3["partial"].is_null());
+    assert_eq!(external_get["locations_status"], "no_stored_locations");
+    assert_eq!(invalid_get["locations_status"], "no_readable_location");
+    assert_eq!(invalid_get["partial"]["reason"], "invalid_location_rows");
+    assert!(
+        invalid_get["work"]["line_index_bytes_scanned"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // A/B fixed pin parity for same bare ID; B-only injected odd ID is not found on A.
+    let a_args = json!({
+        "snapshot_id": fx.gen_a,
+        "items": [
+            {"kind": "symbol_details", "symbol_id": fx.gen_symbol_id},
+            {"kind": "symbol_details", "symbol_id": high_odd_id}
+        ]
+    });
+    let a_batch =
+        assert_context_success_parity(&mut client_a, &proxy_a, port_a, &fx.gen_a, &a_args);
+    assert_eq!(a_batch["response"]["items"][0]["data"], gen_a_get);
+    assert_eq!(a_batch["response"]["items"][1]["ok"], false);
+    assert_eq!(
+        a_batch["response"]["items"][1]["error"]["code"],
+        "not_found"
+    );
+    let b_gen_args = json!({
+        "snapshot_id": fx.gen_b,
+        "items": [{"kind": "symbol_details", "symbol_id": fx.gen_symbol_id}]
+    });
+    let b_gen =
+        assert_context_success_parity(&mut client_b, &proxy_b, port_b, &fx.gen_b, &b_gen_args);
+    assert_eq!(b_gen["response"]["items"][0]["data"], gen_b_get);
+    assert_ne!(
+        gen_a_get["locations"][0]["start_byte"],
+        gen_b_get["locations"][0]["start_byte"]
+    );
+
+    // Mixed real batch: GET field parity, K/K+1, metadata/null, compact bytes
+    // error, unknown/no-stored/no-readable, semantic item-local errors and real shared work.
+    let mixed_items = vec![
+        json!({"kind": "file", "path": "src/demo.c", "start_line": 0, "end_line": 1}),
+        json!({"kind": "symbol_details", "symbol_id": fx.gen_symbol_id}),
+        json!({"kind": "symbol_details", "symbol_id": high_odd_id}),
+        json!({"kind": "symbol_details", "symbol_id": high_odd_id, "location_limit": 2}),
+        json!({"kind": "symbol_details", "symbol_id": high_odd_id, "location_limit": 3}),
+        json!({"kind": "symbol_details", "symbol_id": high_odd_id, "max_output_bytes": 1}),
+        json!({"kind": "symbol_details", "symbol_id": fx.external_id}),
+        json!({"kind": "symbol_details", "symbol_id": invalid_scan_id}),
+        json!({"kind": "symbol_details", "symbol_id": 9_007_199_254_740_992i64}),
+        json!({"kind": "symbol_details", "symbol_id": 0}),
+        json!({"kind": "symbol_details", "symbol_id": -1}),
+        json!({"kind": "symbol_details", "symbol_id": i64::MIN}),
+        json!({"kind": "symbol_details", "symbol_id": high_odd_id, "location_limit": 0}),
+        json!({"kind": "symbol_details", "symbol_id": high_odd_id, "max_output_bytes": 262145}),
+        json!({"kind": "symbol_details", "symbol_id": high_odd_id, "max_source_read_bytes": 67108865}),
+    ];
+    let mixed_args = json!({"snapshot_id": fx.gen_b, "items": mixed_items});
+    let mixed =
+        assert_context_success_parity(&mut client_b, &proxy_b, port_b, &fx.gen_b, &mixed_args);
+    let response = &mixed["response"];
+    let out = response["items"].as_array().unwrap();
+    assert_eq!(out.len(), 15);
+    assert_eq!(out[0]["ok"], true);
+    assert_eq!(out[1]["data"], gen_b_get);
+    assert_eq!(out[2]["data"], high_default);
+    assert_eq!(out[3]["data"], high_limit2);
+    assert_eq!(out[4]["data"], high_limit3);
+    assert_eq!(out[5]["ok"], false);
+    assert_eq!(
+        out[5]["error"]["code"],
+        "symbol_details_output_byte_budget_too_small"
+    );
+    assert!(out[5].get("data").is_none());
+    assert_eq!(out[6]["data"], external_get);
+    assert_eq!(out[7]["data"], invalid_get);
+    assert_eq!(out[8]["ok"], false);
+    assert_eq!(out[8]["error"]["code"], "not_found");
+    for index in [9usize, 10, 11, 12, 13, 14] {
+        assert_eq!(out[index]["ok"], false, "{}", out[index]);
+        assert_eq!(out[index]["error"]["code"], "bad_request", "{}", out[index]);
+        assert!(out[index].get("data").is_none());
+    }
+    assert_eq!(response["work"]["symbol_details_items_ok"], 6);
+    assert_eq!(response["work"]["file_items_ok"], 1);
+    let mut expected_bytes = DEMO_B.len() as u64;
+    for index in [1usize, 2, 3, 4, 6, 7] {
+        expected_bytes += out[index]["data"]["work"]["line_index_bytes_scanned"]
+            .as_u64()
+            .unwrap();
+    }
+    assert_eq!(response["work"]["file_bytes_read"], expected_bytes);
+    assert_eq!(
+        response["response_bytes"].as_u64().unwrap() as usize,
+        serde_json::to_vec(response).unwrap().len()
+    );
+
+    // Real exact_path refs v2 cursor continuation mixed with symbol_details
+    // siblings; cursor and omitted options forwarded unchanged.
+    let page1_args = json!({
+        "snapshot_id": fx.gen_b,
+        "items": [
+            {"kind": "refs", "symbol_id": fx.many_id, "exact_path": "src/many.c", "limit": 1},
+            {"kind": "symbol_details", "symbol_id": high_odd_id}
+        ]
+    });
+    let page1 =
+        assert_context_success_parity(&mut client_b, &proxy_b, port_b, &fx.gen_b, &page1_args);
+    let page1_out = page1["response"]["items"].as_array().unwrap();
+    assert_eq!(page1_out[0]["ok"], true);
+    assert_eq!(page1_out[0]["data"]["exact_path"], "src/many.c");
+    let cursor = page1_out[0]["data"]["next_cursor"]
+        .as_str()
+        .expect("real exact_path v2 cursor")
+        .to_string();
+    assert_eq!(page1_out[1]["data"], high_default);
+    let page2_args = json!({
+        "snapshot_id": fx.gen_b,
+        "items": [
+            {
+                "kind": "refs",
+                "symbol_id": fx.many_id,
+                "exact_path": "src/many.c",
+                "limit": 2,
+                "cursor": cursor
+            },
+            {"kind": "symbol_details", "symbol_id": fx.alpha_id},
+            {"kind": "symbol_details", "symbol_id": high_odd_id, "location_limit": 2}
+        ]
+    });
+    let page2 =
+        assert_context_success_parity(&mut client_b, &proxy_b, port_b, &fx.gen_b, &page2_args);
+    let page2_out = page2["response"]["items"].as_array().unwrap();
+    assert_eq!(page2_out[0]["ok"], true);
+    assert_eq!(
+        page2_out[0]["data"],
+        http_get(
+            port_b,
+            &exact_uri(
+                &fx.gen_b,
+                fx.many_id,
+                "src/many.c",
+                Some(2),
+                Some(cursor.as_str())
+            )
+        )
+        .1
+    );
+    assert_eq!(
+        page2_out[1]["data"],
+        direct_details(port_b, &fx.gen_b, fx.alpha_id, "")
+    );
+    assert_eq!(page2_out[2]["data"], high_limit2);
+
+    // Structurally valid business-invalid options forward once, stay item-local
+    // and preserve the real cursor refs sibling.
+    let semantic_args = json!({
+        "snapshot_id": fx.gen_b,
+        "items": [
+            {
+                "kind": "refs",
+                "symbol_id": fx.many_id,
+                "exact_path": "src/many.c",
+                "limit": 2,
+                "cursor": cursor
+            },
+            {"kind": "symbol_details", "symbol_id": high_odd_id, "location_limit": 0},
+            {"kind": "symbol_details", "symbol_id": high_odd_id, "max_output_bytes": 262145},
+            {"kind": "symbol_details", "symbol_id": 0}
+        ]
+    });
+    let semantic =
+        assert_context_success_parity(&mut client_b, &proxy_b, port_b, &fx.gen_b, &semantic_args);
+    let semantic_out = semantic["response"]["items"].as_array().unwrap();
+    assert_eq!(semantic_out[0]["ok"], true);
+    assert_eq!(semantic_out[0]["data"], page2_out[0]["data"]);
+    for index in [1usize, 2, 3] {
+        assert_eq!(semantic_out[index]["ok"], false);
+        assert_eq!(semantic_out[index]["error"]["code"], "bad_request");
+        assert!(semantic_out[index].get("data").is_none());
+    }
+
+    // Local structural zero-request matrix including raw wire 1.0/1e0 lexemes.
+    let raw_value = |raw: &str| -> Value { serde_json::from_str(raw).unwrap() };
+    let local_cases = vec![
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": "1"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1.5}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1.0}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": true}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": null}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": [1]}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": {"id": 1}}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": raw_value("9223372036854775808")}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": raw_value("-9223372036854775809")}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": null}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": -1}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": 1.0}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": "1"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": true}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": raw_value("18446744073709551616")}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "max_output_bytes": null}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "max_output_bytes": []}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "max_source_read_bytes": {}}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "snapshot_id": fx.gen_b}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "root": "/tmp"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "path": "src/demo.c"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "origin": "A"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "cursor": "x"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "pin": "pin"}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details", "symbol_id": 1, "extra": 1}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [{"kind": "symbol_details_v2", "symbol_id": 1}]}),
+        json!({"snapshot_id": fx.gen_b, "items": [
+            {"kind": "refs", "symbol_id": fx.many_id, "exact_path": "src/many.c", "cursor": "refs1:raw"},
+            {"kind": "symbol_details", "symbol_id": 1, "location_limit": null}
+        ]}),
+        json!({"snapshot_id": fx.gen_a, "items": [{"kind": "symbol_details", "symbol_id": raw_value("9223372036854775808")}]}),
+    ];
+    for invalid in local_cases {
+        assert_local_bad_request(&mut client_b, &proxy_b, &invalid);
+    }
+    for (raw_item, label) in [
+        (
+            r#"{"kind":"symbol_details","symbol_id":1.0}"#,
+            "symbol_id float",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1e0}"#,
+            "symbol_id exponent",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1,"location_limit":1.0}"#,
+            "location_limit float",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1,"max_source_read_bytes":1e2}"#,
+            "max_source_read_bytes exponent",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1,"max_output_bytes":18446744073709551616}"#,
+            "max_output_bytes overflow",
+        ),
+    ] {
+        client_b.next_id += 1;
+        let id = client_b.next_id;
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"openxref_context","arguments":{{"snapshot_id":"{}","items":[{raw_item}]}}}}}}"#,
+            fx.gen_b
+        );
+        client_b.send_raw_expect_response(&line);
+        let response: Value = serde_json::from_str(&client_b.read_line()).unwrap();
+        let error = &response["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{label}: {response}");
+        assert_eq!(error["retryable"], false, "{label}: {response}");
+        assert_eq!(response["result"]["isError"], true, "{label}: {response}");
+        assert_eq!(response["result"]["_meta"]["http_status"], 400);
+    }
+    assert!(
+        proxy_b.take_requests().is_empty(),
+        "local structural errors must make zero backend requests"
+    );
+
+    // Wrong pin wins before semantic item validation, one POST, typed 409.
+    let wrong_args = json!({
+        "snapshot_id": fx.gen_a,
+        "items": [{"kind": "symbol_details", "symbol_id": 0, "location_limit": 0}]
+    });
+    let wrong = assert_context_error_parity(&mut client_b, &proxy_b, port_b, &wrong_args, 409);
+    assert_eq!(wrong["code"], "snapshot_mismatch");
+    assert!(wrong.get("items").is_none());
+
+    let (stdout_a, stderr_a) = client_a.finish();
+    assert!(!stdout_a.is_empty());
+    assert!(stderr_a.is_empty(), "unexpected stderr: {stderr_a}");
+    let (stdout_b, stderr_b) = client_b.finish();
+    assert!(!stdout_b.is_empty());
+    assert!(stderr_b.is_empty(), "unexpected stderr: {stderr_b}");
+    drop(server_a);
+    drop(server_b);
+}
+
+#[test]
+fn mcp_context_symbol_details_large_file_8m_source_and_inner_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let index = tmp.path().join("index");
+    init_repo(&repo);
+    const FILE_SIZE: usize = 1024 * 1024;
+    let content = {
+        let mut bytes = Vec::with_capacity(FILE_SIZE);
+        bytes.extend_from_slice(b"int large_symbol(void) { return 1; }\n");
+        while bytes.len() < FILE_SIZE {
+            bytes.extend_from_slice(b"// pad 1MiB exact shared source work\n");
+        }
+        bytes.truncate(FILE_SIZE);
+        if bytes.last() != Some(&b'\n') {
+            let last = bytes.len() - 1;
+            bytes[last] = b'\n';
+        }
+        bytes
+    };
+    assert_eq!(content.len(), FILE_SIZE);
+    write(&repo, "src/large.c", &content);
+    let _commit = commit_all(&repo, "large 1MiB generation");
+    build_index(&IndexOptions::new(&repo, &index)).unwrap();
+    let gen = fs::read_to_string(index.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let symbol_id = symbol_id_for(&index, &gen, "large_symbol", "src/large.c");
+    let zero_source_id: i64 = {
+        let mut store = Store::open_rw(&db_path(&index, &gen)).unwrap();
+        let conn = store.conn();
+        // Duplicate raw location in the same file: one line index per item.
+        conn.execute(
+            "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,line,col,end_line,end_col,role,origin)
+             SELECT ?1,file_id,start_byte,end_byte,line,col,end_line,end_col,'declaration','second-origin'
+             FROM symbol_locations WHERE symbol_id=?1 ORDER BY id LIMIT 1",
+            params![symbol_id],
+        )
+        .unwrap();
+        store
+            .upsert_symbol(
+                "l1",
+                "ctx_zero_source",
+                None,
+                "c",
+                "zero_source",
+                "function",
+                None,
+                None,
+                None,
+                None,
+                false,
+                "l1",
+            )
+            .unwrap()
+    };
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    let server = start_server(binary, &repo, &index, port);
+    assert_eq!(snapshot_of(port), gen);
+    let proxy = RecordingProxy::start(port);
+    let mut client = McpClient::start(binary, &proxy.url());
+    client.init("mcp-context-symbol-details-large");
+    assert!(proxy.take_requests().is_empty());
+
+    let direct_default = {
+        let (status, body) = http_get(port, &details_uri(&gen, symbol_id, ""));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    assert_eq!(direct_default["locations"].as_array().unwrap().len(), 2);
+    assert_eq!(direct_default["work"]["line_indexes_built"], 1);
+    assert_eq!(
+        direct_default["work"]["line_index_bytes_scanned"],
+        FILE_SIZE as u64
+    );
+    let direct_zero = {
+        let (status, body) = http_get(port, &details_uri(&gen, zero_source_id, ""));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["locations_status"], "no_stored_locations");
+        body
+    };
+
+    // 8 x 1MiB same-file details: each item reuses its own one-file cache but
+    // re-scans across items, exactly filling the shared 8 MiB cap. A following
+    // zero-source details sibling still succeeds; the next positive-byte item is
+    // rejected at admission as a typed batch work limit with no data.
+    let mut items: Vec<Value> = (0..8)
+        .map(|_| json!({"kind": "symbol_details", "symbol_id": symbol_id}))
+        .collect();
+    items.push(json!({"kind": "symbol_details", "symbol_id": zero_source_id}));
+    items.push(json!({"kind": "symbol_details", "symbol_id": symbol_id}));
+    let args = json!({"snapshot_id": gen, "items": items});
+    let batch = assert_context_success_parity(&mut client, &proxy, port, &gen, &args);
+    let response = &batch["response"];
+    assert_eq!(response["complete"], false, "{response}");
+    assert_eq!(response["limit_status"]["hit"], true);
+    assert_eq!(response["limit_status"]["kind"], "request_work_bytes");
+    assert_eq!(response["limit_status"]["limit"], 8 * 1024 * 1024);
+    assert_eq!(response["limit_status"]["used"], 8 * FILE_SIZE as u64);
+    let out = response["items"].as_array().unwrap();
+    assert_eq!(out.len(), 10);
+    for item in &out[..8] {
+        assert_eq!(item["ok"], true, "{item}");
+        assert_eq!(item["data"], direct_default, "{item}");
+        assert_eq!(item["data"]["work"]["line_indexes_built"], 1, "{item}");
+        assert_eq!(
+            item["data"]["work"]["line_index_bytes_scanned"], FILE_SIZE as u64,
+            "{item}"
+        );
+    }
+    assert_eq!(out[8]["ok"], true, "{}", out[8]);
+    assert_eq!(out[8]["data"], direct_zero);
+    assert_eq!(out[8]["data"]["work"]["line_index_bytes_scanned"], 0);
+    assert_eq!(out[9]["ok"], false, "{}", out[9]);
+    assert_eq!(out[9]["error"]["code"], "batch_limit_exceeded");
+    assert_eq!(out[9]["error"]["limit"]["kind"], "request_work_bytes");
+    assert_eq!(out[9]["error"]["limit"]["used"], 8 * FILE_SIZE as u64);
+    assert!(out[9].get("data").is_none());
+    assert_eq!(response["work"]["file_bytes_read"], 8 * FILE_SIZE as u64);
+    assert_eq!(response["work"]["symbol_details_items_ok"], 9);
+    assert_eq!(response["work"]["successful_items"], 9);
+    assert_eq!(response["work"]["failed_items"], 1);
+    assert_eq!(response["work"]["skipped_items"], 0);
+    assert_eq!(
+        response["response_bytes"].as_u64().unwrap() as usize,
+        serde_json::to_vec(response).unwrap().len()
+    );
+
+    // Inner item source cap smaller than the file is a successful item-local
+    // partial (zero scan/charge); the same batch's file sibling still reads.
+    let partial_cap_args = json!({
+        "snapshot_id": gen,
+        "items": [
+            {
+                "kind": "symbol_details",
+                "symbol_id": symbol_id,
+                "max_source_read_bytes": FILE_SIZE - 1
+            },
+            {
+                "kind": "file",
+                "path": "src/large.c",
+                "start_line": 0,
+                "end_line": 1
+            }
+        ]
+    });
+    let partial = assert_context_success_parity(&mut client, &proxy, port, &gen, &partial_cap_args);
+    let partial_response = &partial["response"];
+    assert_eq!(partial_response["complete"], true, "{partial_response}");
+    let partial_out = partial_response["items"].as_array().unwrap();
+    assert_eq!(partial_out[0]["ok"], true, "{}", partial_out[0]);
+    assert_eq!(
+        partial_out[0]["data"]["partial"]["reason"],
+        "source_read_budget"
+    );
+    assert!(partial_out[0]["data"]["locations"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        partial_out[0]["data"]["work"]["line_index_bytes_scanned"],
+        0
+    );
+    assert_eq!(partial_out[0]["data"], {
+        let (status, body) = http_get(
+            port,
+            &details_uri(
+                &gen,
+                symbol_id,
+                &format!("&max_source_read_bytes={}", FILE_SIZE - 1),
+            ),
+        );
+        assert_eq!(status, 200, "{body}");
+        body
+    });
+    assert_eq!(partial_out[1]["ok"], true, "{}", partial_out[1]);
+    assert_eq!(partial_out[1]["kind"], "file");
+    assert_eq!(
+        partial_response["work"]["file_bytes_read"],
+        FILE_SIZE as u64
+    );
+    assert_eq!(partial_response["work"]["symbol_details_items_ok"], 1);
+    assert_eq!(partial_response["work"]["file_items_ok"], 1);
 
     let (stdout, stderr) = client.finish();
     assert!(!stdout.is_empty());

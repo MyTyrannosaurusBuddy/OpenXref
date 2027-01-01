@@ -1394,8 +1394,10 @@ stricter MCP local tool schema:
   too-small is item-local 400 bad_request; unknown non-empty origin is a
   complete root-only success; no CURRENT/cross-origin fallback; success data
   is field-equal to the closed 13-field #293 GET response and reads zero
-  source work) and #307 `symbol_details` (HTTP-only eighth item; MCP adapter
-  remains 27 tools/seven branches). #307 requires exact signed i64 JSON
+  source work) and #307 `symbol_details` (HTTP eighth item; #308 thinly maps
+  the same closed wire item as the eighth local branch of the existing 27-tool
+  MCP openxref_context adapter, still 27 tools/original discovery order).
+  #307 requires exact signed i64 JSON
   `symbol_id` (full signed wire range including >2^53 without floating point;
   missing/non-integer/float/1.0/exponent/out-of-i64/wrong-type values and
   item-level snapshot_id/pin/root/path/origin/cursor/extra fields are
@@ -1576,8 +1578,13 @@ stricter MCP local tool schema:
   are not wire-compatible with the new closed response). Old MCP/archive
   responses lacking one or both additive fields remain accepted only by the
   thin MCP passthrough path for old-kind requests, not by the current closed
-  HTTP response schema; MCP openxref_context remains 27 tools/seven branches
-  and does not accept symbol_details items. Item-local failures,
+  HTTP response schema; MCP openxref_context (#308) remains 27 tools with
+  eight local branches and accepts symbol_details items via thin single-POST
+  pass-through (structural validation is local typed 400 with zero backend
+  requests; server item-local errors/siblings/budgets/partials remain
+  authoritative). Old archive/mock responses lacking symbol_details_items_ok
+  still pass through for old-kind requests, but fail closed as typed internal
+  when the request or response contains a symbol_details item. Item-local failures,
   old posting/origin
   unavailability, refs inner page partial (`data.complete=false` /
   `next_cursor`) and search result page partial (`complete=false` /
@@ -1650,9 +1657,20 @@ stricter MCP local tool schema:
   OpenAPI assertions and add a real TCP context symbol_details parity/shared
   work/error test; workflow producer/report verifier accept pre-#304/#304/#307
   closed work shapes plus symbol_details kind (tests in
-  `tools/test_bench_agent_workflow_ab.py`). MCP is unchanged at 27 tools/seven
-  branches; old archive/mock responses lacking symbol_details_items_ok still
-  pass through for old-kind requests.
+  `tools/test_bench_agent_workflow_ab.py`). #308 maps the identical closed
+  symbol_details item in the existing MCP openxref_context tool as its eighth
+  branch (still 27 tools/original discovery order): local structural 400 zero
+  backend requests, raw signed i64/options omitted-only forwarding, same-pin
+  HTTP batch/GET parity, internal source_read_budget partial vs outer typed
+  batch limit distinction, 8x1MiB same-file per-item cache/cross-item rescan
+  shared-cap evidence, real exact_path refs v2 cursor mixed forwarding, old
+  archive/mock missing-count fail-closed on new request/response kind and
+  pass-through for old kinds. MCP real A/B+dirty C parity and raw-wire tests
+  live in `crates/xref-cli/tests/mcp_context_symbol_location_serve.rs` and
+  `mcp_stdio.rs`; official SDK verifier expands to 121 checks (A=152, B=144).
+  Old archive/mock responses lacking symbol_details_items_ok still pass
+  through for old-kind requests, but fail closed typed internal for new-kind
+  requests.
 - **#270 symbol_location coverage**: `crates/xref-server/tests/context_symbol_location.rs`
   uses real temporary Git A/B + two SCIP origins + injected SQLite hard-cap
   candidates + real loopback HTTP to compare direct GET and context item data
@@ -1721,8 +1739,8 @@ stricter MCP local tool schema:
   deadline Rust unit tests and schema-level deadline response validation; it
   is not claimed to be a real 5-second TCP sleep. Existing HTTP schema tests,
   27 MCP tools (#274 adds no tool/capability; `openxref_context` now declares/
-  maps seven local branches including `symbol_location` and #304/#306
-  `relationship_neighborhood`), the six original
+  maps eight local branches including `symbol_location`, #304/#306
+  `relationship_neighborhood` and #307/#308 `symbol_details`), the six original
   OpenAPI paths and the #183 context path remain intact; #186 adds only the
   eighth existing GET /api/v1/xref path
   and #187 adds only the ninth existing GET /api/v1/refs path. MCP
@@ -3208,9 +3226,10 @@ storage/internal failures without SQL/local paths/library text, and standard
 and are never labeled complete definitions/declarations; no cursor/session/
 auto-pagination, origin selection, name lookup, live worktree read, CURRENT/
 other-generation fallback, retained/activation behavior, CLI/Web/MCP/context
-or index format/schema migration is added (the later #307 HTTP context item is
-a separate additive thin consumer documented in the context section above;
-MCP remains unchanged and capabilities are not extended). Capabilities add only
+or index format/schema migration is added (the later #307 HTTP context item
+and #308 MCP context eighth branch are separate additive thin consumers
+documented in the context section above; MCP openxref_context remains 27
+tools and capabilities are not extended). Capabilities add only
 `endpoints[]` `/api/v1/symbols/details` (current default 35 endpoints / 33
 features / 76 limits; optional mount routes extend up to 38/36/76), with old feature/
 limit/route semantics unchanged. Real Git+SCIP two-origin A/B/dirty-C/raw

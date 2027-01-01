@@ -2193,6 +2193,59 @@ def parity_with_direct(
     return error
 
 
+def inject_context_symbol_details_fixtures(index_dir: Path, pin: str) -> dict[str, int]:
+    """Add a real existing odd >2^53 symbol with two same-file raw locations."""
+    db_path = index_dir / "generations" / pin / "index.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT file_id, start_byte, end_byte, line, col, end_line, end_col "
+            "FROM symbol_locations ORDER BY id LIMIT 1"
+        )
+        row = cur.fetchone()
+        check(
+            row is not None,
+            "fixture_error",
+            "missing base symbol_locations row for context symbol_details fixtures",
+        )
+        file_id, start_byte, end_byte, line, col, end_line, end_col = row
+        high_odd_id = 9007199254740995
+        cur.execute(
+            "INSERT INTO symbols(id,scheme,key,lang,name,kind,origin) VALUES(?,?,?,?,?,?,?)",
+            (
+                high_odd_id,
+                "scip",
+                "fixture::context_high_odd",
+                "c",
+                "context_high_odd",
+                "function",
+                "fixture",
+            ),
+        )
+        for role, origin in (("definition", "fixture-a"), ("declaration", "fixture-b")):
+            cur.execute(
+                "INSERT INTO symbol_locations(symbol_id,file_id,start_byte,end_byte,"
+                "line,col,end_line,end_col,role,origin) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    high_odd_id,
+                    file_id,
+                    start_byte,
+                    end_byte,
+                    line,
+                    col,
+                    end_line,
+                    end_col,
+                    role,
+                    origin,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"high_odd_id": high_odd_id}
+
+
 def inject_symbol_location_fixtures(index_dir: Path, pin: str) -> dict[str, int]:
     """Add public synthetic symbol/location rows to the fixture snapshot."""
     db_path = index_dir / "generations" / pin / "index.sqlite"
@@ -2398,6 +2451,9 @@ async def verify_interop(
 
         gen_a_fixture = (index_a / "CURRENT").read_text(encoding="utf-8").strip()
         location_fixture_ids = inject_symbol_location_fixtures(index_a, gen_a_fixture)
+        context_symbol_details_fixtures = inject_context_symbol_details_fixtures(
+            index_a, gen_a_fixture
+        )
         expected_refs = expected_refs_from_sources(files_a)
         definition = locate_in_line(files_a, TARGET_PATH, TARGET_DEFINITION_LINE, TARGET_SYMBOL)
         report["fixture"] = {
@@ -2414,6 +2470,7 @@ async def verify_interop(
             "directory_history_pages_path": HISTORY_PAGES_DIR,
             "history_pages_commits": history_pages_commits,
             "location_fixtures": location_fixture_ids,
+            "context_symbol_details_fixtures": context_symbol_details_fixtures,
             "location_fixture_generation": gen_a_fixture,
         }
 
@@ -3354,6 +3411,15 @@ async def verify_interop(
         ctx_rel_nb_direction_desc = ctx_rel_nb_props.get("direction", {}).get(
             "description", ""
         )
+        ctx_symbol_details_branch = next(
+            branch
+            for branch in branches
+            if branch["properties"]["kind"]["const"] == "symbol_details"
+        )
+        ctx_symbol_details_props = ctx_symbol_details_branch.get("properties", {})
+        ctx_symbol_details_symbol_desc = ctx_symbol_details_props.get(
+            "symbol_id", {}
+        ).get("description", "")
         ctx_desc = by_name["openxref_context"].description
         check(
             ctx_schema.get("required") == ["snapshot_id", "items"]
@@ -3368,6 +3434,7 @@ async def verify_interop(
                 "search",
                 "symbol_location",
                 "relationship_neighborhood",
+                "symbol_details",
             ]
             and all(branch.get("additionalProperties") is False for branch in branches)
             and ctx_exact_path.get("type") == "string"
@@ -3495,6 +3562,65 @@ async def verify_interop(
             and "root-only" in ctx_rel_nb_origin_desc
             and "incoming|outgoing" in ctx_rel_nb_direction_desc
             and "bad_request" in ctx_rel_nb_direction_desc
+            and ctx_symbol_details_branch.get("type") == "object"
+            and ctx_symbol_details_branch.get("additionalProperties") is False
+            and ctx_symbol_details_branch.get("required") == ["kind", "symbol_id"]
+            and set(ctx_symbol_details_props.keys())
+            == {
+                "kind",
+                "symbol_id",
+                "location_limit",
+                "max_output_bytes",
+                "max_source_read_bytes",
+            }
+            and ctx_symbol_details_props.get("kind", {}).get("const") == "symbol_details"
+            and ctx_symbol_details_props.get("symbol_id", {}).get("type") == "integer"
+            and ctx_symbol_details_props.get("symbol_id", {}).get("minimum")
+            == -9223372036854775808
+            and ctx_symbol_details_props.get("symbol_id", {}).get("maximum")
+            == 9223372036854775807
+            and all(
+                ctx_symbol_details_props.get(field, {}).get("type") == "integer"
+                and ctx_symbol_details_props.get(field, {}).get("minimum") == 0
+                and ctx_symbol_details_props.get(field, {}).get("maximum")
+                == 18446744073709551615
+                and ctx_symbol_details_props.get(field, {}).get("default") == default
+                and "omitted-only"
+                in ctx_symbol_details_props.get(field, {}).get("description", "")
+                and "never clamped"
+                in ctx_symbol_details_props.get(field, {}).get("description", "")
+                and "zero backend request"
+                in ctx_symbol_details_props.get(field, {}).get("description", "")
+                and "item-local"
+                in ctx_symbol_details_props.get(field, {}).get("description", "")
+                and "bad_request"
+                in ctx_symbol_details_props.get(field, {}).get("description", "")
+                for field, default in (
+                    ("location_limit", 20),
+                    ("max_output_bytes", 262144),
+                    ("max_source_read_bytes", 8388608),
+                )
+            )
+            and all(
+                token in ctx_symbol_details_symbol_desc
+                for token in (
+                    "signed i64",
+                    "2^53",
+                    "never clamped",
+                    "stringified",
+                    "zero backend request",
+                    "item-local",
+                    "bad_request",
+                    "not_found",
+                    "symbol_details_output_byte_budget_too_small",
+                )
+            )
+            and "symbol_details" in ctx_desc
+            and "eighth" in ctx_desc
+            and "24-field" in ctx_desc
+            and "source_read_budget" in ctx_desc
+            and "symbol_details_items_ok" in ctx_desc
+            and "symbol_details_output_byte_budget_too_small" in ctx_desc
             and "relationship_neighborhood" in ctx_desc
             and "seventh" in ctx_desc
             and "13-field" in ctx_desc
@@ -6586,6 +6712,363 @@ async def verify_interop(
         record(
             "context_relationship_neighborhood_wrong_pin_409",
             code=wrong_nb_error["code"],
+            http_status=409,
+            http_requests=1,
+            pin_priority_with_semantic_invalid_items=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+
+        # 9a4. #308 openxref_context eighth symbol_details item: one POST,
+        # direct same-pin HTTP/GET parity, real existing odd >2^53, metadata/
+        # null, same-file cache reuse, K/K+1, compact bytes error, zero-source
+        # sibling, shared work conservation, cursor mix, local 400 zero request,
+        # semantic sibling isolation and wrong-pin 409 priority.
+        ctx_sd_high = context_symbol_details_fixtures["high_odd_id"]
+        ctx_sd_get_route = "/api/v1/symbols/details"
+        ctx_sd_items = [
+            {"kind": "symbol_details", "symbol_id": target_id},
+            {"kind": "symbol_details", "symbol_id": ctx_sd_high},
+            {
+                "kind": "symbol_details",
+                "symbol_id": location_fixture_ids["hard_limit_id"],
+                "location_limit": 2,
+            },
+            {
+                "kind": "symbol_details",
+                "symbol_id": location_fixture_ids["no_readable_id"],
+            },
+            {"kind": "symbol_details", "symbol_id": target_id, "max_output_bytes": 1},
+            {"kind": "symbol_details", "symbol_id": 0},
+            {"kind": "symbol_details", "symbol_id": -1},
+            {"kind": "symbol_details", "symbol_id": 9007199254740994},
+            {"kind": "symbol_details", "symbol_id": 999999999},
+            {"kind": "symbol_details", "symbol_id": ctx_sd_high, "location_limit": 0},
+            {"kind": "symbol_details", "symbol_id": ctx_sd_high, "max_output_bytes": 262145},
+            {
+                "kind": "symbol_details",
+                "symbol_id": ctx_sd_high,
+                "max_source_read_bytes": 67108865,
+            },
+            {
+                "kind": "symbol_details",
+                "symbol_id": target_id,
+                "location_limit": 100,
+                "max_output_bytes": 262144,
+                "max_source_read_bytes": 8388608,
+            },
+            {"kind": "symbol_details", "symbol_id": ctx_sd_high, "location_limit": 1},
+            {"kind": "symbol_details", "symbol_id": target_id, "location_limit": 1},
+            {
+                "kind": "symbol_details",
+                "symbol_id": ctx_sd_high,
+                "max_source_read_bytes": 8388608,
+            },
+        ]
+        ctx_sd_args = {"snapshot_id": pin_a, "items": ctx_sd_items}
+        ctx_sd_call = await client_a.call_raw("openxref_context", ctx_sd_args)
+        ctx_sd_request = expect_one_request(ctx_sd_call, "POST", "/api/v1/context")
+        check(
+            ctx_sd_request["content_type"] is not None
+            and "application/json" in ctx_sd_request["content_type"].lower(),
+            "request_mismatch",
+            "context symbol_details call must POST application/json",
+            {"request": ctx_sd_request},
+        )
+        direct_ctx_sd = direct_post(server_a, "/api/v1/context", ctx_sd_args, args.timeout)
+        structured_ctx_sd = parity_with_direct(
+            ctx_sd_call, pin_a, "/api/v1/context", direct_ctx_sd
+        )
+        ctx_sd_out = direct_ctx_sd["items"]
+        ctx_sd_work = direct_ctx_sd["work"]
+        check(
+            structured_ctx_sd["requested"] == {"items": ctx_sd_items}
+            and len(ctx_sd_out) == len(ctx_sd_items)
+            and all(ctx_sd_out[i].get("ok") is True for i in (0, 1, 2, 3, 12, 13, 14, 15))
+            and ctx_sd_out[4].get("ok") is False
+            and ctx_sd_out[4]["error"]["code"]
+            == "symbol_details_output_byte_budget_too_small"
+            and "data" not in ctx_sd_out[4]
+            and all(
+                ctx_sd_out[i].get("ok") is False
+                and ctx_sd_out[i]["error"]["code"] == "bad_request"
+                and ctx_sd_out[i]["error"]["retryable"] is False
+                and "data" not in ctx_sd_out[i]
+                for i in (5, 6, 9, 10, 11)
+            )
+            and all(
+                ctx_sd_out[i].get("ok") is False
+                and ctx_sd_out[i]["error"]["code"] == "not_found"
+                and ctx_sd_out[i]["error"]["retryable"] is False
+                and "data" not in ctx_sd_out[i]
+                for i in (7, 8)
+            )
+            and ctx_sd_work.get("symbol_details_items_ok") == 8
+            and ctx_sd_work.get("successful_items") == 8
+            and ctx_sd_work.get("failed_items") == 8
+            and ctx_sd_out[1]["data"].get("symbol_id") == ctx_sd_high
+            and ctx_sd_out[1]["data"].get("raw_symbol") is None
+            and len(ctx_sd_out[1]["data"].get("locations", [])) == 2
+            and ctx_sd_out[1]["data"].get("work", {}).get("line_indexes_built") == 1
+            and ctx_sd_out[2]["data"].get("partial", {}).get("reason") == "location_limit"
+            and ctx_sd_out[3]["data"].get("locations_status") == "no_stored_locations"
+            and ctx_sd_out[3]["data"].get("work", {}).get("line_index_bytes_scanned") == 0,
+            "parity_failed",
+            "context symbol_details mixed batch statuses/work mismatch",
+            {"items": ctx_sd_out, "work": ctx_sd_work},
+        )
+        ctx_sd_scan_sum = 0
+        for item_index in (0, 1, 2, 3, 12, 13, 14, 15):
+            item = ctx_sd_items[item_index]
+            params = {key: value for key, value in item.items() if key != "kind"}
+            params["snapshot_id"] = pin_a
+            direct_sd = direct_get(server_a, ctx_sd_get_route, params, args.timeout)
+            ctx_sd_scan_sum += direct_sd.get("work", {}).get("line_index_bytes_scanned", 0)
+            check(
+                ctx_sd_out[item_index].get("ok") is True
+                and ctx_sd_out[item_index].get("data") == direct_sd,
+                "parity_failed",
+                f"context symbol_details item {item_index} differs from same-pin GET",
+                {"item": ctx_sd_out[item_index], "direct": direct_sd},
+            )
+        check(
+            ctx_sd_work.get("file_bytes_read") == ctx_sd_scan_sum,
+            "parity_failed",
+            "context symbol_details shared source work is not conserved",
+            {"work": ctx_sd_work, "expected": ctx_sd_scan_sum},
+        )
+        check(
+            isinstance(direct_ctx_sd.get("response_bytes"), int)
+            and direct_ctx_sd["response_bytes"] <= 2 * 1024 * 1024,
+            "parity_failed",
+            "context symbol_details response_bytes invalid",
+            {"response_bytes": direct_ctx_sd.get("response_bytes")},
+        )
+        record(
+            "context_symbol_details_siblings_and_work",
+            case_count=len(ctx_sd_items),
+            symbol_details_successful_items=8,
+            symbol_details_failed_items=8,
+            item_local_bad_request=5,
+            item_local_not_found=2,
+            item_local_metadata_too_small=1,
+            real_high_odd_id_existing=True,
+            same_file_two_locations_single_scan=True,
+            no_stored_zero_source=True,
+            shared_source_bytes_conserved=True,
+            http_requests=1,
+        )
+
+        ctx_sd_cursor_items = [
+            {
+                "kind": "refs",
+                "symbol_id": target_id,
+                "exact_path": "src/callers.c",
+                "limit": 5,
+                "cursor": ctx_exact_cursor,
+            },
+            {"kind": "symbol_details", "symbol_id": ctx_sd_high},
+            {
+                "kind": "symbol_details",
+                "symbol_id": target_id,
+                "location_limit": 1,
+                "max_output_bytes": 262144,
+                "max_source_read_bytes": 8388608,
+            },
+        ]
+        ctx_sd_cursor_args = {"snapshot_id": pin_a, "items": ctx_sd_cursor_items}
+        ctx_sd_cursor_call = await client_a.call_raw("openxref_context", ctx_sd_cursor_args)
+        expect_one_request(ctx_sd_cursor_call, "POST", "/api/v1/context")
+        direct_ctx_sd_cursor = direct_post(
+            server_a, "/api/v1/context", ctx_sd_cursor_args, args.timeout
+        )
+        structured_sd_cursor = parity_with_direct(
+            ctx_sd_cursor_call, pin_a, "/api/v1/context", direct_ctx_sd_cursor
+        )
+        sd_cursor_out = direct_ctx_sd_cursor["items"]
+        sd_cursor_repeat = await client_a.call_raw("openxref_context", ctx_sd_cursor_args)
+        expect_one_request(sd_cursor_repeat, "POST", "/api/v1/context")
+        check(
+            structured_sd_cursor["requested"] == {"items": ctx_sd_cursor_items}
+            and len(sd_cursor_out) == 3
+            and all(sd_cursor_out[i].get("ok") is True for i in (0, 1, 2))
+            and sd_cursor_out[0].get("data") == direct_context_cursor_exact
+            and sd_cursor_out[1].get("data", {}).get("symbol_id") == ctx_sd_high
+            and sd_cursor_out[2].get("data", {}).get("location_limit") == 1
+            and sd_cursor_repeat["structured"] == ctx_sd_cursor_call["structured"],
+            "parity_failed",
+            "context symbol_details exact_path cursor mixed/repeat mismatch",
+            {"direct": direct_ctx_sd_cursor, "repeat": sd_cursor_repeat},
+        )
+        record(
+            "context_symbol_details_cursor_mixed_and_repeat",
+            refs_cursor_preserved=True,
+            refs_sibling_ok=True,
+            symbol_details_siblings_ok=True,
+            repeated_deterministic=True,
+            http_requests=2,
+        )
+
+        before_context_sd_local = len(proxy_a.snapshot())
+        context_sd_invalid_cases = [
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details"}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": None}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": "1"}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": 1.5}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": 1.0}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": True}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": [1]}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": {"id": 1}}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": 2**63}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": -(2**63) - 1}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": None}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": -1}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": 1.0}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": "1"}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": True}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": [1]}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": {"v": 1}}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "location_limit": 2**64}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_output_bytes": None}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_output_bytes": -1}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_output_bytes": 1.5}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_output_bytes": "1"}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_output_bytes": []}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_source_read_bytes": None}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_source_read_bytes": -1}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_source_read_bytes": 1.5}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_source_read_bytes": {}}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "max_source_read_bytes": 2**64}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "snapshot_id": pin_a}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "root": "/tmp"}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "path": TARGET_PATH}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "origin": "A"}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "cursor": "x"}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "pin": pin_a}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details", "symbol_id": target_id, "extra": 1}]},
+            {"snapshot_id": pin_a, "items": [{"kind": "symbol_details_v2", "symbol_id": target_id}]},
+            {
+                "snapshot_id": pin_a,
+                "items": [
+                    {
+                        "kind": "refs",
+                        "symbol_id": target_id,
+                        "exact_path": "src/callers.c",
+                        "cursor": ctx_exact_cursor,
+                    },
+                    {"kind": "symbol_details", "symbol_id": target_id, "location_limit": None},
+                ],
+            },
+            {
+                "snapshot_id": pin_b,
+                "items": [
+                    {"kind": "symbol_details", "symbol_id": 2**63}
+                ],
+            },
+        ]
+        for bad_args in context_sd_invalid_cases:
+            call = await client_a.call_raw("openxref_context", bad_args)
+            expect_one_request(call, "POST", "/api/v1/context", allow_empty=True)
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "context symbol_details local structural error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_context_sd_local,
+            "request_count_mismatch",
+            "context symbol_details local structural errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_context_sd_local:]},
+        )
+        record(
+            "context_symbol_details_local_structural_400",
+            case_count=len(context_sd_invalid_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        ctx_sd_semantic_items = [
+            {
+                "kind": "refs",
+                "symbol_id": target_id,
+                "exact_path": "src/callers.c",
+                "limit": 5,
+                "cursor": ctx_exact_cursor,
+            },
+            {"kind": "symbol_details", "symbol_id": ctx_sd_high, "location_limit": 0},
+            {"kind": "symbol_details", "symbol_id": ctx_sd_high, "max_output_bytes": 262145},
+            {"kind": "symbol_details", "symbol_id": 0},
+        ]
+        ctx_sd_semantic_args = {"snapshot_id": pin_a, "items": ctx_sd_semantic_items}
+        ctx_sd_semantic_call = await client_a.call_raw("openxref_context", ctx_sd_semantic_args)
+        expect_one_request(ctx_sd_semantic_call, "POST", "/api/v1/context")
+        direct_ctx_sd_semantic = direct_post(
+            server_a, "/api/v1/context", ctx_sd_semantic_args, args.timeout
+        )
+        parity_with_direct(
+            ctx_sd_semantic_call, pin_a, "/api/v1/context", direct_ctx_sd_semantic
+        )
+        sd_semantic_out = direct_ctx_sd_semantic["items"]
+        check(
+            len(sd_semantic_out) == 4
+            and sd_semantic_out[0].get("ok") is True
+            and sd_semantic_out[0].get("data") == direct_context_cursor_exact
+            and all(
+                sd_semantic_out[i].get("ok") is False
+                and sd_semantic_out[i]["error"]["code"] == "bad_request"
+                and "data" not in sd_semantic_out[i]
+                for i in (1, 2, 3)
+            ),
+            "parity_failed",
+            "context symbol_details semantic business errors must preserve cursor refs sibling",
+            {"items": sd_semantic_out},
+        )
+        record(
+            "context_symbol_details_semantic_business_error_sibling",
+            semantic_invalid_items=3,
+            refs_sibling_ok=True,
+            http_requests=1,
+        )
+
+        wrong_context_sd_args = {
+            "snapshot_id": pin_b,
+            "items": [
+                {"kind": "symbol_details", "symbol_id": 0, "location_limit": 0},
+                {"kind": "symbol_details", "symbol_id": ctx_sd_high},
+            ],
+        }
+        wrong_context_sd_call = await client_a.call_raw(
+            "openxref_context", wrong_context_sd_args
+        )
+        expect_one_request(wrong_context_sd_call, "POST", "/api/v1/context")
+        direct_wrong_context_sd = direct_post(
+            server_a,
+            "/api/v1/context",
+            wrong_context_sd_args,
+            args.timeout,
+            expected_status=409,
+        )
+        wrong_sd_error = parity_with_direct(
+            wrong_context_sd_call,
+            pin_b,
+            "/api/v1/context",
+            direct_wrong_context_sd,
+            expected_status=409,
+        )
+        check(
+            wrong_sd_error["code"] == "snapshot_mismatch"
+            and wrong_sd_error["retryable"] is False
+            and "items" not in wrong_sd_error
+            and "re-pin" in str(wrong_context_sd_call["meta"].get("hint", "")),
+            "parity_failed",
+            "context symbol_details wrong pin must be pin-priority 409 with re-pin hint",
+            {"error": wrong_sd_error, "meta": wrong_context_sd_call["meta"]},
+        )
+        record(
+            "context_symbol_details_wrong_pin_409",
+            code=wrong_sd_error["code"],
             http_status=409,
             http_requests=1,
             pin_priority_with_semantic_invalid_items=True,
@@ -15614,6 +16097,7 @@ async def verify_interop(
             + 1  # context relationship_neighborhood mixed sibling batch POST (#306)
             + 1  # context relationship_neighborhood zero-source-work batch POST (#306)
             + 1  # context relationship_neighborhood wrong-pin 409 POST (#306)
+            + 5  # #308 context symbol_details: mixed + cursor mixed/repeat(2) + semantic sibling + wrong pin
             + 1  # qualified symbols GET
             + 2  # qualified forwarded typed 400 (limit 0 + empty container)
             + 1  # qualified wrong-pin 409 (pin priority)

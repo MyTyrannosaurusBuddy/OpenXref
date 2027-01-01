@@ -2413,7 +2413,28 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
     let ctx_branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(ctx_branches.len(), 7);
+    assert_eq!(ctx_branches.len(), 8);
+    let ctx_symbol_details_branch = ctx_branches
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "symbol_details")
+        .expect("context symbol_details branch");
+    assert_eq!(
+        ctx_symbol_details_branch["required"],
+        json!(["kind", "symbol_id"])
+    );
+    assert_eq!(ctx_symbol_details_branch["additionalProperties"], false);
+    assert_eq!(
+        ctx_symbol_details_branch["properties"]["location_limit"]["default"],
+        20
+    );
+    assert_eq!(
+        ctx_symbol_details_branch["properties"]["max_output_bytes"]["default"],
+        262144
+    );
+    assert_eq!(
+        ctx_symbol_details_branch["properties"]["max_source_read_bytes"]["default"],
+        8388608
+    );
     let ctx_search_branch = ctx_branches
         .iter()
         .find(|branch| branch["properties"]["kind"]["const"] == "search")

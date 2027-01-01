@@ -48,7 +48,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   按固定 discovery 顺序精确列表（当前末尾为 `openxref_mount_file_diff`、
   `openxref_mount_file_history`、`openxref_mount_file_blame`；A/B 两次真实
   发现均严格等序且拒绝重复/缺失/额外/重排，重排即失败）、
-  annotations/inputSchema（含 workspace mode、context 七分支（#264 新增
+  annotations/inputSchema（含 workspace mode、context 八分支（#264 新增
   `search` required string `q` + optional strict integer `limit` 1..=200
   default 100，无 item 级 `snapshot_id`/`root`/`offset`/`cursor`；#269 refs
   branch 新增 optional string `cursor` 并以 `allOf` condition 在缺 `exact_path`
@@ -59,7 +59,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   minimum/maximum、仅 kind/symbol_id 两属性、`additionalProperties=false`、
   无 item 级 `snapshot_id`/`root`/`path`/`origin`/`offset`/`cursor`，描述明示
   本地结构 400 零请求、合法 i64 原值转发不 clamp/字符串化/舍入、item-local
-  errors/siblings/budgets/结果由 HTTP 权威；#306 第七分支 relationship_neighborhood required signed i64 JSON integer symbol_id（exact i64 bounds，含 <=0 结构合法转发 HTTP item-local）、raw string origin/direction、optional omitted-only strict unsigned integer depth/max_nodes/max_edges/max_output_bytes（schema minimum 0/maximum 18446744073709551615/default 1/64/100/262144，业务非法值交给 HTTP item-local 保留 sibling；结构 null/负/浮点/越 wire/未知字段本地 400 零请求）、additionalProperties=false、无 item 级 pin/root/cursor）、limit 边界、
+  errors/siblings/budgets/结果由 HTTP 权威；#306 第七分支 relationship_neighborhood required signed i64 JSON integer symbol_id（exact i64 bounds，含 <=0 结构合法转发 HTTP item-local）、raw string origin/direction、optional omitted-only strict unsigned integer depth/max_nodes/max_edges/max_output_bytes（schema minimum 0/maximum 18446744073709551615/default 1/64/100/262144，业务非法值交给 HTTP item-local 保留 sibling；结构 null/负/浮点/越 wire/未知字段本地 400 零请求）、additionalProperties=false、无 item 级 pin/root/cursor；#308 第八分支 symbol_details required signed i64 JSON integer symbol_id（exact i64 bounds，含 <=0 结构合法转发 HTTP item-local）、optional omitted-only strict unsigned integer location_limit/max_output_bytes/max_source_read_bytes（schema minimum 0/maximum 18446744073709551615/default 20/262144/8388608，业务范围/默认由 HTTP 实现，0/>max 交给 HTTP item-local 保留 sibling，结构 null/负/浮点/越 wire/未知字段本地 400 零请求）、additionalProperties=false、无 item 级 pin/root/path/origin/cursor）、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界、`openxref_file_find`
   required path/needle 与 limit 1..=200 边界、`openxref_file_blame` required
   snapshot_id/path/start_line/end_line 与 path maxLength 4096/1-based minimum 1
@@ -214,11 +214,14 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   typed 409 `directory_history_pages_unavailable` 与直连 HTTP 一致，绝非空页）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=147、B=144 次请求（116 checks；实跑输出
+  当前官方 SDK 会话 proxy 精确计数 A=152、B=144 次请求（121 checks；实跑输出
   不含真实 page token；#269 在 A 会话仅新增一次 `openxref_context` exact_path
   显式 v2 cursor continuation POST；#303 的 mount 检查走独立 `client_mount`
   proxy，不改变 A/B 计数；#306 在 A 会话新增 3 次 context relationship_neighborhood
-  POST（mixed sibling / zero-source / wrong-pin），本地结构错误零 POST）。
+  POST（mixed sibling / zero-source / wrong-pin），本地结构错误零 POST；#308 在
+  A 会话新增 5 次 context symbol_details POST（mixed siblings/work、cursor
+  mixed+repeat 2 次、semantic business error sibling、wrong-pin 409），38 类
+  本地结构错误零 POST）。
 - `openxref_files_basename` 显式 mount（#303）：仍 27 tools、schema digest
   更新；`files_basename_mount` 在真实多 mount server 上覆盖 scoped 七字段
   `mount-one`/`mount-two`/Unicode 正例、mount 一次编码、直连 HTTP 逐字段
@@ -236,6 +239,17 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   上限；`context_relationship_neighborhood_local_structural_400` 覆盖 32 类结构
   错误零请求；`context_relationship_neighborhood_wrong_pin_409` 覆盖语义非法
   sibling + 错 pin 的 pin 优先级 409 与 re-pin hint。
+- `openxref_context` 第八分支 `symbol_details`（#308）：仍 27 tools、原始
+  discovery 顺序不变、schema digest 更新；`context_symbol_details_siblings_and_work`
+  覆盖 16-item 单 POST 与 direct HTTP/GET 逐字段 parity、真实存在 odd >2^53
+  符号、同文件两 raw locations 单次 line-index scan、metadata/null、K/K+1
+  location_limit、metadata-too-small 500、unknown/no-stored 零 source、shared
+  source bytes 守恒；`context_symbol_details_cursor_mixed_and_repeat` 覆盖真实
+  exact_path refs v2 cursor 与 symbol_details sibling 同批及重复确定性；
+  `context_symbol_details_local_structural_400` 覆盖 38 类结构错误零请求；
+  `context_symbol_details_semantic_business_error_sibling` 覆盖合法 wire 业务
+  错误一次 POST 保留 refs sibling；`context_symbol_details_wrong_pin_409`
+  覆盖语义非法 sibling + 错 pin 的 pin 优先级 409 与 re-pin hint。
 - 负控：
   - 缺 pin：16 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、
@@ -396,7 +410,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   `openxref_mount_file_diff`、`openxref_mount_file_blame` 与
   `openxref_mount_file_history`），A/B 混合、旧档冒充/错档或伪装均由
   `tools/verify_mcp_real_project_report.py` 拒绝。
-- `openxref_search_ast`（#245）：真实 SDK 调用/opaque cursor 续页（limit 2→5）/错误 pin 409 与直连 `GET /api/v1/search/ast` 全字段对拍，缺 pin 本地 400 零请求；真实 Git A/B 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_search_ast_serve.rs` 覆盖。`openxref_symbol_details`（#289）：真实 SDK 调用 `openxref_symbol_details` 与直连 `GET /api/v1/symbols/details` 的闭集 24 字段 structuredContent 逐字段对拍，并覆盖本地结构 400 零请求、显式 location_limit 选项回显、错 pin 409 与转发 typed 400。`openxref_relationship_neighborhood`（#296）：真实 SDK 调用默认参数 / 显式 depth=2＋node/edge/output 选项 / 未知 Unicode+`+`/`%2B` origin，与直连 `GET /api/v1/symbols/relationship-neighborhood` 闭集 13 字段 structuredContent 逐字段对拍；覆盖本地结构 400 零请求、raw padded pin 409、pinned wrong pin 409 与 re-pin hint、相邻 `2^53`/`2^53+1` exact IDs 404 parity。`openxref_mount_file_diff`（#298）：独立真实临时多仓 workspace fixture（两个同名相邻 mount `mount-one`/`mount-two`、固定 A/B 代、Unicode/空格/`+`/`%2B` 路径、unchanged、mode-only）启动显式 `--mount-diff-*` serve + 官方 SDK client；真实 SDK 调用默认 / Unicode path / `max_lines=1` 真实 partial / same_blob+自定义 options 与直连 `GET /api/v1/file/mount-diff` 闭集 26 字段 structuredContent 逐字段对拍；覆盖本地结构 400 零请求、错/交换/padded pin 409 + re-pin hint、未捕获 404、mode-only 409、每调用恰一 GET 与 workspace 路径脱敏。`openxref_mount_file_blame`（#299）：独立真实临时多仓 workspace fixture（两个同名相邻 mount `mount-one`/`mount-two`、shallow/missing mounts、固定 A/B 代、live C/dirty 隔离、Unicode/空格/`+`/`%2B`、CRLF/no-final-LF、rename、固定 output cap 与 subrange）启动显式 `--mount-blame-root` serve + 官方 SDK client；真实 SDK 调用默认 / 第二 mount / Unicode / CRLF / rename / subrange / 真实 output cap partial / shallow 与直连 `GET /api/v1/file/mount-blame` 闭集 19 字段 structuredContent 逐字段对拍并逐行对拍独立 raw `git blame --line-porcelain` 与 raw blob oracle；覆盖本地结构 400 零请求、错/padded/旧 pin 409 + re-pin hint、past-EOF 400、未捕获 404、not_found、缺对象 409、history root 不借给 blame 409、未启用 route typed error 与每调用恰一 GET/路径脱敏。`openxref_mount_file_history`（#301）：独立真实临时多仓 workspace fixture（同名相邻 mount `mount-one`/`mount-two`、历史 merge parent、rename boundary、Unicode/空格/`+`/`%2B`/NFC/NFD、shallow/missing/same-OID mounts、固定 A/B 代、live C/dirty 隔离、显式 `--mount-history-root` serve）启动真实 SDK client；真实 SDK 调用默认/第二 mount/Unicode/NFC/NFD/rename/limit K 与 K+1/空与有界 scan partial/output 精确边界/shallow/同 OID 双根与错根不借用，与直连 HTTP 闭集 18 字段 structuredContent 及独立 raw fixed Git history oracle 逐字段对拍；覆盖本地结构 400 零请求、错/padded/旧 pin 409 + re-pin hint、未捕获/not_found/缺对象/legacy/dirty/未启用 typed error、每调用恰一 GET 与路径脱敏。`openxref_include`（#247）：真实 SDK 调用/省略 line 与 quoted 的 heuristic/line 不匹配的固定 invalid-occurrence reason/错误 pin 409 与直连 `GET /api/v1/include` 逐字段对拍，缺 pin 与本地非法结构 400 零请求；真实 Git A/B+SQLite/raw-blob oracle、64/65 候选、Java/Kotlin dotted heuristic（Kotlin 无 indexed occurrence 诚实标注）、显式 candidate file GET 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_include_serve.rs` 覆盖。
+- `openxref_search_ast`（#245）：真实 SDK 调用/opaque cursor 续页（limit 2→5）/错误 pin 409 与直连 `GET /api/v1/search/ast` 全字段对拍，缺 pin 本地 400 零请求；真实 Git A/B 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_search_ast_serve.rs` 覆盖。`openxref_symbol_details`（#289）：真实 SDK 调用 `openxref_symbol_details` 与直连 `GET /api/v1/symbols/details` 的闭集 24 字段 structuredContent 逐字段对拍，并覆盖本地结构 400 零请求、显式 location_limit 选项回显、错 pin 409 与转发 typed 400；`openxref_context` 第八分支 `symbol_details`（#308）在同一真实 SDK workflow 内经单次 POST 与 direct HTTP/GET 24 字段对拍，并覆盖真实高 ID/同文件多位置/no-stored/业务错误 sibling/wrong pin。`openxref_relationship_neighborhood`（#296）：真实 SDK 调用默认参数 / 显式 depth=2＋node/edge/output 选项 / 未知 Unicode+`+`/`%2B` origin，与直连 `GET /api/v1/symbols/relationship-neighborhood` 闭集 13 字段 structuredContent 逐字段对拍；覆盖本地结构 400 零请求、raw padded pin 409、pinned wrong pin 409 与 re-pin hint、相邻 `2^53`/`2^53+1` exact IDs 404 parity。`openxref_mount_file_diff`（#298）：独立真实临时多仓 workspace fixture（两个同名相邻 mount `mount-one`/`mount-two`、固定 A/B 代、Unicode/空格/`+`/`%2B` 路径、unchanged、mode-only）启动显式 `--mount-diff-*` serve + 官方 SDK client；真实 SDK 调用默认 / Unicode path / `max_lines=1` 真实 partial / same_blob+自定义 options 与直连 `GET /api/v1/file/mount-diff` 闭集 26 字段 structuredContent 逐字段对拍；覆盖本地结构 400 零请求、错/交换/padded pin 409 + re-pin hint、未捕获 404、mode-only 409、每调用恰一 GET 与 workspace 路径脱敏。`openxref_mount_file_blame`（#299）：独立真实临时多仓 workspace fixture（两个同名相邻 mount `mount-one`/`mount-two`、shallow/missing mounts、固定 A/B 代、live C/dirty 隔离、Unicode/空格/`+`/`%2B`、CRLF/no-final-LF、rename、固定 output cap 与 subrange）启动显式 `--mount-blame-root` serve + 官方 SDK client；真实 SDK 调用默认 / 第二 mount / Unicode / CRLF / rename / subrange / 真实 output cap partial / shallow 与直连 `GET /api/v1/file/mount-blame` 闭集 19 字段 structuredContent 逐字段对拍并逐行对拍独立 raw `git blame --line-porcelain` 与 raw blob oracle；覆盖本地结构 400 零请求、错/padded/旧 pin 409 + re-pin hint、past-EOF 400、未捕获 404、not_found、缺对象 409、history root 不借给 blame 409、未启用 route typed error 与每调用恰一 GET/路径脱敏。`openxref_mount_file_history`（#301）：独立真实临时多仓 workspace fixture（同名相邻 mount `mount-one`/`mount-two`、历史 merge parent、rename boundary、Unicode/空格/`+`/`%2B`/NFC/NFD、shallow/missing/same-OID mounts、固定 A/B 代、live C/dirty 隔离、显式 `--mount-history-root` serve）启动真实 SDK client；真实 SDK 调用默认/第二 mount/Unicode/NFC/NFD/rename/limit K 与 K+1/空与有界 scan partial/output 精确边界/shallow/同 OID 双根与错根不借用，与直连 HTTP 闭集 18 字段 structuredContent 及独立 raw fixed Git history oracle 逐字段对拍；覆盖本地结构 400 零请求、错/padded/旧 pin 409 + re-pin hint、未捕获/not_found/缺对象/legacy/dirty/未启用 typed error、每调用恰一 GET 与路径脱敏。`openxref_include`（#247）：真实 SDK 调用/省略 line 与 quoted 的 heuristic/line 不匹配的固定 invalid-occurrence reason/错误 pin 409 与直连 `GET /api/v1/include` 逐字段对拍，缺 pin 与本地非法结构 400 零请求；真实 Git A/B+SQLite/raw-blob oracle、64/65 候选、Java/Kotlin dotted heuristic（Kotlin 无 indexed occurrence 诚实标注）、显式 candidate file GET 与受控 mock/畸形 shape 由 `crates/xref-cli/tests/mcp_include_serve.rs` 覆盖。
 - 真实与 mock 明确区分：SDK 互操作脚本全程连接真实 `xref serve` 与真实
   `xref mcp`（仅使用临时合成 Git A/B fixture）；`openxref_file_history` 的
   401/404/409/500、空 partial/shallow、固定预算 `commit_scan_limit_reached`

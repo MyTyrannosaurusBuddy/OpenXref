@@ -271,8 +271,9 @@ Searcher pin 调用、`SymbolDetails` 完整字段序列化与 typed error 映�
   `/api/v1/symbols/details` endpoint（#286 仅新增 endpoint 无新 feature/limit；
   当前默认 35/33/76，可选 mount 路由同时启用最多 38/36/76），不暴露 roots/mappings。不扩展
   retained/activation、不自动切换代、不读工作树/CURRENT，无 CLI/Web/MCP/
-  context（#307 后仅新增 HTTP POST /api/v1/context `symbol_details` item，
-  见文末；MCP/Web 不变）、导入、索引格式/schema migration、graph/call
+  context（#307 后新增 HTTP POST /api/v1/context `symbol_details` item，#308
+  后在既有 MCP `openxref_context` 增加第八分支薄映射，见文末；Web 不变）、
+  导入、索引格式/schema migration、graph/call
   推断或部署变更。
 - **测试与验证**：新增 `crates/xref-server/tests/symbol_details.rs`（真实
   Git 固定 A/B commits `f6fef6912b21729f6dd0eef1e84066bfbd2e7c9f` /
@@ -288,8 +289,8 @@ Searcher pin 调用、`SymbolDetails` 完整字段序列化与 typed error 映�
   复现命令见 `docs/api-v1.md` §8.5.1；本机 Windows 实跑与 Linux/macOS CI
   覆盖三平台。限制：仅固定快照单符号有界详情 HTTP/default 只读；不返回
   未持久化文档/推断图/调用，不做 origin filter/cursor/session/自动分页/
-  跨代 fallback/retained/CLI/Web/MCP/context（#307 后仅新增 HTTP context
-  item），partial 结果不代表完整定义/声明集合；fixture 为公开临时 Git+SCIP
+  跨代 fallback/retained/CLI/Web/MCP/context（#307 新增 HTTP context item，
+  #308 新增 MCP context 第八分支薄映射），partial 结果不代表完整定义/声明集合；fixture 为公开临时 Git+SCIP
   夹具与合成注入边界，不含私有路径或生产语料。
 
 ## 测试与实跑
@@ -372,7 +373,7 @@ Git 仓库创建/提交 + 现有 L1/SCIP index/import 路径，不依赖 Git bla
 - 库层切片 `xref-index` 语义不变；#286 仅在 `xref-server` 接通默认只读
   HTTP sibling `GET /api/v1/symbols/details`（不改 #104/#105、库层 SQL/
   投影或 CLI/Web/MCP/context/retained/`INDEX_FORMAT`/图数据库/授权/导入
-  重构；#307 后仅新增 HTTP context item 薄消费者），不保存未持久化的
+  重构；#307/#308 后新增 HTTP context item 与 MCP context 第八分支薄消费者），不保存未持久化的
   documentation/签名/推断调用，不改 #278/#279/#280/#281/#282/#283/#284
   行为。
 - 本切片无 origin filter（逐条列所有已存 origin 的真实 location 行并标
@@ -431,8 +432,9 @@ hermetic `web/tests/web-symbol-details.spec.ts` 与真实 Git/SCIP 两 origins
 ## HTTP context batch item（#307，`POST /api/v1/context` `symbol_details`）
 
 #307 仅扩展既有 HTTP `POST /api/v1/context`，新增第八种闭集 item
-`symbol_details`；MCP `openxref_context` 仍 27 工具/七分支、Web/retained/
-独立 GET `/api/v1/symbols/details`、权限/索引/capabilities 均不变。字段只有
+`symbol_details`；#308 在既有 MCP `openxref_context` 增加同形状第八分支
+（仍 27 工具/原始 discovery 顺序），Web/retained/独立 GET
+`/api/v1/symbols/details`、权限/索引/capabilities 均不变。字段只有
 required `kind="symbol_details"` + exact signed i64 JSON integer `symbol_id`
 （wire 范围全有符号 i64，`>2^53` 不浮点舍入；缺失/非整数/`1.0`/指数/超 i64/
 字符串/bool/null/数组/对象/错型请求级 400 无 item work；合法 i64 `<=0` 为
@@ -473,3 +475,27 @@ no stored/metadata 过早拒绝为 0 字节。大 item cap（如 64 MiB）不能
 `context_symbol_details_deadline_budget_scans_and_zero_source_paths`、
 `tools/test_api_v1_schema.py` 真实 TCP/ schema 用例及
 `tools/test_bench_agent_workflow_ab.py` 报告验证回归。
+
+## MCP context 第八分支（#308，`openxref_context` `symbol_details`）
+
+#308 仅向既有 27 工具/原始 discovery 顺序不变的 MCP `openxref_context` 增加
+第八种闭集 item，单次 `POST /api/v1/context` 薄转发给 #307 HTTP item，不新增
+工具/GET/独立 evaluator/源码缓存/本地预算计费/索引/HTTP 契约。本地 schema
+required exact signed i64 `symbol_id`（>2^53 精确；合法 <=0 转发 HTTP
+item-local bad_request）与 optional omitted-only strict unsigned integer
+`location_limit`/`max_output_bytes`/`max_source_read_bytes`（schema
+minimum 0/maximum u64max/default 20/262144/8388608，业务范围委托 HTTP
+defaults；null/负/浮点/1.0/指数/字符串/bool/数组/对象/超 usize/未知字段本地
+typed 400 零请求；0/>max 原值转发保留 sibling）。响应 `response`/`limits`/
+`work` 逐字段等于同 pin 直接 HTTP batch，`data` 等于同 pin GET 闭集 24 字段；
+unknown 404、metadata-too-small 500、内层 `source_read_budget` partial 成功与
+外层 `request_work_bytes`/deadline typed limit 无 data/尾部 skipped 区分；
+共享 source work 由 HTTP 权威计费、MCP 不重复计费/不跨 item cache。旧
+archive/mock 缺 `symbol_details_items_ok` 对旧 kind 请求透传，请求或响应含
+`symbol_details` 则 fail-closed typed internal。普通 parser 与 exact_path refs
+raw-forwarding 分支均接受新 item（真实 v2 cursor 混批、raw `1.0`/`1e0` 本地
+零 POST、语义业务错误一次 POST 保留 refs sibling）。测试见
+`crates/xref-cli/tests/mcp_stdio.rs`（mock 单 POST/raw/旧响应负控）、
+`crates/xref-cli/tests/mcp_context_symbol_location_serve.rs`（真实 Git/SCIP
+A/B+dirty C、真实 odd >2^53、8×1MiB 共享预算、exact cursor 混批与 409）、
+`tools/verify_mcp_sdk_interop.py`（官方 SDK 1.27.0，121 checks，A=152/B=144）。

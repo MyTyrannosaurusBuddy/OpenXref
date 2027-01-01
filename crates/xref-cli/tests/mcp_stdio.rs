@@ -2958,7 +2958,7 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
     let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(branches.len(), 7);
+    assert_eq!(branches.len(), 8);
     let kinds: Vec<&str> = branches
         .iter()
         .map(|branch| {
@@ -2976,7 +2976,8 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
             "relationships",
             "search",
             "symbol_location",
-            "relationship_neighborhood"
+            "relationship_neighborhood",
+            "symbol_details"
         ]
     );
     for branch in branches {
@@ -3483,11 +3484,16 @@ fn mcp_stdio_context_relationship_neighborhood_real_git_scip_ab_parity_caps_and_
     let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(branches.len(), 7);
+    assert_eq!(branches.len(), 8);
     assert!(branches.iter().any(|branch| {
         branch["properties"]["kind"]["const"] == "relationship_neighborhood"
             && branch["additionalProperties"] == false
             && branch["required"] == json!(["kind", "symbol_id", "origin", "direction"])
+    }));
+    assert!(branches.iter().any(|branch| {
+        branch["properties"]["kind"]["const"] == "symbol_details"
+            && branch["additionalProperties"] == false
+            && branch["required"] == json!(["kind", "symbol_id"])
     }));
 
     let unknown_origin = "未知 origin +%2B / ? & = @9";
@@ -5829,6 +5835,594 @@ fn mcp_stdio_context_relationship_neighborhood_mock_single_post_raw_options_and_
             .as_str()
             .unwrap()
             .contains("relationship_neighborhood_items_ok"),
+        "{new_kind_old_response}"
+    );
+    assert!(error.get("response").is_none());
+    assert_eq!(
+        old_mock.requests().len(),
+        2,
+        "each old-response call must make exactly one POST and no retry"
+    );
+    let (stdout, stderr) = old_client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(old_mock);
+}
+
+#[test]
+fn mcp_stdio_context_symbol_details_mock_single_post_raw_options_and_old_responses() {
+    let mock = MockBackend::start(|request| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let snapshot = body["snapshot_id"].as_str().unwrap_or("");
+        if snapshot == "blocked-pin" {
+            return mock_json_response(
+                409,
+                "Conflict",
+                &json!({
+                    "error": "snapshot mismatch: blocked-pin is not loaded",
+                    "code": "snapshot_mismatch",
+                    "retryable": false
+                }),
+            );
+        }
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        let partial = snapshot == "partial-pin";
+        let mut response_items = Vec::new();
+        let mut file_ok = 0u64;
+        let mut search_ok = 0u64;
+        let mut symbol_details_ok = 0u64;
+        for (index, item) in items.iter().enumerate() {
+            let kind = item["kind"].as_str().unwrap_or("");
+            if partial && index == 1 {
+                response_items.push(json!({
+                    "index": index,
+                    "kind": kind,
+                    "ok": false,
+                    "error": {
+                        "error": "context batch deadline exceeded",
+                        "code": "batch_deadline_exceeded",
+                        "retryable": true,
+                        "limit": {"kind": "deadline", "limit": 5000, "used": 5000}
+                    }
+                }));
+                continue;
+            }
+            match kind {
+                "symbol_details" => {
+                    let symbol_id = item["symbol_id"].as_i64().unwrap_or(0);
+                    let location_limit = item
+                        .get("location_limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20);
+                    let max_output_bytes = item
+                        .get("max_output_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(262144);
+                    let max_source_read_bytes = item
+                        .get("max_source_read_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8388608);
+                    let options_valid = (1..=100u64).contains(&location_limit)
+                        && (1..=262144u64).contains(&max_output_bytes)
+                        && (1..=67108864u64).contains(&max_source_read_bytes);
+                    if symbol_id <= 0 || !options_valid {
+                        response_items.push(json!({
+                            "index": index,
+                            "kind": kind,
+                            "ok": false,
+                            "error": {
+                                "error": "item-local symbol details error",
+                                "code": "bad_request",
+                                "retryable": false
+                            }
+                        }));
+                    } else if symbol_id == 999 {
+                        response_items.push(json!({
+                            "index": index,
+                            "kind": kind,
+                            "ok": false,
+                            "error": {
+                                "error": "symbol 999 does not exist in this snapshot",
+                                "code": "not_found",
+                                "retryable": false
+                            }
+                        }));
+                    } else {
+                        symbol_details_ok += 1;
+                        response_items.push(json!({
+                            "index": index,
+                            "kind": kind,
+                            "ok": true,
+                            "data": {
+                                "snapshot_id": snapshot,
+                                "symbol_id": symbol_id,
+                                "scheme": "scip",
+                                "key": "mock::symbol",
+                                "raw_symbol": null,
+                                "lang": "c",
+                                "name": "mock_symbol",
+                                "kind": "function",
+                                "container": null,
+                                "signature": null,
+                                "params": null,
+                                "scope": null,
+                                "origin": "mock",
+                                "confidence": "heuristic",
+                                "is_local": false,
+                                "internal_linkage": false,
+                                "locations": [],
+                                "locations_status": "no_stored_locations",
+                                "partial": null,
+                                "work": {
+                                    "algorithm": "sqlite_symbol_details_locations_index",
+                                    "symbol_rows_accessed": 1,
+                                    "location_rows_accessed": 0,
+                                    "candidate_rows_read": 0,
+                                    "invalid_location_rows_skipped": 0,
+                                    "locations_returned": 0,
+                                    "has_more_location_rows": false,
+                                    "line_indexes_built": 0,
+                                    "line_index_bytes_scanned": 0,
+                                    "sqlite_vm_steps": 1,
+                                    "output_bytes": 1
+                                },
+                                "output_bytes": 1,
+                                "location_limit": location_limit,
+                                "max_output_bytes": max_output_bytes,
+                                "max_source_read_bytes": max_source_read_bytes
+                            }
+                        }));
+                    }
+                }
+                "file" => {
+                    file_ok += 1;
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": kind,
+                        "ok": true,
+                        "data": {
+                            "snapshot_id": snapshot,
+                            "path": item["path"],
+                            "lines": ["int x;"]
+                        }
+                    }));
+                }
+                "search" => {
+                    search_ok += 1;
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": kind,
+                        "ok": true,
+                        "data": {"snapshot_id": snapshot, "hits": [], "next_offset": null}
+                    }));
+                }
+                other => {
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": other,
+                        "ok": true,
+                        "data": {"stub": other}
+                    }));
+                }
+            }
+        }
+        let requested = items.len();
+        let failed = response_items
+            .iter()
+            .filter(|item| item["ok"] == false)
+            .count();
+        let successful = requested - failed;
+        let response = json!({
+            "schema_version": 1,
+            "snapshot_id": snapshot,
+            "items": response_items,
+            "complete": !partial,
+            "partial_reason": if partial { json!("deadline") } else { Value::Null },
+            "limit_status": if partial {
+                json!({"hit": true, "kind": "deadline", "limit": 5000, "used": 5000})
+            } else {
+                json!({"hit": false, "kind": null, "limit": null, "used": null})
+            },
+            "response_bytes": 999,
+            "work": {
+                "items_requested": requested,
+                "items_processed": requested,
+                "successful_items": successful,
+                "failed_items": failed,
+                "skipped_items": 0,
+                "file_items_ok": file_ok,
+                "xref_items_ok": 0,
+                "refs_items_ok": 0,
+                "relationships_items_ok": 0,
+                "search_items_ok": search_ok,
+                "symbol_location_items_ok": 0,
+                "relationship_neighborhood_items_ok": 0,
+                "symbol_details_items_ok": symbol_details_ok,
+                "file_bytes_read": 17,
+                "budget": {
+                    "items": 16,
+                    "request_bytes": 262144,
+                    "response_bytes": 2097152,
+                    "work_file_bytes": 8388608,
+                    "deadline_ms": 5000
+                }
+            }
+        });
+        mock_json_response(200, "OK", &response)
+    });
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut client = McpClient::start(binary, &mock.url());
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-symbol-details-mock", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+    assert!(
+        mock.requests().is_empty(),
+        "initialize must not touch backend"
+    );
+
+    let big_positive = 9_007_199_254_740_993i64;
+    let args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {"kind": "symbol_details", "symbol_id": i64::MIN},
+            {"kind": "symbol_details", "symbol_id": -1},
+            {"kind": "symbol_details", "symbol_id": 0},
+            {"kind": "symbol_details", "symbol_id": big_positive},
+            {"kind": "symbol_details", "symbol_id": i64::MAX},
+            {"kind": "symbol_details", "symbol_id": 7},
+            {"kind": "symbol_details", "symbol_id": 7, "location_limit": 0},
+            {"kind": "symbol_details", "symbol_id": 7, "max_output_bytes": 0},
+            {"kind": "symbol_details", "symbol_id": 7, "max_source_read_bytes": 0},
+            {"kind": "symbol_details", "symbol_id": 7, "location_limit": 101},
+            {"kind": "symbol_details", "symbol_id": 7, "max_output_bytes": 262145},
+            {"kind": "symbol_details", "symbol_id": 7, "max_source_read_bytes": 67108865},
+            {"kind": "symbol_details", "symbol_id": 8, "location_limit": 100, "max_output_bytes": 262144, "max_source_read_bytes": 67108864},
+            {"kind": "symbol_details", "symbol_id": 999},
+            {"kind": "search", "q": "needle", "limit": 2},
+            {"kind": "symbol_details", "symbol_id": 9, "location_limit": 1, "max_output_bytes": 4096, "max_source_read_bytes": 1024}
+        ]
+    });
+    let result = client.call_tool("openxref_context", args.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let structured = &result["result"]["structuredContent"];
+    assert_eq!(structured["requested"]["items"], args["items"]);
+    assert_eq!(structured["provenance"]["endpoint"], "/api/v1/context");
+    assert_eq!(structured["limits"]["response_bytes"], 999);
+    assert_eq!(structured["limits"]["file_bytes_read"], 17);
+    let response_items = structured["response"]["items"].as_array().unwrap();
+    assert_eq!(response_items.len(), 16);
+    for index in [0usize, 1, 2, 6, 7, 8, 9, 10, 11] {
+        assert_eq!(
+            response_items[index]["ok"], false,
+            "{}",
+            response_items[index]
+        );
+        assert_eq!(response_items[index]["error"]["code"], "bad_request");
+        assert!(response_items[index].get("data").is_none());
+    }
+    assert_eq!(response_items[13]["ok"], false);
+    assert_eq!(response_items[13]["error"]["code"], "not_found");
+    assert!(response_items[13].get("data").is_none());
+    for index in [3usize, 4, 5, 12, 14, 15] {
+        assert_eq!(
+            response_items[index]["ok"], true,
+            "{}",
+            response_items[index]
+        );
+    }
+    assert_eq!(structured["response"]["work"]["symbol_details_items_ok"], 5);
+    assert_eq!(structured["response"]["work"]["search_items_ok"], 1);
+    assert_eq!(structured["response"]["work"]["successful_items"], 6);
+    assert_eq!(structured["response"]["work"]["failed_items"], 10);
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
+
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 1, "valid batch must be one POST only");
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/api/v1/context");
+    let sent: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    assert_eq!(sent, args);
+    let body_text = std::str::from_utf8(&recorded[0].body).unwrap();
+    for raw in [
+        "-9223372036854775808",
+        "9007199254740993",
+        "9223372036854775807",
+    ] {
+        assert!(
+            body_text.contains(&format!("\"symbol_id\":{raw}")),
+            "signed i64 {raw} must be forwarded as an exact JSON integer: {body_text}"
+        );
+    }
+    let omitted_item = sent["items"][5].as_object().unwrap();
+    for key in [
+        "location_limit",
+        "max_output_bytes",
+        "max_source_read_bytes",
+    ] {
+        assert!(
+            !omitted_item.contains_key(key),
+            "omitted option {key} must stay absent: {body_text}"
+        );
+    }
+    let explicit_item = sent["items"][12].as_object().unwrap();
+    assert_eq!(explicit_item["location_limit"], 100);
+    assert_eq!(explicit_item["max_output_bytes"], 262144);
+    assert_eq!(explicit_item["max_source_read_bytes"], 67108864);
+
+    // Repeated workflow remains deterministic and always one POST per call.
+    let repeat = client.call_tool("openxref_context", args.clone());
+    assert_eq!(repeat["result"]["structuredContent"], *structured);
+    assert_eq!(
+        mock.requests().len(),
+        2,
+        "repeat must be exactly one new POST"
+    );
+
+    // Existing exact_path refs raw-forwarding branch also accepts the eighth
+    // symbol_details item in the same single POST.
+    let exact_args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {
+                "kind": "refs",
+                "symbol_id": big_positive,
+                "exact_path": "src/mock.c",
+                "limit": 1,
+                "cursor": "refs1:raw-token"
+            },
+            {"kind": "symbol_details", "symbol_id": big_positive},
+            {"kind": "symbol_details", "symbol_id": 8, "location_limit": 100, "max_output_bytes": 262144, "max_source_read_bytes": 67108864}
+        ]
+    });
+    let exact = client.call_tool("openxref_context", exact_args.clone());
+    assert_eq!(exact["result"]["isError"], false, "{exact}");
+    assert_eq!(
+        exact["result"]["structuredContent"]["requested"]["items"],
+        exact_args["items"]
+    );
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[2].method, "POST");
+    assert_eq!(recorded[2].target, "/api/v1/context");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&recorded[2].body).unwrap(),
+        exact_args
+    );
+
+    // Typed deadline partial response is passed through with no retry/GET.
+    let partial = client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "partial-pin",
+            "items": [
+                {"kind": "symbol_details", "symbol_id": 8},
+                {"kind": "symbol_details", "symbol_id": big_positive}
+            ]
+        }),
+    );
+    assert_eq!(partial["result"]["isError"], false, "{partial}");
+    let partial_structured = &partial["result"]["structuredContent"];
+    assert_eq!(partial_structured["response"]["complete"], false);
+    assert_eq!(partial_structured["response"]["partial_reason"], "deadline");
+    assert_eq!(
+        partial_structured["response"]["items"][1]["error"]["code"],
+        "batch_deadline_exceeded"
+    );
+    assert_eq!(
+        partial_structured["limits"]["limit_status"]["kind"],
+        "deadline"
+    );
+    assert_eq!(mock.requests().len(), 4);
+
+    // Wrong pin: one POST, typed 409 snapshot_mismatch with re-pin hint, no retry.
+    let blocked = client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "blocked-pin",
+            "items": [
+                {"kind": "symbol_details", "symbol_id": 0}
+            ]
+        }),
+    );
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert_eq!(
+        blocked["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    assert_eq!(blocked["result"]["_meta"]["http_status"], 409);
+    assert!(blocked["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    assert_eq!(mock.requests().len(), 5);
+
+    let raw_value = |raw: &str| -> Value { serde_json::from_str(raw).unwrap() };
+    let local_cases = vec![
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": "1"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1.5}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1.0}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": true}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": null}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": [1]}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": {"id": 1}}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": raw_value("9223372036854775808")}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": raw_value("-9223372036854775809")}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": null}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": -1}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": 1.0}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": "1"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": true}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "location_limit": raw_value("18446744073709551616")}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "max_output_bytes": null}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "max_output_bytes": []}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "max_source_read_bytes": {}}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "snapshot_id": "mock-pin"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "root": "/tmp"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "path": "a.c"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "origin": "A"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "cursor": "x"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "pin": "mock-pin"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details", "symbol_id": 1, "extra": 1}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "symbol_details_v2", "symbol_id": 1}]}),
+        json!({"snapshot_id": "mock-pin", "items": [
+            {"kind": "refs", "symbol_id": 1, "exact_path": "a.c", "cursor": "refs1:raw"},
+            {"kind": "symbol_details", "symbol_id": 1, "location_limit": null}
+        ]}),
+        json!({"snapshot_id": "mock-pin", "items": [
+            {"kind": "file", "path": "a.c"},
+            {"kind": "symbol_details", "symbol_id": 1, "max_source_read_bytes": "1"}
+        ]}),
+    ];
+    let requests_before_local = mock.requests().len();
+    for invalid in local_cases {
+        let result = client.call_tool("openxref_context", invalid.clone());
+        assert_eq!(result["result"]["isError"], true, "{invalid}: {result}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{invalid}: {result}");
+        assert_eq!(error["retryable"], false, "{invalid}: {result}");
+        assert!(error.get("response").is_none(), "{invalid}: {result}");
+        assert_eq!(
+            result["result"]["_meta"]["http_status"], 400,
+            "{invalid}: {result}"
+        );
+        let text = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *error);
+    }
+    // Raw lexemes over the real JSON-RPC wire must reject locally with zero POST.
+    for (raw_item, label) in [
+        (
+            r#"{"kind":"symbol_details","symbol_id":1.0}"#,
+            "symbol_id float",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1e0}"#,
+            "symbol_id exponent",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1,"location_limit":1e2}"#,
+            "location_limit exponent",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1,"max_output_bytes":1.0}"#,
+            "max_output_bytes float",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1,"max_source_read_bytes":-1}"#,
+            "max_source_read_bytes negative",
+        ),
+        (
+            r#"{"kind":"symbol_details","symbol_id":1,"max_source_read_bytes":18446744073709551616}"#,
+            "max_source_read_bytes overflow",
+        ),
+    ] {
+        client.next_id += 1;
+        let id = client.next_id;
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"openxref_context","arguments":{{"snapshot_id":"mock-pin","items":[{raw_item}]}}}}}}"#
+        );
+        client.send_raw_expect_response(&line);
+        let response: Value = serde_json::from_str(&client.read_line()).unwrap();
+        assert_eq!(response["id"], id);
+        let error = &response["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{label}: {response}");
+        assert_eq!(error["retryable"], false, "{label}: {response}");
+        assert_eq!(response["result"]["isError"], true, "{label}: {response}");
+        assert_eq!(response["result"]["_meta"]["http_status"], 400);
+    }
+    assert_eq!(
+        mock.requests().len(),
+        requests_before_local,
+        "local structural errors must make zero backend requests"
+    );
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(mock);
+
+    // Old archive/mock response without the additive new work field passes
+    // through for old-kind requests, but cannot pretend a new-kind request
+    // succeeded (request or response kind triggers fail-closed).
+    let old_response = json!({
+        "schema_version": 1,
+        "snapshot_id": "old-pin",
+        "items": [{
+            "index": 0,
+            "kind": "file",
+            "ok": true,
+            "data": {"snapshot_id": "old-pin", "path": "a.c", "lines": ["int x;"]}
+        }],
+        "complete": true,
+        "partial_reason": null,
+        "limit_status": {"hit": false, "kind": null, "limit": null, "used": null},
+        "response_bytes": 256,
+        "work": {
+            "items_requested": 1,
+            "items_processed": 1,
+            "successful_items": 1,
+            "failed_items": 0,
+            "skipped_items": 0,
+            "file_items_ok": 1,
+            "xref_items_ok": 0,
+            "refs_items_ok": 0,
+            "relationships_items_ok": 0,
+            "file_bytes_read": 12,
+            "budget": {
+                "items": 16,
+                "request_bytes": 262144,
+                "response_bytes": 2097152,
+                "work_file_bytes": 8388608,
+                "deadline_ms": 5000
+            }
+        }
+    });
+    let old_mock = MockBackend::start(move |_| mock_json_response(200, "OK", &old_response));
+    let mut old_client = McpClient::start(binary, &old_mock.url());
+    old_client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-old-response", "version": "1.0"}
+        }),
+    );
+    old_client.notify("notifications/initialized", json!({}));
+    let old_only = old_client.call_tool(
+        "openxref_context",
+        json!({"snapshot_id": "old-pin", "items": [{"kind": "file", "path": "a.c"}]}),
+    );
+    assert_eq!(old_only["result"]["isError"], false, "{old_only}");
+    assert_eq!(
+        old_only["result"]["structuredContent"]["response"]["work"].get("symbol_details_items_ok"),
+        None,
+        "old archive/mock response must stay untouched for old-kind requests"
+    );
+    let new_kind_old_response = old_client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "old-pin",
+            "items": [{"kind": "symbol_details", "symbol_id": 1}]
+        }),
+    );
+    assert_eq!(
+        new_kind_old_response["result"]["isError"], true,
+        "{new_kind_old_response}"
+    );
+    let error = &new_kind_old_response["result"]["structuredContent"];
+    assert_eq!(error["code"], "internal", "{new_kind_old_response}");
+    assert_eq!(error["retryable"], false, "{new_kind_old_response}");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("symbol_details_items_ok"),
         "{new_kind_old_response}"
     );
     assert!(error.get("response").is_none());

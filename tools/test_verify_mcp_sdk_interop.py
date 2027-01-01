@@ -554,7 +554,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
         self.assertEqual(report["tools"]["count"], 27)
-        self.assertEqual(len(report["checks"]), 116)
+        self.assertEqual(len(report["checks"]), 121)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
@@ -610,6 +610,11 @@ class RealBinarySmokeTest(unittest.TestCase):
             "context_relationship_neighborhood_zero_source_work",
             "context_relationship_neighborhood_local_structural_400",
             "context_relationship_neighborhood_wrong_pin_409",
+            "context_symbol_details_siblings_and_work",
+            "context_symbol_details_cursor_mixed_and_repeat",
+            "context_symbol_details_local_structural_400",
+            "context_symbol_details_semantic_business_error_sibling",
+            "context_symbol_details_wrong_pin_409",
             "symbols_qualified",
             "symbols_qualified_local_structural_400",
             "symbols_qualified_forwarded_typed_400",
@@ -833,6 +838,39 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(ctx_nb_wrong["pin_priority_with_semantic_invalid_items"], True)
         self.assertIs(ctx_nb_wrong["hint_mentions_repin"], True)
         self.assertIs(ctx_nb_wrong["automatic_retry_or_repin"], False)
+        ctx_sd = checks["context_symbol_details_siblings_and_work"]
+        self.assertEqual(ctx_sd["case_count"], 16)
+        self.assertEqual(ctx_sd["symbol_details_successful_items"], 8)
+        self.assertEqual(ctx_sd["symbol_details_failed_items"], 8)
+        self.assertEqual(ctx_sd["item_local_bad_request"], 5)
+        self.assertEqual(ctx_sd["item_local_not_found"], 2)
+        self.assertEqual(ctx_sd["item_local_metadata_too_small"], 1)
+        self.assertIs(ctx_sd["real_high_odd_id_existing"], True)
+        self.assertIs(ctx_sd["same_file_two_locations_single_scan"], True)
+        self.assertIs(ctx_sd["no_stored_zero_source"], True)
+        self.assertIs(ctx_sd["shared_source_bytes_conserved"], True)
+        self.assertEqual(ctx_sd["http_requests"], 1)
+        ctx_sd_cursor = checks["context_symbol_details_cursor_mixed_and_repeat"]
+        self.assertIs(ctx_sd_cursor["refs_cursor_preserved"], True)
+        self.assertIs(ctx_sd_cursor["refs_sibling_ok"], True)
+        self.assertIs(ctx_sd_cursor["symbol_details_siblings_ok"], True)
+        self.assertIs(ctx_sd_cursor["repeated_deterministic"], True)
+        self.assertEqual(ctx_sd_cursor["http_requests"], 2)
+        ctx_sd_local = checks["context_symbol_details_local_structural_400"]
+        self.assertEqual(ctx_sd_local["case_count"], 38)
+        self.assertEqual(ctx_sd_local["http_requests"], 0)
+        self.assertIs(ctx_sd_local["retryable"], False)
+        ctx_sd_semantic = checks["context_symbol_details_semantic_business_error_sibling"]
+        self.assertEqual(ctx_sd_semantic["semantic_invalid_items"], 3)
+        self.assertIs(ctx_sd_semantic["refs_sibling_ok"], True)
+        self.assertEqual(ctx_sd_semantic["http_requests"], 1)
+        ctx_sd_wrong = checks["context_symbol_details_wrong_pin_409"]
+        self.assertEqual(ctx_sd_wrong["code"], "snapshot_mismatch")
+        self.assertEqual(ctx_sd_wrong["http_status"], 409)
+        self.assertEqual(ctx_sd_wrong["http_requests"], 1)
+        self.assertIs(ctx_sd_wrong["pin_priority_with_semantic_invalid_items"], True)
+        self.assertIs(ctx_sd_wrong["hint_mentions_repin"], True)
+        self.assertIs(ctx_sd_wrong["automatic_retry_or_repin"], False)
         self.assertEqual(checks["symbols_qualified"]["outcome"], "complete")
         self.assertEqual(checks["symbols_qualified"]["http_requests"], 1)
         self.assertEqual(checks["symbols_qualified_local_structural_400"]["http_requests"], 0)
@@ -1374,7 +1412,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 147)
+        self.assertEqual(report["proxy_requests"]["a_count"], 152)
         self.assertEqual(report["proxy_requests"]["b_count"], 144)
         self.assertEqual(checks["file_symbols"]["http_requests"], 2)
         self.assertEqual(checks["file_symbols_missing_404"]["http_requests"], 1)

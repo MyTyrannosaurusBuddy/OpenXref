@@ -158,16 +158,18 @@ info:
     item-local error boundaries; no new tool or capability and no change to
     HTTP/capabilities). #307 adds the HTTP context symbol_details item reusing
     #284/#286 semantics and closed 24-field GET projection with shared batch
-    source-work admission/accounting; it is HTTP-only in this ticket and the
-    MCP adapter remains 27 tools/seven branches unchanged. Batch cumulative
+    source-work admission/accounting; #307 added the HTTP item only and #308
+    thinly maps this same closed item as the eighth local branch of the
+    existing 27-tool openxref_context MCP adapter (27 tools and original
+    discovery order unchanged). Batch cumulative
     budget/deadline partials and
     item-local validation/detail errors stay HTTP 200 JSON, while request
     framing/snapshot/Content-Type/size/admission failures use the declared
     typed HTTP error statuses. #270 adds only the bounded HTTP context
     symbol_location item reusing #105/#233 semantics; default capabilities
     remain unchanged. #274 thinly maps that same sixth symbol_location item
-    into the existing openxref_context MCP tool (now 27 tools and seven local
-    branches with #306; closed signed i64 local schema, exact raw integer
+    into the existing openxref_context MCP tool (now 27 tools and eight local
+    branches with #306/#308; closed signed i64 local schema, exact raw integer
     forwarding, local structural 400 zero backend, server item-local errors/
     budgets/partial results authoritative), and #306 thinly maps the #304
     closed relationship_neighborhood item as the seventh local branch of the
@@ -4649,8 +4651,9 @@ paths:
         error (never truncated fake success); batch deadline checks stay on item
         entry/exit. work.relationship_neighborhood_items_ok is the additive
         per-kind successful count; capabilities are unchanged. #307
-        symbol_details is a closed HTTP-context item (the MCP
-        openxref_context adapter remains unchanged at 27 tools/seven branches):
+        symbol_details is a closed HTTP-context item (#308 thinly maps it as
+        the eighth branch of the existing 27-tool openxref_context MCP adapter,
+        original discovery order and 27 tools unchanged):
         required exact signed i64 symbol_id (missing/non-integer/float/1.0/
         exponent/out-of-i64/wrong-type values request-level 400 before item
         work; legal i64 <=0 item-local bad_request), optional omitted-only
@@ -4688,7 +4691,10 @@ paths:
         present on every HTTP 200 context response and requires strict clients
         to update their closed response schema (tolerant clients may ignore
         unknown fields; old MCP/archive responses lacking it still pass
-        through the MCP thin adapter for old kinds). #270 symbol_location accepts only
+        through the MCP thin adapter for old kinds and fail closed as typed
+        internal for symbol_details requests; #308 MCP local schema accepts
+        the same symbol_details item as its eighth branch with zero-request
+        structural validation and single-POST raw forwarding). #270 symbol_location accepts only
         required signed i64 JSON symbol_id (no item-level snapshot_id, root,
         path, origin, offset, cursor or any other field; missing/non-integer/
         out-of-i64/wrong-type/extra fields are request-level 400 before item
@@ -4721,7 +4727,7 @@ paths:
         (old clients can ignore it). Capabilities are unchanged (no new
         limit/feature/endpoint field). #274 updates the existing MCP
         openxref_context adapter to its sixth local branch (now 27 tools and
-        seven local branches with #306) by declaring/mapping
+        eight local branches with #306/#308) by declaring/mapping
         this symbol_location item with a closed required signed i64 JSON
         integer symbol_id: missing/non-integer/float/1.0/exponent/out-of-i64/
         wrong-type values and item-level snapshot_id/root/path/origin/offset/
