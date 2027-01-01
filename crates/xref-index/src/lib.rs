@@ -5,6 +5,7 @@ pub mod docids;
 pub mod facts;
 pub mod file_literal;
 pub mod history;
+pub mod literal_search;
 pub mod pipeline;
 pub mod pool_registry;
 pub mod relationship_neighborhood;
@@ -29,6 +30,13 @@ pub use file_literal::{
     FileLiteralMatch, FileLiteralOutcome, FileLiteralPage, FileLiteralQueryError, FileLiteralWork,
     DEFAULT_FILE_LITERAL_LIMIT, FILE_LITERAL_BINARY_SNIFF_BYTES, MAX_FILE_LITERAL_LIMIT,
     MAX_FILE_LITERAL_NEEDLE_BYTES, MAX_FILE_LITERAL_SCAN_BYTES,
+};
+pub use literal_search::{
+    LiteralPatternKind, LiteralSearchBudget, LiteralSearchBudgetKind, LiteralSearchError,
+    LiteralSearchOutcome, LiteralSearchPage, LiteralSearchRequest, LiteralSearchWork,
+    DEFAULT_LITERAL_SEARCH_BUDGET, DEFAULT_LITERAL_SEARCH_LIMIT, LITERAL_SEARCH_ALGORITHM,
+    LITERAL_SEARCH_CURSOR_VERSION, MAX_LITERAL_SEARCH_CURSOR_BYTES, MAX_LITERAL_SEARCH_LIMIT,
+    MAX_LITERAL_SEARCH_QUERY_BYTES,
 };
 pub use pipeline::{
     build_index, IndexOptions, IndexReport, BINARY_SNIFF_BYTES, DEFAULT_MAX_FILE_SIZE,

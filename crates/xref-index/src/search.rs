@@ -22,6 +22,13 @@ pub use crate::file_literal::{
     DEFAULT_FILE_LITERAL_LIMIT, FILE_LITERAL_BINARY_SNIFF_BYTES, MAX_FILE_LITERAL_LIMIT,
     MAX_FILE_LITERAL_NEEDLE_BYTES, MAX_FILE_LITERAL_SCAN_BYTES,
 };
+pub use crate::literal_search::{
+    LiteralPatternKind, LiteralSearchBudget, LiteralSearchBudgetKind, LiteralSearchError,
+    LiteralSearchOutcome, LiteralSearchPage, LiteralSearchRequest, LiteralSearchWork,
+    DEFAULT_LITERAL_SEARCH_BUDGET, DEFAULT_LITERAL_SEARCH_LIMIT, LITERAL_SEARCH_ALGORITHM,
+    LITERAL_SEARCH_CURSOR_VERSION, MAX_LITERAL_SEARCH_CURSOR_BYTES, MAX_LITERAL_SEARCH_LIMIT,
+    MAX_LITERAL_SEARCH_QUERY_BYTES,
+};
 use crate::relationship_neighborhood::{
     RelationshipNeighborhood, RelationshipNeighborhoodError, RelationshipNeighborhoodOptions,
 };
@@ -1859,6 +1866,397 @@ impl Searcher {
             None,
         )?;
         Ok((outcome, metrics))
+    }
+
+    /// Opt-in fixed-snapshot resumable single-literal full-text search (#314).
+    ///
+    /// Accepts exactly one non-empty legacy `Pattern::Substring` or
+    /// `Pattern::Phrase` (regex, multiple patterns, file/lang/sym/neg-path
+    /// filters, AST and mount selectors are typed rejected). The query literal
+    /// is compiled with the identical escaped-regex / Unicode simple
+    /// case-fold semantics as legacy full-text search, but the ordered
+    /// traversal is resumable through a bounded self-contained cursor token
+    /// and is not blocked by the legacy `PER_FILE_MATCH_CAP=500` or HTTP
+    /// `offset<=10000` limits. All legacy `search*` methods and their caps
+    /// remain unchanged. No HTTP/CLI/Web/MCP integration is provided here.
+    pub fn search_literal_fulltext_page(
+        &self,
+        snapshot_id: &str,
+        q: &Query,
+        request: LiteralSearchRequest,
+    ) -> std::result::Result<LiteralSearchPage, LiteralSearchError> {
+        self.search_literal_fulltext_page_with_checkpoint(snapshot_id, q, request, &mut || false)
+    }
+
+    /// Deadline-aware wrapper for [`Self::search_literal_fulltext_page`].
+    /// Expiry returns typed [`LiteralSearchError::DeadlineExceeded`], never a
+    /// partial page or empty no-match result.
+    pub fn search_literal_fulltext_page_with_deadline(
+        &self,
+        snapshot_id: &str,
+        q: &Query,
+        request: LiteralSearchRequest,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<LiteralSearchPage, LiteralSearchError> {
+        self.search_literal_fulltext_page_with_checkpoint(snapshot_id, q, request, &mut || {
+            deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        })
+    }
+
+    /// Cooperative-checkpoint wrapper for [`Self::search_literal_fulltext_page`].
+    /// `check_deadline` returning true stops at a file/metadata/match/position
+    /// boundary with typed [`LiteralSearchError::DeadlineExceeded`].
+    pub fn search_literal_fulltext_page_with_checkpoint(
+        &self,
+        snapshot_id: &str,
+        q: &Query,
+        request: LiteralSearchRequest,
+        check_deadline: &mut dyn FnMut() -> bool,
+    ) -> std::result::Result<LiteralSearchPage, LiteralSearchError> {
+        use crate::literal_search::{
+            decode_literal_cursor, encode_literal_cursor, extract_single_literal,
+            validate_literal_limit,
+        };
+
+        if snapshot_id != self.snapshot_id() {
+            return Err(LiteralSearchError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        validate_literal_limit(request.limit)?;
+        let (pattern_kind, literal, case_sensitive) = extract_single_literal(q)?;
+        let escaped = regex::escape(&literal);
+        let regex = RegexBuilder::new(&escaped)
+            .case_insensitive(!case_sensitive)
+            .multi_line(true)
+            .size_limit(10 * 1024 * 1024)
+            .build()
+            .map_err(|error| LiteralSearchError::InvalidQueryLiteral {
+                message: format!("unsupported literal regex compilation: {error}"),
+            })?;
+
+        let file_count = self.snapshot.file_scan_order.len();
+        let cursor = match &request.cursor {
+            Some(token) => Some(decode_literal_cursor(
+                token,
+                snapshot_id,
+                &literal,
+                pattern_kind,
+                case_sensitive,
+                file_count,
+            )?),
+            None => None,
+        };
+        let has_cursor = cursor.is_some();
+        if let Some(cursor) = &cursor {
+            for (label, rank, offset) in [
+                ("from", cursor.from_file_rank, cursor.from_byte_offset),
+                ("next", cursor.next_file_rank, cursor.next_byte_offset),
+            ] {
+                let Some(file_id) = self.snapshot.file_scan_order.get(rank).copied() else {
+                    return Err(LiteralSearchError::CursorPositionInvalid {
+                        reason: format!("cursor {label} file rank {rank} is outside snapshot"),
+                    });
+                };
+                let Some(meta) = self.snapshot.files.get(&file_id) else {
+                    return Err(LiteralSearchError::CursorPositionInvalid {
+                        reason: format!("cursor {label} file rank {rank} has no snapshot metadata"),
+                    });
+                };
+                if offset > meta.content_length as usize {
+                    return Err(LiteralSearchError::CursorPositionInvalid {
+                        reason: format!(
+                            "cursor {label} byte offset {offset} exceeds snapshot file length {} at rank {rank}",
+                            meta.content_length
+                        ),
+                    });
+                }
+            }
+        }
+        let (resume_rank, resume_offset) = match cursor {
+            Some(cursor) => (cursor.next_file_rank, cursor.next_byte_offset),
+            None => (0, 0),
+        };
+
+        // Rebuild the conservative candidate superset for this page using the
+        // exact legacy single-pattern trigram rules (including the non-ASCII
+        // superset for Unicode simple case folding). This planner work is
+        // per-page and explicitly counted in `work`.
+        let constraint = if !case_sensitive && !literal.is_ascii() {
+            Constraint::All
+        } else {
+            candidate::literal(literal.as_bytes())
+        };
+        let mut candidate_set =
+            self.eval_constraint(&constraint)
+                .map_err(|error| LiteralSearchError::Search {
+                    message: format!("{error:#}"),
+                })?;
+        let non_ascii_superset_applied = !case_sensitive
+            && candidate_set.is_some()
+            && !self.snapshot.non_ascii_doc_ids.is_empty();
+        if non_ascii_superset_applied {
+            if let Some(set) = candidate_set.as_mut() {
+                set.extend(self.snapshot.non_ascii_doc_ids.iter().copied());
+            }
+        }
+        let (full_scan, candidate_files, rank_lookups, sorted_files, candidate_ranks) =
+            match candidate_set {
+                Some(set) => {
+                    let candidate_files = set.len();
+                    let rank_lookups = set.len();
+                    let mut ranks = Vec::with_capacity(rank_lookups);
+                    for doc_id in set {
+                        if let Some(rank) = self.snapshot.doc_order_rank.get(&doc_id) {
+                            ranks.push(*rank as usize);
+                        }
+                    }
+                    ranks.sort_unstable();
+                    let sorted_files = ranks.len();
+                    (
+                        false,
+                        candidate_files,
+                        rank_lookups,
+                        sorted_files,
+                        Some(ranks),
+                    )
+                }
+                None => (true, self.snapshot.files.len(), 0, 0, None),
+            };
+        let mut work = LiteralSearchWork {
+            algorithm: LITERAL_SEARCH_ALGORITHM,
+            cursor_version: LITERAL_SEARCH_CURSOR_VERSION,
+            limit: request.limit,
+            full_scan,
+            non_ascii_superset_applied,
+            candidate_planner_runs: 1,
+            candidate_files,
+            candidate_order_rank_lookups: rank_lookups,
+            candidate_order_sorted_files: sorted_files,
+            ..LiteralSearchWork::default()
+        };
+
+        let budget = request.budget;
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(request.limit);
+        let mut has_more = false;
+        let mut budget_hit: Option<LiteralSearchBudgetKind> = None;
+        let mut last_hit_position: Option<(usize, usize)> = None;
+
+        let mut finite_index = match &candidate_ranks {
+            Some(ranks) => {
+                if has_cursor {
+                    match ranks.binary_search(&resume_rank) {
+                        Ok(index) => index,
+                        Err(_) => {
+                            return Err(LiteralSearchError::CursorPositionInvalid {
+                                reason: format!(
+                                    "cursor file rank {resume_rank} is not a candidate for this query"
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    0
+                }
+            }
+            None => resume_rank,
+        };
+        let mut full_rank = resume_rank;
+
+        'files: loop {
+            let rank = match &candidate_ranks {
+                Some(ranks) => {
+                    if finite_index >= ranks.len() {
+                        break;
+                    }
+                    let rank = ranks[finite_index];
+                    finite_index += 1;
+                    rank
+                }
+                None => {
+                    if full_rank >= file_count {
+                        break;
+                    }
+                    let rank = full_rank;
+                    full_rank += 1;
+                    rank
+                }
+            };
+            if check_deadline() {
+                return Err(LiteralSearchError::DeadlineExceeded {
+                    scanned_files: work.scanned_files,
+                    candidate_files: work.candidate_files,
+                });
+            }
+            let Some(file_id) = self.snapshot.file_scan_order.get(rank).copied() else {
+                continue;
+            };
+            let Some(meta) = self.snapshot.files.get(&file_id) else {
+                continue;
+            };
+            if work.candidate_metadata_files >= budget.max_candidate_metadata_files {
+                budget_hit = Some(LiteralSearchBudgetKind::CandidateMetadataFiles);
+                break 'files;
+            }
+            let path_bytes = meta.path.len() as u64;
+            if work.candidate_metadata_bytes.saturating_add(path_bytes)
+                > budget.max_candidate_metadata_bytes
+            {
+                budget_hit = Some(LiteralSearchBudgetKind::CandidateMetadataBytes);
+                break 'files;
+            }
+            work.candidate_metadata_files += 1;
+            work.candidate_metadata_bytes =
+                work.candidate_metadata_bytes.saturating_add(path_bytes);
+
+            let start_offset = if rank == resume_rank {
+                resume_offset
+            } else {
+                0
+            };
+            if work.content_read_bytes.saturating_add(meta.content_length)
+                > budget.max_content_read_bytes
+            {
+                budget_hit = Some(LiteralSearchBudgetKind::ContentReadBytes);
+                break 'files;
+            }
+            if check_deadline() {
+                return Err(LiteralSearchError::DeadlineExceeded {
+                    scanned_files: work.scanned_files,
+                    candidate_files: work.candidate_files,
+                });
+            }
+            let Some(bytes) = self.content_bytes(meta) else {
+                return Err(LiteralSearchError::ContentMissing {
+                    path: meta.path.clone(),
+                });
+            };
+            work.scanned_files += 1;
+            work.content_read_files += 1;
+            work.content_read_bytes = work.content_read_bytes.saturating_add(bytes.len() as u64);
+            work.content_decoded_bytes = work
+                .content_decoded_bytes
+                .saturating_add(bytes.len() as u64);
+            let text = String::from_utf8_lossy(bytes);
+            let text_ref: &str = &text;
+            if start_offset > text_ref.len() || !text_ref.is_char_boundary(start_offset) {
+                return Err(LiteralSearchError::CursorPositionInvalid {
+                    reason: format!(
+                        "cursor byte offset {start_offset} is out of range or not a UTF-8 boundary for snapshot file rank {rank}"
+                    ),
+                });
+            }
+            let slice = &text_ref[start_offset..];
+            if work
+                .regex_evaluated_bytes
+                .saturating_add(slice.len() as u64)
+                > budget.max_regex_evaluated_bytes
+            {
+                budget_hit = Some(LiteralSearchBudgetKind::RegexEvaluatedBytes);
+                break 'files;
+            }
+            work.regex_evaluated_bytes = work
+                .regex_evaluated_bytes
+                .saturating_add(slice.len() as u64);
+
+            let mut line_table: Option<Vec<usize>> = None;
+            let mut matches = regex.find_iter(slice);
+            loop {
+                if check_deadline() {
+                    return Err(LiteralSearchError::DeadlineExceeded {
+                        scanned_files: work.scanned_files,
+                        candidate_files: work.candidate_files,
+                    });
+                }
+                if work.matches_generated >= budget.max_matches_generated {
+                    budget_hit = Some(LiteralSearchBudgetKind::MatchesGenerated);
+                    break 'files;
+                }
+                let Some(matched) = matches.next() else {
+                    break;
+                };
+                work.matches_generated += 1;
+                let abs_start = start_offset + matched.start();
+                let abs_end = start_offset + matched.end();
+                if hits.len() >= request.limit {
+                    has_more = true;
+                    break 'files;
+                }
+                if work.position_conversions >= budget.max_position_conversions {
+                    budget_hit = Some(LiteralSearchBudgetKind::PositionConversions);
+                    break 'files;
+                }
+                if line_table.is_none() {
+                    if work.line_table_bytes.saturating_add(text_ref.len() as u64)
+                        > budget.max_line_table_bytes
+                    {
+                        budget_hit = Some(LiteralSearchBudgetKind::LineTableBytes);
+                        break 'files;
+                    }
+                    let starts = line_starts(text_ref.as_bytes());
+                    work.line_table_builds += 1;
+                    work.line_table_bytes =
+                        work.line_table_bytes.saturating_add(text_ref.len() as u64);
+                    line_table = Some(starts);
+                }
+                let hit = make_search_hit(
+                    &meta.path,
+                    text_ref,
+                    line_table.as_ref().expect("line table built above"),
+                    abs_start,
+                    abs_end,
+                );
+                work.position_conversions += 1;
+                last_hit_position = Some((rank, abs_end));
+                hits.push(hit);
+            }
+        }
+
+        let outcome = if let Some(kind) = budget_hit {
+            work.budget_exhausted_kind = Some(kind);
+            LiteralSearchOutcome::BudgetExhausted
+        } else if has_more {
+            LiteralSearchOutcome::HasMore
+        } else {
+            LiteralSearchOutcome::Exhausted
+        };
+        work.entries_returned = hits.len();
+        let next_cursor = match outcome {
+            LiteralSearchOutcome::Exhausted => None,
+            LiteralSearchOutcome::HasMore | LiteralSearchOutcome::BudgetExhausted => {
+                if hits.is_empty() {
+                    None
+                } else {
+                    let (next_rank, next_offset) =
+                        last_hit_position.expect("non-empty hits have a last hit position");
+                    if next_rank < resume_rank
+                        || (next_rank == resume_rank && next_offset <= resume_offset)
+                    {
+                        return Err(LiteralSearchError::NonAdvancingCursor);
+                    }
+                    Some(encode_literal_cursor(
+                        snapshot_id,
+                        &literal,
+                        pattern_kind,
+                        case_sensitive,
+                        (resume_rank, resume_offset),
+                        (next_rank, next_offset),
+                    )?)
+                }
+            }
+        };
+        Ok(LiteralSearchPage {
+            snapshot_id: snapshot_id.to_string(),
+            literal,
+            pattern_kind,
+            case_sensitive,
+            limit: request.limit,
+            hits,
+            outcome,
+            next_cursor,
+            work,
+        })
     }
 
     fn resolve_mount_scope_selector_with_probes<'a>(
@@ -3699,6 +4097,43 @@ fn compile_filter(s: &str) -> Result<Regex> {
         .case_insensitive(true)
         .build()
         .map_err(|e| QueryError(format!("invalid path filter regex {s:?}: {e}")).into())
+}
+
+/// Build one legacy `SearchHit` from absolute half-open byte range. Shared by
+/// the opt-in resumable literal path so snippets/line/col/highlight fields are
+/// byte-for-byte identical to legacy full-text search within the old caps.
+fn make_search_hit(
+    path: &str,
+    text: &str,
+    line_starts: &[usize],
+    start: usize,
+    end: usize,
+) -> SearchHit {
+    let line_idx = match line_starts.binary_search(&start) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    let line_no = line_idx as u32 + 1;
+    let line_start = line_starts[line_idx];
+    let line_end = line_starts.get(line_idx + 1).copied().unwrap_or(text.len());
+    let line_text = text[line_start..line_end].trim_end_matches(['\n', '\r']);
+    let col = (start - line_start) as u32 + 1;
+    let match_end_in_line = end
+        .min(line_end)
+        .saturating_sub(line_start)
+        .min(line_text.len());
+    let (snippet_text, highlight) = snippet(line_text, start - line_start, match_end_in_line, 200);
+    SearchHit {
+        path: path.to_string(),
+        line: line_no,
+        col,
+        start_byte: start as u32,
+        end_byte: end as u32,
+        text: snippet_text,
+        kind: "match".to_string(),
+        highlight_start: highlight.map(|(s, _)| s as u32),
+        highlight_end: highlight.map(|(_, e)| e as u32),
+    }
 }
 
 /// Center a one-line snippet around the match. Returns the snippet and the
