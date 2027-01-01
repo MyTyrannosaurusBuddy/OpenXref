@@ -4074,8 +4074,8 @@ symbol_location 位置证据）。
   与直接 POST 逐字段一致，MCP 不独立计算位置/预算、不自动 fetch/repin/
   preflight/额外 GET/重试/拆批、不吞 typed errors 或伪造成功；工具总数仍 22、
   旧五 kind/调用/响应兼容，无新 capability/tool。
-- `relationship_neighborhood`（#304 HTTP `POST /api/v1/context` 第七种 item；仅
-  HTTP，既有 MCP `openxref_context` 适配器本票不改）：闭集字段仅 required
+- `relationship_neighborhood`（#304 HTTP `POST /api/v1/context` 第七种 item；
+  #306 既有 MCP `openxref_context` 适配器薄映射同形状第七分支，见 §12）：闭集字段仅 required
   `symbol_id`（严格 JSON i64 wire 整数，不经浮点/舍入；缺失/非整数/`1.0`/
   指数/超 i64/错型为请求级 400 无 item work；合法正值 `1..=i64::MAX` 进入
   item，合法 i64 `<=0` 为 item-local typed `bad_request` 保留 sibling）、
@@ -4121,7 +4121,8 @@ symbol_location 位置证据）。
   同步更新本地 schema 版本（因为 `work.additionalProperties=false` 会拒绝
   新字段，即使请求只含旧 kind）；旧 MCP/archive 响应缺该字段仍可由 MCP 薄
   适配透传。`/api/v1/capabilities` 与既有接口/旧 item 语义不变，MCP
-  inventory/schema 不变（仍 27 工具且 `openxref_context` 仍六分支）。
+  inventory 仍 27 工具不变、`openxref_context` 新增第七个薄适配分支（#306，
+  见 §12），无新 tool/capability。
 - **合并计账（refs 不绕开批次预算）**：`refs` item 为计算 UTF-16 坐标实际
   读取的每个源文件（按 item 内路径缓存，命中不重复读取/计费）都进入与
   `file`/`xref` 相同的 8 MiB `MAX_CONTEXT_WORK_FILE_BYTES` 批次实际源码读取
@@ -4214,9 +4215,10 @@ symbol_location 位置证据）。
   不包含 graph 推理、自动翻页/连续续页
   engine、legacy refs cursor、边推断/跳转、AST/cursor/item 回页；MCP 适配器由 #132 单独
   以固定 `openxref_context` 工具包装此单一 POST 端点（见 §12；#264 在既有
-  工具中薄适配 #263 search item，仍为二十二工具，不新增独立 search tool 或
-  路由；#270 symbol_location 已由 #274 加入既有 MCP `openxref_context` 为第
-  六分支，仍 22 工具、无新 tool/capability，schema/本地校验/原值转发见 §12），
+  工具中薄适配 #263 search item，不新增独立 search tool 或路由；#270
+  symbol_location 已由 #274 加入既有 MCP `openxref_context` 为第六分支；
+  #304 relationship_neighborhood 由 #306 加入同一工具为第七分支；当前仍
+  27 工具、无新 tool/capability，schema/本地校验/原值转发见 §12），
   HTTP 契约本身不新增其它 batch 或路由。
 - **正式 machine-readable 契约（#183）**：`POST /api/v1/context` 已加入 OpenAPI
   3.1（第 7 条 path；原 6 条 path 未改），请求/HTTP 200 envelope/item wrapper
@@ -4229,8 +4231,8 @@ symbol_location 位置证据）。
   `kind=relationships` 复用共享 `relationships-response.schema.json`，
   #263 新增有界 `kind=search` 并复用共享 `search-response.schema.json`，
   #270 新增有界 `kind=symbol_location` 并复用共享
-  `symbol-location-response.schema.json`，#304 新增 HTTP-only 有界
-  `kind=relationship_neighborhood` 并复用共享
+  `symbol-location-response.schema.json`，#304 新增有界 HTTP item
+  `kind=relationship_neighborhood`（#306 既有 MCP 薄适配同 item）并复用共享
   `relationship-neighborhood-response.schema.json`（七种成功 data 静态切片；
   `work` 闭集新增 `search_items_ok`、`symbol_location_items_ok` 与
   `relationship_neighborhood_items_ok`；request schema 新增 `searchItem` 仅
@@ -8263,7 +8265,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     虚构作者/邮箱与脱敏断言）在
     `crates/xref-cli/tests/mcp_files_basename_mount_serve.rs`；既有
     `crates/xref-cli/tests/mcp_files_basename_serve.rs` 的无 mount 正控与全部
-    既有测试保持兼容。官方锁定 SDK 1.27.0 全流程仍 27 tools、共 112 checks：
+    既有测试保持兼容。官方锁定 SDK 1.27.0 全流程仍 27 tools、共 116 checks：
     `files_basename_mount` 与
     `files_basename_mount_local_validation_and_typed_errors` 覆盖既有
     `openxref_files_basename` 的 scoped 七字段直连 parity、unscoped 五字段
@@ -8491,9 +8493,10 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     历史 report verifier 保留 #299/#300 的 26-tool 历史档位并只对当前 27-tool
     clean binary 接受新工具集合。
   - `openxref_context`（#132；#264 薄适配 search；#269 薄适配 exact_path refs
-    v2 cursor；#274 薄适配第六分支 symbol_location）：唯一显式只读 context
+    v2 cursor；#274 薄适配第六分支 symbol_location；#306 薄适配第七分支
+    relationship_neighborhood）：唯一显式只读 context
     batch 工具，必填非空 `snapshot_id` 与 `items`（JSON Schema
-    `minItems=1`/`maxItems=16`，每个 item `oneOf` 六种 typed item：`file`
+    `minItems=1`/`maxItems=16`，每个 item `oneOf` 七种 typed item：`file`
     必填 `path`、可选 `start_line`/`end_line`；`xref` 必填
     `path`/`line`/`character`、可选 `origin`；`refs` 必填
     `symbol_id`、可选 `limit`/`origin`/`exact_path`/`cursor`（#269：`cursor`
@@ -8508,9 +8511,18 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `required=["kind","symbol_id"]`、`additionalProperties=false`、仅
     `kind`/`symbol_id` 两属性，`type=integer`，`minimum=-9223372036854775808`，
     `maximum=9223372036854775807`；不接受 item 级 `snapshot_id`/`root`/`path`/
-    `origin`/`offset`/`cursor`/额外字段）；各分支
+    `origin`/`offset`/`cursor`/额外字段）；#306 `relationship_neighborhood`
+    必填 exact signed i64 JSON integer `symbol_id`（schema
+    `required=["kind","symbol_id","origin","direction"]`、
+    `additionalProperties=false`、仅 `kind`/`symbol_id`/`origin`/`direction`/
+    `depth`/`max_nodes`/`max_edges`/`max_output_bytes` 八属性，`symbol_id`
+    `type=integer`/`minimum=-9223372036854775808`/`maximum=9223372036854775807`，
+    `origin`/`direction` 为原始 string 无 minLength/enum，可选选项 schema
+    `type=integer`/`minimum=0`/`maximum=18446744073709551615` 及带宽范围说明的
+    `default` 1/64/100/262144，省略由 HTTP 默认值生效；不接受 item 级
+    `snapshot_id`/`root`/`cursor`/pin/额外字段）；各分支
     `additionalProperties=false`）。#263 新增的 HTTP `kind=search` item
-    由 #264 在既有工具内薄映射，不新增独立工具（tools/list 仍为二十二个）、
+    由 #264 在既有工具内薄映射，不新增独立工具（tools/list 仍为 27 个）、
     不修改 HTTP/索引/搜索引擎/生产参数：#264 只做结构校验并把 `q` 按原文字节
     （JSON UTF-8，不 trim/归一化/重写）与可选 `limit` 随同一 batch 顶层 exact
     pin 发到唯一一次 `POST /api/v1/context`，仍最多一次固定 loopback POST，
@@ -8541,9 +8553,12 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     契约返回 typed `413 request_too_large`（与 HTTP 同 envelope，零后端请求）；
     2 MiB 响应上限、8 MiB 共享 work 预算、5000 ms batch deadline、
     `complete`/`partial_reason`/`limit_status`/`response_bytes`/`work`（含
-    `search_items_ok` 与 additive `symbol_location_items_ok`）及每 item
-    error/data shape 原样来自 HTTP，不本地补算/伪造/截断/换代（旧 mock/archive
-    响应缺 `symbol_location_items_ok` 仍可透传）；5000 ms batch deadline 仅在
+    `search_items_ok`、additive `symbol_location_items_ok` 与 additive
+    `relationship_neighborhood_items_ok`）及每 item error/data shape 原样来自
+    HTTP，不本地补算/伪造/截断/换代（旧 mock/archive 响应缺 additive 新字段
+    对旧 kind 请求仍可透传；请求含 `relationship_neighborhood` 时缺
+    `relationship_neighborhood_items_ok` 的旧响应 fail-closed typed internal，
+    绝不冒充新 kind 成功）；5000 ms batch deadline 仅在
     唯一 POST 内由 HTTP 批次判定
     （expired/超限返回原样 typed `batch_deadline_exceeded`/`limit_status`），
     MCP 不单独实现/重置/补算该 deadline（仅有既有 30s 整请求 wall deadline）。
@@ -8625,7 +8640,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `crates/xref-cli/tests/mcp_context_exact_refs_cursor_serve.rs`；官方 SDK
     1.27.0 workflow/tests 同步扩展显式 context cursor continuation 与 schema 断言。
   - **#274 `openxref_context` 第六分支 `symbol_location` 薄适配**：仅向既有
-    工具添加第六种 item，维持 22 tools、同一次固定 loopback backend POST；
+    工具添加第六种 item（当前 27 tools）、同一次固定 loopback backend POST；
     不新增独立 tool、GET fallback 或其他查询能力，不改 HTTP 生产代码、搜索/
     索引格式、预算、GET、默认运输、CLI search、mount scope、Web、federation
     或授权。本地 closed schema `kind=symbol_location` + required signed i64
@@ -8658,7 +8673,7 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     4096/4097 cap、large file 10 repeats/shared file/search budget、扫描后
     invalid no_readable 仍计 bytes、unknown/<=0 sibling isolation、wrong/padded
     raw pin、mixed exact_path cursor+symbol_location、response_bytes partial、
-    read-only）；`refs_exact_path_serve.rs` 同步六分支 schema；官方 pinned MCP
+    read-only）；`refs_exact_path_serve.rs` 同步七分支 schema；官方 pinned MCP
     SDK 1.27.0 `tools/verify_mcp_sdk_interop.py` 扩展 handshake/discovery/
     schema/调用及 context symbol_location 正例与本地结构/越界 i64/typed errors/
     repeated workflow，`tools/test_verify_mcp_sdk_interop.py` 同步报告期望；
@@ -8667,6 +8682,39 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `cargo test --locked -p xref-cli --test mcp_context_symbol_location_serve -- --nocapture`、
     `python tools/test_verify_mcp_sdk_interop.py -v`、
     `XREF_BIN=... python tools/verify_mcp_sdk_interop.py --binary ...`。
+  - **#306 `openxref_context` 第七分支 `relationship_neighborhood` 薄适配**：
+    仅向既有 `openxref_context` 工具添加第七种闭集 item，仍 27 tools、无新
+    tool/capability/GET/BFS/预算/索引/HTTP 契约变更，同一 `POST /api/v1/context`
+    转发给 #304 HTTP item（同一 16 items/2 MiB response/8 MiB source/5 s
+    deadline）。本地闭集 schema 与 #304 structural wire 同义：required exact
+    signed i64 JSON integer `symbol_id`（`minimum=-9223372036854775808`/
+    `maximum=9223372036854775807`，>2^53 原值不经浮点；合法 <=0 为 HTTP
+    item-local bad_request，不本地升级整批）、raw string `origin` 与
+    `direction`（空/NUL/非法 direction 保持 HTTP item-local 错误）、optional
+    omitted-only strict unsigned integer `depth`/`max_nodes`/`max_edges`/
+    `max_output_bytes`（schema `minimum=0`/`maximum=18446744073709551615`，
+    业务范围/默认 1..=2/1..=64/1..=100/1..=262144 委托 HTTP defaults；显式
+    omitted 保持缺键，0/>max 原值转发保留 sibling，不 clamp）。缺失/null/
+    bool/float/1.0/exponent/string/wrong-type/out-of-wire-range 及 item 级
+    snapshot_id/root/cursor/pin/额外字段/未知 kind 本地 typed 400 零 backend
+    请求（含与 exact_path refs raw-forwarding 分支混合时）；合法结构 batch 恰一次
+    POST、原始顺序/值/options 省略语义不变。响应 `response` 逐字段等于同 pin
+    直接 HTTP batch，`data` 等于同 pin GET `/api/v1/symbols/relationship-neighborhood`
+    闭集 13 字段（nodes/edges/partial/work/exact compact output_bytes/深度/BFS
+    discovery order/raw parallel/diamond/cycle/self-loop），unknown non-empty
+    origin 为完整 root-only 200，unknown id/旧 format-22 origin index/max_output_bytes
+    小于 root projection 等错误保持 item-local 隔离；0 source work（raw
+    metadata 不读源码，`work.file_bytes_read` 0；graph bytes 非 source read）。
+    大字段累积 2 MiB response cap 下合法 file 前置/被跳过后置分别产生实际
+    source bytes / 0 source bytes，超预算 item 为 typed batch_limit_exceeded
+    无 data 不截断。旧 archive/mock 响应缺 `relationship_neighborhood_items_ok`
+    仅对旧 kind 请求透传，请求含新 kind 时 fail-closed typed internal。测试：
+    `mcp_stdio.rs` 新增 mock 单 POST/raw i64/options/本地结构零请求/旧响应负控、
+    真实 Git/SCIP 两 origin 富图 parity/13-field GET/unknown origin/high IDs/
+    semantic item-local/wrong pin、dense 大字段 file-before/file-last response
+    cap/source work；`mcp_context_symbol_location_serve.rs`、`refs_exact_path_serve.rs`
+    与 SDK verifier 同步七分支 schema/checks；官方 SDK 1.27.0 真实 workflow
+    增加 mixed + zero-source + local structural 400 + wrong pin 检查（116 checks）。
   - **#153 `openxref_symbols_qualified`**：薄映射既有
     `GET /api/v1/symbols/name-qualified`（#119），只读一页固定快照全限定符号
     精确 Top-K。必填显式非空 `snapshot_id`、独立字面 `container` 与 `name`，
@@ -9323,8 +9371,12 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
   （真实 Git/SCIP A/B + stdio + recording proxy + direct GET/POST + raw blob
   oracle、large file budget、invalid-candidate scan charge、mixed exact_path
   cursor + symbol_location、wrong raw pin、4096/4097 cap 与 response_bytes
-  partial），schema 扩为六分支且 tools 仍二十二；官方 SDK 1.27.0 workflow/
-  schema/report 同步扩展（无新 tool/capability，旧五 kind/调用/响应兼容）。
+  partial），schema 扩为六分支（#306 起七分支且 tools 仍 27）；官方 SDK
+  1.27.0 workflow/schema/report 同步扩展（无新 tool/capability，旧 kind/调用/
+  响应兼容）。#306 在同一 `mcp_stdio.rs` 新增 mock 单 POST/raw i64/options/
+  semantic item-local/本地结构零请求/旧响应、真实 Git/SCIP 两 origin 富图
+  parity/GET 13 字段/unknown origin/high IDs/wrong pin、dense 大字段 file 前/
+  后 response cap 与 0 source work 测试，并同步 SDK 七分支 schema/116 checks。
   #133 新增 2 项 search 测试（全套 `mcp_stdio`
   13 passed）：真实 Git A/B + dirty 工作树 + 实际 TCP 对拍直接
   `GET /api/v1/search` 的 literal/space/`+`/`%`/`&`/Unicode/emoji/phrase/

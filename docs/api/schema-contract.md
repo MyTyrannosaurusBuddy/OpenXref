@@ -1461,8 +1461,9 @@ stricter MCP local tool schema:
   with no data and skipped tail, never `no_readable_location`/internal/cap;
   ordinary GET passes no hook, keeping its existing result/unlimited contract.
   Full data stays inside the shared 2 MiB response budget. #274 updates the
-  existing MCP `openxref_context` tool to six local item branches (still
-  22-tool inventory) by thinly mapping this same closed signed i64 item:
+  existing MCP `openxref_context` tool to its sixth local item branch (#306
+  adds the seventh `relationship_neighborhood` branch; current 27-tool
+  inventory) by thinly mapping this same closed signed i64 item:
   required signed i64 JSON integer `symbol_id` only (no item snapshot/root/
   path/origin/offset/cursor/extra fields), local structural errors typed 400
   `bad_request` with zero backend requests, legal i64 values (including 0,
@@ -1626,14 +1627,15 @@ stricter MCP local tool schema:
   `limit.kind=deadline,limit=5000`) is exercised by the existing injected-
   deadline Rust unit tests and schema-level deadline response validation; it
   is not claimed to be a real 5-second TCP sleep. Existing HTTP schema tests,
-  22 MCP tools (#274 adds no tool/capability; `openxref_context` now declares/
-  maps six local branches including `symbol_location`), the six original
+  27 MCP tools (#274 adds no tool/capability; `openxref_context` now declares/
+  maps seven local branches including `symbol_location` and #304/#306
+  `relationship_neighborhood`), the six original
   OpenAPI paths and the #183 context path remain intact; #186 adds only the
   eighth existing GET /api/v1/xref path
   and #187 adds only the ninth existing GET /api/v1/refs path. MCP
   `openxref_context` (#264) thinly maps the same #263 search item in the
-  existing tool (still 22 MCP tools; then five local item branches, now six
-  with #274): its stricter
+  existing tool (still 27 MCP tools; then five local item branches, now seven
+  with #274/#306): its stricter
   local JSON schema/deserialization requires a string `q`, optional strict
   integer `limit` 1..=200 (default 100, never clamped) and rejects item-level
   `snapshot_id`/`root`/`offset`/`cursor`/extra fields plus missing/wrong-type
@@ -1646,8 +1648,8 @@ stricter MCP local tool schema:
   HTTP with no local recomputation/fabrication, retry, implicit follow-up GET
   or automatic paging. HTTP request/response schema and the #263 semantics
   above are unchanged. MCP `openxref_context` (#269) also thinly maps the #267
-  explicit v2 cursor on `exact_path` refs items inside the same 22-tool
-  inventory (then five item branches, now six with #274): its advertised JSON tool schema declares
+  explicit v2 cursor on `exact_path` refs items inside the same 27-tool
+  inventory (then five item branches, now seven with #274/#306): its advertised JSON tool schema declares
   optional string `cursor` on the refs branch and uses an `allOf` condition to
   forbid any present `cursor` when `exact_path` is absent (legacy refs branch);
   the schema description explicitly notes that the raw MCP parser accepts
@@ -1664,8 +1666,8 @@ stricter MCP local tool schema:
   (including `null`/non-string) locally as typed 400 with zero backend request;
   other item cursors/unknown fields stay structural local 400s. HTTP
   request/response schema and #267 semantics are unchanged. #274 adds the
-  sixth `symbol_location` item branch to the same tool and schema (still 22
-  tools): closed object with required signed i64 JSON integer `symbol_id`
+  sixth `symbol_location` item branch to the same tool and schema (27-tool
+  inventory): closed object with required signed i64 JSON integer `symbol_id`
   (`minimum`/`maximum` exact i64 bounds), `additionalProperties=false`, no
   item `snapshot_id`/`root`/`path`/`origin`/`offset`/`cursor`/extra fields;
   missing/non-integer/float/1.0/exponent/out-of-i64/wrong-type values are
@@ -1679,6 +1681,33 @@ stricter MCP local tool schema:
   wrong/padded raw pin, work/limits/response_bytes/structuredContent and
   partial/source/response/deadline responses; it never computes locations or
   budgets locally or auto-fetches/preflights/retries/repins/extra-GETs/splits.
+  #306 adds the seventh `relationship_neighborhood` item branch to the same
+  existing 27-tool adapter and schema: closed object (`required=["kind",
+  "symbol_id","origin","direction"]`, `additionalProperties=false`, exactly
+  `kind/symbol_id/origin/direction/depth/max_nodes/max_edges/max_output_bytes`;
+  no item snapshot/root/cursor/pin/extra fields), `symbol_id` exact signed i64
+  JSON integer range (including >2^53 without float; legal <=0 forwarded for
+  HTTP item-local bad_request), raw string `origin`/`direction` (empty/NUL
+  origin and invalid direction forwarded for HTTP item-local bad_request),
+  optional omitted-only strict unsigned integer options over the full usize
+  wire range with business ranges/defaults 1..=2/1..=64/1..=100/1..=262144
+  documented and delegated to HTTP defaults (0/>max stay HTTP item-local
+  errors preserving siblings; null/negative/float/exponent/string/out-of-usize
+  and malformed/unknown fields are local typed 400 with zero backend requests).
+  Structurally valid batches forward the original item order/values/omitted
+  options in exactly one POST; response/limits/work/partial/errors and the
+  closed 13-field graph data equal the same-pin direct HTTP batch/GET
+  (including unknown-origin complete root-only 200, raw parallel/diamond/cycle/
+  self-loop edges, exact compact output_bytes, unknown/high-id and old origin
+  index item-local errors, zero source work and shared 16-item/2 MiB/8 MiB/5 s
+  budgets). Old archive/mock responses lacking `relationship_neighborhood_items_ok`
+  still pass through for old-kind requests, but fail closed as typed internal
+  rather than new-kind success when a `relationship_neighborhood` item is
+  requested. The locked SDK verifier covers schema plus mixed/zero-source/
+  wrong-pin context checks (116 checks total); mcp_stdio mock and real
+  Git/SCIP A/B tests cover structural zero-request, raw i64/options,
+  semantic item-local siblings, old response fail-closed, rich raw graph and
+  dense large-field response-cap file-before/file-last source-work behavior.
 
 ## Context file/xref success data contract (#186)
 
@@ -3023,9 +3052,13 @@ full bucket scan, source/Git/worktree read, disk-format change or index rebuild)
   `crates/xref-cli/tests/mcp_files_basename_mount_serve.rs` use an
   independent raw `git ls-tree -r --long --full-tree` path/size oracle and
   separate controlled mock-backend cases. The locked official MCP SDK 1.27.0
-  verifier still exposes 27 tools and now reports 112 checks (including
-  `files_basename_mount` and
-  `files_basename_mount_local_validation_and_typed_errors`); the real-project
+  verifier still exposes 27 tools and now reports 116 checks (including
+  `files_basename_mount`,
+  `files_basename_mount_local_validation_and_typed_errors`,
+  `context_relationship_neighborhood_siblings_and_work`,
+  `context_relationship_neighborhood_zero_source_work`,
+  `context_relationship_neighborhood_local_structural_400` and
+  `context_relationship_neighborhood_wrong_pin_409`); the real-project
   report verifier keeps all historical 22–27 tool profiles intact. No
   Android17 performance claim is made (#280 remains blocked).
 

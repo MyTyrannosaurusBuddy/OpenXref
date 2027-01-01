@@ -48,7 +48,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   按固定 discovery 顺序精确列表（当前末尾为 `openxref_mount_file_diff`、
   `openxref_mount_file_history`、`openxref_mount_file_blame`；A/B 两次真实
   发现均严格等序且拒绝重复/缺失/额外/重排，重排即失败）、
-  annotations/inputSchema（含 workspace mode、context 六分支（#264 新增
+  annotations/inputSchema（含 workspace mode、context 七分支（#264 新增
   `search` required string `q` + optional strict integer `limit` 1..=200
   default 100，无 item 级 `snapshot_id`/`root`/`offset`/`cursor`；#269 refs
   branch 新增 optional string `cursor` 并以 `allOf` condition 在缺 `exact_path`
@@ -59,7 +59,7 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   minimum/maximum、仅 kind/symbol_id 两属性、`additionalProperties=false`、
   无 item 级 `snapshot_id`/`root`/`path`/`origin`/`offset`/`cursor`，描述明示
   本地结构 400 零请求、合法 i64 原值转发不 clamp/字符串化/舍入、item-local
-  errors/siblings/budgets/结果由 HTTP 权威）、limit 边界、
+  errors/siblings/budgets/结果由 HTTP 权威；#306 第七分支 relationship_neighborhood required signed i64 JSON integer symbol_id（exact i64 bounds，含 <=0 结构合法转发 HTTP item-local）、raw string origin/direction、optional omitted-only strict unsigned integer depth/max_nodes/max_edges/max_output_bytes（schema minimum 0/maximum 18446744073709551615/default 1/64/100/262144，业务非法值交给 HTTP item-local 保留 sibling；结构 null/负/浮点/越 wire/未知字段本地 400 零请求）、additionalProperties=false、无 item 级 pin/root/cursor）、limit 边界、
   `openxref_symbols_qualified` required/container/name 边界、`openxref_file_find`
   required path/needle 与 limit 1..=200 边界、`openxref_file_blame` required
   snapshot_id/path/start_line/end_line 与 path maxLength 4096/1-based minimum 1
@@ -214,10 +214,11 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   typed 409 `directory_history_pages_unavailable` 与直连 HTTP 一致，绝非空页）。
 - 每次调用由 loopback recording proxy 计数并转发到真实 `xref serve`：成功调用
   精确一次请求、上下文为一次 `POST /api/v1/context`，无隐式 retry/分页/repin。
-  当前官方 SDK 会话 proxy 精确计数 A=144、B=144 次请求（112 checks；实跑输出
+  当前官方 SDK 会话 proxy 精确计数 A=147、B=144 次请求（116 checks；实跑输出
   不含真实 page token；#269 在 A 会话仅新增一次 `openxref_context` exact_path
   显式 v2 cursor continuation POST；#303 的 mount 检查走独立 `client_mount`
-  proxy，不改变 A/B 计数）。
+  proxy，不改变 A/B 计数；#306 在 A 会话新增 3 次 context relationship_neighborhood
+  POST（mixed sibling / zero-source / wrong-pin），本地结构错误零 POST）。
 - `openxref_files_basename` 显式 mount（#303）：仍 27 tools、schema digest
   更新；`files_basename_mount` 在真实多 mount server 上覆盖 scoped 七字段
   `mount-one`/`mount-two`/Unicode 正例、mount 一次编码、直连 HTTP 逐字段
@@ -225,6 +226,16 @@ python tools/verify_mcp_sdk_interop.py --binary target/release/xref.exe `
   and_typed_errors` 覆盖 6 类本地结构 400 零请求、空/非法/未知/错 pin typed
   错误（409 pin 优先 + re-pin hint）、非法 mount 转发一次，以及受控旧 server
   对显式 mount 返回 400 的诚实透传（不冒充 scoped 成功）。
+- `openxref_context` 第七分支 `relationship_neighborhood`（#306）：仍 27 tools、
+  schema digest 更新；`context_relationship_neighborhood_siblings_and_work`
+  覆盖 mixed 15-item 单 POST 与 direct HTTP 逐字段 parity、item 1/2/3/12/13/14
+  与同 pin GET 13 字段逐字段相等、origin A/B、unknown origin root-only、
+  raw >2^53 exact IDs not_found、语义非法 i64<=0/空或 NUL origin/非法 direction/
+  option 越界保持 HTTP item-local sibling；`context_relationship_neighborhood_
+  zero_source_work` 覆盖 6 项纯邻域批、`work.file_bytes_read=0` 与 max_nodes
+  上限；`context_relationship_neighborhood_local_structural_400` 覆盖 32 类结构
+  错误零请求；`context_relationship_neighborhood_wrong_pin_409` 覆盖语义非法
+  sibling + 错 pin 的 pin 优先级 409 与 re-pin hint。
 - 负控：
   - 缺 pin：16 个读工具（非 workspace discover，含
     `openxref_symbols_qualified`、`openxref_symbols_location`、

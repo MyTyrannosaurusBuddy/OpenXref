@@ -1228,8 +1228,8 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
     assert!(proxy_a.take_requests().is_empty());
     assert!(proxy_b.take_requests().is_empty());
 
-    // 22-tool discovery remains unchanged; openxref_context declares six local
-    // item branches including the sixth symbol_location branch.
+    // 27-tool discovery remains unchanged; openxref_context declares seven local
+    // item branches including the sixth symbol_location and seventh relationship_neighborhood branches.
     let listed = client_b.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 27);
@@ -1240,7 +1240,7 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
     let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(branches.len(), 6);
+    assert_eq!(branches.len(), 7);
     let kinds: Vec<&str> = branches
         .iter()
         .map(|branch| branch["properties"]["kind"]["const"].as_str().unwrap())
@@ -1253,7 +1253,8 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
             "refs",
             "relationships",
             "search",
-            "symbol_location"
+            "symbol_location",
+            "relationship_neighborhood"
         ]
     );
     let branch = &branches[5];

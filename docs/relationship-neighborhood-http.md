@@ -146,7 +146,7 @@ format-22 缺 origin index 为 item-local 409 `relationship_origin_index_missing
 对所有 200 context 批次响应出现（仅旧 kind 批次也为 0）；仅允许未知字段的宽容
 客户端可忽略，严格使用 #304 前闭集 `context-response.schema.json` 的消费者须
 同步新版 schema（即使请求只含旧 kind）。
-MCP context adapter 本票不改（仍既有六分支）。
+MCP context adapter 由 #306 在既有 `openxref_context` 工具内薄映射同形状第七分支（见 docs/api-v1.md §12）；仍 27 工具、无独立工具/GET、无第二套 BFS 或预算。
 
 ## MCP sibling（#296，`openxref_relationship_neighborhood`）
 

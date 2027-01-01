@@ -17948,7 +17948,7 @@ class ContextBatchContractTest(unittest.TestCase):
         self.assertIn("#270", op["description"])
         self.assertIn("symbol_location", op["description"])
         self.assertIn("MCP openxref_context", op["description"])
-        self.assertIn("six local branches", op["description"])
+        self.assertIn("seven local branches", op["description"])
         self.assertIn("#274", op["description"])
         self.assertIn("symbol_location", op["responses"]["400"]["description"])
         # #267 exact_path refs explicit cursor is a raw request field when
@@ -17980,7 +17980,7 @@ class ContextBatchContractTest(unittest.TestCase):
         refs_get = spec["paths"]["/api/v1/refs"]["get"]
         self.assertIn("#267", refs_get["description"])
         # #304 relationship_neighborhood HTTP-only item reuses the closed
-        # #293 GET response schema; MCP context remains six branches/27 tools
+        # #293 GET response schema; MCP context now seven branches/27 tools
         # and capabilities are unchanged.
         self.assertIn(
             "relationship_neighborhood",
@@ -18026,8 +18026,10 @@ class ContextBatchContractTest(unittest.TestCase):
             SCHEMAS["context_request"]["$defs"]["item"]["oneOf"],
         )
         self.assertIn("#304", op["description"])
+        self.assertIn("#306", op["description"])
         self.assertIn("relationship_neighborhood", op["description"])
-        self.assertIn("six local branches", op["description"])
+        self.assertIn("seven local branches", op["description"])
+        self.assertIn("relationship_neighborhood_items_ok", op["description"])
         self.assertIn("relationship_neighborhood", bad_400)
 
 

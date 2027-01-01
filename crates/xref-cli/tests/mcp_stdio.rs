@@ -1867,6 +1867,208 @@ fn relationship_ids(root: &Path, idx: &Path) -> (String, i64, i64, i64, i64) {
     )
 }
 
+const CONTEXT_NB_GRAPH: &str = "int root_sym(void) { return 0; }\nint m1(void) { return 1; }\nint m2(void) { return 2; }\nint target_sym(void) { return 3; }\n";
+const CONTEXT_NB_ROOT: &str = "cxx . src/graph.c/ root_sym#";
+const CONTEXT_NB_M1: &str = "local 0";
+const CONTEXT_NB_M2: &str = "local 1";
+const CONTEXT_NB_TARGET: &str = "local 2";
+const CONTEXT_NB_EXTERNAL: &str = "cxx . external/ 中文 + %2B#";
+
+fn import_context_neighborhood_scip(root: &Path, scip_dir: &Path, idx: &Path, origin: &str) {
+    use protobuf::EnumOrUnknown;
+    use protobuf::Message;
+    use scip::types::{
+        Document, Index, Metadata, Occurrence, PositionEncoding, Relationship, SymbolInformation,
+    };
+    let rel = |symbol: &str,
+               is_reference: bool,
+               is_implementation: bool,
+               is_type_definition: bool|
+     -> Relationship {
+        Relationship {
+            symbol: symbol.into(),
+            is_reference,
+            is_implementation,
+            is_type_definition,
+            ..Default::default()
+        }
+    };
+    let (root_rels, m1_rels, m2_rels, target_rels) = if origin == "A" {
+        (
+            vec![
+                rel(CONTEXT_NB_M1, true, false, false),
+                rel(CONTEXT_NB_M1, false, true, false),
+                rel(CONTEXT_NB_M2, true, false, false),
+                rel(CONTEXT_NB_EXTERNAL, true, false, false),
+            ],
+            vec![
+                rel(CONTEXT_NB_TARGET, true, false, false),
+                rel(CONTEXT_NB_TARGET, false, false, true),
+                rel(CONTEXT_NB_M1, true, false, false),
+            ],
+            vec![rel(CONTEXT_NB_TARGET, true, false, false)],
+            vec![rel(CONTEXT_NB_M1, true, false, false)],
+        )
+    } else {
+        (
+            vec![
+                rel(CONTEXT_NB_M1, true, false, false),
+                rel(CONTEXT_NB_M2, true, false, false),
+                rel(CONTEXT_NB_TARGET, false, false, true),
+            ],
+            vec![rel(CONTEXT_NB_TARGET, false, true, false)],
+            vec![rel(CONTEXT_NB_TARGET, true, false, false)],
+            vec![rel(CONTEXT_NB_M2, true, false, false)],
+        )
+    };
+    let symbols = vec![
+        SymbolInformation {
+            symbol: CONTEXT_NB_ROOT.into(),
+            relationships: root_rels,
+            ..Default::default()
+        },
+        SymbolInformation {
+            symbol: CONTEXT_NB_M1.into(),
+            relationships: m1_rels,
+            ..Default::default()
+        },
+        SymbolInformation {
+            symbol: CONTEXT_NB_M2.into(),
+            relationships: m2_rels,
+            ..Default::default()
+        },
+        SymbolInformation {
+            symbol: CONTEXT_NB_TARGET.into(),
+            relationships: target_rels,
+            ..Default::default()
+        },
+    ];
+    let occurrences = vec![
+        Occurrence {
+            range: vec![0, 4, 0, 12],
+            symbol: CONTEXT_NB_ROOT.into(),
+            symbol_roles: 1,
+            ..Default::default()
+        },
+        Occurrence {
+            range: vec![1, 4, 1, 6],
+            symbol: CONTEXT_NB_M1.into(),
+            symbol_roles: 1,
+            ..Default::default()
+        },
+        Occurrence {
+            range: vec![2, 4, 2, 6],
+            symbol: CONTEXT_NB_M2.into(),
+            symbol_roles: 1,
+            ..Default::default()
+        },
+        Occurrence {
+            range: vec![3, 4, 3, 14],
+            symbol: CONTEXT_NB_TARGET.into(),
+            symbol_roles: 1,
+            ..Default::default()
+        },
+    ];
+    let doc = Document {
+        relative_path: "src/graph.c".into(),
+        position_encoding: EnumOrUnknown::new(PositionEncoding::UTF8CodeUnitOffsetFromLineStart),
+        occurrences,
+        symbols,
+        ..Default::default()
+    };
+    let index = Index {
+        metadata: Some(Metadata {
+            project_root: format!("file://{}", root.display()),
+            ..Default::default()
+        })
+        .into(),
+        documents: vec![doc],
+        ..Default::default()
+    };
+    fs::create_dir_all(scip_dir).unwrap();
+    let scip_path = scip_dir.join(format!("context-nb-{origin}.scip"));
+    fs::write(&scip_path, index.write_to_bytes().unwrap()).unwrap();
+    import_scip(&ScipImportOptions {
+        index_dir: idx.to_path_buf(),
+        scip_path,
+        origin: origin.into(),
+        strict: false,
+        trusted: false,
+        source_manifest: None,
+    })
+    .unwrap();
+}
+
+fn context_neighborhood_ids(root: &Path, idx: &Path) -> (String, i64, i64, i64, i64) {
+    let searcher = xref_index::search::Searcher::open(root, idx).unwrap();
+    let snapshot = searcher.snapshot_id().to_string();
+    let rows_a = searcher.store().scip_relationships(Some("A")).unwrap();
+    let rows_b = searcher.store().scip_relationships(Some("B")).unwrap();
+    let root_a = rows_a
+        .iter()
+        .find(|row| row.source_symbol == CONTEXT_NB_ROOT)
+        .expect("origin A root row")
+        .source_symbol_id;
+    let root_b = rows_b
+        .iter()
+        .find(|row| row.source_symbol == CONTEXT_NB_ROOT)
+        .expect("origin B root row")
+        .source_symbol_id;
+    let m1_a = rows_a
+        .iter()
+        .find(|row| row.source_symbol == CONTEXT_NB_ROOT && row.target_symbol == CONTEXT_NB_M1)
+        .expect("origin A m1 row")
+        .target_symbol_id;
+    let target_a = rows_a
+        .iter()
+        .find(|row| row.source_symbol == CONTEXT_NB_M1 && row.target_symbol == CONTEXT_NB_TARGET)
+        .expect("origin A target row")
+        .target_symbol_id;
+    (snapshot, root_a, root_b, m1_a, target_a)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn context_neighborhood_get(
+    port: u16,
+    snapshot: &str,
+    symbol_id: i64,
+    origin: &str,
+    direction: &str,
+    depth: Option<usize>,
+    max_nodes: Option<usize>,
+    max_edges: Option<usize>,
+    max_output_bytes: Option<usize>,
+) -> Value {
+    let mut query = vec![
+        ("snapshot_id".to_string(), snapshot.to_string()),
+        ("symbol_id".to_string(), symbol_id.to_string()),
+        ("origin".to_string(), origin.to_string()),
+        ("direction".to_string(), direction.to_string()),
+    ];
+    for (key, value) in [
+        ("depth", depth),
+        ("max_nodes", max_nodes),
+        ("max_edges", max_edges),
+        ("max_output_bytes", max_output_bytes),
+    ] {
+        if let Some(value) = value {
+            query.push((key.to_string(), value.to_string()));
+        }
+    }
+    let encoded = query
+        .iter()
+        .map(|(key, value)| format!("{key}={}", encode_search_component(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let (status, body) = http_get(
+        port,
+        &format!("/api/v1/symbols/relationship-neighborhood?{encoded}"),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
 fn init_relationship_client(binary: &str, port: u16, client_name: &str) -> McpClient {
     let mut client = McpClient::start(binary, &format!("http://127.0.0.1:{port}"));
     let init = client.request(
@@ -2756,7 +2958,7 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
     let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(branches.len(), 6);
+    assert_eq!(branches.len(), 7);
     let kinds: Vec<&str> = branches
         .iter()
         .map(|branch| {
@@ -2773,7 +2975,8 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
             "refs",
             "relationships",
             "search",
-            "symbol_location"
+            "symbol_location",
+            "relationship_neighborhood"
         ]
     );
     for branch in branches {
@@ -2936,8 +3139,141 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
             "{needle}: {symbol_location_desc}"
         );
     }
+    let relationship_neighborhood_branch = branches
+        .iter()
+        .find(|branch| branch["properties"]["kind"]["const"] == "relationship_neighborhood")
+        .unwrap();
+    assert_eq!(relationship_neighborhood_branch["type"], "object");
+    assert_eq!(
+        relationship_neighborhood_branch["additionalProperties"],
+        false
+    );
+    assert_eq!(
+        relationship_neighborhood_branch["required"],
+        json!(["kind", "symbol_id", "origin", "direction"])
+    );
+    let relationship_neighborhood_props = relationship_neighborhood_branch["properties"]
+        .as_object()
+        .unwrap();
+    assert_eq!(relationship_neighborhood_props.len(), 8);
+    for key in [
+        "kind",
+        "symbol_id",
+        "origin",
+        "direction",
+        "depth",
+        "max_nodes",
+        "max_edges",
+        "max_output_bytes",
+    ] {
+        assert!(
+            relationship_neighborhood_props.contains_key(key),
+            "relationship_neighborhood branch missing {key}"
+        );
+    }
+    for forbidden in [
+        "snapshot_id",
+        "root",
+        "cursor",
+        "pin",
+        "path",
+        "offset",
+        "extra",
+    ] {
+        assert!(
+            !relationship_neighborhood_props.contains_key(forbidden),
+            "relationship_neighborhood branch must not accept item-level {forbidden}"
+        );
+    }
+    assert_eq!(
+        relationship_neighborhood_props["kind"]["const"],
+        "relationship_neighborhood"
+    );
+    assert_eq!(
+        relationship_neighborhood_props["symbol_id"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        relationship_neighborhood_props["symbol_id"]["minimum"],
+        json!(i64::MIN)
+    );
+    assert_eq!(
+        relationship_neighborhood_props["symbol_id"]["maximum"],
+        json!(i64::MAX)
+    );
+    assert_eq!(relationship_neighborhood_props["origin"]["type"], "string");
+    assert!(relationship_neighborhood_props["origin"]
+        .get("minLength")
+        .is_none());
+    assert_eq!(
+        relationship_neighborhood_props["direction"]["type"],
+        "string"
+    );
+    assert!(relationship_neighborhood_props["direction"]
+        .get("enum")
+        .is_none());
+    for (field, default) in [
+        ("depth", 1u64),
+        ("max_nodes", 64),
+        ("max_edges", 100),
+        ("max_output_bytes", 262144),
+    ] {
+        assert_eq!(
+            relationship_neighborhood_props[field]["type"], "integer",
+            "{field}"
+        );
+        assert_eq!(
+            relationship_neighborhood_props[field]["minimum"], 0,
+            "{field}"
+        );
+        assert_eq!(
+            relationship_neighborhood_props[field]["maximum"],
+            json!(u64::MAX),
+            "{field}"
+        );
+        assert_eq!(
+            relationship_neighborhood_props[field]["default"], default,
+            "{field}"
+        );
+        let desc = relationship_neighborhood_props[field]["description"]
+            .as_str()
+            .unwrap();
+        for needle in [
+            "omitted-only",
+            "never clamped",
+            "zero backend request",
+            "item-local",
+            "bad_request",
+        ] {
+            assert!(desc.contains(needle), "{field}: {needle}: {desc}");
+        }
+    }
+    let relationship_neighborhood_desc = relationship_neighborhood_props["symbol_id"]
+        ["description"]
+        .as_str()
+        .unwrap();
+    for needle in [
+        "signed i64",
+        "2^53",
+        "never clamped",
+        "stringified",
+        "zero backend request",
+        "item-local",
+        "bad_request",
+        "not_found",
+    ] {
+        assert!(
+            relationship_neighborhood_desc.contains(needle),
+            "{needle}: {relationship_neighborhood_desc}"
+        );
+    }
     let description = context_tool["description"].as_str().unwrap();
     for needle in [
+        "relationship_neighborhood",
+        "seventh",
+        "13-field",
+        "zero source work",
+        "root-only",
         "1..=16 items",
         "256 KiB",
         "2 MiB",
@@ -3086,6 +3422,493 @@ fn mcp_stdio_context_batch_parity_mixed_ab_two_origins_local_errors_and_pins() {
 }
 
 #[test]
+fn mcp_stdio_context_relationship_neighborhood_real_git_scip_ab_parity_caps_and_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let idx_a = tmp.path().join("index-a");
+    let idx_b = tmp.path().join("index-b");
+    let scip_dir = tmp.path().join("scip");
+    init_relationship_git(&corpus);
+    write_file(&corpus, "src/graph.c", CONTEXT_NB_GRAPH);
+    write_file(&corpus, "extra.txt", "generation A\n");
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation A"]);
+    build_index(&IndexOptions::new(&corpus, &idx_a)).unwrap();
+    import_context_neighborhood_scip(&corpus, &scip_dir, &idx_a, "A");
+    import_context_neighborhood_scip(&corpus, &scip_dir, &idx_a, "B");
+    let (snap_a_expected, root_a, root_b_a, m1_a, target_a) =
+        context_neighborhood_ids(&corpus, &idx_a);
+
+    write_file(&corpus, "extra.txt", "generation B\n");
+    git(&corpus, &["add", "-A"]);
+    git(&corpus, &["commit", "-q", "-m", "generation B"]);
+    build_index(&IndexOptions::new(&corpus, &idx_b)).unwrap();
+    import_context_neighborhood_scip(&corpus, &scip_dir, &idx_b, "A");
+    import_context_neighborhood_scip(&corpus, &scip_dir, &idx_b, "B");
+    let (snap_b_expected, root_b_gen_b, _, _m1_b, target_b) =
+        context_neighborhood_ids(&corpus, &idx_b);
+    assert_ne!(snap_a_expected, snap_b_expected);
+
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port_a = free_port();
+    let mut server_a = start_server(binary, &corpus, &idx_a, port_a);
+    let snap_a = stats_snapshot(port_a);
+    assert_eq!(snap_a, snap_a_expected);
+    let port_b = free_port();
+    let mut server_b = start_server(binary, &corpus, &idx_b, port_b);
+    let snap_b = stats_snapshot(port_b);
+    assert_eq!(snap_b, snap_b_expected);
+    let mut client_a = init_relationship_client(binary, port_a, "mcp-context-nb-a");
+    let mut client_b = init_relationship_client(binary, port_b, "mcp-context-nb-b");
+
+    let listed = client_a.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 27);
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &tool_names[tool_names.len() - 3..],
+        &[
+            "openxref_mount_file_diff",
+            "openxref_mount_file_history",
+            "openxref_mount_file_blame"
+        ]
+    );
+    let context_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openxref_context")
+        .unwrap();
+    let branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(branches.len(), 7);
+    assert!(branches.iter().any(|branch| {
+        branch["properties"]["kind"]["const"] == "relationship_neighborhood"
+            && branch["additionalProperties"] == false
+            && branch["required"] == json!(["kind", "symbol_id", "origin", "direction"])
+    }));
+
+    let unknown_origin = "未知 origin +%2B / ? & = @9";
+    let mixed_items = json!([
+        {"kind": "file", "path": "src/graph.c", "start_line": 0, "end_line": 2},
+        {"kind": "xref", "path": "src/graph.c", "line": 0, "character": 4},
+        {"kind": "refs", "symbol_id": root_a, "limit": 20},
+        {"kind": "relationships", "symbol_id": root_a, "direction": "outgoing", "origin": "A", "limit": 20},
+        {"kind": "search", "q": "root_sym", "limit": 5},
+        {"kind": "symbol_location", "symbol_id": root_a},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": target_a, "origin": "A", "direction": "incoming"},
+        {"kind": "relationship_neighborhood", "symbol_id": target_a, "origin": "A", "direction": "outgoing", "depth": 2, "max_nodes": 6, "max_edges": 8, "max_output_bytes": 4096},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": unknown_origin, "direction": "outgoing", "max_output_bytes": 4096},
+        {"kind": "relationship_neighborhood", "symbol_id": root_b_a, "origin": "B", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": 9007199254740993i64, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": 9007199254740992i64, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": 0, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "sideways"}
+    ]);
+    let mixed_args = json!({"snapshot_id": snap_a, "items": mixed_items});
+    let mixed = check_context_parity(&mut client_a, port_a, mixed_args);
+    let mixed_out = mixed["response"]["items"].as_array().unwrap();
+    assert_eq!(mixed_out.len(), 16);
+    for item in &mixed_out[..=10] {
+        assert_eq!(item["ok"], true, "{item}");
+    }
+    for index in [11usize, 12] {
+        assert_eq!(mixed_out[index]["ok"], false, "{}", mixed_out[index]);
+        assert_eq!(mixed_out[index]["error"]["code"], "not_found");
+        assert_eq!(mixed_out[index]["error"]["retryable"], false);
+        assert!(mixed_out[index].get("data").is_none());
+    }
+    for index in [13usize, 14, 15] {
+        assert_eq!(mixed_out[index]["ok"], false, "{}", mixed_out[index]);
+        assert_eq!(mixed_out[index]["error"]["code"], "bad_request");
+        assert_eq!(mixed_out[index]["error"]["retryable"], false);
+        assert!(mixed_out[index].get("data").is_none());
+    }
+    assert_eq!(
+        mixed["response"]["work"]["relationship_neighborhood_items_ok"],
+        5
+    );
+    assert_eq!(mixed["response"]["work"]["file_items_ok"], 1);
+    assert_eq!(mixed["response"]["work"]["search_items_ok"], 1);
+    assert_eq!(mixed["response"]["work"]["symbol_location_items_ok"], 1);
+    assert!(
+        mixed["response"]["work"]["file_bytes_read"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "mixed batch source bytes must come from actual source-reading sibling items"
+    );
+
+    let direct_get_default = context_neighborhood_get(
+        port_a, &snap_a, root_a, "A", "outgoing", None, None, None, None,
+    );
+    assert_eq!(mixed_out[6]["data"], direct_get_default);
+    assert_eq!(direct_get_default["depth"], 1);
+    assert_eq!(direct_get_default["max_nodes"], 64);
+    assert_eq!(direct_get_default["max_edges"], 100);
+    assert_eq!(direct_get_default["max_output_bytes"], 262144);
+    let default_edges = direct_get_default["edges"].as_array().unwrap();
+    assert!(default_edges.len() >= 4, "{direct_get_default}");
+    assert!(default_edges.iter().all(|edge| edge["origin"] == "A"));
+    assert!(default_edges
+        .iter()
+        .any(|edge| edge["target_symbol"] == "local 0"));
+    assert!(default_edges
+        .iter()
+        .any(|edge| edge["target_symbol"] == CONTEXT_NB_EXTERNAL));
+    assert_eq!(
+        default_edges
+            .iter()
+            .filter(|edge| edge["target_symbol_id"] == json!(m1_a))
+            .count(),
+        2,
+        "parallel raw edges must be preserved"
+    );
+
+    let incoming_get = context_neighborhood_get(
+        port_a, &snap_a, target_a, "A", "incoming", None, None, None, None,
+    );
+    assert_eq!(mixed_out[7]["data"], incoming_get);
+    let incoming_edges = incoming_get["edges"].as_array().unwrap();
+    assert!(incoming_edges.len() >= 3, "{incoming_get}");
+    assert!(incoming_edges.iter().all(|edge| edge["origin"] == "A"));
+    assert_eq!(
+        incoming_edges
+            .iter()
+            .filter(|edge| edge["target_symbol_id"] == json!(target_a))
+            .count(),
+        3,
+        "parallel/diamond incoming edges must be preserved: {incoming_get}"
+    );
+
+    let depth2_get = context_neighborhood_get(
+        port_a,
+        &snap_a,
+        target_a,
+        "A",
+        "outgoing",
+        Some(2),
+        Some(6),
+        Some(8),
+        Some(4096),
+    );
+    assert_eq!(mixed_out[8]["data"], depth2_get);
+    assert_eq!(depth2_get["depth"], 2);
+    assert_eq!(depth2_get["max_nodes"], 6);
+    assert_eq!(depth2_get["max_edges"], 8);
+    assert_eq!(depth2_get["max_output_bytes"], 4096);
+    assert!(depth2_get["nodes"].as_array().unwrap().len() <= 6);
+    assert!(depth2_get["edges"].as_array().unwrap().len() <= 8);
+
+    let unknown_get = context_neighborhood_get(
+        port_a,
+        &snap_a,
+        root_a,
+        unknown_origin,
+        "outgoing",
+        None,
+        None,
+        None,
+        Some(4096),
+    );
+    assert_eq!(mixed_out[9]["data"], unknown_get);
+    assert_eq!(unknown_get["origin"], unknown_origin);
+    assert_eq!(
+        unknown_get["nodes"],
+        json!([{"symbol_id": root_a, "depth": 0}])
+    );
+    assert_eq!(unknown_get["edges"], json!([]));
+    assert_eq!(unknown_get["partial"], Value::Null);
+    assert_eq!(unknown_get["work"]["expanded_nodes"], 1);
+    assert_eq!(unknown_get["work"]["candidate_rows_read"], 0);
+    assert_eq!(unknown_get["work"]["candidate_rows_evaluated"], 0);
+
+    let origin_b_get = context_neighborhood_get(
+        port_a, &snap_a, root_b_a, "B", "outgoing", None, None, None, None,
+    );
+    assert_eq!(mixed_out[10]["data"], origin_b_get);
+    let origin_b_edges = origin_b_get["edges"].as_array().unwrap();
+    assert!(!origin_b_edges.is_empty(), "{origin_b_get}");
+    assert!(origin_b_edges.iter().all(|edge| edge["origin"] == "B"));
+    assert_ne!(origin_b_get, direct_get_default);
+
+    // Neighborhood-only batch: zero source work, exact signed i64 range,
+    // semantic-invalid values stay HTTP item-local, unknown origin root-only.
+    let nb_only_items = json!([
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": target_a, "origin": "A", "direction": "incoming", "depth": 2, "max_nodes": 6, "max_edges": 8, "max_output_bytes": 4096},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": unknown_origin, "direction": "outgoing", "max_output_bytes": 4096},
+        {"kind": "relationship_neighborhood", "symbol_id": i64::MIN, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": 0, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": -1, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": 9007199254740992i64, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": 9007199254740993i64, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": i64::MAX, "origin": "A", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "bad\u{0}origin", "direction": "outgoing"},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "sideways"},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "depth": 0},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "depth": 3},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_nodes": 65},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_edges": 101}
+    ]);
+    let nb_only_args = json!({"snapshot_id": snap_a, "items": nb_only_items});
+    let nb_only = check_context_parity(&mut client_a, port_a, nb_only_args);
+    let nb_out = nb_only["response"]["items"].as_array().unwrap();
+    assert_eq!(nb_out.len(), 16);
+    for item in &nb_out[..=2] {
+        assert_eq!(item["ok"], true, "{item}");
+    }
+    assert_eq!(nb_out[0]["data"], direct_get_default);
+    assert_eq!(nb_out[2]["data"], unknown_get);
+    for index in [3usize, 4, 5, 9, 10, 11, 12, 13, 14, 15] {
+        assert_eq!(nb_out[index]["ok"], false, "{}", nb_out[index]);
+        assert_eq!(nb_out[index]["error"]["code"], "bad_request");
+        assert!(nb_out[index].get("data").is_none());
+    }
+    for index in [6usize, 7, 8] {
+        assert_eq!(nb_out[index]["ok"], false, "{}", nb_out[index]);
+        assert_eq!(nb_out[index]["error"]["code"], "not_found");
+        assert!(nb_out[index].get("data").is_none());
+    }
+    assert_eq!(
+        nb_only["response"]["work"]["relationship_neighborhood_items_ok"],
+        3
+    );
+    assert_eq!(nb_only["response"]["work"]["file_bytes_read"], 0);
+
+    let range_items = json!([
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "depth": 0},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "depth": 3},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_nodes": 0},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_nodes": 65},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_edges": 0},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_edges": 101},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_output_bytes": 0},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_output_bytes": 262145},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing"}
+    ]);
+    let range = check_context_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "items": range_items}),
+    );
+    let range_out = range["response"]["items"].as_array().unwrap();
+    for item in &range_out[..8] {
+        assert_eq!(item["ok"], false, "{item}");
+        assert_eq!(item["error"]["code"], "bad_request");
+        assert_eq!(item["error"]["retryable"], false);
+        assert!(item.get("data").is_none());
+    }
+    assert_eq!(range_out[8]["ok"], true, "{}", range_out[8]);
+    assert_eq!(
+        range["response"]["work"]["relationship_neighborhood_items_ok"],
+        1
+    );
+    assert_eq!(range["response"]["work"]["file_bytes_read"], 0);
+
+    // K/K+1 caps and byte caps compared with the same-pin standalone GET.
+    let root_only_get = context_neighborhood_get(
+        port_a,
+        &snap_a,
+        root_a,
+        "byte-budget-probe",
+        "outgoing",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        root_only_get["nodes"],
+        json!([{"symbol_id": root_a, "depth": 0}])
+    );
+    let root_bytes = root_only_get["output_bytes"].as_u64().unwrap();
+    let cap_items = json!([
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_nodes": 3},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_nodes": 4},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_edges": 1},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_edges": 4},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_output_bytes": (root_bytes - 1) as usize},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "max_output_bytes": root_bytes as usize},
+        {"kind": "relationship_neighborhood", "symbol_id": target_a, "origin": "A", "direction": "outgoing", "depth": 2, "max_nodes": 6, "max_edges": 8, "max_output_bytes": 4096},
+        {"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing", "depth": 2, "max_nodes": 6, "max_edges": 8, "max_output_bytes": 4096}
+    ]);
+    let caps = check_context_parity(
+        &mut client_a,
+        port_a,
+        json!({"snapshot_id": snap_a, "items": cap_items}),
+    );
+    let cap_out = caps["response"]["items"].as_array().unwrap();
+    let cap_get = |depth, max_nodes, max_edges, max_output_bytes| {
+        context_neighborhood_get(
+            port_a,
+            &snap_a,
+            root_a,
+            "A",
+            "outgoing",
+            depth,
+            max_nodes,
+            max_edges,
+            max_output_bytes,
+        )
+    };
+    let nodes3 = cap_get(None, Some(3), None, None);
+    assert_eq!(cap_out[0]["data"], nodes3);
+    assert_eq!(nodes3["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(nodes3["partial"]["reason"], "node_budget");
+    let nodes4 = cap_get(None, Some(4), None, None);
+    assert_eq!(cap_out[1]["data"], nodes4);
+    assert_eq!(nodes4["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(nodes4["partial"], Value::Null);
+    let edges1 = cap_get(None, None, Some(1), None);
+    assert_eq!(cap_out[2]["data"], edges1);
+    assert_eq!(edges1["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(edges1["partial"]["reason"], "edge_budget");
+    let edges4 = cap_get(None, None, Some(4), None);
+    assert_eq!(cap_out[3]["data"], edges4);
+    assert_eq!(edges4["edges"].as_array().unwrap().len(), 4);
+    assert_eq!(edges4["partial"], Value::Null);
+    assert_eq!(cap_out[4]["ok"], false, "{}", cap_out[4]);
+    assert_eq!(cap_out[4]["error"]["code"], "bad_request");
+    assert!(cap_out[4].get("data").is_none());
+    let root_cap = cap_get(None, None, None, Some(root_bytes as usize));
+    assert_eq!(cap_out[5]["data"], root_cap);
+    assert_eq!(root_cap["output_bytes"].as_u64().unwrap(), root_bytes);
+    assert_eq!(root_cap["partial"]["reason"], "output_byte_budget");
+    let combined = context_neighborhood_get(
+        port_a,
+        &snap_a,
+        target_a,
+        "A",
+        "outgoing",
+        Some(2),
+        Some(6),
+        Some(8),
+        Some(4096),
+    );
+    assert_eq!(cap_out[6]["data"], combined);
+    let combined_edges = combined["edges"].as_array().unwrap();
+    assert!(
+        combined_edges.iter().any(|edge| {
+            edge["source_symbol_id"] == json!(target_a) && edge["target_symbol_id"] == json!(m1_a)
+        }),
+        "cycle target->m1 must remain raw: {combined}"
+    );
+    assert!(
+        combined_edges.iter().any(|edge| {
+            edge["source_symbol_id"] == json!(m1_a) && edge["target_symbol_id"] == json!(target_a)
+        }),
+        "cycle m1->target must remain raw: {combined}"
+    );
+    let root_depth2 = context_neighborhood_get(
+        port_a,
+        &snap_a,
+        root_a,
+        "A",
+        "outgoing",
+        Some(2),
+        Some(6),
+        Some(8),
+        Some(4096),
+    );
+    assert_eq!(cap_out[7]["data"], root_depth2);
+    let root_depth2_nodes = root_depth2["nodes"].as_array().unwrap();
+    let root_depth2_edges = root_depth2["edges"].as_array().unwrap();
+    assert!(root_depth2_nodes
+        .iter()
+        .any(|node| node["symbol_id"] == json!(target_a)));
+    assert_eq!(
+        root_depth2_edges
+            .iter()
+            .filter(|edge| {
+                edge["source_symbol_id"] == json!(root_a) && edge["target_symbol_id"] == json!(m1_a)
+            })
+            .count(),
+        2,
+        "parallel raw root->m1 edges must be preserved"
+    );
+    assert_eq!(
+        root_depth2_edges
+            .iter()
+            .filter(|edge| edge["target_symbol_id"] == json!(target_a))
+            .count(),
+        3,
+        "diamond raw edges m1/m2->target must be preserved"
+    );
+    assert!(
+        root_depth2_edges.iter().any(|edge| {
+            edge["source_symbol_id"] == json!(m1_a) && edge["target_symbol_id"] == json!(m1_a)
+        }),
+        "self-loop m1->m1 must remain raw: {root_depth2}"
+    );
+    assert_eq!(
+        caps["response"]["work"]["relationship_neighborhood_items_ok"],
+        7
+    );
+    assert_eq!(caps["response"]["work"]["file_bytes_read"], 0);
+
+    // Fixed generation B serves its own graph/pin; A cannot serve B and wrong
+    // pin is a typed 409 snapshot_mismatch with re-pin hint and no fallback.
+    let b_nb_args = json!({
+        "snapshot_id": snap_b,
+        "items": [
+            {"kind": "relationship_neighborhood", "symbol_id": root_b_gen_b, "origin": "B", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": target_b, "origin": "A", "direction": "incoming"}
+        ]
+    });
+    let b_batch = check_context_parity(&mut client_b, port_b, b_nb_args);
+    assert_eq!(
+        b_batch["response"]["work"]["relationship_neighborhood_items_ok"],
+        2
+    );
+    assert_eq!(b_batch["response"]["work"]["file_bytes_read"], 0);
+    assert_eq!(
+        b_batch["response"]["items"][0]["data"],
+        context_neighborhood_get(
+            port_b,
+            &snap_b,
+            root_b_gen_b,
+            "B",
+            "outgoing",
+            None,
+            None,
+            None,
+            None
+        )
+    );
+    let wrong_args = json!({
+        "snapshot_id": snap_b,
+        "items": [{"kind": "relationship_neighborhood", "symbol_id": root_a, "origin": "A", "direction": "outgoing"}]
+    });
+    let wrong = client_a.call_tool("openxref_context", wrong_args.clone());
+    assert_eq!(wrong["result"]["isError"], true, "{wrong}");
+    let (wrong_status, wrong_direct) = http_post(port_a, "/api/v1/context", &wrong_args).unwrap();
+    assert_eq!(wrong_status, 409, "{wrong_direct}");
+    assert_eq!(wrong["result"]["structuredContent"], wrong_direct);
+    assert_eq!(wrong_direct["code"], "snapshot_mismatch");
+    assert_eq!(wrong_direct["retryable"], false);
+    assert!(wrong["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    assert_eq!(wrong["result"]["_meta"]["http_status"], 409);
+
+    let (stdout_a, stderr_a) = client_a.finish();
+    assert!(!stdout_a.is_empty());
+    assert!(stderr_a.is_empty(), "unexpected stderr: {stderr_a}");
+    let (stdout_b, stderr_b) = client_b.finish();
+    assert!(!stdout_b.is_empty());
+    assert!(stderr_b.is_empty(), "unexpected stderr: {stderr_b}");
+    server_a.stop();
+    server_b.stop();
+}
+
+#[test]
 fn mcp_stdio_context_batch_dense_budget_and_source_work_limits_stay_structured() {
     let tmp = tempfile::tempdir().unwrap();
     let corpus = tmp.path().join("corpus");
@@ -3194,6 +4017,150 @@ fn mcp_stdio_context_batch_dense_budget_and_source_work_limits_stay_structured()
     assert!(!stdout_work.is_empty());
     assert!(stderr_work.is_empty(), "unexpected stderr: {stderr_work}");
     work_server.stop();
+}
+
+#[test]
+fn mcp_stdio_context_relationship_neighborhood_response_cap_file_order_and_zero_source_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let index = tmp.path().join("index");
+    let source_id = build_dense_context_index(&corpus, &index);
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let port = free_port();
+    let mut server = start_server(binary, &corpus, &index, port);
+    let snapshot = stats_snapshot(port);
+    let mut client = init_relationship_client(binary, port, "mcp-context-nb-cap");
+    let file_bytes = fs::read(corpus.join("demo.c")).unwrap().len() as u64;
+    let nb_items: Vec<Value> = (0..15)
+        .map(|_| {
+            json!({
+                "kind": "relationship_neighborhood",
+                "symbol_id": source_id,
+                "origin": "A",
+                "direction": "outgoing"
+            })
+        })
+        .collect();
+
+    let mut file_first = vec![json!({
+        "kind": "file",
+        "path": "demo.c",
+        "start_line": 0,
+        "end_line": 1
+    })];
+    file_first.extend(nb_items.clone());
+    assert_eq!(file_first.len(), 16);
+    let first = check_context_parity(
+        &mut client,
+        port,
+        json!({"snapshot_id": snapshot, "items": file_first}),
+    );
+    let first_response = &first["response"];
+    assert_eq!(first_response["complete"], false, "{first_response}");
+    assert_eq!(first_response["limit_status"]["hit"], true);
+    assert_eq!(first_response["limit_status"]["kind"], "response_bytes");
+    assert_eq!(first_response["limit_status"]["limit"], 2 * 1024 * 1024);
+    assert!(first_response["response_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024);
+    let first_work = &first_response["work"];
+    assert_eq!(first_work["file_items_ok"], 1, "{first_work}");
+    let first_nb_ok = first_work["relationship_neighborhood_items_ok"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        (1..15).contains(&first_nb_ok),
+        "large-field neighborhood items must hit the shared cumulative response cap: {first_work}"
+    );
+    assert_eq!(
+        first_work["file_bytes_read"], file_bytes,
+        "file-first source work must equal actual source bytes; raw neighborhood metadata adds zero source work"
+    );
+    assert_eq!(first_work["successful_items"], first_nb_ok + 1);
+    let first_items = first_response["items"].as_array().unwrap();
+    assert_eq!(first_items.len(), 16);
+    assert_eq!(first_items[0]["kind"], "file");
+    assert_eq!(first_items[0]["ok"], true);
+    assert!(first_items[0].get("data").is_some());
+    let first_limit = first_items
+        .iter()
+        .position(|item| {
+            item["ok"] == false
+                && item["error"]["code"] == "batch_limit_exceeded"
+                && item["error"]["limit"]["kind"] == "response_bytes"
+        })
+        .expect("typed cumulative response_bytes limit item");
+    assert!(first_limit >= 2, "{first_items:?}");
+    for item in &first_items[..first_limit] {
+        assert_eq!(item["ok"], true, "{item}");
+    }
+    for item in &first_items[first_limit..] {
+        assert_eq!(item["ok"], false, "{item}");
+        assert_eq!(item["error"]["code"], "batch_limit_exceeded", "{item}");
+        assert!(item.get("data").is_none(), "{item}");
+    }
+    let successful_neighborhoods = first_items[..first_limit]
+        .iter()
+        .filter(|item| item["kind"] == "relationship_neighborhood" && item["ok"] == true)
+        .count() as u64;
+    assert_eq!(successful_neighborhoods, first_nb_ok);
+    let first_success_data = first_items[..first_limit]
+        .iter()
+        .find(|item| item["kind"] == "relationship_neighborhood" && item["ok"] == true)
+        .expect("successful neighborhood item before limit");
+    assert!(
+        first_success_data["data"]["output_bytes"].as_u64().unwrap() > 0,
+        "{first_success_data}"
+    );
+    assert_eq!(
+        first_success_data["data"]["work"]["algorithm"],
+        "sqlite_symbol_relationships_origin_index_bfs"
+    );
+
+    let mut file_last = nb_items;
+    file_last.push(json!({
+        "kind": "file",
+        "path": "demo.c",
+        "start_line": 0,
+        "end_line": 1
+    }));
+    assert_eq!(file_last.len(), 16);
+    let last = check_context_parity(
+        &mut client,
+        port,
+        json!({"snapshot_id": snapshot, "items": file_last}),
+    );
+    let last_response = &last["response"];
+    assert_eq!(last_response["complete"], false, "{last_response}");
+    assert_eq!(last_response["limit_status"]["kind"], "response_bytes");
+    assert!(last_response["response_bytes"].as_u64().unwrap() <= 2 * 1024 * 1024);
+    let last_work = &last_response["work"];
+    assert_eq!(last_work["file_items_ok"], 0, "{last_work}");
+    assert_eq!(last_work["file_bytes_read"], 0, "{last_work}");
+    assert!(
+        last_work["relationship_neighborhood_items_ok"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{last_work}"
+    );
+    let last_items = last_response["items"].as_array().unwrap();
+    assert_eq!(last_items.len(), 16);
+    let last_file = &last_items[15];
+    assert_eq!(last_file["kind"], "file");
+    assert_eq!(last_file["ok"], false, "{last_file}");
+    assert!(last_file.get("data").is_none(), "{last_file}");
+    assert_eq!(
+        last_file["error"]["code"], "batch_limit_exceeded",
+        "{last_file}"
+    );
+    assert_eq!(
+        last_work["successful_items"],
+        last_work["relationship_neighborhood_items_ok"]
+    );
+
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    server.stop();
 }
 
 #[test]
@@ -3352,15 +4319,17 @@ fn mcp_stdio_context_batch_item_request_limits_local_schema_and_old_origin_index
             {"kind": "relationships", "symbol_id": source_id, "direction": "outgoing", "origin": "A"},
             {"kind": "relationships", "symbol_id": target_id, "direction": "incoming", "origin": "A"},
             {"kind": "relationships", "symbol_id": source_id, "direction": "outgoing"},
-            {"kind": "file", "path": "demo.c", "start_line": 0, "end_line": 1}
+            {"kind": "file", "path": "demo.c", "start_line": 0, "end_line": 1},
+            {"kind": "relationship_neighborhood", "symbol_id": source_id, "origin": "A", "direction": "outgoing"}
         ]
     });
     let old = check_context_parity(&mut client, port, old_args);
     let old_items = old["response"]["items"].as_array().unwrap();
-    assert_eq!(old_items.len(), 4);
+    assert_eq!(old_items.len(), 5);
     for (index, expected_idx) in [
         (0usize, "idx_relationships_source_origin"),
         (1, "idx_relationships_target_origin"),
+        (4, "idx_relationships_source_origin"),
     ] {
         let item = &old_items[index];
         assert_eq!(item["ok"], false, "{item}");
@@ -3375,6 +4344,10 @@ fn mcp_stdio_context_batch_item_request_limits_local_schema_and_old_origin_index
     assert_eq!(old_items[2]["ok"], true, "{}", old_items[2]);
     assert!(!old_items[2]["data"]["edges"].as_array().unwrap().is_empty());
     assert_eq!(old_items[3]["ok"], true, "{}", old_items[3]);
+    assert_eq!(
+        old["response"]["work"]["relationship_neighborhood_items_ok"],
+        0
+    );
     let (stdout, stderr) = client.finish();
     assert!(!stdout.is_empty());
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
@@ -4317,6 +5290,557 @@ fn mcp_stdio_context_symbol_location_mock_single_post_raw_signed_i64_and_local_z
     assert!(!stdout.is_empty());
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     drop(mock);
+}
+
+#[test]
+fn mcp_stdio_context_relationship_neighborhood_mock_single_post_raw_options_and_old_responses() {
+    let mock = MockBackend::start(|request| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let snapshot = body["snapshot_id"].as_str().unwrap_or("");
+        if snapshot == "blocked-pin" {
+            return mock_json_response(
+                409,
+                "Conflict",
+                &json!({
+                    "error": "snapshot mismatch: blocked-pin is not loaded",
+                    "code": "snapshot_mismatch",
+                    "retryable": false
+                }),
+            );
+        }
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        let partial = snapshot == "partial-pin";
+        let mut response_items = Vec::new();
+        let mut file_ok = 0u64;
+        let mut search_ok = 0u64;
+        let mut relationship_neighborhood_ok = 0u64;
+        for (index, item) in items.iter().enumerate() {
+            let kind = item["kind"].as_str().unwrap_or("");
+            if partial && index == 1 {
+                response_items.push(json!({
+                    "index": index,
+                    "kind": kind,
+                    "ok": false,
+                    "error": {
+                        "error": "context batch deadline exceeded",
+                        "code": "batch_deadline_exceeded",
+                        "retryable": true,
+                        "limit": {"kind": "deadline", "limit": 5000, "used": 5000}
+                    }
+                }));
+                continue;
+            }
+            match kind {
+                "relationship_neighborhood" => {
+                    let symbol_id = item["symbol_id"].as_i64().unwrap_or(0);
+                    let origin = item["origin"].as_str().unwrap_or("");
+                    let direction = item["direction"].as_str().unwrap_or("");
+                    let depth = item.get("depth").and_then(Value::as_u64).unwrap_or(1);
+                    let max_nodes = item.get("max_nodes").and_then(Value::as_u64).unwrap_or(64);
+                    let max_edges = item.get("max_edges").and_then(Value::as_u64).unwrap_or(100);
+                    let max_output_bytes = item
+                        .get("max_output_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(262144);
+                    let valid = symbol_id > 0
+                        && !origin.is_empty()
+                        && !origin.contains('\0')
+                        && (direction == "incoming" || direction == "outgoing")
+                        && (1..=2u64).contains(&depth)
+                        && (1..=64u64).contains(&max_nodes)
+                        && (1..=100u64).contains(&max_edges)
+                        && (1..=262144u64).contains(&max_output_bytes);
+                    if valid {
+                        relationship_neighborhood_ok += 1;
+                        response_items.push(json!({
+                            "index": index,
+                            "kind": kind,
+                            "ok": true,
+                            "data": {
+                                "snapshot_id": snapshot,
+                                "root_symbol_id": symbol_id,
+                                "origin": origin,
+                                "direction": direction,
+                                "depth": depth,
+                                "max_nodes": max_nodes,
+                                "max_edges": max_edges,
+                                "max_output_bytes": max_output_bytes,
+                                "nodes": [{"symbol_id": symbol_id, "depth": 0}],
+                                "edges": [],
+                                "output_bytes": 66,
+                                "partial": null,
+                                "work": {
+                                    "algorithm": "sqlite_symbol_relationships_origin_index_bfs",
+                                    "expanded_nodes": 1,
+                                    "unexpanded_nodes": 0,
+                                    "adjacency_queries": 1,
+                                    "candidate_rows_read": 0,
+                                    "candidate_rows_evaluated": 0,
+                                    "sqlite_vm_steps": 1
+                                }
+                            }
+                        }));
+                    } else {
+                        response_items.push(json!({
+                            "index": index,
+                            "kind": kind,
+                            "ok": false,
+                            "error": {
+                                "error": "item-local relationship neighborhood error",
+                                "code": "bad_request",
+                                "retryable": false
+                            }
+                        }));
+                    }
+                }
+                "file" => {
+                    file_ok += 1;
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": kind,
+                        "ok": true,
+                        "data": {
+                            "snapshot_id": snapshot,
+                            "path": item["path"],
+                            "lines": ["int x;"]
+                        }
+                    }));
+                }
+                "search" => {
+                    search_ok += 1;
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": kind,
+                        "ok": true,
+                        "data": {"snapshot_id": snapshot, "hits": [], "next_offset": null}
+                    }));
+                }
+                other => {
+                    response_items.push(json!({
+                        "index": index,
+                        "kind": other,
+                        "ok": true,
+                        "data": {"stub": other}
+                    }));
+                }
+            }
+        }
+        let requested = items.len();
+        let failed = response_items
+            .iter()
+            .filter(|item| item["ok"] == false)
+            .count();
+        let successful = requested - failed;
+        let response = json!({
+            "schema_version": 1,
+            "snapshot_id": snapshot,
+            "items": response_items,
+            "complete": !partial,
+            "partial_reason": if partial { json!("deadline") } else { Value::Null },
+            "limit_status": if partial {
+                json!({"hit": true, "kind": "deadline", "limit": 5000, "used": 5000})
+            } else {
+                json!({"hit": false, "kind": null, "limit": null, "used": null})
+            },
+            "response_bytes": 999,
+            "work": {
+                "items_requested": requested,
+                "items_processed": requested,
+                "successful_items": successful,
+                "failed_items": failed,
+                "skipped_items": 0,
+                "file_items_ok": file_ok,
+                "xref_items_ok": 0,
+                "refs_items_ok": 0,
+                "relationships_items_ok": 0,
+                "search_items_ok": search_ok,
+                "symbol_location_items_ok": 0,
+                "relationship_neighborhood_items_ok": relationship_neighborhood_ok,
+                "file_bytes_read": 17,
+                "budget": {
+                    "items": 16,
+                    "request_bytes": 262144,
+                    "response_bytes": 2097152,
+                    "work_file_bytes": 8388608,
+                    "deadline_ms": 5000
+                }
+            }
+        });
+        mock_json_response(200, "OK", &response)
+    });
+    let binary = env!("CARGO_BIN_EXE_xref");
+    let mut client = McpClient::start(binary, &mock.url());
+    client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-relationship-neighborhood-mock", "version": "1.0"}
+        }),
+    );
+    client.notify("notifications/initialized", json!({}));
+    assert!(
+        mock.requests().is_empty(),
+        "initialize must not touch backend"
+    );
+
+    let big_positive = 9_007_199_254_740_993i64;
+    let args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {"kind": "relationship_neighborhood", "symbol_id": i64::MIN, "origin": "A", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": 0, "origin": "A", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": -1, "origin": "A", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": big_positive, "origin": "未知 +%2B", "direction": "incoming"},
+            {"kind": "relationship_neighborhood", "symbol_id": i64::MAX, "origin": "A", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "A", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "bad\u{0}origin", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "A", "direction": "sideways"},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "A", "direction": "outgoing", "depth": 0},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "A", "direction": "outgoing", "max_nodes": 65},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "A", "direction": "outgoing", "max_edges": 101},
+            {"kind": "relationship_neighborhood", "symbol_id": 7, "origin": "A", "direction": "outgoing", "max_output_bytes": 262145},
+            {"kind": "relationship_neighborhood", "symbol_id": 8, "origin": "A", "direction": "incoming", "depth": 2, "max_nodes": 1, "max_edges": 2, "max_output_bytes": 4096},
+            {"kind": "search", "q": "needle", "limit": 2},
+            {"kind": "relationship_neighborhood", "symbol_id": 9, "origin": "unknown +%2B 中文", "direction": "outgoing", "max_output_bytes": 4096}
+        ]
+    });
+    let result = client.call_tool("openxref_context", args.clone());
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    let structured = &result["result"]["structuredContent"];
+    assert_eq!(structured["requested"]["items"], args["items"]);
+    assert_eq!(structured["provenance"]["endpoint"], "/api/v1/context");
+    assert_eq!(structured["limits"]["response_bytes"], 999);
+    assert_eq!(structured["limits"]["file_bytes_read"], 17);
+    let response_items = structured["response"]["items"].as_array().unwrap();
+    assert_eq!(response_items.len(), 16);
+    for index in [0usize, 1, 2, 6, 7, 8, 9, 10, 11, 12] {
+        assert_eq!(
+            response_items[index]["ok"], false,
+            "{}",
+            response_items[index]
+        );
+        assert_eq!(response_items[index]["error"]["code"], "bad_request");
+        assert!(response_items[index].get("data").is_none());
+    }
+    for index in [3usize, 4, 5, 13, 14, 15] {
+        assert_eq!(
+            response_items[index]["ok"], true,
+            "{}",
+            response_items[index]
+        );
+    }
+    assert_eq!(
+        structured["response"]["work"]["relationship_neighborhood_items_ok"],
+        5
+    );
+    assert_eq!(structured["response"]["work"]["search_items_ok"], 1);
+    assert_eq!(structured["response"]["work"]["successful_items"], 6);
+    assert_eq!(structured["response"]["work"]["failed_items"], 10);
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
+
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 1, "valid batch must be one POST only");
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/api/v1/context");
+    let sent: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+    assert_eq!(sent, args);
+    let body_text = std::str::from_utf8(&recorded[0].body).unwrap();
+    for raw in [
+        "-9223372036854775808",
+        "9007199254740993",
+        "9223372036854775807",
+    ] {
+        assert!(
+            body_text.contains(&format!("\"symbol_id\":{raw}")),
+            "signed i64 {raw} must be forwarded as an exact JSON integer: {body_text}"
+        );
+    }
+    let omitted_item = sent["items"][5].as_object().unwrap();
+    for key in ["depth", "max_nodes", "max_edges", "max_output_bytes"] {
+        assert!(
+            !omitted_item.contains_key(key),
+            "omitted option {key} must stay absent: {body_text}"
+        );
+    }
+    let explicit_item = sent["items"][13].as_object().unwrap();
+    assert_eq!(explicit_item["depth"], 2);
+    assert_eq!(explicit_item["max_nodes"], 1);
+    assert_eq!(explicit_item["max_edges"], 2);
+    assert_eq!(explicit_item["max_output_bytes"], 4096);
+
+    // Repeated workflow remains deterministic and always one POST per call.
+    let repeat = client.call_tool("openxref_context", args.clone());
+    assert_eq!(repeat["result"]["structuredContent"], *structured);
+    assert_eq!(
+        mock.requests().len(),
+        2,
+        "repeat must be exactly one new POST"
+    );
+
+    // Existing exact_path refs raw-forwarding branch also accepts the seventh
+    // relationship_neighborhood item in the same single POST.
+    let exact_args = json!({
+        "snapshot_id": "mock-pin",
+        "items": [
+            {
+                "kind": "refs",
+                "symbol_id": big_positive,
+                "exact_path": "src/mock.c",
+                "limit": 1,
+                "cursor": "refs1:raw-token"
+            },
+            {"kind": "relationship_neighborhood", "symbol_id": big_positive, "origin": "A", "direction": "outgoing"},
+            {"kind": "relationship_neighborhood", "symbol_id": 8, "origin": "A & 空格", "direction": "incoming", "depth": 2, "max_nodes": 64, "max_edges": 100, "max_output_bytes": 262144}
+        ]
+    });
+    let exact = client.call_tool("openxref_context", exact_args.clone());
+    assert_eq!(exact["result"]["isError"], false, "{exact}");
+    assert_eq!(
+        exact["result"]["structuredContent"]["requested"]["items"],
+        exact_args["items"]
+    );
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[2].method, "POST");
+    assert_eq!(recorded[2].target, "/api/v1/context");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&recorded[2].body).unwrap(),
+        exact_args
+    );
+
+    // Typed deadline partial response is passed through with no retry/GET.
+    let partial = client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "partial-pin",
+            "items": [
+                {"kind": "relationship_neighborhood", "symbol_id": 8, "origin": "A", "direction": "outgoing"},
+                {"kind": "relationship_neighborhood", "symbol_id": big_positive, "origin": "A", "direction": "outgoing"}
+            ]
+        }),
+    );
+    assert_eq!(partial["result"]["isError"], false, "{partial}");
+    let partial_structured = &partial["result"]["structuredContent"];
+    assert_eq!(partial_structured["response"]["complete"], false);
+    assert_eq!(partial_structured["response"]["partial_reason"], "deadline");
+    assert_eq!(
+        partial_structured["response"]["items"][1]["error"]["code"],
+        "batch_deadline_exceeded"
+    );
+    assert_eq!(
+        partial_structured["limits"]["limit_status"]["kind"],
+        "deadline"
+    );
+    assert_eq!(mock.requests().len(), 4);
+
+    // Wrong pin: one POST, typed 409 snapshot_mismatch with re-pin hint, no retry.
+    let blocked = client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "blocked-pin",
+            "items": [
+                {"kind": "relationship_neighborhood", "symbol_id": 0, "origin": "", "direction": "bad"}
+            ]
+        }),
+    );
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert_eq!(
+        blocked["result"]["structuredContent"]["code"],
+        "snapshot_mismatch"
+    );
+    assert_eq!(blocked["result"]["_meta"]["http_status"], 409);
+    assert!(blocked["result"]["_meta"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("re-pin"));
+    assert_eq!(mock.requests().len(), 5);
+
+    let raw_value = |raw: &str| -> Value { serde_json::from_str(raw).unwrap() };
+    let local_cases = vec![
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": "1", "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1.5, "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1.0, "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": true, "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": null, "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": [1], "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": {"id": 1}, "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": raw_value("9223372036854775808"), "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": raw_value("-9223372036854775809"), "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": null, "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": 1, "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": null}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": 1}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": null}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": -1}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": 1.0}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": "1"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": true}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_nodes": raw_value("18446744073709551616")}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_edges": null}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_edges": -1}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_output_bytes": []}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_output_bytes": {}}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "snapshot_id": "mock-pin"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "root": "/tmp"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "cursor": "x"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "pin": "mock-pin"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "path": "a.c"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "extra": 1}]}),
+        json!({"snapshot_id": "mock-pin", "items": [{"kind": "relationship_neighborhood_v2", "symbol_id": 1, "origin": "A", "direction": "outgoing"}]}),
+        json!({"snapshot_id": "mock-pin", "items": [
+            {"kind": "refs", "symbol_id": 1, "exact_path": "a.c", "cursor": "refs1:raw"},
+            {"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "depth": null}
+        ]}),
+        json!({"snapshot_id": "mock-pin", "items": [
+            {"kind": "file", "path": "a.c"},
+            {"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing", "max_output_bytes": "1"}
+        ]}),
+    ];
+    let requests_before_local = mock.requests().len();
+    for invalid in local_cases {
+        let result = client.call_tool("openxref_context", invalid.clone());
+        assert_eq!(result["result"]["isError"], true, "{invalid}: {result}");
+        let error = &result["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{invalid}: {result}");
+        assert_eq!(error["retryable"], false, "{invalid}: {result}");
+        assert!(error.get("response").is_none(), "{invalid}: {result}");
+        assert_eq!(
+            result["result"]["_meta"]["http_status"], 400,
+            "{invalid}: {result}"
+        );
+        let text = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *error);
+    }
+    // Raw lexemes over the real JSON-RPC wire must reject locally with zero POST.
+    for (raw_field, label) in [
+        (r#""depth":1e2"#, "depth exponent"),
+        (r#""max_nodes":1.0"#, "max_nodes float"),
+        (r#""max_edges":-1"#, "max_edges negative"),
+        (
+            r#""max_output_bytes":18446744073709551616"#,
+            "max_output_bytes overflow",
+        ),
+    ] {
+        client.next_id += 1;
+        let id = client.next_id;
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"openxref_context","arguments":{{"snapshot_id":"mock-pin","items":[{{"kind":"relationship_neighborhood","symbol_id":1,"origin":"A","direction":"outgoing",{raw_field}}}]}}}}}}"#
+        );
+        client.send_raw_expect_response(&line);
+        let response: Value = serde_json::from_str(&client.read_line()).unwrap();
+        assert_eq!(response["id"], id);
+        let error = &response["result"]["structuredContent"];
+        assert_eq!(error["code"], "bad_request", "{label}: {response}");
+        assert_eq!(error["retryable"], false, "{label}: {response}");
+        assert_eq!(response["result"]["isError"], true, "{label}: {response}");
+        assert_eq!(response["result"]["_meta"]["http_status"], 400);
+    }
+    assert_eq!(
+        mock.requests().len(),
+        requests_before_local,
+        "local structural errors must make zero backend requests"
+    );
+    let (stdout, stderr) = client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(mock);
+
+    // Old archive/mock response without the additive new work field passes
+    // through for old-kind requests, but cannot pretend a new-kind request
+    // succeeded.
+    let old_response = json!({
+        "schema_version": 1,
+        "snapshot_id": "old-pin",
+        "items": [{
+            "index": 0,
+            "kind": "file",
+            "ok": true,
+            "data": {"snapshot_id": "old-pin", "path": "a.c", "lines": ["int x;"]}
+        }],
+        "complete": true,
+        "partial_reason": null,
+        "limit_status": {"hit": false, "kind": null, "limit": null, "used": null},
+        "response_bytes": 256,
+        "work": {
+            "items_requested": 1,
+            "items_processed": 1,
+            "successful_items": 1,
+            "failed_items": 0,
+            "skipped_items": 0,
+            "file_items_ok": 1,
+            "xref_items_ok": 0,
+            "refs_items_ok": 0,
+            "relationships_items_ok": 0,
+            "file_bytes_read": 12,
+            "budget": {
+                "items": 16,
+                "request_bytes": 262144,
+                "response_bytes": 2097152,
+                "work_file_bytes": 8388608,
+                "deadline_ms": 5000
+            }
+        }
+    });
+    let old_mock = MockBackend::start(move |_| mock_json_response(200, "OK", &old_response));
+    let mut old_client = McpClient::start(binary, &old_mock.url());
+    old_client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-context-old-response", "version": "1.0"}
+        }),
+    );
+    old_client.notify("notifications/initialized", json!({}));
+    let old_only = old_client.call_tool(
+        "openxref_context",
+        json!({"snapshot_id": "old-pin", "items": [{"kind": "file", "path": "a.c"}]}),
+    );
+    assert_eq!(old_only["result"]["isError"], false, "{old_only}");
+    assert_eq!(
+        old_only["result"]["structuredContent"]["response"]["work"]
+            .get("relationship_neighborhood_items_ok"),
+        None,
+        "old archive/mock response must stay untouched for old-kind requests"
+    );
+    let new_kind_old_response = old_client.call_tool(
+        "openxref_context",
+        json!({
+            "snapshot_id": "old-pin",
+            "items": [{"kind": "relationship_neighborhood", "symbol_id": 1, "origin": "A", "direction": "outgoing"}]
+        }),
+    );
+    assert_eq!(
+        new_kind_old_response["result"]["isError"], true,
+        "{new_kind_old_response}"
+    );
+    let error = &new_kind_old_response["result"]["structuredContent"];
+    assert_eq!(error["code"], "internal", "{new_kind_old_response}");
+    assert_eq!(error["retryable"], false, "{new_kind_old_response}");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("relationship_neighborhood_items_ok"),
+        "{new_kind_old_response}"
+    );
+    assert!(error.get("response").is_none());
+    assert_eq!(
+        old_mock.requests().len(),
+        2,
+        "each old-response call must make exactly one POST and no retry"
+    );
+    let (stdout, stderr) = old_client.finish();
+    assert!(!stdout.is_empty());
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    drop(old_mock);
 }
 
 fn context_search_utf16_position(raw: &[u8], byte_offset: usize) -> (u32, u32) {

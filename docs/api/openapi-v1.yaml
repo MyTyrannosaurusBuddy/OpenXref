@@ -150,18 +150,30 @@ info:
     `relationships-response.schema.json` / `search-response.schema.json` /
     `symbol-location-response.schema.json` /
     `relationship-neighborhood-response.schema.json` schemas
-    (#186/#187/#189/#263/#270/#304). #304 adds only the HTTP context
-    relationship_neighborhood item reusing #282/#293 semantics, without
-    changing capabilities or the MCP context adapter. Batch cumulative budget/deadline partials and
+    (#186/#187/#189/#263/#270/#304/#306). #304 adds the HTTP context
+    relationship_neighborhood item reusing #282/#293 semantics; #306 thinly
+    maps this same closed item as the seventh local branch of the existing
+    27-tool openxref_context MCP adapter (same single POST, budgets and
+    item-local error boundaries; no new tool or capability and no change to
+    HTTP/capabilities). Batch cumulative budget/deadline partials and
     item-local validation/detail errors stay HTTP 200 JSON, while request
     framing/snapshot/Content-Type/size/admission failures use the declared
     typed HTTP error statuses. #270 adds only the bounded HTTP context
     symbol_location item reusing #105/#233 semantics; default capabilities
     remain unchanged. #274 thinly maps that same sixth symbol_location item
-    into the existing openxref_context MCP tool (six local branches, 22 tools
-    unchanged; closed signed i64 local schema, exact raw integer forwarding,
-    local structural 400 zero backend, server item-local errors/budgets/
-    partial results authoritative).
+    into the existing openxref_context MCP tool (now 27 tools and seven local
+    branches with #306; closed signed i64 local schema, exact raw integer
+    forwarding, local structural 400 zero backend, server item-local errors/
+    budgets/partial results authoritative), and #306 thinly maps the #304
+    closed relationship_neighborhood item as the seventh local branch of the
+    same existing 27-tool tool (required signed i64 symbol_id, raw string
+    origin/direction and optional omitted-only strict unsigned integer
+    depth/max_nodes/max_edges/max_output_bytes delegated to HTTP defaults;
+    structural errors local typed 400 zero backend, semantic-invalid values
+    preserve HTTP 200 item-local errors/siblings; single POST, field-equal
+    13-field GET data, zero source work, shared budgets, old missing-work-field
+    responses fail closed for new-kind requests while old-kind passthrough is
+    unchanged).
 servers:
   - url: /
 paths:
@@ -1140,7 +1152,7 @@ paths:
         #267 allows an explicit exact_path context refs item to carry the same
         server-issued v2 cursor token unchanged for one continuation page
         (same binding/limit/budget rules, no auto-paging or session; legacy
-        refs context cursor stays request-level 400; the six-branch MCP
+        refs context cursor stays request-level 400; the seven-branch MCP
         openxref_context adapter keeps this refs cursor contract unchanged).
         Literal path/cursor validation, wrong snapshot and missing symbol
         errors are typed; old format-22 snapshots lacking explicit-origin
@@ -4594,9 +4606,12 @@ paths:
         the shared closed file-response / xref-response / refs-response /
         relationships-response / search-response / symbol-location-response /
         relationship-neighborhood-response
-        schemas (#186/#187/#189/#263/#270/#304). #304 relationship_neighborhood
-        is an HTTP-only closed item (the MCP context adapter remains separate
-        and unchanged): required strict JSON i64 symbol_id (positive
+        schemas (#186/#187/#189/#263/#270/#304/#306). #304 relationship_neighborhood
+        is a closed HTTP item; #306 thinly maps the identical closed wire item
+        as the seventh local branch of the existing 27-tool MCP
+        openxref_context adapter with the same single POST and error
+        boundaries (no new tool/capability or second evaluator): required
+        strict JSON i64 symbol_id (positive
         1..=9223372036854775807; missing/non-integer/float/1.0/exponent/
         out-of-i64/wrong-type values are request-level 400 before item work,
         legal i64 <=0 is item-local bad_request), required raw non-empty
@@ -4659,8 +4674,9 @@ paths:
         toward the shared 2 MiB response_bytes budget and
         work.symbol_location_items_ok is an additive per-kind successful count
         (old clients can ignore it). Capabilities are unchanged (no new
-        limit/feature/endpoint field). #274 updates the existing 22-tool MCP
-        openxref_context adapter to six local branches by declaring/mapping
+        limit/feature/endpoint field). #274 updates the existing MCP
+        openxref_context adapter to its sixth local branch (now 27 tools and
+        seven local branches with #306) by declaring/mapping
         this symbol_location item with a closed required signed i64 JSON
         integer symbol_id: missing/non-integer/float/1.0/exponent/out-of-i64/
         wrong-type values and item-level snapshot_id/root/path/origin/offset/
@@ -4693,21 +4709,33 @@ paths:
         data identical to GET /api/v1/search for the same fixed pin. No
         automatic paging, graph traversal, or
         public proxy exposure is added; public HTTP1 proxy still returns 405.
-        MCP openxref_context (#264/#269/#274 thin adapter in the existing
-        tool; still 22 tools) advertises/supports six local item branches:
-        file, xref, refs (with optional exact_path and #269 explicit v2
-        cursor), relationships, #264 search (required string q and optional
+        MCP openxref_context (#264/#269/#274/#306 thin adapter in the
+        existing tool; still 27 tools) advertises/supports seven local item
+        branches: file, xref, refs (with optional exact_path and #269 explicit
+        v2 cursor), relationships, #264 search (required string q and optional
         strict integer limit 1..=200, default 100, never clamped; no item-level
-        snapshot_id/root/offset/cursor) and #274 symbol_location (required
-        signed i64 JSON integer symbol_id only, exact raw integer forwarding,
-        local structural 400 zero backend, server item-local errors preserving
+        snapshot_id/root/offset/cursor), #274 symbol_location (required signed
+        i64 JSON integer symbol_id only, exact raw integer forwarding, local
+        structural 400 zero backend, server item-local errors preserving
         siblings and located/no_readable_location data equal to GET
-        /api/v1/symbols/location), all forwarded through the same single POST
-        /api/v1/context; the exact_path raw-forwarding refs branch (first page
-        or explicit v2 cursor) also accepts symbol_location siblings. HTTP
-        remains the single source of truth for budgets/deadlines/item-local
-        errors/partial results; MCP never auto-pages or falls back to
-        GET /api/v1/search or GET /api/v1/symbols/location.
+        /api/v1/symbols/location) and #306 relationship_neighborhood (required
+        signed i64 JSON integer symbol_id full i64 wire range, raw string
+        origin and direction, optional omitted-only strict unsigned integer
+        depth 1..=2/max_nodes 1..=64/max_edges 1..=100/max_output_bytes
+        1..=262144 delegated to HTTP defaults; structural/null/float/unknown/
+        out-of-wire errors local typed 400 zero backend while structurally valid
+        semantic-invalid values including i64<=0, empty/NUL origin, invalid
+        direction and 0/>max options stay HTTP 200 item-local errors preserving
+        siblings; 13-field graph data field-equal to same-pin GET with zero
+        source work; old responses missing relationship_neighborhood_items_ok
+        cannot succeed as new-kind calls while old-kind passthrough remains),
+        all forwarded through the same single POST /api/v1/context; the
+        exact_path raw-forwarding refs branch (first page or explicit v2
+        cursor) also accepts symbol_location and relationship_neighborhood
+        siblings. HTTP remains the single source of truth for budgets/
+        deadlines/item-local errors/partial results; MCP never auto-pages or
+        falls back to GET /api/v1/search, GET /api/v1/symbols/location or the
+        standalone relationship-neighborhood GET.
       requestBody:
         required: true
         content:

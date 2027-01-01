@@ -231,9 +231,10 @@ context）新增 optional literal string `mount`，薄映射 #300 scoped
   malformed mock、虚构作者/邮箱脱敏、本地非法零 GET/合法恰一 GET）。
   Rust validator 与 Python #300/#229 helper 共用
   `tools/fixtures/files-basename-mount-validator-parity.json`（15 正控/61
-  负控）；官方锁定 SDK 1.27.0 保持 27 tools、112 checks（新增
+  负控）；官方锁定 SDK 1.27.0 当时为 27 tools、112 checks（新增
   `files_basename_mount` 与
-  `files_basename_mount_local_validation_and_typed_errors`）；历史 22–27 tool
+  `files_basename_mount_local_validation_and_typed_errors`；#306 起当前为
+  116 checks）；历史 22–27 tool
   档位保留。不声称 Android17 性能（#280 仍阻断），不扩 scope 到其他搜索模式。
 
 ## 限制

@@ -2413,7 +2413,7 @@ fn mcp_stdio_refs_exact_path_literal_pages_origins_partial_cursors_schema_and_le
     let ctx_branches = context_tool["inputSchema"]["properties"]["items"]["items"]["oneOf"]
         .as_array()
         .unwrap();
-    assert_eq!(ctx_branches.len(), 6);
+    assert_eq!(ctx_branches.len(), 7);
     let ctx_search_branch = ctx_branches
         .iter()
         .find(|branch| branch["properties"]["kind"]["const"] == "search")

@@ -554,7 +554,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
         self.assertEqual(report["tools"]["count"], 27)
-        self.assertEqual(len(report["checks"]), 112)
+        self.assertEqual(len(report["checks"]), 116)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
@@ -606,6 +606,10 @@ class RealBinarySmokeTest(unittest.TestCase):
             "context_symbol_location_local_structural_400",
             "context_symbol_location_signed_i64_siblings_and_repeat",
             "context_symbol_location_wrong_pin_409",
+            "context_relationship_neighborhood_siblings_and_work",
+            "context_relationship_neighborhood_zero_source_work",
+            "context_relationship_neighborhood_local_structural_400",
+            "context_relationship_neighborhood_wrong_pin_409",
             "symbols_qualified",
             "symbols_qualified_local_structural_400",
             "symbols_qualified_forwarded_typed_400",
@@ -800,6 +804,35 @@ class RealBinarySmokeTest(unittest.TestCase):
             ],
             False,
         )
+        ctx_nb = checks["context_relationship_neighborhood_siblings_and_work"]
+        self.assertEqual(ctx_nb["case_count"], 15)
+        self.assertEqual(ctx_nb["relationship_neighborhood_successful_items"], 6)
+        self.assertEqual(ctx_nb["relationship_neighborhood_failed_items"], 8)
+        self.assertEqual(ctx_nb["item_local_bad_request"], 6)
+        self.assertEqual(ctx_nb["item_local_not_found"], 2)
+        self.assertEqual(ctx_nb["raw_high_ids"], [9007199254740992, 9007199254740993])
+        self.assertIs(ctx_nb["origin_a_and_b"], True)
+        self.assertIs(ctx_nb["unknown_origin_root_only"], True)
+        self.assertIs(ctx_nb["per_item_direct_get_parity"], True)
+        self.assertEqual(ctx_nb["http_requests"], 1)
+        ctx_nb_zero = checks["context_relationship_neighborhood_zero_source_work"]
+        self.assertEqual(ctx_nb_zero["case_count"], 6)
+        self.assertEqual(ctx_nb_zero["relationship_neighborhood_successful_items"], 4)
+        self.assertEqual(ctx_nb_zero["source_work_file_bytes_read"], 0)
+        self.assertIs(ctx_nb_zero["max_nodes_option_respected"], True)
+        self.assertIs(ctx_nb_zero["semantic_invalid_and_high_id_item_local"], True)
+        self.assertEqual(ctx_nb_zero["http_requests"], 1)
+        ctx_nb_local = checks["context_relationship_neighborhood_local_structural_400"]
+        self.assertEqual(ctx_nb_local["case_count"], 32)
+        self.assertEqual(ctx_nb_local["http_requests"], 0)
+        self.assertIs(ctx_nb_local["retryable"], False)
+        ctx_nb_wrong = checks["context_relationship_neighborhood_wrong_pin_409"]
+        self.assertEqual(ctx_nb_wrong["code"], "snapshot_mismatch")
+        self.assertEqual(ctx_nb_wrong["http_status"], 409)
+        self.assertEqual(ctx_nb_wrong["http_requests"], 1)
+        self.assertIs(ctx_nb_wrong["pin_priority_with_semantic_invalid_items"], True)
+        self.assertIs(ctx_nb_wrong["hint_mentions_repin"], True)
+        self.assertIs(ctx_nb_wrong["automatic_retry_or_repin"], False)
         self.assertEqual(checks["symbols_qualified"]["outcome"], "complete")
         self.assertEqual(checks["symbols_qualified"]["http_requests"], 1)
         self.assertEqual(checks["symbols_qualified_local_structural_400"]["http_requests"], 0)

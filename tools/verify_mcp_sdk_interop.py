@@ -3339,6 +3339,21 @@ async def verify_interop(
         ctx_symbol_location_desc = ctx_symbol_location_props.get("symbol_id", {}).get(
             "description", ""
         )
+        ctx_rel_nb_branch = next(
+            branch
+            for branch in branches
+            if branch["properties"]["kind"]["const"] == "relationship_neighborhood"
+        )
+        ctx_rel_nb_props = ctx_rel_nb_branch.get("properties", {})
+        ctx_rel_nb_symbol_desc = ctx_rel_nb_props.get("symbol_id", {}).get(
+            "description", ""
+        )
+        ctx_rel_nb_origin_desc = ctx_rel_nb_props.get("origin", {}).get(
+            "description", ""
+        )
+        ctx_rel_nb_direction_desc = ctx_rel_nb_props.get("direction", {}).get(
+            "description", ""
+        )
         ctx_desc = by_name["openxref_context"].description
         check(
             ctx_schema.get("required") == ["snapshot_id", "items"]
@@ -3352,6 +3367,7 @@ async def verify_interop(
                 "relationships",
                 "search",
                 "symbol_location",
+                "relationship_neighborhood",
             ]
             and all(branch.get("additionalProperties") is False for branch in branches)
             and ctx_exact_path.get("type") == "string"
@@ -3413,6 +3429,77 @@ async def verify_interop(
             and "no_readable_location" in ctx_symbol_location_desc
             and "symbol_location_limit_exceeded" in ctx_symbol_location_desc
             and "UTF-8" in ctx_symbol_location_desc
+            and ctx_rel_nb_branch.get("type") == "object"
+            and ctx_rel_nb_branch.get("additionalProperties") is False
+            and ctx_rel_nb_branch.get("required")
+            == ["kind", "symbol_id", "origin", "direction"]
+            and set(ctx_rel_nb_props.keys())
+            == {
+                "kind",
+                "symbol_id",
+                "origin",
+                "direction",
+                "depth",
+                "max_nodes",
+                "max_edges",
+                "max_output_bytes",
+            }
+            and ctx_rel_nb_props.get("kind", {}).get("const")
+            == "relationship_neighborhood"
+            and ctx_rel_nb_props.get("symbol_id", {}).get("type") == "integer"
+            and ctx_rel_nb_props.get("symbol_id", {}).get("minimum")
+            == -9223372036854775808
+            and ctx_rel_nb_props.get("symbol_id", {}).get("maximum")
+            == 9223372036854775807
+            and ctx_rel_nb_props.get("origin", {}).get("type") == "string"
+            and "minLength" not in ctx_rel_nb_props.get("origin", {})
+            and ctx_rel_nb_props.get("direction", {}).get("type") == "string"
+            and "enum" not in ctx_rel_nb_props.get("direction", {})
+            and all(
+                ctx_rel_nb_props.get(field, {}).get("type") == "integer"
+                and ctx_rel_nb_props.get(field, {}).get("minimum") == 0
+                and ctx_rel_nb_props.get(field, {}).get("maximum")
+                == 18446744073709551615
+                and ctx_rel_nb_props.get(field, {}).get("default") == default
+                and "omitted-only" in ctx_rel_nb_props.get(field, {}).get("description", "")
+                and "never clamped"
+                in ctx_rel_nb_props.get(field, {}).get("description", "")
+                and "zero backend request"
+                in ctx_rel_nb_props.get(field, {}).get("description", "")
+                and "item-local"
+                in ctx_rel_nb_props.get(field, {}).get("description", "")
+                and "bad_request"
+                in ctx_rel_nb_props.get(field, {}).get("description", "")
+                for field, default in (
+                    ("depth", 1),
+                    ("max_nodes", 64),
+                    ("max_edges", 100),
+                    ("max_output_bytes", 262144),
+                )
+            )
+            and all(
+                token in ctx_rel_nb_symbol_desc
+                for token in (
+                    "signed i64",
+                    "2^53",
+                    "never clamped",
+                    "stringified",
+                    "zero backend request",
+                    "item-local",
+                    "bad_request",
+                    "not_found",
+                )
+            )
+            and "raw string origin" in ctx_rel_nb_origin_desc
+            and "empty" in ctx_rel_nb_origin_desc.lower()
+            and "root-only" in ctx_rel_nb_origin_desc
+            and "incoming|outgoing" in ctx_rel_nb_direction_desc
+            and "bad_request" in ctx_rel_nb_direction_desc
+            and "relationship_neighborhood" in ctx_desc
+            and "seventh" in ctx_desc
+            and "13-field" in ctx_desc
+            and "zero source work" in ctx_desc
+            and "root-only" in ctx_desc
             and "exact_path" in ctx_desc
             and "cursor" in ctx_desc
             and "legacy" in ctx_desc
@@ -5828,6 +5915,680 @@ async def verify_interop(
             http_status=409,
             http_requests=1,
             pin_priority_with_ceiling_and_zero_items=True,
+            hint_mentions_repin=True,
+            automatic_retry_or_repin=False,
+        )
+
+        # 9a3. #306 openxref_context seventh relationship_neighborhood item:
+        # same closed wire shape as #304 HTTP item, one POST, field-equal
+        # same-pin HTTP response/13-field graph data, origin A/B, unknown
+        # origin root-only, raw signed i64/high IDs, semantic invalid stays
+        # item-local preserving siblings, zero source work, local structural
+        # zero requests, and wrong-pin 409 priority.
+        ctx_nb_get_route = "/api/v1/symbols/relationship-neighborhood"
+        ctx_nb_unknown_origin = "未知 context origin +%2B 中文"
+        ctx_nb_items = [
+            {"kind": "file", "path": TARGET_PATH, "start_line": 0, "end_line": 1},
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "incoming",
+                "depth": 2,
+                "max_nodes": 4,
+                "max_edges": 4,
+                "max_output_bytes": 4096,
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": ctx_nb_unknown_origin,
+                "direction": "outgoing",
+                "max_output_bytes": 4096,
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": 0,
+                "origin": "A",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "bad\u0000origin",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "sideways",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "outgoing",
+                "depth": 3,
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "outgoing",
+                "max_output_bytes": 262145,
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": 9007199254740993,
+                "origin": "A",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": 9007199254740992,
+                "origin": "A",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "B",
+                "direction": "incoming",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "outgoing",
+                "depth": 2,
+                "max_nodes": 64,
+                "max_edges": 100,
+                "max_output_bytes": 262144,
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "outgoing",
+                "max_nodes": 2,
+            },
+        ]
+        ctx_nb_args = {"snapshot_id": pin_a, "items": ctx_nb_items}
+        ctx_nb_call = await client_a.call_raw("openxref_context", ctx_nb_args)
+        ctx_nb_request = expect_one_request(
+            ctx_nb_call, "POST", "/api/v1/context"
+        )
+        check(
+            ctx_nb_request["content_type"] is not None
+            and "application/json" in ctx_nb_request["content_type"].lower(),
+            "request_mismatch",
+            "context relationship_neighborhood call must POST application/json",
+            {"request": ctx_nb_request},
+        )
+        direct_ctx_nb = direct_post(
+            server_a, "/api/v1/context", ctx_nb_args, args.timeout
+        )
+        structured_ctx_nb = parity_with_direct(
+            ctx_nb_call, pin_a, "/api/v1/context", direct_ctx_nb
+        )
+        ctx_nb_out = direct_ctx_nb["items"]
+        ctx_nb_work = direct_ctx_nb["work"]
+        check(
+            structured_ctx_nb["requested"] == {"items": ctx_nb_items}
+            and len(ctx_nb_out) == len(ctx_nb_items)
+            and ctx_nb_out[0].get("kind") == "file"
+            and ctx_nb_out[0].get("ok") is True
+            and all(ctx_nb_out[i].get("ok") is True for i in (1, 2, 3, 12, 13, 14))
+            and all(
+                ctx_nb_out[i].get("ok") is False
+                and ctx_nb_out[i]["error"]["code"] == "bad_request"
+                and ctx_nb_out[i]["error"]["retryable"] is False
+                and "data" not in ctx_nb_out[i]
+                for i in (4, 5, 6, 7, 8, 9)
+            )
+            and all(
+                ctx_nb_out[i].get("ok") is False
+                and ctx_nb_out[i]["error"]["code"] == "not_found"
+                and ctx_nb_out[i]["error"]["retryable"] is False
+                and "data" not in ctx_nb_out[i]
+                for i in (10, 11)
+            )
+            and ctx_nb_work.get("relationship_neighborhood_items_ok") == 6
+            and ctx_nb_work.get("file_items_ok") == 1
+            and ctx_nb_work.get("file_bytes_read", 0) > 0,
+            "parity_failed",
+            "context relationship_neighborhood mixed batch statuses/work mismatch",
+            {"items": ctx_nb_out, "work": ctx_nb_work},
+        )
+        ctx_nb_field_names = {
+            "snapshot_id",
+            "root_symbol_id",
+            "origin",
+            "direction",
+            "depth",
+            "max_nodes",
+            "max_edges",
+            "max_output_bytes",
+            "nodes",
+            "edges",
+            "partial",
+            "work",
+            "output_bytes",
+        }
+        for item_index in (1, 2, 3, 12, 13, 14):
+            item = ctx_nb_items[item_index]
+            params = {key: value for key, value in item.items() if key != "kind"}
+            params["snapshot_id"] = pin_a
+            direct_nb = direct_get(
+                server_a, ctx_nb_get_route, params, args.timeout
+            )
+            check(
+                set(direct_nb) == ctx_nb_field_names
+                and ctx_nb_out[item_index].get("ok") is True
+                and ctx_nb_out[item_index].get("data") == direct_nb,
+                "parity_failed",
+                f"context relationship_neighborhood item {item_index} differs from same-pin GET",
+                {
+                    "item": ctx_nb_out[item_index],
+                    "direct": direct_nb,
+                },
+            )
+        unknown_ctx_nb = ctx_nb_out[3]["data"]
+        check(
+            unknown_ctx_nb.get("origin") == ctx_nb_unknown_origin
+            and unknown_ctx_nb.get("nodes")
+            == [{"symbol_id": target_id, "depth": 0}]
+            and unknown_ctx_nb.get("edges") == []
+            and unknown_ctx_nb.get("partial") is None
+            and unknown_ctx_nb.get("work", {}).get("expanded_nodes") == 1
+            and unknown_ctx_nb.get("work", {}).get("candidate_rows_read") == 0
+            and unknown_ctx_nb.get("work", {}).get("candidate_rows_evaluated") == 0,
+            "parity_failed",
+            "context relationship_neighborhood unknown origin must be complete root-only",
+            {"item": unknown_ctx_nb},
+        )
+        record(
+            "context_relationship_neighborhood_siblings_and_work",
+            case_count=len(ctx_nb_items),
+            relationship_neighborhood_successful_items=6,
+            relationship_neighborhood_failed_items=8,
+            item_local_bad_request=6,
+            item_local_not_found=2,
+            raw_high_ids=[9007199254740992, 9007199254740993],
+            origin_a_and_b=True,
+            unknown_origin_root_only=True,
+            per_item_direct_get_parity=True,
+            http_requests=1,
+        )
+
+        ctx_nb_only_items = [
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "incoming",
+                "depth": 2,
+                "max_nodes": 4,
+                "max_edges": 4,
+                "max_output_bytes": 4096,
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": ctx_nb_unknown_origin,
+                "direction": "outgoing",
+                "max_output_bytes": 4096,
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": 0,
+                "origin": "A",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": 9007199254740993,
+                "origin": "A",
+                "direction": "outgoing",
+            },
+            {
+                "kind": "relationship_neighborhood",
+                "symbol_id": target_id,
+                "origin": "A",
+                "direction": "outgoing",
+                "max_nodes": 2,
+            },
+        ]
+        ctx_nb_only_args = {"snapshot_id": pin_a, "items": ctx_nb_only_items}
+        ctx_nb_only_call = await client_a.call_raw(
+            "openxref_context", ctx_nb_only_args
+        )
+        expect_one_request(ctx_nb_only_call, "POST", "/api/v1/context")
+        direct_ctx_nb_only = direct_post(
+            server_a, "/api/v1/context", ctx_nb_only_args, args.timeout
+        )
+        structured_ctx_nb_only = parity_with_direct(
+            ctx_nb_only_call, pin_a, "/api/v1/context", direct_ctx_nb_only
+        )
+        ctx_nb_only_out = direct_ctx_nb_only["items"]
+        check(
+            structured_ctx_nb_only["requested"] == {"items": ctx_nb_only_items}
+            and direct_ctx_nb_only["work"].get("file_bytes_read") == 0
+            and direct_ctx_nb_only["work"].get("relationship_neighborhood_items_ok")
+            == 4
+            and all(ctx_nb_only_out[i].get("ok") is True for i in (0, 1, 2, 5))
+            and ctx_nb_only_out[3].get("ok") is False
+            and ctx_nb_only_out[3]["error"]["code"] == "bad_request"
+            and ctx_nb_only_out[4].get("ok") is False
+            and ctx_nb_only_out[4]["error"]["code"] == "not_found"
+            and len(ctx_nb_only_out[5]["data"]["nodes"]) <= 2,
+            "parity_failed",
+            "context relationship_neighborhood zero-source-work/caps mismatch",
+            {"response": direct_ctx_nb_only},
+        )
+        record(
+            "context_relationship_neighborhood_zero_source_work",
+            case_count=len(ctx_nb_only_items),
+            relationship_neighborhood_successful_items=4,
+            source_work_file_bytes_read=0,
+            max_nodes_option_respected=True,
+            semantic_invalid_and_high_id_item_local=True,
+            http_requests=1,
+        )
+
+        before_context_nb_local = len(proxy_a.snapshot())
+        context_nb_invalid_cases = [
+            {"snapshot_id": pin_a, "items": [{"kind": "relationship_neighborhood"}]},
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": "1",
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": True,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": 1.5,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": 1.0,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": None,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": [1],
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": {"id": 1},
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": 9223372036854775808,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": -9223372036854775809,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": None,
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": 1,
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": None,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": 1,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "depth": None,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "depth": -1,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "depth": 1.0,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "depth": "1",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "max_nodes": None,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "max_edges": -1,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "max_output_bytes": True,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "max_output_bytes": {},
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "snapshot_id": pin_a,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "root": "/tmp",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "cursor": "x",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                    "extra": 1,
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [{
+                    "kind": "relationship_neighborhood_v2",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+            {
+                "snapshot_id": pin_a,
+                "items": [
+                    {
+                        "kind": "refs",
+                        "symbol_id": target_id,
+                        "exact_path": TARGET_PATH,
+                        "cursor": "refs1:raw",
+                    },
+                    {
+                        "kind": "relationship_neighborhood",
+                        "symbol_id": target_id,
+                        "origin": "A",
+                        "direction": "outgoing",
+                        "depth": None,
+                    },
+                ],
+            },
+            {
+                "snapshot_id": pin_b,
+                "items": [{
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": 9223372036854775808,
+                    "origin": "A",
+                    "direction": "outgoing",
+                }],
+            },
+        ]
+        for bad_args in context_nb_invalid_cases:
+            call = await client_a.call_raw("openxref_context", bad_args)
+            expect_one_request(call, "POST", "/api/v1/context", allow_empty=True)
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "context relationship_neighborhood local structural error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_a.snapshot()) == before_context_nb_local,
+            "request_count_mismatch",
+            "context relationship_neighborhood local structural errors must make zero requests",
+            {"requests": proxy_a.snapshot()[before_context_nb_local:]},
+        )
+        record(
+            "context_relationship_neighborhood_local_structural_400",
+            case_count=len(context_nb_invalid_cases),
+            http_requests=0,
+            retryable=False,
+        )
+
+        wrong_context_nb_args = {
+            "snapshot_id": pin_b,
+            "items": [
+                {
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": 0,
+                    "origin": "",
+                    "direction": "bad",
+                },
+                {
+                    "kind": "relationship_neighborhood",
+                    "symbol_id": target_id,
+                    "origin": "A",
+                    "direction": "outgoing",
+                },
+            ],
+        }
+        wrong_context_nb_call = await client_a.call_raw(
+            "openxref_context", wrong_context_nb_args
+        )
+        expect_one_request(wrong_context_nb_call, "POST", "/api/v1/context")
+        direct_wrong_context_nb = direct_post(
+            server_a,
+            "/api/v1/context",
+            wrong_context_nb_args,
+            args.timeout,
+            expected_status=409,
+        )
+        wrong_nb_error = parity_with_direct(
+            wrong_context_nb_call,
+            pin_b,
+            "/api/v1/context",
+            direct_wrong_context_nb,
+            expected_status=409,
+        )
+        check(
+            wrong_nb_error["code"] == "snapshot_mismatch"
+            and wrong_nb_error["retryable"] is False
+            and "items" not in wrong_nb_error
+            and "re-pin" in str(wrong_context_nb_call["meta"].get("hint", "")),
+            "parity_failed",
+            "context relationship_neighborhood wrong pin must be pin-priority 409 with re-pin hint",
+            {"error": wrong_nb_error, "meta": wrong_context_nb_call["meta"]},
+        )
+        record(
+            "context_relationship_neighborhood_wrong_pin_409",
+            code=wrong_nb_error["code"],
+            http_status=409,
+            http_requests=1,
+            pin_priority_with_semantic_invalid_items=True,
             hint_mentions_repin=True,
             automatic_retry_or_repin=False,
         )
@@ -14850,6 +15611,9 @@ async def verify_interop(
             + 1  # context symbol_location signed i64 sibling batch POST
             + 1  # context symbol_location repeated deterministic POST
             + 1  # context symbol_location wrong-pin 409 POST
+            + 1  # context relationship_neighborhood mixed sibling batch POST (#306)
+            + 1  # context relationship_neighborhood zero-source-work batch POST (#306)
+            + 1  # context relationship_neighborhood wrong-pin 409 POST (#306)
             + 1  # qualified symbols GET
             + 2  # qualified forwarded typed 400 (limit 0 + empty container)
             + 1  # qualified wrong-pin 409 (pin priority)
