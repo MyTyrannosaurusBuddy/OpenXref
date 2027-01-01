@@ -244,9 +244,11 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
 - 不新增 repo manifest 方言、自动 topology 发现、linked-worktree 新布局、全树索引、
   跨项目搜索、query-language `repo:`、生产配置或授权语义；除 #273 的显式 `mount`
   HTTP 选择器、#275 的 Web Full 全文搜索薄 selector 与 #309 的显式
-  `scope_evidence=1` opt-in 闭集 `search-scope-response.schema.json`（仅 HTTP，
-  含 evaluator-resolved canonical `mount`）外不新增 CLI/MCP/context 接口或
-  额外响应字段；不宣称性能优化或客户端已修复。
+  `scope_evidence=1` opt-in 闭集 `search-scope-response.schema.json`
+  （含 evaluator-resolved canonical `mount`；#310 仅在既有 MCP
+  `openxref_search` 显式 `mount` 时薄适配该 HTTP opt-in 并校验证据，不新增
+  工具/endpoint）外不新增 CLI/context 接口或额外响应字段；不宣称性能优化或
+  客户端已修复。
 
 ## HTTP opt-in scope evidence（#309）
 
@@ -273,7 +275,9 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   400/404/409/504 失败响应绝不伪造证据；不做 post-filter/第二遍扫描/额外
   source read/本地预算重算。默认与 retained 固定代 router 共用同一 core，
   保留 queue/lease/HEAD GET fallback/h2c cancel/deadline 504；不新增
-  endpoint/capability/feature/limit/索引格式，不改 MCP/Web/CLI/context。
+  endpoint/capability/feature/limit/索引格式，不改 MCP/Web/CLI/context
+  （#310 在既有 MCP `openxref_search` 上薄适配本 HTTP opt-in，仍不新增
+  endpoint/capability/feature/limit 或改变本 HTTP 契约）。
 - **库层与测试**：新增 `Searcher::search_in_mount_with_checkpoint_and_budget_and_scope`
   返回 `(SearchOutcome, String)`，字符串取自 selector 二分验证后的 catalog
   slot；outcome 与既有方法一致且无额外读取/扫描。旧 `search-response.schema.json`

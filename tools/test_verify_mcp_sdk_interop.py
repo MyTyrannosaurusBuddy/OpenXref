@@ -554,7 +554,7 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
         self.assertEqual(report["tools"]["count"], 27)
-        self.assertEqual(len(report["checks"]), 121)
+        self.assertEqual(len(report["checks"]), 123)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
@@ -575,6 +575,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         for required in (
             "discover",
             "search",
+            "search_mount",
+            "search_mount_local_validation_and_typed_errors",
             "search_ast",
             "search_ast_cursor_continuation",
             "search_ast_wrong_pin_409",
@@ -964,6 +966,48 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(
             checks["files_basename_mount_local_validation_and_typed_errors"]["retryable"],
             False,
+        )
+        self.assertEqual(checks["search_mount"]["scoped_case_count"], 6)
+        self.assertEqual(checks["search_mount"]["closed_fields"], 9)
+        self.assertEqual(checks["search_mount"]["hit_fields"], 11)
+        self.assertIs(checks["search_mount"]["unscoped_eight_field_positive"], True)
+        self.assertIs(checks["search_mount"]["unscoped_no_mount_wrapper_keys"], True)
+        self.assertIs(checks["search_mount"]["exact_query_order"], True)
+        self.assertIs(checks["search_mount"]["mount_encoded_once"], True)
+        self.assertIs(checks["search_mount"]["exactly_one_get_each_call"], True)
+        self.assertIs(checks["search_mount"]["explicit_same_pin_mount_offset_pages"], True)
+        self.assertIs(checks["search_mount"]["empty_tail_carries_mount_evidence"], True)
+        self.assertIs(checks["search_mount"]["response_matches_direct_http"], True)
+        self.assertIs(checks["search_mount"]["automatic_paging"], False)
+        self.assertEqual(
+            checks["search_mount_local_validation_and_typed_errors"]["local_case_count"], 7
+        )
+        self.assertEqual(
+            checks["search_mount_local_validation_and_typed_errors"]["local_http_requests"], 0
+        )
+        self.assertEqual(
+            checks["search_mount_local_validation_and_typed_errors"]["forwarded_typed_case_count"], 9
+        )
+        self.assertIs(
+            checks["search_mount_local_validation_and_typed_errors"]["wrong_pin_409"], True
+        )
+        self.assertIs(
+            checks["search_mount_local_validation_and_typed_errors"]["hint_mentions_repin"], True
+        )
+        self.assertIs(
+            checks["search_mount_local_validation_and_typed_errors"]["retryable"], False
+        )
+        self.assertIs(
+            checks["search_mount_local_validation_and_typed_errors"][
+                "http_offset_before_selector_priority"
+            ],
+            True,
+        )
+        self.assertIs(
+            checks["search_mount_local_validation_and_typed_errors"][
+                "http_wrong_pin_before_offset_and_selector_priority"
+            ],
+            True,
         )
         self.assertEqual(checks["symbol_details"]["steps"], 2)
         self.assertIs(checks["symbol_details"]["explicit_pin_each_step"], True)

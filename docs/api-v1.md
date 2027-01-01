@@ -8189,6 +8189,84 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     `search_deadline_exceeded`、503 `busy`（retryable=true）和其他 typed HTTP
     错误原样 `isError:true` 透传、不转空成功、不自行重试；200 错 pin 按
     `snapshot_mismatch`(409) 拒绝。
+  - `openxref_search` 显式 mount 全文搜索与 scope 证据验证（#310，仅扩展现有
+    MCP 工具，不新增工具/endpoint/capability/evaluator、不扩展 context/Web/CLI
+    或授权/部署/federation/Android17，27 工具原顺序不变）：新增 omitted-only
+    JSON 字符串可选 `mount`（`#[serde(default, deserialize_with=
+    "deserialize_present_value")]`，工具 schema 仅增 `mount:{"type":"string"}`
+    且无 minLength/maxLength，`required` 仍为 `["snapshot_id","q"]`、
+    `additionalProperties=false`、`idempotentHint=true`）。省略 `mount` 时既有
+    args/request/structuredContent/response/limits/schema、本地 limit
+    1..=200 校验、offset/typed error/pin/legacy SDK/bench 兼容完全不变，且
+    `requested`/`provenance`/`limits`/`response` 不出现任何 `mount` 字段。显式
+    提供 `mount` 时仅接受 JSON string：null/number/bool/array/object 在本地
+    typed `400 bad_request` 且零后端 GET；字符串不做 trim、Unicode NFC/NFD
+    规范化、大小写折叠或二次解码，空串/未知/非规范字符串均为结构合法 selector，
+    原样一次编码转发给 #309 HTTP 后端由其返回 typed 400/404/409；精确保留
+    既有非空 pin（`snapshot_id` 空白仍本地 400）与 q/limit/offset 规则（limit
+    0/>200 仍本地 400；offset>10000 原样转发保持 HTTP 优先级）。存在 `mount`
+    时恰发一次固定 loopback `GET /api/v1/search`，query 顺序为
+    `snapshot_id,q[,limit][,offset],mount,scope_evidence=1`（省略的 limit/offset
+    保持缺省以复用 HTTP 默认 100/0；各值一次编码保留空格 `%20`、`+`→`%2B`、
+    `%`→`%25`、Unicode/emoji UTF-8），无 workspace/capability/catalog 预检、无
+    retry、无未筛选 fallback、无自动翻页/自动切代；后续页由调用方显式使用同一
+    pin+mount+offset 再次调用。后端 typed 400/404/409/504/503 原样透传并保持
+    HTTP 复合优先级（如 offset>10000 先于 selector 400、错 pin+合法 scope+
+    offset>10000 为 409；本地不重排，除既有 limit 1..=200 本地校验）。scoped
+    200 成功响应 fail-closed 校验 #309 闭集 9 字段
+    `snapshot_id/mount/hits/next_offset/complete/truncated/candidate_files/
+    scanned_files/full_scan`：先匹配 `snapshot_id`（200 错 pin 保持 409
+    `snapshot_mismatch` 优先），`mount` 必须是非空、无前导 `/`、无反斜杠/冒号/
+    控制字符、无空/dot/dotdot 段、<=4096 UTF-8 bytes 的规范 workspace-relative
+    mount identity 且与请求原始字面 `mount` 字节相等（evaluator-resolved
+    canonical 证据，不是信任请求回显；缺失/错类型/null/非规范/不等均 typed
+    `500 internal` 且不泄露私有路径或配置）；`hits` 为数组、每 hit 闭集 11
+    字段 `path/kind/text/start_byte/end_byte/start_line/start_character/
+    end_line/end_character/highlight_start/highlight_end`（`path/kind/text`
+    string，6 个坐标非负整数，两个 highlight 非负整数或 null），每 `path` 必须
+    在已解析 mount 下且位于 `/` 段边界（`path==mount` 或去掉 `mount` 后以 `/`
+    开头：mount `a` 拒绝邻居 `a2/...`，但允许嵌套 `a/tools/...`）；显式说明
+    薄适配器无 catalog，除该段边界外不独立证明最长 mount ownership（如
+    `a/tools` 与 `a` 的最终归属由真实 evaluator/Git oracle 验证），也不对 hits
+    做 post-filter；`hits.len() <= args.limit.unwrap_or(100)`；`complete=true`
+    要求 `truncated=false && next_offset=null`，`truncated=true` 要求
+    `complete=false`，数字 `next_offset` 要求 `complete=false`、<=10000、等于
+    `requested_offset + hits.len()` 且不得出现在空 hits；允许
+    `complete=false && next_offset=null`（如每文件 500 条硬上限/offset 上限）
+    不误拒；`candidate_files`/`scanned_files` 为非负 exact 整数、
+    `scanned_files<=candidate_files`、非空 hits 要求 `scanned_files>0`，
+    `full_scan` 为 boolean；不发明其他约束。旧 8 字段响应（含空命中旧响应）/
+    缺字段/额外字段/畸形 scoped shape 一律 typed `internal`，绝不降级成功。
+    scoped `structuredContent` 保留既有 wrapper、`limits` 与 `response`（与同
+    pin 直接 HTTP scoped 9 字段 JSON 逐字段相等），仅在显式 mount 时新增
+    `requested.mount`（请求原始字面 selector）与 `provenance.mount`（响应中
+    evaluator-resolved canonical mount 证据）；unscoped wrapper/response 逐字段
+    不变。测试：`crates/xref-cli/tests/mcp_stdio.rs` 受控 mock 覆盖 unscoped
+    不变、scoped query 顺序/一次编码（Unicode/空格/+/%2B/NFC/NFD）与省略
+    limit/offset 缺省、本地结构 mount 400 零 GET、空/未知/非规范 selector 原样
+    转发一次及后端 typed 400/404/409/504/503 透传、200 错 pin 409 优先、旧
+    8 字段响应（含旧服务忽略 mount 返回未筛选旧 8 字段；受控旧 shape mock，
+    非旧二进制伪证据）typed internal、mount
+    缺失/错/ null/非规范（含旧空命中响应）、hit/顶层闭集与类型、跨段邻居 path
+    拒绝与嵌套 path 允许、limit/complete/truncated/next_offset/scanned/candidate
+    矛盾拒绝及 complete=false+next_offset=null 合法、空 hits 仍要求证据；
+    `crates/xref-cli/tests/mcp_search_mount_serve.rs` 真实 `.repo` 多 mount Git
+    A/B（父 `a`、嵌套 `a/tools`、邻居 `a2`、同名 project、子集索引、NFC/NFD/
+    空格/`+`/`%2B` mount、live dirty 隔离、raw Git blob UTF-16 oracle、全局
+    top-K 被其他 mount 占满时 scoped K、page1/page2 同 pin/mount/offset、
+    global unscoped offset=100 空尾保持旧 8 字段与 selected scoped offset=100/
+    10000 空尾仍带 mount 证据、短字面 full scan/regex/no-hit/partial
+    合法、逐字段直连 HTTP scoped 9 字段对拍、未知/未选中/legacy 无 catalog/
+    错 pin/非法 selector typed 错误、compound offset>10000 先于 selector 与错
+    pin 优先顺序）；真实旧二进制从安全脱敏历史直接父提交 `fb7aaef` clean
+    checkout 重建并实跑：真实固定 Git 多 mount 上同 pin/mount 的
+    `scope_evidence=1` 旧进程按 #273 selector 筛选并返回旧 8 字段（正常命中
+    1 条与空尾页 hits=[] 均无 `mount`，不能通过新 scoped schema），新 MCP 对
+    两者均恰一 GET 后 typed `internal`、零 fallback；受控 mock 另区分旧服务
+    忽略 mount 返回未筛选旧 8 字段与旧版正确筛选但缺 evidence。`tools/
+    verify_mcp_sdk_interop.py` 更新 schema 校验并新增真实多 mount server 的
+    `search_mount` 与 `search_mount_local_validation_and_typed_errors` SDK
+    检查及 proxy 计数（checks 121→123，A/B proxy 计数不变）。
   - `openxref_search_ast`（#245）：薄映射既有 opt-in 文本/路径 AST keyset
     搜索 `GET /api/v1/search/ast`（#59/#71/#243），只读固定快照；不引入本地
     AST parser/evaluator/planner/cursor 实现、自动翻页、retry/re-pin、discovery

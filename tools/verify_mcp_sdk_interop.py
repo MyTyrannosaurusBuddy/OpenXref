@@ -3363,15 +3363,59 @@ async def verify_interop(
             {"schema": rel_schema},
         )
         search_schema = by_name["openxref_search"].inputSchema
+        search_desc = by_name["openxref_search"].description
+        search_props = search_schema.get("properties", {})
+        search_mount_prop = search_props.get("mount", {})
         check(
             search_schema.get("required") == ["snapshot_id", "q"]
-            and search_schema["properties"]["limit"].get("minimum") == 1
-            and search_schema["properties"]["limit"].get("maximum") == 200
-            and search_schema["properties"]["offset"].get("minimum") == 0
-            and search_schema["properties"]["offset"].get("maximum") == 10000,
+            and search_schema.get("additionalProperties") is False
+            and set(search_props)
+            == {"snapshot_id", "q", "limit", "offset", "mount"}
+            and search_props.get("snapshot_id", {}).get("type") == "string"
+            and search_props.get("snapshot_id", {}).get("minLength") == 1
+            and search_props.get("q", {}).get("type") == "string"
+            and search_props.get("limit", {}).get("type") == "integer"
+            and search_props.get("limit", {}).get("minimum") == 1
+            and search_props.get("limit", {}).get("maximum") == 200
+            and search_props.get("limit", {}).get("default") == 100
+            and search_props.get("offset", {}).get("type") == "integer"
+            and search_props.get("offset", {}).get("minimum") == 0
+            and search_props.get("offset", {}).get("maximum") == 10000
+            and search_props.get("offset", {}).get("default") == 0
+            and search_mount_prop.get("type") == "string"
+            and "minLength" not in search_mount_prop
+            and "maxLength" not in search_mount_prop
+            and all(
+                token in search_mount_prop.get("description", "")
+                for token in (
+                    "literal explicit mount selector",
+                    "scope_evidence=1",
+                    "400 bad_request",
+                    "zero backend request",
+                    "no trim",
+                    "nine-field",
+                    "requested.mount",
+                    "provenance.mount",
+                    "direct HTTP field parity",
+                )
+            )
+            and all(
+                token in search_desc
+                for token in (
+                    "optional literal string mount",
+                    "scope_evidence=1",
+                    "zero backend request",
+                    "closed nine-field",
+                    "segment boundary",
+                    "requested.mount",
+                    "provenance.mount",
+                    "old eight-field",
+                    "400/404/409/503/504",
+                )
+            ),
             "schema_failed",
             "openxref_search schema mismatch",
-            {"schema": search_schema},
+            {"schema": search_schema, "description": search_desc},
         )
         ctx_schema = by_name["openxref_context"].inputSchema
         branches = ctx_schema["properties"]["items"]["items"]["oneOf"]
@@ -9193,6 +9237,488 @@ async def verify_interop(
             wrong_pin_409=True,
             hint_mentions_repin=True,
             retryable=False,
+        )
+
+        # 9j3. #310 optional literal mount on existing openxref_search:
+        # real multi-mount server scoped nine-field HTTP parity, evaluator-
+        # resolved mount evidence, explicit same pin/mount/offset pages and
+        # empty tails carrying mount, unchanged unscoped eight-field positive,
+        # local structural 400 zero request, forwarded typed errors and HTTP
+        # pin/offset/selector priority.
+        search_mount_route = "/api/v1/search"
+        search_mount_forbidden = list(basename_mount_forbidden) + [
+            "workspace_repositories",
+            "manifest.json",
+        ]
+
+        def search_mount_expected_target(call_args: dict[str, Any]) -> str:
+            ordered: dict[str, Any] = {
+                "snapshot_id": call_args["snapshot_id"],
+                "q": call_args["q"],
+            }
+            if "limit" in call_args:
+                ordered["limit"] = call_args["limit"]
+            if "offset" in call_args:
+                ordered["offset"] = call_args["offset"]
+            if "mount" in call_args:
+                ordered["mount"] = call_args["mount"]
+                ordered["scope_evidence"] = "1"
+            return search_mount_route + "?" + encode_query(ordered)
+
+        def search_mount_direct_params(call_args: dict[str, Any]) -> dict[str, Any]:
+            ordered: dict[str, Any] = {
+                "snapshot_id": call_args["snapshot_id"],
+                "q": call_args["q"],
+            }
+            for key in ("limit", "offset", "mount"):
+                if key in call_args:
+                    ordered[key] = call_args[key]
+            ordered["scope_evidence"] = "1"
+            return ordered
+
+        search_mount_cases = [
+            {"snapshot_id": mount_gen_b, "q": "shared", "mount": "mount-one"},
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "limit": 10,
+                "mount": "mount-two",
+            },
+            {"snapshot_id": mount_gen_b, "q": "中文函数", "mount": "mount-one"},
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "int",
+                "limit": 2,
+                "offset": 0,
+                "mount": "mount-one",
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "int",
+                "limit": 2,
+                "offset": 2,
+                "mount": "mount-one",
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "no_such_search_mount_token_xyz",
+                "limit": 50,
+                "offset": 10000,
+                "mount": "mount-one",
+            },
+        ]
+        search_mount_hit_fields = {
+            "path",
+            "kind",
+            "text",
+            "start_byte",
+            "end_byte",
+            "start_line",
+            "start_character",
+            "end_line",
+            "end_character",
+            "highlight_start",
+            "highlight_end",
+        }
+        search_mount_top_fields = {
+            "snapshot_id",
+            "mount",
+            "hits",
+            "next_offset",
+            "complete",
+            "truncated",
+            "candidate_files",
+            "scanned_files",
+            "full_scan",
+        }
+        for scoped_args in search_mount_cases:
+            call = await client_mount_basename.call_raw(
+                "openxref_search", scoped_args
+            )
+            request = expect_one_request(call, "GET", "/api/v1/search?")
+            expected_target = search_mount_expected_target(scoped_args)
+            check(
+                request["target"] == expected_target,
+                "request_mismatch",
+                "search scoped mount request query/order mismatch",
+                {
+                    "target": request["target"],
+                    "expected": expected_target,
+                    "args": scoped_args,
+                },
+            )
+            direct_scoped = direct_get(
+                server_mount,
+                search_mount_route,
+                search_mount_direct_params(scoped_args),
+                args.timeout,
+            )
+            structured = call["structured"]
+            mount_literal = scoped_args["mount"]
+            hits = direct_scoped.get("hits", [])
+            check(
+                call["isError"] is False
+                and call["text_json"] == structured
+                and structured.get("response") == direct_scoped
+                and set(direct_scoped) == search_mount_top_fields
+                and direct_scoped.get("snapshot_id") == mount_gen_b
+                and direct_scoped.get("mount") == mount_literal
+                and isinstance(hits, list)
+                and isinstance(direct_scoped.get("complete"), bool)
+                and isinstance(direct_scoped.get("truncated"), bool)
+                and isinstance(direct_scoped.get("full_scan"), bool)
+                and isinstance(direct_scoped.get("candidate_files"), int)
+                and isinstance(direct_scoped.get("scanned_files"), int)
+                and all(
+                    isinstance(hit, dict)
+                    and set(hit) == search_mount_hit_fields
+                    and isinstance(hit.get("path"), str)
+                    and (
+                        hit["path"] == mount_literal
+                        or hit["path"].startswith(mount_literal + "/")
+                    )
+                    for hit in hits
+                )
+                and structured.get("requested")
+                == {
+                    "q": scoped_args["q"],
+                    "limit": scoped_args.get("limit"),
+                    "offset": scoped_args.get("offset"),
+                    "mount": mount_literal,
+                }
+                and structured.get("provenance")
+                == {
+                    "endpoint": search_mount_route,
+                    "snapshot_id": mount_gen_b,
+                    "mount": direct_scoped["mount"],
+                }
+                and structured.get("limits", {}).get("returned_hits") == len(hits)
+                and structured.get("limits", {}).get("complete")
+                == direct_scoped["complete"]
+                and structured.get("limits", {}).get("truncated")
+                == direct_scoped["truncated"]
+                and structured.get("limits", {}).get("next_offset")
+                == direct_scoped["next_offset"]
+                and structured.get("limits", {}).get("candidate_files")
+                == direct_scoped["candidate_files"]
+                and structured.get("limits", {}).get("scanned_files")
+                == direct_scoped["scanned_files"]
+                and structured.get("limits", {}).get("full_scan")
+                == direct_scoped["full_scan"],
+                "parity_failed",
+                "search scoped mount closed nine-field/evidence parity mismatch",
+                {"structured": structured, "direct": direct_scoped},
+            )
+            if scoped_args["q"] == "shared":
+                check(
+                    len(hits) >= 1
+                    and all(
+                        hit["path"] == mount_literal + "/src/same.c"
+                        for hit in hits
+                    ),
+                    "parity_failed",
+                    "search scoped mount shared hits path mismatch",
+                    {"args": scoped_args, "hits": hits},
+                )
+            if scoped_args["q"] == "中文函数":
+                unicode_workspace_path = "mount-one/" + SAME_MOUNT_UNICODE_PATH
+                check(
+                    len(hits) >= 1
+                    and any(
+                        hit["path"] == unicode_workspace_path
+                        and "中文函数" in hit["text"]
+                        and isinstance(hit["start_character"], int)
+                        and isinstance(hit["end_character"], int)
+                        for hit in hits
+                    ),
+                    "parity_failed",
+                    "search scoped mount unicode hit mismatch",
+                    {"args": scoped_args, "hits": hits},
+                )
+            if scoped_args["q"] == "int" and scoped_args.get("offset") == 0:
+                check(
+                    len(hits) == 2
+                    and direct_scoped["truncated"] is True
+                    and direct_scoped["complete"] is False
+                    and direct_scoped["next_offset"] == 2,
+                    "parity_failed",
+                    "search scoped mount page1 continuation mismatch",
+                    {"direct": direct_scoped},
+                )
+            if scoped_args["q"] == "int" and scoped_args.get("offset") == 2:
+                check(
+                    len(hits) == 2
+                    and direct_scoped["complete"] is False
+                    and direct_scoped["next_offset"] == 4,
+                    "parity_failed",
+                    "search scoped mount page2 continuation mismatch",
+                    {"direct": direct_scoped},
+                )
+            if scoped_args["q"] == "no_such_search_mount_token_xyz":
+                check(
+                    hits == []
+                    and direct_scoped["complete"] is True
+                    and direct_scoped["next_offset"] is None
+                    and direct_scoped["mount"] == mount_literal,
+                    "parity_failed",
+                    "search scoped mount empty tail lost mount evidence",
+                    {"direct": direct_scoped},
+                )
+            rendered_scoped = json.dumps(direct_scoped, ensure_ascii=False)
+            for needle in search_mount_forbidden:
+                check(
+                    needle not in rendered_scoped,
+                    "redaction_failed",
+                    "search scoped mount response leaked private workspace path",
+                )
+
+        unscoped_search_mount_args = {
+            "snapshot_id": mount_gen_b,
+            "q": "shared",
+            "limit": 5,
+        }
+        unscoped_search_mount_call = await client_mount_basename.call_raw(
+            "openxref_search", unscoped_search_mount_args
+        )
+        unscoped_search_mount_request = expect_one_request(
+            unscoped_search_mount_call, "GET", "/api/v1/search?"
+        )
+        check(
+            unscoped_search_mount_request["target"]
+            == search_mount_expected_target(unscoped_search_mount_args)
+            and "mount=" not in unscoped_search_mount_request["target"]
+            and "scope_evidence=" not in unscoped_search_mount_request["target"],
+            "request_mismatch",
+            "search no-mount unscoped request must remain unchanged",
+            {"request": unscoped_search_mount_request},
+        )
+        direct_unscoped_search_mount = direct_get(
+            server_mount,
+            search_mount_route,
+            unscoped_search_mount_args,
+            args.timeout,
+        )
+        unscoped_search_mount_structured = unscoped_search_mount_call["structured"]
+        check(
+            unscoped_search_mount_call["isError"] is False
+            and unscoped_search_mount_call["text_json"]
+            == unscoped_search_mount_structured
+            and unscoped_search_mount_structured.get("response")
+            == direct_unscoped_search_mount
+            and "mount" not in direct_unscoped_search_mount
+            and set(direct_unscoped_search_mount)
+            == {
+                "snapshot_id",
+                "hits",
+                "next_offset",
+                "complete",
+                "truncated",
+                "candidate_files",
+                "scanned_files",
+                "full_scan",
+            }
+            and unscoped_search_mount_structured.get("requested")
+            == {"q": "shared", "limit": 5, "offset": None}
+            and unscoped_search_mount_structured.get("provenance")
+            == {"endpoint": search_mount_route, "snapshot_id": mount_gen_b},
+            "parity_failed",
+            "search no-mount unscoped eight-field positive control mismatch",
+            {
+                "structured": unscoped_search_mount_structured,
+                "direct": direct_unscoped_search_mount,
+            },
+        )
+        record(
+            "search_mount",
+            scoped_case_count=len(search_mount_cases),
+            closed_fields=9,
+            hit_fields=11,
+            unscoped_eight_field_positive=True,
+            unscoped_no_mount_wrapper_keys=True,
+            exact_query_order=True,
+            mount_encoded_once=True,
+            exactly_one_get_each_call=True,
+            page1_next_offset=2,
+            page2_next_offset=4,
+            explicit_same_pin_mount_offset_pages=True,
+            empty_tail_carries_mount_evidence=True,
+            response_matches_direct_http=True,
+            automatic_paging=False,
+        )
+
+        search_mount_local_bad = [
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "mount": None,
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "mount": True,
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "mount": 7,
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "mount": [],
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "mount": {},
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "mount": "mount-one",
+                "extra": True,
+            },
+            {
+                "snapshot_id": mount_gen_b,
+                "q": "shared",
+                "mount": "mount-one",
+                "limit": 0,
+            },
+        ]
+        before_search_mount_local = len(proxy_mount_basename.snapshot())
+        for bad_args in search_mount_local_bad:
+            call = await client_mount_basename.call_raw("openxref_search", bad_args)
+            expect_one_request(call, "GET", "/api/v1/", allow_empty=True)
+            error = check_error_envelope(call, 400, "bad_request")
+            check(
+                error["retryable"] is False,
+                "parity_failed",
+                "search mount local structural error must be non-retryable",
+                {"error": error},
+            )
+        check(
+            len(proxy_mount_basename.snapshot()) == before_search_mount_local,
+            "request_count_mismatch",
+            "search mount local structural errors must make zero requests",
+            {"requests": proxy_mount_basename.snapshot()[before_search_mount_local:]},
+        )
+        search_mount_forwarded_errors = [
+            (
+                {"snapshot_id": mount_gen_b, "q": "shared", "mount": ""},
+                400,
+                "bad_request",
+            ),
+            (
+                {"snapshot_id": mount_gen_b, "q": "shared", "mount": "mount-one/"},
+                400,
+                "bad_request",
+            ),
+            (
+                {
+                    "snapshot_id": mount_gen_b,
+                    "q": "shared",
+                    "mount": "mount-one/../x",
+                },
+                400,
+                "bad_request",
+            ),
+            (
+                {"snapshot_id": mount_gen_b, "q": "shared", "mount": "missing-mount"},
+                404,
+                "not_found",
+            ),
+            (
+                {"snapshot_id": mount_gen_a, "q": "shared", "mount": "mount-one"},
+                409,
+                "snapshot_mismatch",
+            ),
+            (
+                {"snapshot_id": mount_gen_a, "q": "shared", "mount": "mount-one/"},
+                409,
+                "snapshot_mismatch",
+            ),
+            (
+                {
+                    "snapshot_id": mount_gen_b,
+                    "q": "shared",
+                    "mount": "missing-mount",
+                    "offset": 10001,
+                },
+                400,
+                "bad_request",
+            ),
+            (
+                {
+                    "snapshot_id": mount_gen_b,
+                    "q": "shared",
+                    "mount": "missing-mount",
+                    "offset": 100,
+                },
+                404,
+                "not_found",
+            ),
+            (
+                {
+                    "snapshot_id": mount_gen_a,
+                    "q": "shared",
+                    "mount": "mount-one",
+                    "offset": 10001,
+                },
+                409,
+                "snapshot_mismatch",
+            ),
+        ]
+        for error_args, expected_status, expected_code in search_mount_forwarded_errors:
+            before_error = len(proxy_mount_basename.snapshot())
+            call = await client_mount_basename.call_raw("openxref_search", error_args)
+            request = expect_one_request(call, "GET", "/api/v1/search?")
+            check(
+                request["target"] == search_mount_expected_target(error_args)
+                and len(proxy_mount_basename.snapshot()) == before_error + 1,
+                "request_mismatch",
+                "search mount error request query/order/count mismatch",
+                {"request": request, "args": error_args},
+            )
+            direct_error = direct_get(
+                server_mount,
+                search_mount_route,
+                search_mount_direct_params(error_args),
+                args.timeout,
+                expected_status=expected_status,
+            )
+            error = check_error_envelope(call, expected_status, expected_code)
+            check(
+                error == direct_error
+                and error.get("retryable") is False
+                and call["meta"].get("http_status") == expected_status,
+                "parity_failed",
+                "search mount typed error parity mismatch",
+                {"error": error, "direct": direct_error, "meta": call["meta"]},
+            )
+            if expected_code == "snapshot_mismatch":
+                check(
+                    "re-pin" in str(call["meta"].get("hint", "")),
+                    "parity_failed",
+                    "search mount wrong-pin 409 missing re-pin hint",
+                    {"meta": call["meta"]},
+                )
+            rendered_error = json.dumps(call, ensure_ascii=False)
+            for needle in search_mount_forbidden:
+                check(
+                    needle not in rendered_error,
+                    "redaction_failed",
+                    "search mount typed error leaked private workspace path",
+                )
+        record(
+            "search_mount_local_validation_and_typed_errors",
+            local_case_count=len(search_mount_local_bad),
+            local_http_requests=0,
+            forwarded_typed_case_count=len(search_mount_forwarded_errors),
+            wrong_pin_409=True,
+            hint_mentions_repin=True,
+            retryable=False,
+            http_offset_before_selector_priority=True,
+            http_wrong_pin_before_offset_and_selector_priority=True,
         )
 
         # 9k. #289 openxref_symbol_details: thin GET
