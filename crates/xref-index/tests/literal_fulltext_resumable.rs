@@ -1448,7 +1448,8 @@ fn work_budgets_are_honest_not_no_match_and_partial_pages_resume_strictly() {
         .unwrap();
     assert_eq!(resumed.hits, oracle[3..10]);
 
-    // A truly exhausted zero-hit query is still a proven no-match.
+    // A first-page (no input cursor) zero-hit Exhausted query is a proven
+    // global no-match.
     let missing = searcher
         .search_literal_fulltext_page(
             &fixture.gen_a,
@@ -1460,6 +1461,337 @@ fn work_budgets_are_honest_not_no_match_and_partial_pages_resume_strictly() {
     assert_eq!(missing.outcome, LiteralSearchOutcome::Exhausted);
     assert!(missing.hits.is_empty());
     assert!(missing.next_cursor.is_none());
+}
+
+#[test]
+fn cooperative_deadline_covers_zero_candidates_and_final_page_commit() {
+    let fixture = build_fixture();
+    let searcher = fixture.searcher_a();
+    let absent_query = literal_query("generation_marker_absent_unique_xyz", true);
+    let absent_request = LiteralSearchRequest::first_page(7);
+    let absent = searcher
+        .search_literal_fulltext_page(&fixture.gen_a, &absent_query, absent_request.clone())
+        .unwrap();
+    assert_work_and_page_invariants(&absent, DEFAULT_LITERAL_SEARCH_BUDGET);
+    assert_eq!(absent.outcome, LiteralSearchOutcome::Exhausted);
+    assert!(absent.hits.is_empty());
+    assert_eq!(absent.work.candidate_files, 0);
+    assert!(!absent.work.full_scan);
+
+    // First cooperative check true: legal zero-candidate request must not
+    // return Ok(Exhausted) and must call the predicate at least once.
+    let mut calls = 0usize;
+    let always_expired = searcher
+        .search_literal_fulltext_page_with_checkpoint(
+            &fixture.gen_a,
+            &absent_query,
+            absent_request.clone(),
+            &mut || {
+                calls += 1;
+                true
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        always_expired,
+        LiteralSearchError::DeadlineExceeded {
+            scanned_files: 0,
+            candidate_files: 0
+        }
+    ));
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        searcher
+            .search_literal_fulltext_page_with_deadline(
+                &fixture.gen_a,
+                &absent_query,
+                absent_request.clone(),
+                Some(Instant::now()),
+            )
+            .unwrap_err(),
+        LiteralSearchError::DeadlineExceeded { .. }
+    ));
+
+    // Predicate false before planner, true after planner: still typed error
+    // for the zero-candidate path.
+    let mut calls = 0usize;
+    let after_planner = searcher
+        .search_literal_fulltext_page_with_checkpoint(
+            &fixture.gen_a,
+            &absent_query,
+            absent_request.clone(),
+            &mut || {
+                calls += 1;
+                calls >= 2
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        after_planner,
+        LiteralSearchError::DeadlineExceeded {
+            scanned_files: 0,
+            candidate_files: 0
+        }
+    ));
+    assert_eq!(calls, 2);
+
+    // Unexpired control: predicate always false still returns the legal
+    // Exhausted empty page and was consulted before/after planning/commit.
+    let mut calls = 0usize;
+    let unexpired = searcher
+        .search_literal_fulltext_page_with_checkpoint(
+            &fixture.gen_a,
+            &absent_query,
+            absent_request.clone(),
+            &mut || {
+                calls += 1;
+                false
+            },
+        )
+        .unwrap();
+    assert_eq!(unexpired.outcome, LiteralSearchOutcome::Exhausted);
+    assert!(unexpired.hits.is_empty());
+    assert!(calls >= 3);
+
+    // Pin/query/cursor validation priority is preserved above the deadline
+    // gate even when the predicate is already expired.
+    let mut calls = 0usize;
+    assert_eq!(
+        searcher
+            .search_literal_fulltext_page_with_checkpoint(
+                "wrong-pin",
+                &absent_query,
+                absent_request.clone(),
+                &mut || {
+                    calls += 1;
+                    true
+                },
+            )
+            .unwrap_err(),
+        LiteralSearchError::SnapshotMismatch {
+            requested: "wrong-pin".to_string(),
+            loaded: fixture.gen_a.clone(),
+        }
+    );
+    assert_eq!(calls, 0);
+    let mut calls = 0usize;
+    assert!(matches!(
+        searcher
+            .search_literal_fulltext_page_with_checkpoint(
+                &fixture.gen_a,
+                &parse_query("/absent.*/"),
+                absent_request.clone(),
+                &mut || {
+                    calls += 1;
+                    true
+                },
+            )
+            .unwrap_err(),
+        LiteralSearchError::UnsupportedQueryShape { .. }
+    ));
+    assert_eq!(calls, 0);
+    let mut calls = 0usize;
+    assert!(matches!(
+        searcher
+            .search_literal_fulltext_page_with_checkpoint(
+                &fixture.gen_a,
+                &absent_query,
+                LiteralSearchRequest {
+                    limit: 0,
+                    ..absent_request.clone()
+                },
+                &mut || {
+                    calls += 1;
+                    true
+                },
+            )
+            .unwrap_err(),
+        LiteralSearchError::InvalidLimit { .. }
+    ));
+    assert_eq!(calls, 0);
+    let mut calls = 0usize;
+    assert!(matches!(
+        searcher
+            .search_literal_fulltext_page_with_checkpoint(
+                &fixture.gen_a,
+                &absent_query,
+                LiteralSearchRequest {
+                    cursor: Some("invalid-cursor".to_string()),
+                    ..absent_request.clone()
+                },
+                &mut || {
+                    calls += 1;
+                    true
+                },
+            )
+            .unwrap_err(),
+        LiteralSearchError::InvalidCursor { .. }
+    ));
+    assert_eq!(calls, 0);
+
+    // Final success-page commit gate covers HasMore, BudgetExhausted (with
+    // and without hits), and Exhausted (with hits and empty finite candidates).
+    let dense_query = parse_query("dense_needle");
+    let long_query = parse_query("long_target");
+    let budget_with_hits = LiteralSearchBudget {
+        max_matches_generated: 3,
+        ..LiteralSearchBudget::default()
+    };
+    let budget_zero_hits = LiteralSearchBudget {
+        max_candidate_metadata_files: 0,
+        ..LiteralSearchBudget::default()
+    };
+    let cases: Vec<(
+        &str,
+        &Query,
+        usize,
+        LiteralSearchBudget,
+        LiteralSearchOutcome,
+    )> = vec![
+        (
+            "has_more",
+            &dense_query,
+            7,
+            DEFAULT_LITERAL_SEARCH_BUDGET,
+            LiteralSearchOutcome::HasMore,
+        ),
+        (
+            "budget_exhausted_hits",
+            &dense_query,
+            7,
+            budget_with_hits,
+            LiteralSearchOutcome::BudgetExhausted,
+        ),
+        (
+            "budget_exhausted_zero_hits",
+            &dense_query,
+            7,
+            budget_zero_hits,
+            LiteralSearchOutcome::BudgetExhausted,
+        ),
+        (
+            "exhausted_hits",
+            &long_query,
+            10,
+            DEFAULT_LITERAL_SEARCH_BUDGET,
+            LiteralSearchOutcome::Exhausted,
+        ),
+        (
+            "exhausted_empty_finite",
+            &absent_query,
+            7,
+            DEFAULT_LITERAL_SEARCH_BUDGET,
+            LiteralSearchOutcome::Exhausted,
+        ),
+    ];
+    for (label, query, limit, budget, expected_outcome) in cases {
+        let request = LiteralSearchRequest {
+            limit,
+            cursor: None,
+            budget,
+        };
+        let mut total_calls = 0usize;
+        let page = searcher
+            .search_literal_fulltext_page_with_checkpoint(
+                &fixture.gen_a,
+                query,
+                request.clone(),
+                &mut || {
+                    total_calls += 1;
+                    false
+                },
+            )
+            .unwrap();
+        assert_eq!(page.outcome, expected_outcome, "{label}");
+        assert!(total_calls >= 3, "{label}: total_calls={total_calls}");
+        let mut calls = 0usize;
+        let error = searcher
+            .search_literal_fulltext_page_with_checkpoint(
+                &fixture.gen_a,
+                query,
+                request,
+                &mut || {
+                    calls += 1;
+                    calls == total_calls
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, LiteralSearchError::DeadlineExceeded { .. }),
+            "{label}: final true must cancel page, got {error:?}"
+        );
+        assert_eq!(calls, total_calls, "{label}");
+    }
+}
+
+#[test]
+fn continuation_exhausted_empty_tail_is_not_a_global_no_match() {
+    let fixture = build_fixture();
+    let searcher = fixture.searcher_a();
+    let query = parse_query("generation_marker_alpha");
+    let oracle = oracle_regex_hits(
+        &fixture.root,
+        &fixture.commit_a,
+        "generation_marker_alpha",
+        false,
+    );
+    assert_eq!(oracle.len(), 1);
+
+    // A tight matches budget yields the single hit + a real continuation
+    // cursor (BudgetExhausted); the resumed page legitimately returns an
+    // empty Exhausted tail even though the full query has one match.
+    let tight_budget = LiteralSearchBudget {
+        max_matches_generated: 1,
+        ..LiteralSearchBudget::default()
+    };
+    let first = searcher
+        .search_literal_fulltext_page(
+            &fixture.gen_a,
+            &query,
+            LiteralSearchRequest {
+                limit: 7,
+                cursor: None,
+                budget: tight_budget,
+            },
+        )
+        .unwrap();
+    assert_work_and_page_invariants(&first, tight_budget);
+    assert_eq!(first.outcome, LiteralSearchOutcome::BudgetExhausted);
+    assert_eq!(first.hits, oracle);
+    let cursor = first.next_cursor.clone().unwrap();
+    let tail = searcher
+        .search_literal_fulltext_page(
+            &fixture.gen_a,
+            &query,
+            LiteralSearchRequest::with_cursor(7, cursor),
+        )
+        .unwrap();
+    assert_work_and_page_invariants(&tail, DEFAULT_LITERAL_SEARCH_BUDGET);
+    assert_eq!(tail.outcome, LiteralSearchOutcome::Exhausted);
+    assert!(tail.hits.is_empty());
+    assert!(tail.next_cursor.is_none());
+    assert_eq!(tail.work.entries_returned, 0);
+
+    // The same query without the budget already returns the hit and no empty
+    // page; only a first-page no-cursor empty Exhausted is a global no-match.
+    let single = searcher
+        .search_literal_fulltext_page(&fixture.gen_a, &query, LiteralSearchRequest::first_page(7))
+        .unwrap();
+    assert_eq!(single.outcome, LiteralSearchOutcome::Exhausted);
+    assert_eq!(single.hits, oracle);
+    assert!(single.next_cursor.is_none());
+
+    let absent = searcher
+        .search_literal_fulltext_page(
+            &fixture.gen_a,
+            &literal_query("generation_marker_absent_unique_xyz", true),
+            LiteralSearchRequest::first_page(7),
+        )
+        .unwrap();
+    assert_eq!(absent.outcome, LiteralSearchOutcome::Exhausted);
+    assert!(absent.hits.is_empty());
+    assert!(absent.next_cursor.is_none());
+    assert_eq!(absent.work.candidate_files, 0);
 }
 
 #[test]

@@ -40,8 +40,10 @@ Searcher::search_literal_fulltext_page_with_checkpoint(
 - `LiteralSearchPage { snapshot_id, literal, pattern_kind, case_sensitive, limit,
   hits, outcome, next_cursor, work }`，`hits` 复用 legacy `SearchHit`；
 - `LiteralSearchOutcome { Exhausted, HasMore, BudgetExhausted }`：
-  - `Exhausted`：候选顺序已真正到达末尾，`next_cursor=None`；此时 empty hits
-    才是该固定快照/查询的 proven no-match；
+  - `Exhausted`：候选顺序已真正到达该页恢复范围末尾，`next_cursor=None`；
+    **仅当该页 `request.cursor=None`（完整首屏）且 empty hits 时**才是该固定快照/
+    查询的全局 proven no-match。由 continuation cursor 恢复的 `Exhausted` 空尾页
+    仅表示该恢复点之后没有剩余命中，不表示全查询无匹配（前页可能已返回命中）；
   - `HasMore`：已返回 `limit` 条，并用第 `limit+1` 个 lookahead 命中证明仍有
     后续，`next_cursor=Some`；
   - `BudgetExhausted`：触达某项 per-page work budget，不能冒充无结果。有返回
@@ -141,7 +143,10 @@ rank 范围/offset 上界/字符边界（`CursorPositionInvalid`）→
 BudgetExhausted` 且 `work.budget_exhausted_kind=Some(...)`，不会是 `Exhausted`
 或空 no-match。零命中 `BudgetExhausted` 不发 cursor；有返回命中的部分页 cursor
 严格指向最后返回命中之后。`DeadlineExceeded` 通过 cooperative checkpoint 在
-文件/metadata/匹配/位置边界触发，返回 typed error，绝不返回部分页。
+pin/query/cursor typed 校验之后的 planner 前、planner 后、文件/metadata/匹配/
+位置边界及最终成功页提交前触发（覆盖空候选、HasMore、BudgetExhausted、
+Exhausted），返回 typed error，绝不返回部分页或空 no-match。错误优先级保持
+pin/query/cursor 校验先于 deadline gate。
 
 `LiteralSearchWork` 字段（全部是语义工作量，不是时间）：
 
@@ -176,9 +181,12 @@ repo（fixture A/B 固定 commit SHA：`1d2170b92c17eed9e48708ff214f7e5dcdcce773
   `truncated=true`，且与独立 oracle 前 500 条字段完全一致；
 - `b_bulk/bulk_00..09.txt`：10×1,000 命中；全局 `needle` oracle 在 A 为 11,251
   条（>10,000），B 为 11,252 条；短字面 `zz` 全扫覆盖空/零命中文件并证明
-  `Exhausted` 空页；
+  无 cursor 首屏的 `Exhausted` 空页；
 - `c_sparse/empty.txt`、`c_sparse/one.txt`、`c_sparse/two.txt`、`d_boundary`/
-  `e_boundary` 各 10 命中（`boundary_needle` 恰好跨文件边界分页）；
+  `e_boundary` 各 10 命中（`boundary_needle` 恰好跨文件边界分页）；单命中查询
+  `generation_marker_alpha` 在 `max_matches_generated=1` 下先返回 1 个命中 +
+  `BudgetExhausted` cursor，继续 cursor 得到合法空 `Exhausted` 尾页（仅证明剩余
+  范围耗尽，不是全局无匹配），与无 cursor 首屏空 `Exhausted` 对照；
 - `f_unicode/unicode.txt`、`kelvin_only.txt`、`shared_only.txt`：Kelvin
   U+212A、长 s U+017F、多字节、emoji、CRLF、NFC/NFD、phrase、大小写；
 - `g_overlap/overlap.txt`（`aaaa` 非重叠 0/4）、`h_phrase/phrase.txt`、
@@ -186,8 +194,11 @@ repo（fixture A/B 固定 commit SHA：`1d2170b92c17eed9e48708ff214f7e5dcdcce773
 - 独立无 cap oracle：`git show` raw blob + 不设 per-file/global cap 的
   regex/byte matcher 逐 `SearchHit` 字段对拍；测试页大小 1/7/200，完整遍历
   无漏无重；A/B 固定 generation 与 B 后 dirty live 修改不泄漏；tokens 错
-  pin/query/kind/case/version/checksum/非前进/越界/非 UTF-8 边界与 deadline
-  负控；每类 budget 负控与恢复、部分页严格前进。
+  pin/query/kind/case/version/checksum/非前进/越界/非 UTF-8 边界负控；deadline
+  负控覆盖零命中有限候选的 planner 前/后检查、已过期 `Instant::now()`、以及
+  HasMore/BudgetExhausted（含零命中）/Exhausted 的最终成功页提交 gate，并含
+  未过期对照与错误优先级；每类 budget 负控与恢复、部分页严格前进、合法空
+  continuation `Exhausted` 尾页与首屏 no-match 对照（共 10 项测试）。
 
 复现命令：
 

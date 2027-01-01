@@ -67,7 +67,11 @@ impl LiteralPatternKind {
 ///
 /// - [`Exhausted`](Self::Exhausted): the ordered candidate traversal reached
 ///   the snapshot end (`next_cursor == None`). Empty hits in this state are a
-///   proven no-match for this fixed snapshot/query.
+///   global proven no-match for this fixed snapshot/query **only on a first
+///   page without an input cursor**; on a continuation page an empty
+///   `Exhausted` tail only proves there are no remaining hits after the
+///   cursor's recovery position (earlier pages may already have returned
+///   hits).
 /// - [`HasMore`](Self::HasMore): `limit` hits were returned and one lookahead
 ///   match proved more matches exist (`next_cursor == Some(..)`).
 /// - [`BudgetExhausted`](Self::BudgetExhausted): a per-page work budget
@@ -305,6 +309,11 @@ pub struct LiteralSearchPage {
     pub limit: usize,
     /// Ordered hits: path UTF-8 byte order, then half-open start/end byte range.
     pub hits: Vec<SearchHit>,
+    /// Honest terminal state. `Exhausted` with empty `hits` is a global
+    /// no-match only when this page had no input cursor (first page); a
+    /// continuation page's empty `Exhausted` tail only means no remaining hits
+    /// after its recovery position and must not be reported as a global
+    /// no-match.
     pub outcome: LiteralSearchOutcome,
     /// Bounded continuation token for `HasMore` or a budget-partial page with
     /// returned hits; `None` for `Exhausted` or a zero-hit budget stop.

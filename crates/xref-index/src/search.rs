@@ -1879,6 +1879,11 @@ impl Searcher {
     /// and is not blocked by the legacy `PER_FILE_MATCH_CAP=500` or HTTP
     /// `offset<=10000` limits. All legacy `search*` methods and their caps
     /// remain unchanged. No HTTP/CLI/Web/MCP integration is provided here.
+    ///
+    /// An `Exhausted` page with empty hits is a global no-match only when
+    /// `request.cursor` was `None` (first page); an empty `Exhausted`
+    /// continuation tail only proves there are no remaining hits after that
+    /// page's recovery position (earlier pages may already have returned hits).
     pub fn search_literal_fulltext_page(
         &self,
         snapshot_id: &str,
@@ -1978,6 +1983,15 @@ impl Searcher {
             Some(cursor) => (cursor.next_file_rank, cursor.next_byte_offset),
             None => (0, 0),
         };
+        // Preserve pin/query/cursor error priority above, then check the
+        // cooperative predicate before any planner work. This also covers an
+        // expired deadline for a legal request with an empty candidate set.
+        if check_deadline() {
+            return Err(LiteralSearchError::DeadlineExceeded {
+                scanned_files: 0,
+                candidate_files: 0,
+            });
+        }
 
         // Rebuild the conservative candidate superset for this page using the
         // exact legacy single-pattern trigram rules (including the non-ASCII
@@ -2036,6 +2050,12 @@ impl Searcher {
             candidate_order_sorted_files: sorted_files,
             ..LiteralSearchWork::default()
         };
+        if check_deadline() {
+            return Err(LiteralSearchError::DeadlineExceeded {
+                scanned_files: 0,
+                candidate_files: work.candidate_files,
+            });
+        }
 
         let budget = request.budget;
         let mut hits: Vec<SearchHit> = Vec::with_capacity(request.limit);
@@ -2246,6 +2266,14 @@ impl Searcher {
                 }
             }
         };
+        // Final cooperative gate before committing any successful page
+        // (Exhausted empty/non-empty, HasMore, or BudgetExhausted).
+        if check_deadline() {
+            return Err(LiteralSearchError::DeadlineExceeded {
+                scanned_files: work.scanned_files,
+                candidate_files: work.candidate_files,
+            });
+        }
         Ok(LiteralSearchPage {
             snapshot_id: snapshot_id.to_string(),
             literal,
