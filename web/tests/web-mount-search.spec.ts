@@ -2829,7 +2829,21 @@ test('valid scoped evidence renders empty/truncated tail states from returned ev
               next_offset: null,
               complete: false,
               truncated: true,
-              candidate_files: 2,
+              candidate_files: 3,
+              scanned_files: 2,
+            }),
+            mount,
+          },
+        }
+      }
+      if (query === 'partial-incomplete') {
+        return {
+          json: {
+            ...searchBody(SNAPSHOT, [], {
+              next_offset: null,
+              complete: false,
+              truncated: false,
+              candidate_files: 3,
               scanned_files: 2,
             }),
             mount,
@@ -2857,19 +2871,44 @@ test('valid scoped evidence renders empty/truncated tail states from returned ev
   await expect(page.locator('.search-scope')).toContainText('Full-text scope: b')
   await expect(page.locator('.search-scope')).toHaveAttribute('data-mount', 'b')
   await expect(page.locator('.search-scope')).toHaveAttribute('data-snapshot', SNAPSHOT)
-  await expect(page.locator('.search-scope-empty')).toBeVisible()
-  await expect(page.locator('.search-scope-empty')).toContainText('No matches in mount b')
+  const completeEmptyText =
+    'No matches in mount b. This is not a complete workspace no-match; only mount b was searched and no fallback to All mounts was performed.'
+  const partialEmptyText =
+    'No matches shown in this partial scoped result for mount b; match existence is unknown and this is not a complete search. No verified continuation offset is available (no Load more is offered for this page). Only mount b was searched and no fallback to All mounts was performed.'
+  await expect(page.locator('.search-scope-empty')).toHaveText(completeEmptyText)
+  await expect(page.locator('.search-scope-empty')).not.toContainText('partial scoped result')
   await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+  await expect(page.locator('.meta')).toContainText('0 shown')
   await expect(page.locator('.search-more')).toHaveCount(0)
+
   await page.locator('#search').fill('tail-truncated')
   await page.locator('#search').press('Enter')
-  await expect(page.locator('.search-scope-partial.search-scope-truncated')).toBeVisible()
-  await expect(page.locator('.search-scope-partial')).toContainText('truncated')
+  await expect(page.locator('.search-scope-empty')).toHaveText(partialEmptyText)
+  await expect(page.locator('.search-scope-empty')).not.toContainText('No matches in mount b')
+  await expect(page.locator('.search-scope-partial.search-scope-truncated')).toHaveText(
+    'Scoped result is truncated (partial): showing 0 hits in mount b; this is not a complete hit total. No Load more is available for this partial search.',
+  )
   await expect(page.locator('.search-scope-partial')).toContainText('No Load more')
-  await expect(page.locator('.search-scope-empty')).toBeVisible()
+  await expect(page.locator('.meta')).toContainText('0 shown')
+  await expect(page.locator('.meta')).toContainText('(truncated)')
   await expect(page.locator('.search-more')).toHaveCount(0)
+
+  await page.locator('#search').fill('partial-incomplete')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.search-scope-empty')).toHaveText(partialEmptyText)
+  await expect(page.locator('.search-scope-empty')).not.toContainText('No matches in mount b')
+  await expect(page.locator('.search-scope-partial')).not.toHaveClass(
+    /search-scope-truncated/,
+  )
+  await expect(page.locator('.search-scope-partial')).toHaveText(
+    'Scoped result is partial: showing 0 hits in mount b; this is not a complete hit total and match existence is unknown. No Load more is available for this partial search.',
+  )
+  await expect(page.locator('.search-scope-partial')).toContainText('No Load more')
+  await expect(page.locator('.meta')).toContainText('0 shown')
+  await expect(page.locator('.search-more')).toHaveCount(0)
+
   const scopedReqs = searchRequests(requests).filter((req) => req.searchParams.has('mount'))
-  expect(scopedReqs).toHaveLength(2)
+  expect(scopedReqs).toHaveLength(3)
   for (const req of scopedReqs) {
     expect(req.searchParams.get('scope_evidence')).toBe('1')
     expect(req.searchParams.get('mount')).toBe('b')

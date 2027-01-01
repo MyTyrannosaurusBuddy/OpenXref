@@ -899,8 +899,11 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   mount），说明仅搜索该 mount 捕获文件且无其他 mount/post-filter；`truncated` 或
   `complete=false` 显示 `.search-scope-partial`（`truncated` 时附加
   `.search-scope-truncated`）说明 partial/truncated、more available 或 terminal cap；
-  scoped 空结果 `.search-scope-empty`（`No matches in mount <mount>`，明确不是完整
-  workspace no-match）。`#search-mount-clear`（`Clear mount scope`）显式回到
+  scoped 空结果 `.search-scope-empty`：仅 complete=true/truncated=false 显示
+  `No matches in mount <mount>`（明确不是完整 workspace no-match）；任何 incomplete/
+  truncated 空页显示 `No matches shown in this partial scoped result ... match
+  existence is unknown and this is not a complete search`，并明确是否有已验证续页，
+  绝不宣称该 mount 无匹配。`#search-mount-clear`（`Clear mount scope`）显式回到
   All mounts 未筛选。scoped 404/400 或 409 `mount_search_catalog_unavailable`/
   `mount_search_catalog_unsupported`/404 unknown mount 显示 `.search-mount-error`
   （`data-http-status`/`data-error-code`、`No unscoped fallback` 与
@@ -937,7 +940,9 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   再发恰一次 scoped GET，含 `scope_evidence=1`）与 `.search-scope-evidence-clear`
   （仅显式点击才发恰一次 unscoped GET 并清 URL scope）。`.search-scope`（带
   `data-mount`/`data-snapshot`）、`.search-scope-empty`、`.search-scope-partial` 均只
-  由实际返回且已验证证据驱动；保留 #275/#302 `viewEpoch`/`searchSeq`/取消/selection
+  由实际返回且已验证证据驱动：完整空页保留原 `No matches in mount <mount>` 文案，
+  任何 incomplete/truncated 零命中页只显示 partial/unknown 文案（明确是否提供已验证
+  续页，不宣称 mount 无匹配；partial 空结果提示亦不以“剩余匹配”作确定性断言）。保留 #275/#302 `viewEpoch`/`searchSeq`/取消/selection
   及 pending/unresolved mount 的 URL/history/focus 生命周期，晚到 success/error 按
   当前 URL/epoch gate 丢弃，缺 pin 不自动选择当前快照。
 - **测试与限制**：hermetic mock 浏览器测试 `web/tests/web-mount-search.spec.ts`
@@ -966,7 +971,9 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   但旧 8 字段 wire fixture 的 normal/empty 拒绝（不读取旧敏感历史）、以及全矩阵合成
   负控（非 JSON 200、旧 8 字段正常/空/partial、缺/null/错/非规范 mount、错 pin、
   额外/缺字段、hit shape/数量/offset/计数/ownership、continuation 失败保留先前页与
-  显式重试/清除、晚到 success/error URL/epoch gate）。限制：仅 Web Full 全文搜索精确 mount selector，
+  显式重试/清除、晚到 success/error URL/epoch gate、complete 空 vs truncated 与
+  incomplete 零命中页面精确文案对照且断言不出现确定性 `No matches in mount`）。
+  限制：仅 Web Full 全文搜索精确 mount selector，
   不扩展 MCP/CLI/context、其它 file/symbol/refs repo 过滤、全树、远程/部署/权限；
   selector 不是 project name/regex/子目录，不自动 topology 发现，不提供前端
   post-filter；unresolved scoped intent 必须显式 clear/valid mount 才解除，pending

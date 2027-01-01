@@ -101,8 +101,10 @@ HTTP 请求/错误映射与范围见 `docs/api-v1.md` §3 和 `docs/api/openapi-
 - **显示与错误**：scoped 结果显示 `.search-scope`（`data-mount` 精确 mount，说明仅搜索
   该 mount 捕获文件且无其它 mount/无 post-filter）；`truncated`/`complete=false` 显示
   `.search-scope-partial`（`truncated` 时另带 `.search-scope-truncated`）分别说明 partial/
-  truncated、more available 或 terminal cap；scoped 空结果显示 `.search-scope-empty`
-  （`No matches in mount <mount>`，明确不是 workspace 完整 no-match）；显式
+  truncated、more available 或 terminal cap；scoped 空结果显示 `.search-scope-empty`：
+  完整空页保留 `No matches in mount <mount>`（明确不是 workspace 完整 no-match），
+  任何 incomplete/truncated 零命中页显示 partial 且 match existence unknown/not a
+  complete search，并明确是否提供已验证续页，绝不宣称 mount 无匹配；显式
   `#search-mount-clear`（`Clear mount scope`）回到 All mounts 未筛选。scoped 404/400 或
   409 `mount_search_catalog_unavailable`/`mount_search_catalog_unsupported` 显示
   `.search-mount-error`（带 `data-http-status`/`data-error-code` 与
@@ -178,14 +180,20 @@ HTTP evaluator、不新增 endpoint/capability、不改变其它搜索模式、c
   （含 `scope_evidence=1`），`.search-scope-evidence-clear` 只在显式点击后发恰一次
   unscoped GET 并清 URL scope，绝不直接 fallback 到 All mounts。`.search-scope`
   （新增 `data-snapshot`）、`.search-scope-empty`、`.search-scope-partial` 只由实际
-  返回且已验证的 scope 证据渲染。保留 #275/#302 的 `viewEpoch`/`searchSeq`/取消/
+  返回且已验证的 scope 证据渲染：完整空页保留原 `No matches in mount <mount>`；
+  `complete=false` 或 `truncated=true` 的零命中页改用
+  `No matches shown in this partial scoped result ... match existence is unknown and
+  this is not a complete search` 并明确是否有已验证续页（无则说明未提供 Load more），
+  partial 空结果提示也不再声称存在剩余匹配，绝不宣称 mount 无匹配。保留 #275/#302 的 `viewEpoch`/`searchSeq`/取消/
   selection 与 pending/unresolved mount 的 URL/history/focus 生命周期，晚到 success/
   error 按当前 URL/epoch gate 丢弃，缺 pin 不自动选择当前快照。
 - **测试**：`web/tests/web-mount-search.spec.ts`（24 项，hermetic）覆盖全矩阵响应
   负控（非 JSON 200、旧 8 字段 normal/empty/partial、缺/null/错/非规范 mount、错 pin、
   额外/缺字段、hit shape/limit/offset/scan 计数/segment boundary/longest ownership、
   首屏失败不提交 DOM/URL/retry/clear、Load more 失败保留已验证行/meta/offset/partial
-  并显式 retry/clear、All mounts 旧参数含 Load more、晚到无效响应 epoch gate）；真实
+  并显式 retry/clear、All mounts 旧参数含 Load more、晚到无效响应 epoch gate、
+  complete 空 vs truncated/incomplete 零命中页精确文案对照且断言不出现确定性
+  `No matches in mount`）；真实
   `web/tests/web-mount-search-real.e2e.ts`（11 项）覆盖真实 Git A/B 多 mount/Unicode/
   NFC/NFD 字面 mount/空格/+/%/dirty live/subset 固定 pin 上 scoped 首屏+续页与同
   pin/mount GET `scope_evidence=1` 逐行/DOM 对拍、实际 TCP 请求记录每页

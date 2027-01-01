@@ -6809,9 +6809,13 @@ function updateScopedSearchNotices(
     partial.classList.toggle('search-scope-truncated', res.truncated)
     let text = res.truncated
       ? `Scoped result is truncated (partial): showing ${searchShown} hits in mount ${mount}; this is not a complete hit total.`
-      : `Scoped result is partial: showing ${searchShown} hits in mount ${mount}; more matches exist in this mount.`
+      : searchShown === 0
+        ? `Scoped result is partial: showing 0 hits in mount ${mount}; this is not a complete hit total and match existence is unknown.`
+        : `Scoped result is partial: showing ${searchShown} hits in mount ${mount}; more matches exist in this mount.`
     if (res.next_offset != null) {
       text += ' More scoped matches can be loaded with Load more.'
+    } else if (searchShown === 0) {
+      text += ' No Load more is available for this partial search.'
     } else {
       text += ' No Load more is available for the remaining matches.'
     }
@@ -6884,11 +6888,15 @@ function renderFullResults(
   if (res.hits.length === 0 && searchShown === 0) {
     if (scopeEvidence) {
       const mount = scopeEvidence.mount
-      const empty = el(
-        'div',
-        'loading search-scope-empty',
-        `No matches in mount ${mount}. This is not a complete workspace no-match; only mount ${mount} was searched and no fallback to All mounts was performed.`,
-      )
+      const completeEmpty = res.complete && !res.truncated
+      const continuationNote =
+        res.next_offset != null
+          ? `A verified continuation offset (${res.next_offset}) is available via Load more.`
+          : 'No verified continuation offset is available (no Load more is offered for this page).'
+      const emptyText = completeEmpty
+        ? `No matches in mount ${mount}. This is not a complete workspace no-match; only mount ${mount} was searched and no fallback to All mounts was performed.`
+        : `No matches shown in this partial scoped result for mount ${mount}; match existence is unknown and this is not a complete search. ${continuationNote} Only mount ${mount} was searched and no fallback to All mounts was performed.`
+      const empty = el('div', 'loading search-scope-empty', emptyText)
       empty.setAttribute('role', 'status')
       resultsEl.appendChild(empty)
     } else {
