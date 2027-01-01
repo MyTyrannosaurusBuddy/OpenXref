@@ -2172,8 +2172,23 @@ body.xref-resizing {
   color: var(--muted);
 }
 
+.search-scope-evidence-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.search-scope-evidence-error .search-scope-evidence-error-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .search-mount-unavailable-clear,
 .search-mount-error-clear,
+.search-scope-evidence-clear,
+.search-scope-evidence-retry,
+.search-scope-evidence-error-clear,
+.search-scope-evidence-error-retry,
 .basename-mount-unavailable-clear,
 .basename-mount-error-clear {
   display: inline-block;

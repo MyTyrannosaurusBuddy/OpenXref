@@ -395,32 +395,34 @@ async function installBasenameMountMocks(
     if (p === '/api/v1/search') {
       const q = url.searchParams.get('q') ?? ''
       const mount = url.searchParams.get('mount')
-      await route.fulfill({
-        json: {
-          snapshot_id: snapshotNow,
-          hits: [
-            {
-              path: `${mount ?? 'a'}/src/same.c`,
-              kind: 'reference',
-              text: `hit ${mount ?? 'all'} ${q}`,
-              start_line: 0,
-              start_character: 0,
-              end_line: 0,
-              end_character: 4,
-              start_byte: 0,
-              end_byte: 4,
-              highlight_start: null,
-              highlight_end: null,
-            },
-          ],
-          next_offset: null,
-          complete: true,
-          truncated: false,
-          candidate_files: 1,
-          scanned_files: 1,
-          full_scan: false,
-        },
-      })
+      const body: Record<string, unknown> = {
+        snapshot_id: snapshotNow,
+        hits: [
+          {
+            path: `${mount ?? 'a'}/src/same.c`,
+            kind: 'reference',
+            text: `hit ${mount ?? 'all'} ${q}`,
+            start_line: 0,
+            start_character: 0,
+            end_line: 0,
+            end_character: 4,
+            start_byte: 0,
+            end_byte: 4,
+            highlight_start: null,
+            highlight_end: null,
+          },
+        ],
+        next_offset: null,
+        complete: true,
+        truncated: false,
+        candidate_files: 1,
+        scanned_files: 1,
+        full_scan: false,
+      }
+      if (mount !== null && url.searchParams.get('scope_evidence') === '1') {
+        body.mount = mount
+      }
+      await route.fulfill({ json: body })
       return
     }
     if (p === '/api/v1/symbols') {
@@ -1351,6 +1353,7 @@ test('basename scope never leaks into Full/File/prefix/symbol modes; Full keeps 
   await expect(page.locator('.search-scope')).toContainText('Full-text scope: a')
   searches = urlsOf(requests, '/api/v1/search')
   expect(searches.at(-1)!.searchParams.get('mount')).toBe('a')
+  expect(searches.at(-1)!.searchParams.get('scope_evidence')).toBe('1')
 
   // Other modes hide selector, never send mount and never claim basename scope.
   const otherModes: Array<{
@@ -1440,6 +1443,9 @@ test('basename scope never leaks into Full/File/prefix/symbol modes; Full keeps 
   expect(urlsOf(requests, '/api/v1/search').at(-1)!.searchParams.get('mount')).toBe(
     'a',
   )
+  expect(
+    urlsOf(requests, '/api/v1/search').at(-1)!.searchParams.get('scope_evidence'),
+  ).toBe('1')
 
   // Crafted non-basename `mode=basename-prefix&mount=...` URL ignores mount.
   const crafted = new URL('http://127.0.0.1:4173/openxref/')

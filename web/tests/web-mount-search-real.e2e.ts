@@ -219,6 +219,8 @@ const MOUNT_SIBLING = 'a2'
 const MOUNT_OTHER = 'b'
 const MOUNT_NO_GIT = 'vendor dir+50% 空格'
 const MOUNT_UNICODE = 'z target+100% 中文 %2B 空格'
+const MOUNT_NFD = 'ze\u0301'
+const MOUNT_NFC = 'z\u00e9'
 const UNICODE_BMP_MOUNT = 'z\uE000'
 const UNICODE_SUPPLEMENTARY_MOUNT = 'z\u{10000}'
 const ALL_MOUNTS = [
@@ -228,6 +230,8 @@ const ALL_MOUNTS = [
   MOUNT_OTHER,
   MOUNT_NO_GIT,
   MOUNT_UNICODE,
+  MOUNT_NFD,
+  MOUNT_NFC,
 ]
 const MOUNT_UNICODE_ENCODED = encodeURIComponent(MOUNT_UNICODE)
 const PROJECT_NAME = 'shared/project'
@@ -268,6 +272,21 @@ const TARGET_B_ONLY =
 const TARGET_B_CRLF =
   '标题 😀 shared_needle B 中文\r\n第二行 😀😀 shared_needle end B\r\nſhared_needle tail B\r\n'
 const TARGET_B_PRESSURE = 'int target_pressure_B(void) { return 2; } /* scope_pressure */\n'
+const TARGET_DENSE_500 =
+  Array.from(
+    { length: 500 },
+    (_, i) => `int dense_500_line_${String(i).padStart(3, '0')} = ${i}; /* dense500_needle */`,
+  ).join('\n') + '\n'
+const TARGET_DENSE_501 =
+  Array.from(
+    { length: 501 },
+    (_, i) => `int dense_501_line_${String(i).padStart(3, '0')} = ${i}; /* dense501_needle */`,
+  ).join('\n') + '\n'
+const NFC_ONLY_NEEDLE = 'nfc_scope_needle'
+const NFD_ONLY_NEEDLE = 'nfd_scope_needle'
+const DIRTY_LIVE_NEEDLE = 'dirty_live_scope_needle'
+const NFC_MOUNT_SAME = `int nfc_mount(void) { return 71; } /* ${NFC_ONLY_NEEDLE} */\n`
+const NFD_MOUNT_SAME = `int nfd_mount(void) { return 72; } /* ${NFD_ONLY_NEEDLE} */\n`
 
 const PARENT_FILES = {
   'src/same.c': PARENT_SAME,
@@ -281,6 +300,8 @@ const TARGET_FILES_A = {
   'src/fold_only.txt': TARGET_A_FOLD,
   'src/many.c': TARGET_MANY,
   'src/pressure_target.c': TARGET_A_PRESSURE,
+  'src/dense500.txt': TARGET_DENSE_500,
+  'src/dense501.txt': TARGET_DENSE_501,
 }
 const TARGET_FILES_B = {
   ...TARGET_FILES_A,
@@ -303,7 +324,11 @@ const MOUNT_REL_FILES: Record<string, string[]> = {
     'src/many.c',
     'src/pressure_target.c',
     'src/b_only.c',
+    'src/dense500.txt',
+    'src/dense501.txt',
   ],
+  [MOUNT_NFD]: ['src/same.c'],
+  [MOUNT_NFC]: ['src/same.c'],
 }
 
 interface BlobEntry {
@@ -493,6 +518,22 @@ function buildFixture(binary: string): FixtureState {
     'target initial',
     '1700000105',
   )
+  const nfdCommitA = initGitMount(
+    repo,
+    MOUNT_NFD,
+    'actual-nfd',
+    { 'src/same.c': NFD_MOUNT_SAME },
+    'NFD literal mount initial',
+    '1700000106',
+  )
+  const nfcCommitA = initGitMount(
+    repo,
+    MOUNT_NFC,
+    'actual-nfc',
+    { 'src/same.c': NFC_MOUNT_SAME },
+    'NFC literal mount initial',
+    '1700000107',
+  )
   write(repo, `${MOUNT_NO_GIT}/src/same.c`, NOGIT_SAME)
   write(repo, 'loose.c', 'int loose(void) { return 61; } /* shared_needle */\n')
 
@@ -581,12 +622,23 @@ function buildFixture(binary: string): FixtureState {
     .readFileSync(path.join(unicodeSubsetIndex, 'CURRENT'), 'utf8')
     .trim()
 
+  // Dirty live worktree after all index generations were captured: fixed A/B
+  // searches must keep serving signed snapshot content and never index this
+  // post-capture modification.
+  write(
+    path.join(repo, MOUNT_NFD),
+    'src/same.c',
+    `${NFD_MOUNT_SAME}/* ${DIRTY_LIVE_NEEDLE} */\n`,
+  )
+
   const commitsA: Record<string, string> = {
     [MOUNT_PARENT]: parentCommitA,
     [MOUNT_NESTED]: nestedCommitA,
     [MOUNT_SIBLING]: siblingCommitA,
     [MOUNT_OTHER]: otherCommitA,
     [MOUNT_UNICODE]: targetCommitA,
+    [MOUNT_NFD]: nfdCommitA,
+    [MOUNT_NFC]: nfcCommitA,
   }
   const commitsB: Record<string, string> = {
     ...commitsA,
@@ -796,6 +848,7 @@ test.describe.serial('real Git/TCP/Chromium Web Full-text mount selector (#275)'
     const scopedPressureReq = searchRecords(requests).at(-1)!
     expect(scopedPressureReq.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
     expect(scopedPressureReq.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(scopedPressureReq.url.searchParams.get('scope_evidence')).toBe('1')
     expect(scopedPressureReq.url.searchParams.get('q')).toBe('scope_pressure')
     expect(scopedPressureReq.url.searchParams.get('offset')).toBe('0')
     expect(scopedPressureReq.url.searchParams.get('limit')).toBe('100')
@@ -919,8 +972,10 @@ test.describe.serial('real Git/TCP/Chromium Web Full-text mount selector (#275)'
       'mount',
       'offset',
       'q',
+      'scope_evidence',
       'snapshot_id',
     ])
+    expect(continuationReq.url.searchParams.get('scope_evidence')).toBe('1')
     expect(continuationReq.url.searchParams.get('offset')).toBe('100')
     expect(continuationReq.url.searchParams.get('limit')).toBe('100')
     expect(continuationReq.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
@@ -1203,6 +1258,7 @@ test.describe.serial('real Git/TCP/Chromium Web Full-text mount selector (#275)'
     const scopedReq = searchRecords(requests).at(-1)!
     expect(scopedReq.url.searchParams.get('mount')).toBe(MOUNT_NESTED)
     expect(scopedReq.url.searchParams.get('snapshot_id')).toBe(fixture.genSubset)
+    expect(scopedReq.url.searchParams.get('scope_evidence')).toBe('1')
     const workspaceReqs = requests.filter((r) => apiPath(r) === '/api/v1/workspace')
     expect(workspaceReqs).toHaveLength(1)
     expect(workspaceReqs[0].url.searchParams.get('snapshot_id')).toBe(fixture.genSubset)
@@ -1697,6 +1753,7 @@ test.describe.serial('real Git/TCP/Chromium Web Full-text mount selector (#275)'
     const legalReq = searchRecords(legalGate.requests)[0]
     expect(legalReq.url.searchParams.get('mount')).toBe(UNICODE_SUPPLEMENTARY_MOUNT)
     expect(legalReq.url.searchParams.get('snapshot_id')).toBe(gen)
+    expect(legalReq.url.searchParams.get('scope_evidence')).toBe('1')
     expect(legalReq.url.searchParams.get('q')).toBe('narrow_needle')
     expect(legalReq.url.searchParams.get('offset')).toBe('0')
     expect(legalReq.url.searchParams.get('limit')).toBe('100')
@@ -2161,5 +2218,565 @@ test.describe.serial('real Git/TCP/Chromium Web Full-text mount selector (#275)'
       expect(after.searchParams.size).toBe(1)
     }
     await badPage.close()
+  })
+
+  test('real scope_evidence=1 first page and continuation match direct GET and every scoped page carries evidence while All mounts stays legacy', async ({
+    page,
+  }) => {
+    expect(serverB).toBeDefined()
+    const server = serverB!
+    const requests = recordApiRequests(page)
+    const direct = async (q: string, offset: number) => {
+      const response = await fetch(
+        `${server.url}/api/v1/search?q=${encodeURIComponent(q)}&limit=100&offset=${offset}&snapshot_id=${encodeURIComponent(fixture.genB)}&mount=${encodeURIComponent(MOUNT_UNICODE)}&scope_evidence=1`,
+      )
+      expect(response.status).toBe(200)
+      return (await response.json()) as {
+        snapshot_id: string
+        mount: string
+        hits: Array<{ path: string; start_line: number; text: string }>
+        next_offset: number | null
+        complete: boolean
+        truncated: boolean
+      }
+    }
+
+    // All mounts keeps the exact legacy unscoped request shape across pages.
+    await page.goto(`${server.url}/?q=page_needle`)
+    await expect(page.locator('.hit')).toHaveCount(100)
+    await expect(page.locator('.search-more')).toBeVisible()
+    await expect(page.locator('.search-scope')).toHaveCount(0)
+    let search = searchRecords(requests)
+    expect(search).toHaveLength(1)
+    expect([...search[0].url.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'offset',
+      'q',
+      'snapshot_id',
+    ])
+    expect(search[0].url.searchParams.has('mount')).toBe(false)
+    expect(search[0].url.searchParams.has('scope_evidence')).toBe(false)
+    await page.locator('.search-more').click()
+    await expect(page.locator('.hit')).toHaveCount(130)
+    await expect(page.locator('.search-more')).toHaveCount(0)
+    await expect(page.locator('.search-scope')).toHaveCount(0)
+    search = searchRecords(requests)
+    expect(search).toHaveLength(2)
+    for (const [index, record] of search.entries()) {
+      expect([...record.url.searchParams.keys()].sort()).toEqual([
+        'limit',
+        'offset',
+        'q',
+        'snapshot_id',
+      ])
+      expect(record.url.searchParams.has('mount')).toBe(false)
+      expect(record.url.searchParams.has('scope_evidence')).toBe(false)
+      expect(record.url.searchParams.get('offset')).toBe(String(index * 100))
+      expect(record.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+      expect(record.url.searchParams.get('q')).toBe('page_needle')
+    }
+    const unscopedUrl = new URL(page.url())
+    expect(unscopedUrl.searchParams.get('q')).toBe('page_needle')
+    expect(unscopedUrl.searchParams.has('mount')).toBe(false)
+
+    // Explicit mount selection: first page has real evaluator scope evidence
+    // and is field/oracle equal to direct GET scope_evidence=1.
+    await page.locator('#search-mount').selectOption(MOUNT_UNICODE)
+    await expect(page.locator('.search-scope')).toContainText(
+      `Full-text scope: ${MOUNT_UNICODE}`,
+    )
+    await expect(page.locator('.search-scope')).toHaveAttribute('data-snapshot', fixture.genB)
+    await expect(page.locator('.hit')).toHaveCount(100)
+    const scopedUrl = page.url()
+    const scopedFirstReq = searchRecords(requests).at(-1)!
+    expect([...scopedFirstReq.url.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'mount',
+      'offset',
+      'q',
+      'scope_evidence',
+      'snapshot_id',
+    ])
+    expect(scopedFirstReq.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(scopedFirstReq.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
+    expect(scopedFirstReq.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(scopedFirstReq.url.searchParams.get('q')).toBe('page_needle')
+    expect(scopedFirstReq.url.searchParams.get('offset')).toBe('0')
+    expect(scopedFirstReq.url.searchParams.get('limit')).toBe('100')
+    expect(scopedFirstReq.rawUrl).toContain(`mount=${MOUNT_UNICODE_ENCODED}`)
+    expect(scopedFirstReq.rawUrl).toContain('scope_evidence=1')
+    const directFirst = await direct('page_needle', 0)
+    expect(directFirst.snapshot_id).toBe(fixture.genB)
+    expect(directFirst.mount).toBe(MOUNT_UNICODE)
+    expect(directFirst.hits).toHaveLength(100)
+    expect(directFirst.next_offset).toBe(100)
+    const directFirstRows = directFirst.hits.map((h) => ({
+      path: h.path,
+      startLine: h.start_line,
+      startChar: -1,
+      text: h.text,
+    }))
+    expectRowsMatchOracle(await domHitRows(page), directFirstRows)
+
+    // Real scoped continuation also matches same-pin/mount/q/offset GET
+    // scope_evidence=1 and keeps the exact URL/pin/mount.
+    await page.locator('.search-more').click()
+    await expect(page.locator('.hit')).toHaveCount(130)
+    await expect(page.locator('.search-more')).toHaveCount(0)
+    await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+    expect(page.url()).toBe(scopedUrl)
+    const scopedContinuationReq = searchRecords(requests).at(-1)!
+    expect([...scopedContinuationReq.url.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'mount',
+      'offset',
+      'q',
+      'scope_evidence',
+      'snapshot_id',
+    ])
+    expect(scopedContinuationReq.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(scopedContinuationReq.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
+    expect(scopedContinuationReq.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(scopedContinuationReq.url.searchParams.get('q')).toBe('page_needle')
+    expect(scopedContinuationReq.url.searchParams.get('offset')).toBe('100')
+    expect(scopedContinuationReq.url.searchParams.get('limit')).toBe('100')
+    const directSecond = await direct('page_needle', 100)
+    expect(directSecond.snapshot_id).toBe(fixture.genB)
+    expect(directSecond.mount).toBe(MOUNT_UNICODE)
+    expect(directSecond.hits).toHaveLength(30)
+    expect(directSecond.next_offset).toBeNull()
+    expect(directSecond.complete).toBe(true)
+    const directSecondRows = directSecond.hits.map((h) => ({
+      path: h.path,
+      startLine: h.start_line,
+      startChar: -1,
+      text: h.text,
+    }))
+    expectRowsMatchOracle(await domHitRows(page), [
+      ...directFirstRows,
+      ...directSecondRows,
+    ])
+    const allSearch = searchRecords(requests)
+    expect(allSearch).toHaveLength(4)
+    const scoped = allSearch.filter((record) => record.url.searchParams.has('mount'))
+    const unscoped = allSearch.filter((record) => !record.url.searchParams.has('mount'))
+    expect(scoped).toHaveLength(2)
+    expect(unscoped).toHaveLength(2)
+    expect(
+      scoped.every(
+        (record) =>
+          record.url.searchParams.get('scope_evidence') === '1' &&
+          record.url.searchParams.get('mount') === MOUNT_UNICODE &&
+          record.url.searchParams.get('snapshot_id') === fixture.genB &&
+          record.url.searchParams.get('q') === 'page_needle',
+      ),
+    ).toBe(true)
+    expect(
+      unscoped.every(
+        (record) =>
+          !record.url.searchParams.has('scope_evidence') &&
+          record.url.searchParams.get('snapshot_id') === fixture.genB &&
+          record.url.searchParams.get('q') === 'page_needle',
+      ),
+    ).toBe(true)
+  })
+
+  test('real explicit old 8-field wire fixture with correct scoped filtering is rejected for normal and empty pages', async ({
+    page,
+  }) => {
+    expect(serverB).toBeDefined()
+    const server = serverB!
+    const requests = recordApiRequests(page)
+    let stripMount = true
+    let strippedScoped = 0
+    await page.route('**/api/v1/search**', async (route) => {
+      const url = new URL(route.request().url())
+      if (!url.searchParams.has('mount')) {
+        await route.continue()
+        return
+      }
+      // The real Rust backend filters correctly and returns #309 nine-field
+      // evidence; strip only `mount` to emulate the exact old 8-field wire
+      // shape without reading/restoring any sensitive old history/binary.
+      const response = await route.fetch()
+      expect(response.status()).toBe(200)
+      const payload = (await response.json()) as Record<string, unknown>
+      if (stripMount) {
+        expect(payload.mount).toBe(url.searchParams.get('mount'))
+        delete payload.mount
+        strippedScoped += 1
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(payload),
+      })
+    })
+    const scopedUrl = (q: string) => {
+      const url = new URL(`${server.url}/`)
+      url.searchParams.set('q', q)
+      url.searchParams.set('mount', MOUNT_UNICODE)
+      url.searchParams.set('snapshot_id', fixture.genB)
+      return url
+    }
+    const normal = scopedUrl('case:yes shared_needle')
+    await page.goto(normal.toString())
+    const box = page.locator('.search-scope-evidence-error')
+    await expect(box).toBeVisible()
+    await expect(box).toHaveAttribute('role', 'alert')
+    await expect(box).toHaveAttribute('data-error-code', 'search_scope_evidence_unavailable')
+    await expect(box).toHaveAttribute('data-http-status', '502')
+    await expect(box).toContainText('scope evidence')
+    await expect(box).toContainText('No unscoped fallback')
+    await expect(page.locator('.hit')).toHaveCount(0)
+    await expect(page.locator('.meta')).toHaveCount(0)
+    await expect(page.locator('.search-scope')).toHaveCount(0)
+    await expect(page.locator('.search-scope-empty')).toHaveCount(0)
+    await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+    await expect(page.locator('.search-more')).toHaveCount(0)
+    await expect(page.locator('#search')).toHaveValue('case:yes shared_needle')
+    await expect(page.locator('#search-mount')).toHaveValue(MOUNT_UNICODE)
+    const normalUrl = page.url()
+    expect(new URL(normalUrl).searchParams.get('q')).toBe('case:yes shared_needle')
+    expect(new URL(normalUrl).searchParams.get('mount')).toBe(MOUNT_UNICODE)
+    expect(new URL(normalUrl).searchParams.get('snapshot_id')).toBe(fixture.genB)
+    await page.waitForTimeout(150)
+    let search = searchRecords(requests)
+    expect(search).toHaveLength(1)
+    expect(search[0].url.searchParams.has('mount')).toBe(true)
+    expect(search[0].url.searchParams.get('scope_evidence')).toBe('1')
+    expect(search[0].url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(search[0].url.searchParams.get('q')).toBe('case:yes shared_needle')
+    expect(search[0].url.searchParams.get('offset')).toBe('0')
+    expect(search[0].url.searchParams.get('limit')).toBe('100')
+    expect(strippedScoped).toBe(1)
+
+    // Explicit retry allows the same real scoped request to succeed once real
+    // nine-field evidence is returned; no unscoped fallback is issued.
+    stripMount = false
+    await box.locator('.search-scope-evidence-retry').click()
+    await expect(page.locator('.search-scope')).toContainText(
+      `Full-text scope: ${MOUNT_UNICODE}`,
+    )
+    await expect(page.locator('.hit').first()).toBeVisible()
+    await expect(box).toHaveCount(0)
+    expect(page.url()).toBe(normalUrl)
+    search = searchRecords(requests)
+    expect(search).toHaveLength(2)
+    for (const record of search) {
+      expect(record.url.searchParams.get('scope_evidence')).toBe('1')
+      expect(record.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
+      expect(record.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+      expect(record.url.searchParams.get('q')).toBe('case:yes shared_needle')
+      expect(record.url.searchParams.get('offset')).toBe('0')
+    }
+
+    // Empty scoped response in old 8-field shape is also rejected, never
+    // rendered as scoped empty/no matches.
+    stripMount = true
+    const empty = scopedUrl('case:yes no_such_old_wire_needle_xyz')
+    await page.goto(empty.toString())
+    await expect(box).toBeVisible()
+    await expect(box).toContainText('scope evidence')
+    await expect(box).toContainText('No unscoped fallback')
+    await expect(page.locator('.hit')).toHaveCount(0)
+    await expect(page.locator('.search-scope')).toHaveCount(0)
+    await expect(page.locator('.search-scope-empty')).toHaveCount(0)
+    await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+    await expect(page.locator('.meta')).toHaveCount(0)
+    await expect(page.locator('#results')).not.toContainText('No matches')
+    const emptyUrl = page.url()
+    expect(new URL(emptyUrl).searchParams.get('mount')).toBe(MOUNT_UNICODE)
+    expect(new URL(emptyUrl).searchParams.get('q')).toBe('case:yes no_such_old_wire_needle_xyz')
+    await page.waitForTimeout(150)
+    search = searchRecords(requests)
+    expect(search).toHaveLength(3)
+    const emptyReq = search.at(-1)!
+    expect(emptyReq.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(emptyReq.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
+    expect(emptyReq.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(emptyReq.url.searchParams.get('q')).toBe('case:yes no_such_old_wire_needle_xyz')
+    expect(strippedScoped).toBe(2)
+
+    // Explicit clear is the only path to one unscoped request and clears URL/scope.
+    const beforeClear = searchRecords(requests).length
+    await box.locator('.search-scope-evidence-clear').click()
+    await expect(box).toHaveCount(0)
+    await expect(page.locator('.search-scope')).toHaveCount(0)
+    await expect.poll(() => searchRecords(requests).length).toBe(beforeClear + 1)
+    const clearedReq = searchRecords(requests).at(-1)!
+    expect(clearedReq.url.searchParams.has('mount')).toBe(false)
+    expect(clearedReq.url.searchParams.has('scope_evidence')).toBe(false)
+    expect(clearedReq.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    expect(clearedReq.url.searchParams.get('q')).toBe('case:yes no_such_old_wire_needle_xyz')
+    const clearedUrl = new URL(page.url())
+    expect(clearedUrl.searchParams.get('q')).toBe('case:yes no_such_old_wire_needle_xyz')
+    expect(clearedUrl.searchParams.has('mount')).toBe(false)
+    expect(clearedUrl.searchParams.has('snapshot_id')).toBe(false)
+    await expect(page.locator('#search-mount')).toHaveValue('')
+  })
+
+  test('real 500/501 per-file cap tail distinguishes complete vs truncated empty pages with no continuation and per-page evidence', async ({
+    page,
+  }) => {
+    expect(serverB).toBeDefined()
+    const server = serverB!
+    const direct = async (q: string, offset: number) => {
+      const response = await fetch(
+        `${server.url}/api/v1/search?q=${encodeURIComponent(q)}&limit=100&offset=${offset}&snapshot_id=${encodeURIComponent(fixture.genB)}&mount=${encodeURIComponent(MOUNT_UNICODE)}&scope_evidence=1`,
+      )
+      expect(response.status).toBe(200)
+      return (await response.json()) as {
+        snapshot_id: string
+        mount: string
+        hits: Array<{ path: string; start_line: number; text: string }>
+        next_offset: number | null
+        complete: boolean
+        truncated: boolean
+      }
+    }
+    const tail500 = await direct('dense500_needle', 500)
+    expect(tail500.snapshot_id).toBe(fixture.genB)
+    expect(tail500.mount).toBe(MOUNT_UNICODE)
+    expect(tail500.hits).toEqual([])
+    expect(tail500.complete).toBe(true)
+    expect(tail500.truncated).toBe(false)
+    expect(tail500.next_offset).toBeNull()
+    const tail501 = await direct('dense501_needle', 500)
+    expect(tail501.snapshot_id).toBe(fixture.genB)
+    expect(tail501.mount).toBe(MOUNT_UNICODE)
+    expect(tail501.hits).toEqual([])
+    expect(tail501.complete).toBe(false)
+    expect(tail501.truncated).toBe(true)
+    expect(tail501.next_offset).toBeNull()
+    const last500 = await direct('dense500_needle', 400)
+    expect(last500.hits).toHaveLength(100)
+    expect(last500.complete).toBe(true)
+    expect(last500.truncated).toBe(false)
+    expect(last500.next_offset).toBeNull()
+    const last501 = await direct('dense501_needle', 400)
+    expect(last501.hits).toHaveLength(100)
+    expect(last501.complete).toBe(false)
+    expect(last501.truncated).toBe(true)
+    expect(last501.next_offset).toBeNull()
+
+    const requests = recordApiRequests(page)
+    const scopedUrl = (q: string) => {
+      const url = new URL(`${server.url}/`)
+      url.searchParams.set('q', q)
+      url.searchParams.set('mount', MOUNT_UNICODE)
+      url.searchParams.set('snapshot_id', fixture.genB)
+      return url
+    }
+    const runPaged = async (
+      q: string,
+      finalComplete: boolean,
+    ) => {
+      await page.goto(scopedUrl(q).toString())
+      await expect(page.locator('.hit')).toHaveCount(100)
+      for (const count of [200, 300, 400, 500]) {
+        await expect(page.locator('.search-more')).toBeEnabled()
+        await page.locator('.search-more').click()
+        await expect(page.locator('.hit')).toHaveCount(count)
+      }
+      await expect(page.locator('.search-more')).toHaveCount(0)
+      await expect(page.locator('.search-scope')).toContainText(
+        `Full-text scope: ${MOUNT_UNICODE}`,
+      )
+      if (finalComplete) {
+        await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+      } else {
+        await expect(
+          page.locator('.search-scope-partial.search-scope-truncated'),
+        ).toBeVisible()
+        await expect(page.locator('.search-scope-partial')).toContainText(
+          'No Load more',
+        )
+        await expect(page.locator('.meta')).toContainText('(truncated)')
+      }
+      const rows = await domHitRows(page)
+      expect(rows).toHaveLength(500)
+      const scoped = searchRecords(requests).filter(
+        (record) => record.url.searchParams.get('q') === q,
+      )
+      expect(scoped).toHaveLength(5)
+      expect(
+        scoped.map((record) => record.url.searchParams.get('offset')),
+      ).toEqual(['0', '100', '200', '300', '400'])
+      for (const record of scoped) {
+        expect([...record.url.searchParams.keys()].sort()).toEqual([
+          'limit',
+          'mount',
+          'offset',
+          'q',
+          'scope_evidence',
+          'snapshot_id',
+        ])
+        expect(record.url.searchParams.get('scope_evidence')).toBe('1')
+        expect(record.url.searchParams.get('mount')).toBe(MOUNT_UNICODE)
+        expect(record.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+        expect(record.url.searchParams.get('limit')).toBe('100')
+      }
+      return rows
+    }
+    const rows500 = await runPaged('dense500_needle', true)
+    const rows501 = await runPaged('dense501_needle', false)
+    expectRowsMatchOracle(
+      rows500.slice(-100),
+      last500.hits.map((h) => ({
+        path: h.path,
+        startLine: h.start_line,
+        startChar: -1,
+        text: h.text,
+      })),
+    )
+    expectRowsMatchOracle(
+      rows501.slice(-100),
+      last501.hits.map((h) => ({
+        path: h.path,
+        startLine: h.start_line,
+        startChar: -1,
+        text: h.text,
+      })),
+    )
+    expect(searchRecords(requests).filter((record) => !record.url.searchParams.has('mount'))).toHaveLength(0)
+  })
+
+  test('real NFC/NFD literal mounts stay distinct and dirty live worktree never leaks into pinned scoped evidence', async ({
+    page,
+  }) => {
+    expect(serverB).toBeDefined()
+    const server = serverB!
+    const direct = async (q: string, mount: string) => {
+      const response = await fetch(
+        `${server.url}/api/v1/search?q=${encodeURIComponent(q)}&limit=100&offset=0&snapshot_id=${encodeURIComponent(fixture.genB)}&mount=${encodeURIComponent(mount)}&scope_evidence=1`,
+      )
+      expect(response.status).toBe(200)
+      return (await response.json()) as {
+        snapshot_id: string
+        mount: string
+        hits: Array<{ path: string; start_line: number; text: string }>
+        next_offset: number | null
+        complete: boolean
+        truncated: boolean
+      }
+    }
+    expect(MOUNT_NFC).not.toBe(MOUNT_NFD)
+    expect(encodeURIComponent(MOUNT_NFC)).toBe('z%C3%A9')
+    expect(encodeURIComponent(MOUNT_NFD)).toBe('ze%CC%81')
+    expect(encodeURIComponent(MOUNT_NFC)).not.toBe(encodeURIComponent(MOUNT_NFD))
+    const directNfc = await direct(NFC_ONLY_NEEDLE, MOUNT_NFC)
+    expect(directNfc.snapshot_id).toBe(fixture.genB)
+    expect(directNfc.mount).toBe(MOUNT_NFC)
+    expect(directNfc.hits.map((hit) => hit.path)).toEqual([
+      `${MOUNT_NFC}/src/same.c`,
+    ])
+    const directNfd = await direct(NFD_ONLY_NEEDLE, MOUNT_NFD)
+    expect(directNfd.snapshot_id).toBe(fixture.genB)
+    expect(directNfd.mount).toBe(MOUNT_NFD)
+    expect(directNfd.hits.map((hit) => hit.path)).toEqual([
+      `${MOUNT_NFD}/src/same.c`,
+    ])
+    const crossNfcNeedleOnNfd = await direct(NFC_ONLY_NEEDLE, MOUNT_NFD)
+    expect(crossNfcNeedleOnNfd.mount).toBe(MOUNT_NFD)
+    expect(crossNfcNeedleOnNfd.hits).toEqual([])
+    expect(crossNfcNeedleOnNfd.complete).toBe(true)
+    expect(crossNfcNeedleOnNfd.truncated).toBe(false)
+    const crossNfdNeedleOnNfc = await direct(NFD_ONLY_NEEDLE, MOUNT_NFC)
+    expect(crossNfdNeedleOnNfc.mount).toBe(MOUNT_NFC)
+    expect(crossNfdNeedleOnNfc.hits).toEqual([])
+    expect(literalOracle(fixture.blobsB, DIRTY_LIVE_NEEDLE, MOUNT_NFD)).toEqual([])
+
+    const requests = recordApiRequests(page)
+    const scopedUrl = (q: string, mount: string) => {
+      const url = new URL(`${server.url}/`)
+      url.searchParams.set('q', q)
+      url.searchParams.set('mount', mount)
+      url.searchParams.set('snapshot_id', fixture.genB)
+      return url
+    }
+    await page.goto(
+      scopedUrl(NFC_ONLY_NEEDLE, MOUNT_NFC).toString(),
+    )
+    const nfcOracle = literalOracle(fixture.blobsB, NFC_ONLY_NEEDLE, MOUNT_NFC)
+    await expect(page.locator('.hit .tx')).toHaveText(
+      nfcOracle.map((hit) => hit.text),
+    )
+    await expect(page.locator('.group[data-path]')).toHaveAttribute(
+      'data-path',
+      `${MOUNT_NFC}/src/same.c`,
+    )
+    await expect(page.locator('.search-scope')).toHaveAttribute(
+      'data-mount',
+      MOUNT_NFC,
+    )
+    await expect(page.locator('.search-scope')).toHaveAttribute(
+      'data-snapshot',
+      fixture.genB,
+    )
+    await expect(page.locator('.search-scope')).toContainText(
+      `Full-text scope: ${MOUNT_NFC}`,
+    )
+    let recorded = searchRecords(requests).at(-1)!
+    expect(recorded.url.searchParams.get('mount')).toBe(MOUNT_NFC)
+    expect(recorded.rawUrl).toContain(`mount=${encodeURIComponent(MOUNT_NFC)}`)
+    expect(recorded.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(recorded.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+
+    await page.goto(
+      scopedUrl(NFD_ONLY_NEEDLE, MOUNT_NFD).toString(),
+    )
+    const nfdOracle = literalOracle(fixture.blobsB, NFD_ONLY_NEEDLE, MOUNT_NFD)
+    await expect(page.locator('.hit .tx')).toHaveText(
+      nfdOracle.map((hit) => hit.text),
+    )
+    await expect(page.locator('.group[data-path]')).toHaveAttribute(
+      'data-path',
+      `${MOUNT_NFD}/src/same.c`,
+    )
+    await expect(page.locator('.search-scope')).toHaveAttribute(
+      'data-mount',
+      MOUNT_NFD,
+    )
+    await expect(page.locator('.search-scope')).toContainText(
+      `Full-text scope: ${MOUNT_NFD}`,
+    )
+    recorded = searchRecords(requests).at(-1)!
+    expect(recorded.url.searchParams.get('mount')).toBe(MOUNT_NFD)
+    expect(recorded.rawUrl).toContain(`mount=${encodeURIComponent(MOUNT_NFD)}`)
+    expect(recorded.rawUrl).not.toContain(`mount=${encodeURIComponent(MOUNT_NFC)}`)
+    expect(recorded.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(recorded.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+
+    // The post-capture dirty live edit is never searched; the empty pinned
+    // scoped page is rendered only from validated nine-field evidence.
+    await page.goto(
+      scopedUrl(DIRTY_LIVE_NEEDLE, MOUNT_NFD).toString(),
+    )
+    await expect(page.locator('.hit')).toHaveCount(0)
+    await expect(page.locator('.search-scope')).toHaveAttribute(
+      'data-mount',
+      MOUNT_NFD,
+    )
+    await expect(page.locator('.search-scope-empty')).toContainText(
+      `No matches in mount ${MOUNT_NFD}`,
+    )
+    await expect(page.locator('.search-scope-empty')).toContainText(
+      'not a complete workspace no-match',
+    )
+    recorded = searchRecords(requests).at(-1)!
+    expect(recorded.url.searchParams.get('mount')).toBe(MOUNT_NFD)
+    expect(recorded.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(recorded.url.searchParams.get('snapshot_id')).toBe(fixture.genB)
+    const all = searchRecords(requests)
+    expect(all).toHaveLength(3)
+    expect(
+      all.every(
+        (record) =>
+          record.url.searchParams.get('scope_evidence') === '1' &&
+          record.url.searchParams.get('snapshot_id') === fixture.genB,
+      ),
+    ).toBe(true)
+    expect(all.filter((record) => !record.url.searchParams.has('mount'))).toHaveLength(0)
   })
 })

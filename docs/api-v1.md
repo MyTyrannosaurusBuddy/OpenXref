@@ -907,10 +907,43 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   `.search-mount-error-clear`），保留已显示结果用于 Load more 错误场景，设置
   unresolved scoped intent 使 Enter/retry 保持错误/URL 零请求，只有显式 clear 或
   选择有效 mount 才继续；不自动 fallback、不误报 snapshot changed。
+- **#313 Web 显式 mount Full 搜索 scope 证据校验**：仅补齐现有 Web Full 入口的
+  窄契约，不修改 HTTP evaluator、不新增 endpoint/capability、不改变其它搜索模式/
+  catalog discovery/自动换代逻辑。显式 mount Full 首屏与 Load more 每次都在原
+  `q/limit/offset/snapshot_id/mount` GET 后追加字面 `scope_evidence=1`（全部参数
+  仍精确一次编码，保持空格/Unicode NFC/NFD/`+`/字面 `%`/`%2B`）；`All mounts`
+  明确不发送 `mount` 或 `scope_evidence`，旧 8 字段响应与流程（含 Load more）逐字节
+  不变。每次合法显式动作只发原有的一次 search GET，无重复/probe/fallback/自动重试/
+  清 mount/换 pin。显式 scoped 响应必须先 fail-closed 校验闭集 9 字段
+  `snapshot_id/mount/hits/next_offset/complete/truncated/candidate_files/scanned_files/
+  full_scan`：返回 `mount` 必须为规范字面 mount 且字面等于原请求、`snapshot_id`
+  字面等于原 pin；`hits` 长度 <= 请求 limit 且每条为闭集 11 字段 hit（UTF-8 字符串、
+  非负安全整数坐标、null/非负 highlight），path 必在返回 mount 的精确 `/` segment
+  boundary 下，若已有 pin 匹配的 catalog 还验证最长 segment ownership（不新增探测/
+  请求、不浏览器后过滤/补造 mount/重复 evaluator）；同时校验 `scanned_files <=
+  candidate_files`、非空 hits 要求 `scanned_files > 0`、`complete=true` 要求
+  `truncated=false && next_offset=null`、`truncated=true` 要求 `complete=false`、
+  数字 `next_offset` 仅允许非空 hits、`<=10000` 且精确等于 `请求 offset + hits.length`；
+  合法的空 `next_offset=null` 且 `complete=false/truncated=true` 尾页（500/501
+  per-file cap）仍接受并如实显示 partial/truncated/no Load more。非 JSON/HTML 200、
+  旧 8 字段（即使实际正确按 mount 过滤的 normal/empty/partial）、缺/null/错/非规范
+  mount、错 pin、额外/缺字段、错误 hit shape/计数/offset 均不得渲染该页或声称
+  scoped/empty/complete/no matches：首屏失效不提交 results/count/offset/Load more；Load more 失效不追加任何行、
+  不改变已验证页计数/offset/partial 状态，保留先前已验页。失败显示 typed
+  `.search-scope-evidence-error`（`role=alert`、`data-error-code=
+  search_scope_evidence_unavailable`、`data-http-status=502`、`data-requested-mount/
+  pin/query`、`data-failure-kind=first-page|continuation`，明确 `No unscoped fallback`）
+  并保留 pin/mount/q/URL，提供 `.search-scope-evidence-retry`（同 pin/mount/q/offset
+  再发恰一次 scoped GET，含 `scope_evidence=1`）与 `.search-scope-evidence-clear`
+  （仅显式点击才发恰一次 unscoped GET 并清 URL scope）。`.search-scope`（带
+  `data-mount`/`data-snapshot`）、`.search-scope-empty`、`.search-scope-partial` 均只
+  由实际返回且已验证证据驱动；保留 #275/#302 `viewEpoch`/`searchSeq`/取消/selection
+  及 pending/unresolved mount 的 URL/history/focus 生命周期，晚到 success/error 按
+  当前 URL/epoch gate 丢弃，缺 pin 不自动选择当前快照。
 - **测试与限制**：hermetic mock 浏览器测试 `web/tests/web-mount-search.spec.ts`
-  （18 项，`npm run test:ui`，fe 单测/模拟）与真实 Git 多 mount A/B/subset/unsupported/
+  （24 项，`npm run test:ui`，fe 单测/模拟）与真实 Git 多 mount A/B/subset/unsupported/
   plain/Unicode subset 固定 pin + 真实 TCP `xref serve` + 真实 Chromium
-  `web/tests/web-mount-search-real.e2e.ts`（7 项，已加入 `playwright.real.config.ts`，
+  `web/tests/web-mount-search-real.e2e.ts`（11 项，已加入 `playwright.real.config.ts`，
   CI package job 运行）分别验证上述行为；真实测试用独立 `git show` raw blob oracle
   对拍固定 pin 行/坐标、global top-K 被其它 mount 占满时 scoped 仍返回真实结果、
   Load more 分页、点击打开路径/UTF-16 坐标、特殊字符 mount 一次编码、真实浏览器
@@ -925,7 +958,15 @@ Unicode case-folding 有限 superset 与短 literal 全扫 oracle、SQLite 路�
   URL/pending 且首次查询一次 scoped；unknown/empty/missing pin/wrong pin 无 query URL
   显示可交互 unresolved、Enter 零请求、显式 clear 后首次查询一次 unscoped）、乱序
   发现/首屏/续页、mode 切换/browser back 和实际 HTTP 请求审计（无隐式 fallback、
-  cookie 或跨 pin/snapshot 串线）。限制：仅 Web Full 全文搜索精确 mount selector，
+  cookie 或跨 pin/snapshot 串线）；#313 新增覆盖每页请求记录 `scope_evidence=1`/
+  无 fallback/All mounts 旧参数、首屏与 Load more 与同 pin/mount GET
+  `scope_evidence=1` 真实响应/DOM 对拍、真实 500/501 per-file cap 尾页空结果
+  complete vs truncated 且无 continuation 区别、真实 NFC/NFD 字面 mount 独立精确
+  一次编码与 post-capture dirty live 修改不泄漏进固定 pin 搜索、真实 TCP 正确过滤
+  但旧 8 字段 wire fixture 的 normal/empty 拒绝（不读取旧敏感历史）、以及全矩阵合成
+  负控（非 JSON 200、旧 8 字段正常/空/partial、缺/null/错/非规范 mount、错 pin、
+  额外/缺字段、hit shape/数量/offset/计数/ownership、continuation 失败保留先前页与
+  显式重试/清除、晚到 success/error URL/epoch gate）。限制：仅 Web Full 全文搜索精确 mount selector，
   不扩展 MCP/CLI/context、其它 file/symbol/refs repo 过滤、全树、远程/部署/权限；
   selector 不是 project name/regex/子目录，不自动 topology 发现，不提供前端
   post-filter；unresolved scoped intent 必须显式 clear/valid mount 才解除，pending
@@ -9887,8 +9928,9 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
 - 全文搜索的分页范围是有限枚举：`limit<=200`、`offset<=10000`，每个
   pattern 每文件最多 500 条；`complete=false && next_offset=null` 时必须显示
   硬上限，不得伪装成“已全部枚举”。symbols/files/refs 的 `complete` 同理。
-- Web 精确 mount selector 仅在 Full 全文搜索（#275）和「精确文件名」模式（#302）
-  提供，二者 scope 状态独立；需要固定快照具有合法显式 `workspace_repositories`
+- Web 精确 mount selector 仅在 Full 全文搜索（#275，含 #313 scope 证据校验）和
+  「精确文件名」模式（#302）提供，二者 scope 状态独立；需要固定快照具有合法显式
+  `workspace_repositories`
   mount catalog（普通单仓/legacy/unknown/畸形/不支持 catalog 不提供筛选且不误称
   可筛选）。其它搜索模式（含 basename-prefix/path-prefix/symbol
   prefix/substring/qualified）、MCP、CLI、context、file/symbol/refs repo 过滤、

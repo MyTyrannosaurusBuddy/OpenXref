@@ -86,6 +86,10 @@ interface MockWorkspace {
   json: Record<string, unknown>
 }
 
+type MockSearchResponse =
+  | { status?: number; json: Record<string, unknown> }
+  | { status?: number; rawBody: string; contentType?: string }
+
 interface MockOptions {
   snapshotId?: () => string
   mounts?: MountFixture[]
@@ -95,8 +99,8 @@ interface MockOptions {
   workspaceDelayMs?: number | ((url: URL) => number)
   workspaceGate?: Promise<void> | ((url: URL) => Promise<void>)
   search?:
-    | { status?: number; json: Record<string, unknown> }
-    | ((url: URL) => { status?: number; json: Record<string, unknown> })
+    | MockSearchResponse
+    | ((url: URL) => MockSearchResponse)
   searchDelayMs?: number | ((url: URL) => number)
   searchGate?: Promise<void> | ((url: URL) => Promise<void>)
   files?:
@@ -217,20 +221,46 @@ async function installMountMocks(page: Page, options: MockOptions = {}) {
       // Allow a test to re-install a mock per-request; page.route stack means
       // this callback runs after an outer route only if that outer route calls
       // fallback, so tests install outer routes before this one.
+      const query = url.searchParams.get('q') ?? ''
+      const mount = url.searchParams.get('mount')
+      const scopeEvidence = url.searchParams.get('scope_evidence') === '1'
       const custom =
         typeof options.search === 'function'
           ? options.search(url)
           : options.search
       if (custom) {
-        await route.fulfill({ status: custom.status ?? 200, json: custom.json })
+        const status = custom.status ?? 200
+        if ('rawBody' in custom) {
+          await route.fulfill({
+            status,
+            contentType: custom.contentType ?? 'text/plain; charset=utf-8',
+            body: custom.rawBody,
+          })
+          return
+        }
+        const json = { ...custom.json }
+        const raw = json.__rawScopeResponse === true
+        delete json.__rawScopeResponse
+        if (
+          status === 200 &&
+          mount !== null &&
+          scopeEvidence &&
+          !raw &&
+          !Object.prototype.hasOwnProperty.call(json, 'mount')
+        ) {
+          json.mount = mount
+        }
+        await route.fulfill({ status, json })
         return
       }
-      const query = url.searchParams.get('q') ?? ''
-      const mount = url.searchParams.get('mount')
       const hits = mount
         ? [hit(`${mount}/src/same.c`, 0, 4, `int ${query}_${mount};`, [4, 4 + query.length])]
         : [hit('a/src/same.c', 0, 4, `int ${query}_all;`, [4, 4 + query.length])]
-      await route.fulfill({ json: searchBody(snapshotNow, hits) })
+      const body = searchBody(snapshotNow, hits)
+      if (mount !== null && scopeEvidence) {
+        ;(body as Record<string, unknown>).mount = mount
+      }
+      await route.fulfill({ json: body })
       return
     }
     if (p === '/api/v1/files') {
@@ -510,8 +540,10 @@ test('explicit mount scopes first page and Load more with once-encoded mount + e
     'mount',
     'offset',
     'q',
+    'scope_evidence',
     'snapshot_id',
   ])
+  expect(scopedFirst.searchParams.get('scope_evidence')).toBe('1')
   expect(scopedFirst.searchParams.get('mount')).toBe(SPECIAL_MOUNT)
   expect(scopedFirst.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
   expect(scopedFirst.searchParams.get('q')).toBe('needle')
@@ -540,8 +572,10 @@ test('explicit mount scopes first page and Load more with once-encoded mount + e
     'mount',
     'offset',
     'q',
+    'scope_evidence',
     'snapshot_id',
   ])
+  expect(continuation.searchParams.get('scope_evidence')).toBe('1')
   expect(continuation.searchParams.get('offset')).toBe('2')
   expect(continuation.searchParams.get('mount')).toBe(SPECIAL_MOUNT)
   expect(continuation.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
@@ -620,7 +654,7 @@ test('switching mount resets offset/results, invalidates pending first page and 
           firstRelease = resolve
         })
       }
-      if (gateMode === 'continue' && mount === 'b' && offset === 2) {
+      if (gateMode === 'continue' && mount === 'b' && offset === 1) {
         return new Promise<void>((resolve) => {
           releaseBMore = resolve
         })
@@ -639,7 +673,7 @@ test('switching mount resets offset/results, invalidates pending first page and 
         if (offset === 0) {
           return {
             json: searchBody(SNAPSHOT, [hit('b/src/first.c', 0, 0, 'new B page')], {
-              next_offset: 2,
+              next_offset: 1,
               complete: false,
               truncated: false,
             }),
@@ -1140,7 +1174,7 @@ test('scoped partial/truncated/empty states are explicit while snapshot 409 and 
           json: searchBody(SNAPSHOT, [hit('b/src/more.c', 0, 0, 'more hit')], {
             complete: false,
             truncated: false,
-            next_offset: 100,
+            next_offset: 1,
           }),
         }
       }
@@ -2188,4 +2222,731 @@ test('empty-query unavailable scoped Full URLs show interactive unresolved promp
     expect(after.searchParams.has('mount')).toBe(false)
     expect(after.searchParams.has('snapshot_id')).toBe(false)
   }
+})
+
+// ---------------------------------------------------------------------------
+// #313 Web Full search explicit-mount scope_evidence=1 contract
+// ---------------------------------------------------------------------------
+
+test('explicit mount scope evidence validation rejects legacy/malformed pages without committing UI and records per-page scope_evidence=1', async ({
+  page,
+}) => {
+  const requests = apiRequests(page)
+  const scoped = (
+    mount: string,
+    hits: ReturnType<typeof hit>[],
+    overrides: Record<string, unknown> = {},
+  ) => ({
+    ...searchBody(SNAPSHOT, hits, overrides),
+    mount,
+  })
+  const rawLegacy = (body: Record<string, unknown>) => ({
+    json: { ...body, __rawScopeResponse: true },
+  })
+  const cases: Array<{ query: string; mount: string }> = [
+    { query: 'old-normal', mount: SPECIAL_MOUNT },
+    { query: 'old-empty', mount: SPECIAL_MOUNT },
+    { query: 'old-partial', mount: SPECIAL_MOUNT },
+    { query: 'non-json', mount: SPECIAL_MOUNT },
+    { query: 'null-mount', mount: SPECIAL_MOUNT },
+    { query: 'wrong-mount', mount: SPECIAL_MOUNT },
+    { query: 'noncanonical-mount', mount: SPECIAL_MOUNT },
+    { query: 'wrong-pin', mount: SPECIAL_MOUNT },
+    { query: 'extra-field', mount: SPECIAL_MOUNT },
+    { query: 'missing-field', mount: SPECIAL_MOUNT },
+    { query: 'bad-hit-missing', mount: SPECIAL_MOUNT },
+    { query: 'bad-hit-extra', mount: SPECIAL_MOUNT },
+    { query: 'bad-hit-negative', mount: SPECIAL_MOUNT },
+    { query: 'bad-hit-count', mount: SPECIAL_MOUNT },
+    { query: 'bad-next-offset', mount: SPECIAL_MOUNT },
+    { query: 'bad-next-empty', mount: SPECIAL_MOUNT },
+    { query: 'bad-complete-truncated', mount: SPECIAL_MOUNT },
+    { query: 'bad-complete-next', mount: SPECIAL_MOUNT },
+    { query: 'bad-scanned-zero', mount: SPECIAL_MOUNT },
+    { query: 'bad-scanned-gt', mount: SPECIAL_MOUNT },
+    { query: 'bad-hit-segment', mount: 'a' },
+    { query: 'bad-hit-longest-owner', mount: 'a' },
+  ]
+  await installMountMocks(page, {
+    search: (url) => {
+      const mount = url.searchParams.get('mount')
+      const query = url.searchParams.get('q') ?? ''
+      if (!mount) {
+        return { json: searchBody(SNAPSHOT, [hit('a/src/unscoped.c', 0, 0, 'unscoped')]) }
+      }
+      const normalHit = `${mount}/src/filtered.c`
+      const hit0 = hit(normalHit, 0, 0, 'filtered')
+      switch (query) {
+        case 'old-normal':
+          // A legacy service that actually filtered correctly still returns old 8 fields.
+          return rawLegacy(searchBody(SNAPSHOT, [hit0]))
+        case 'old-empty':
+          return rawLegacy(searchBody(SNAPSHOT, []))
+        case 'old-partial':
+          return rawLegacy(
+            searchBody(SNAPSHOT, [hit0], {
+              next_offset: 1,
+              complete: false,
+              truncated: false,
+            }),
+          )
+        case 'non-json':
+          return {
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            rawBody: '<!doctype html><html><body>spa fallback is not scope evidence</body></html>',
+          }
+        case 'null-mount':
+          return { json: { ...scoped(mount, [hit0]), mount: null } }
+        case 'wrong-mount':
+          return {
+            json: {
+              ...searchBody(SNAPSHOT, [hit('b/src/other.c', 0, 0, 'other')]),
+              mount: 'b',
+            },
+          }
+        case 'noncanonical-mount':
+          return {
+            json: {
+              ...searchBody(SNAPSHOT, [hit0]),
+              mount: `${mount}/`,
+            },
+          }
+        case 'wrong-pin':
+          return {
+            json: {
+              ...searchBody(SNAPSHOT, [hit0], { snapshot_id: 'other-snapshot' }),
+              mount,
+            },
+          }
+        case 'extra-field':
+          return { json: { ...scoped(mount, [hit0]), extra: true } }
+        case 'missing-field': {
+          const body = scoped(mount, [hit0]) as Record<string, unknown>
+          delete body.full_scan
+          return { json: body }
+        }
+        case 'bad-hit-missing': {
+          const h = { ...hit0 } as Record<string, unknown>
+          delete h.kind
+          return { json: scoped(mount, [h as unknown as ReturnType<typeof hit>]) }
+        }
+        case 'bad-hit-extra': {
+          const h = { ...hit0, extra_hit: 1 }
+          return { json: scoped(mount, [h as unknown as ReturnType<typeof hit>]) }
+        }
+        case 'bad-hit-negative': {
+          const h = { ...hit0, start_line: -1 }
+          return { json: scoped(mount, [h as unknown as ReturnType<typeof hit>]) }
+        }
+        case 'bad-hit-count': {
+          const many = Array.from({ length: 101 }, (_, index) =>
+            hit(`${mount}/src/many.c`, 0, index, 'many'),
+          )
+          return { json: scoped(mount, many, { candidate_files: 101, scanned_files: 101 }) }
+        }
+        case 'bad-next-offset':
+          return {
+            json: scoped(mount, [hit0], {
+              next_offset: 2,
+              complete: false,
+              truncated: false,
+            }),
+          }
+        case 'bad-next-empty':
+          return {
+            json: scoped(mount, [], {
+              next_offset: 1,
+              complete: false,
+              truncated: false,
+            }),
+          }
+        case 'bad-complete-truncated':
+          return {
+            json: scoped(mount, [hit0], {
+              complete: true,
+              truncated: true,
+              next_offset: null,
+            }),
+          }
+        case 'bad-complete-next':
+          return {
+            json: scoped(mount, [hit0], {
+              complete: true,
+              truncated: false,
+              next_offset: 1,
+            }),
+          }
+        case 'bad-scanned-zero':
+          return {
+            json: scoped(mount, [hit0], {
+              candidate_files: 1,
+              scanned_files: 0,
+            }),
+          }
+        case 'bad-scanned-gt':
+          return {
+            json: scoped(mount, [hit0], {
+              candidate_files: 1,
+              scanned_files: 2,
+            }),
+          }
+        case 'bad-hit-segment':
+          return {
+            json: scoped(mount, [hit('a2/src/neighbor.c', 0, 0, 'neighbor')]),
+          }
+        case 'bad-hit-longest-owner':
+          return {
+            json: scoped(mount, [hit('a/tools/src/nested.c', 0, 0, 'nested')]),
+          }
+        default:
+          return { json: scoped(mount, [hit0]) }
+      }
+    },
+  })
+  for (const c of cases) {
+    const before = searchRequests(requests).length
+    const params = new URLSearchParams()
+    params.set('q', c.query)
+    params.set('mode', 'full')
+    params.set('snapshot_id', SNAPSHOT)
+    params.set('mount', c.mount)
+    await page.goto(`./?${params.toString()}`)
+    const box = page.locator('.search-scope-evidence-error')
+    await expect(box).toBeVisible()
+    await expect(box).toHaveAttribute('role', 'alert')
+    await expect(box).toHaveAttribute('data-error-code', 'search_scope_evidence_unavailable')
+    await expect(box).toHaveAttribute('data-http-status', '502')
+    await expect(box).toHaveAttribute('data-scope-evidence', 'unavailable')
+    await expect(box).toHaveAttribute('data-failure-kind', 'first-page')
+    await expect(box).toContainText('scope evidence')
+    await expect(box).toContainText('No unscoped fallback')
+    await expect(box).toContainText(JSON.stringify(c.mount))
+    await expect(box).toContainText(c.query)
+    await expect(page.locator('.hit')).toHaveCount(0)
+    await expect(page.locator('.meta')).toHaveCount(0)
+    await expect(page.locator('.search-scope')).toHaveCount(0)
+    await expect(page.locator('.search-scope-empty')).toHaveCount(0)
+    await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+    await expect(page.locator('.search-more')).toHaveCount(0)
+    await expect(page.locator('.loading')).toHaveCount(0)
+    const url = new URL(page.url())
+    expect(url.searchParams.get('q')).toBe(c.query)
+    expect(url.searchParams.get('mount')).toBe(c.mount)
+    expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    await expect(page.locator('#search')).toHaveValue(c.query)
+    await expect(page.locator('#search-mount')).toHaveValue(c.mount)
+    await page.waitForTimeout(80)
+    const added = searchRequests(requests).slice(before)
+    expect(added).toHaveLength(1)
+    const req = added[0]
+    expect([...req.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'mount',
+      'offset',
+      'q',
+      'scope_evidence',
+      'snapshot_id',
+    ])
+    expect(req.searchParams.get('scope_evidence')).toBe('1')
+    expect(req.searchParams.get('mount')).toBe(c.mount)
+    expect(req.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(req.searchParams.get('q')).toBe(c.query)
+    expect(req.searchParams.get('offset')).toBe('0')
+    expect(req.searchParams.get('limit')).toBe('100')
+  }
+})
+
+test('first-page scope evidence failure preserves pin/mount/q and supports explicit retry or clear only', async ({
+  page,
+}) => {
+  const requests = apiRequests(page)
+  const retryCounts = new Map<string, number>()
+  const scoped = (
+    mount: string,
+    hits: ReturnType<typeof hit>[],
+    overrides: Record<string, unknown> = {},
+  ) => ({ ...searchBody(SNAPSHOT, hits, overrides), mount })
+  const legacyEmpty = () => ({
+    json: { ...searchBody(SNAPSHOT, []), __rawScopeResponse: true },
+  })
+  await installMountMocks(page, {
+    search: (url) => {
+      const mount = url.searchParams.get('mount')
+      const query = url.searchParams.get('q') ?? ''
+      if (!mount) {
+        return {
+          json: searchBody(SNAPSHOT, [hit('a/src/all.c', 0, 0, `unscoped ${query}`)]),
+        }
+      }
+      const attempt = (retryCounts.get(query) ?? 0) + 1
+      retryCounts.set(query, attempt)
+      if (query === 'retry' && attempt === 1) {
+        return {
+          json: {
+            ...searchBody(SNAPSHOT, [hit(`${mount}/src/filtered.c`, 0, 0, 'unverified')]),
+            __rawScopeResponse: true,
+          },
+        }
+      }
+      if (query === 'enter-retry' && attempt === 1) return legacyEmpty()
+      if (query === 'clear') return legacyEmpty()
+      return {
+        json: scoped(mount, [hit(`${mount}/src/ok.c`, 0, 0, `${query} ok`)], {
+          candidate_files: 2,
+          scanned_files: 2,
+        }),
+      }
+    },
+  })
+  const params = new URLSearchParams()
+  params.set('q', 'retry')
+  params.set('mode', 'full')
+  params.set('snapshot_id', SNAPSHOT)
+  params.set('mount', SPECIAL_MOUNT)
+  await page.goto(`./?${params.toString()}`)
+  const box = page.locator('.search-scope-evidence-error')
+  await expect(box).toBeVisible()
+  const errorUrl = page.url()
+  const beforeRetry = searchRequests(requests)
+  expect(beforeRetry).toHaveLength(1)
+  expect(beforeRetry[0].searchParams.get('scope_evidence')).toBe('1')
+  await page.waitForTimeout(100)
+  expect(searchRequests(requests)).toHaveLength(1)
+  await box.locator('.search-scope-evidence-retry').click()
+  await expect(page.locator('.hit .tx')).toHaveText(['retry ok'])
+  await expect(page.locator('.search-scope-evidence-error')).toHaveCount(0)
+  await expect(page.locator('.search-scope')).toContainText(`Full-text scope: ${SPECIAL_MOUNT}`)
+  await expect(page.locator('.search-scope')).toHaveAttribute('data-snapshot', SNAPSHOT)
+  expect(page.url()).toBe(errorUrl)
+  const afterRetry = searchRequests(requests)
+  expect(afterRetry).toHaveLength(2)
+  for (const req of afterRetry) {
+    expect([...req.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'mount',
+      'offset',
+      'q',
+      'scope_evidence',
+      'snapshot_id',
+    ])
+    expect(req.searchParams.get('scope_evidence')).toBe('1')
+    expect(req.searchParams.get('mount')).toBe(SPECIAL_MOUNT)
+    expect(req.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(req.searchParams.get('q')).toBe('retry')
+    expect(req.searchParams.get('offset')).toBe('0')
+  }
+
+  // Enter is an explicit scoped retry, never an unscoped fallback.
+  params.set('q', 'enter-retry')
+  await page.goto(`./?${params.toString()}`)
+  await expect(box).toBeVisible()
+  const beforeEnter = searchRequests(requests).length
+  await page.locator('#search').focus()
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit .tx')).toHaveText(['enter-retry ok'])
+  await expect(box).toHaveCount(0)
+  expect(searchRequests(requests)).toHaveLength(beforeEnter + 1)
+  const enterReq = searchRequests(requests).at(-1)!
+  expect(enterReq.searchParams.get('mount')).toBe(SPECIAL_MOUNT)
+  expect(enterReq.searchParams.get('scope_evidence')).toBe('1')
+  expect(enterReq.searchParams.get('q')).toBe('enter-retry')
+  expect(new URL(page.url()).searchParams.get('mount')).toBe(SPECIAL_MOUNT)
+
+  // Only explicit clear sends one unscoped request and removes scope from URL.
+  params.set('q', 'clear')
+  await page.goto(`./?${params.toString()}`)
+  await expect(box).toBeVisible()
+  const beforeClear = searchRequests(requests).length
+  expect(beforeClear).toBe(searchRequests(requests).length)
+  const clearUrlBefore = page.url()
+  await page.waitForTimeout(100)
+  expect(searchRequests(requests)).toHaveLength(beforeClear)
+  await box.locator('.search-scope-evidence-clear').click()
+  await expect(page.locator('.hit .tx')).toHaveText(['unscoped clear'])
+  await expect(page.locator('.search-scope')).toHaveCount(0)
+  await expect(box).toHaveCount(0)
+  expect(searchRequests(requests)).toHaveLength(beforeClear + 1)
+  const cleared = searchRequests(requests).at(-1)!
+  expect(cleared.searchParams.has('mount')).toBe(false)
+  expect(cleared.searchParams.has('scope_evidence')).toBe(false)
+  expect(cleared.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(cleared.searchParams.get('q')).toBe('clear')
+  const clearedUrl = new URL(page.url())
+  expect(clearedUrl.searchParams.get('q')).toBe('clear')
+  expect(clearedUrl.searchParams.has('mount')).toBe(false)
+  expect(clearedUrl.searchParams.has('snapshot_id')).toBe(false)
+  expect(page.url()).not.toBe(clearUrlBefore)
+  await expect(page.locator('#search-mount')).toHaveValue('')
+})
+
+test('Load more scope evidence failure preserves verified rows/count/offset/partial state and allows explicit retry or clear', async ({
+  page,
+}) => {
+  const requests = apiRequests(page)
+  const scoped = (
+    mount: string,
+    hits: ReturnType<typeof hit>[],
+    overrides: Record<string, unknown> = {},
+  ) => ({ ...searchBody(SNAPSHOT, hits, overrides), mount })
+  const attempts = new Map<string, number>()
+  await installMountMocks(page, {
+    search: (url) => {
+      const mount = url.searchParams.get('mount')
+      const query = url.searchParams.get('q') ?? ''
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (!mount) {
+        return {
+          json: searchBody(SNAPSHOT, [hit('a/src/all.c', 0, 0, `unscoped ${query}`)]),
+        }
+      }
+      if (offset === 0) {
+        return {
+          json: scoped(
+            mount,
+            [
+              hit(`${mount}/src/one.c`, 0, 0, `${query} one`),
+              hit(`${mount}/src/two.c`, 1, 0, `${query} two`),
+            ],
+            {
+              next_offset: 2,
+              complete: false,
+              truncated: false,
+              candidate_files: 4,
+              scanned_files: 4,
+            },
+          ),
+        }
+      }
+      const attempt = (attempts.get(query) ?? 0) + 1
+      attempts.set(query, attempt)
+      if (attempt === 1) {
+        // This failed page claims complete/empty in the legacy 8-field shape;
+        // it must not clear/complete the verified first page.
+        return {
+          json: { ...searchBody(SNAPSHOT, []), __rawScopeResponse: true },
+        }
+      }
+      return {
+        json: scoped(mount, [hit(`${mount}/src/three.c`, 2, 0, `${query} three`)], {
+          candidate_files: 4,
+          scanned_files: 4,
+        }),
+      }
+    },
+  })
+  await openApp(page)
+  await page.locator('#search').fill('paged')
+  await page.locator('#search').press('Enter')
+  await page.locator('#search-mount').selectOption(SPECIAL_MOUNT)
+  await expect(page.locator('.hit .tx')).toHaveText(['paged one', 'paged two'])
+  await expect(page.locator('.search-scope')).toContainText(SPECIAL_MOUNT)
+  await expect(page.locator('.search-scope-partial')).toBeVisible()
+  await expect(page.locator('.search-scope-partial')).not.toHaveClass(/search-scope-truncated/)
+  await expect(page.locator('.search-scope-partial')).toContainText('Load more')
+  await expect(page.locator('.search-more')).toBeVisible()
+  const metaBefore = await page.locator('.meta').innerText()
+  const partialBefore = await page.locator('.search-scope-partial').innerText()
+  const scopeUrl = page.url()
+  expect(searchRequests(requests)).toHaveLength(2) // one unscoped + one scoped first page
+  for (const req of searchRequests(requests)) {
+    if (req.searchParams.has('mount')) {
+      expect(req.searchParams.get('scope_evidence')).toBe('1')
+    } else {
+      expect(req.searchParams.has('scope_evidence')).toBe(false)
+    }
+  }
+
+  // First continuation attempt fails; verified first page must remain intact.
+  await page.locator('.search-more').click()
+  const failure = page.locator('.search-scope-evidence-continuation')
+  await expect(failure).toBeVisible()
+  await expect(failure).toHaveAttribute('role', 'alert')
+  await expect(failure).toHaveAttribute('data-failure-kind', 'continuation')
+  await expect(failure).toHaveAttribute('data-error-code', 'search_scope_evidence_unavailable')
+  await expect(failure).toHaveAttribute('data-requested-mount', SPECIAL_MOUNT)
+  await expect(failure).toHaveAttribute('data-requested-pin', SNAPSHOT)
+  await expect(failure).toHaveAttribute('data-requested-query', 'paged')
+  await expect(failure).toContainText('scope evidence')
+  await expect(failure).toContainText('preserved')
+  await expect(failure).toContainText('No unscoped fallback')
+  await expect(page.locator('.hit .tx')).toHaveText(['paged one', 'paged two'])
+  expect(await page.locator('.meta').innerText()).toBe(metaBefore)
+  await expect(page.locator('.search-scope-partial')).toBeVisible()
+  expect(await page.locator('.search-scope-partial').innerText()).toBe(partialBefore)
+  await expect(page.locator('.search-scope-empty')).toHaveCount(0)
+  await expect(page.locator('#results')).not.toContainText('No matches')
+  await expect(page.locator('.search-more')).toBeVisible()
+  await expect(page.locator('.search-more')).toHaveText('Load more')
+  expect(page.url()).toBe(scopeUrl)
+  const afterFailure = searchRequests(requests)
+  expect(afterFailure).toHaveLength(3)
+  const failedReq = afterFailure.at(-1)!
+  expect(failedReq.searchParams.get('mount')).toBe(SPECIAL_MOUNT)
+  expect(failedReq.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(failedReq.searchParams.get('q')).toBe('paged')
+  expect(failedReq.searchParams.get('offset')).toBe('2')
+  expect(failedReq.searchParams.get('limit')).toBe('100')
+  expect(failedReq.searchParams.get('scope_evidence')).toBe('1')
+  expect(afterFailure.filter((req) => !req.searchParams.has('mount'))).toHaveLength(1)
+
+  // Explicit retry retries the same failed offset with scope evidence and appends.
+  await failure.locator('.search-scope-evidence-retry').click()
+  await expect(page.locator('.hit .tx')).toHaveText([
+    'paged one',
+    'paged two',
+    'paged three',
+  ])
+  await expect(page.locator('.search-scope-evidence-continuation')).toHaveCount(0)
+  await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  await expect(page.locator('.meta')).toContainText('3 shown')
+  expect(page.url()).toBe(scopeUrl)
+  const afterRetry = searchRequests(requests)
+  expect(afterRetry).toHaveLength(4)
+  const retryReq = afterRetry.at(-1)!
+  expect([...retryReq.searchParams.keys()].sort()).toEqual([
+    'limit',
+    'mount',
+    'offset',
+    'q',
+    'scope_evidence',
+    'snapshot_id',
+  ])
+  expect(retryReq.searchParams.get('offset')).toBe('2')
+  expect(retryReq.searchParams.get('scope_evidence')).toBe('1')
+  expect(retryReq.searchParams.get('mount')).toBe(SPECIAL_MOUNT)
+  expect(retryReq.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+  // Continuation failure followed by explicit clear sends one unscoped request.
+  await page.locator('#search').fill('paged-clear')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit .tx')).toHaveText([
+    'paged-clear one',
+    'paged-clear two',
+  ])
+  await expect(page.locator('.search-scope-partial')).toBeVisible()
+  await page.locator('.search-more').click()
+  const clearFailure = page.locator('.search-scope-evidence-continuation')
+  await expect(clearFailure).toBeVisible()
+  await expect(page.locator('.hit .tx')).toHaveText([
+    'paged-clear one',
+    'paged-clear two',
+  ])
+  const beforeClear = searchRequests(requests).length
+  await clearFailure.locator('.search-scope-evidence-clear').click()
+  await expect(page.locator('.hit .tx')).toHaveText(['unscoped paged-clear'])
+  await expect(page.locator('.search-scope-evidence-continuation')).toHaveCount(0)
+  await expect(page.locator('.search-scope')).toHaveCount(0)
+  await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+  expect(searchRequests(requests)).toHaveLength(beforeClear + 1)
+  const unscoped = searchRequests(requests).at(-1)!
+  expect(unscoped.searchParams.has('mount')).toBe(false)
+  expect(unscoped.searchParams.has('scope_evidence')).toBe(false)
+  expect(unscoped.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  expect(unscoped.searchParams.get('q')).toBe('paged-clear')
+  const clearedUrl = new URL(page.url())
+  expect(clearedUrl.searchParams.get('q')).toBe('paged-clear')
+  expect(clearedUrl.searchParams.has('mount')).toBe(false)
+  expect(clearedUrl.searchParams.has('snapshot_id')).toBe(false)
+})
+
+test('All mounts keeps the legacy unscoped request/8-field flow across Load more without mount or scope_evidence', async ({
+  page,
+}) => {
+  const requests = apiRequests(page)
+  await installMountMocks(page, {
+    search: (url) => {
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (url.searchParams.has('mount') || url.searchParams.has('scope_evidence')) {
+        return { json: searchBody(SNAPSHOT, [hit('a/src/unexpected.c', 0, 0, 'unexpected')]) }
+      }
+      if (offset === 0) {
+        return {
+          json: searchBody(SNAPSHOT, [hit('a/src/all.c', 0, 0, 'all first')], {
+            next_offset: 1,
+            complete: false,
+            truncated: false,
+          }),
+        }
+      }
+      return {
+        json: searchBody(SNAPSHOT, [hit('b/src/all-second.c', 0, 0, 'all second')], {
+          complete: true,
+          candidate_files: 2,
+          scanned_files: 2,
+        }),
+      }
+    },
+  })
+  await openApp(page)
+  await expect(page.locator('#search-mount')).toBeVisible()
+  await page.locator('#search').fill('needle')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.hit .tx')).toHaveText(['all first'])
+  await expect(page.locator('.search-more')).toBeVisible()
+  await expect(page.locator('.search-scope')).toHaveCount(0)
+  await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+  await page.locator('.search-more').click()
+  await expect(page.locator('.hit .tx')).toHaveText(['all first', 'all second'])
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  const search = searchRequests(requests)
+  expect(search).toHaveLength(2)
+  for (const [index, req] of search.entries()) {
+    expect([...req.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'offset',
+      'q',
+      'snapshot_id',
+    ])
+    expect(req.searchParams.has('mount')).toBe(false)
+    expect(req.searchParams.has('scope_evidence')).toBe(false)
+    expect(req.searchParams.get('offset')).toBe(String(index))
+    expect(req.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(req.searchParams.get('q')).toBe('needle')
+  }
+  const url = new URL(page.url())
+  expect(url.searchParams.get('q')).toBe('needle')
+  expect(url.searchParams.has('mount')).toBe(false)
+  await expect(page.locator('.search-scope')).toHaveCount(0)
+})
+
+test('valid scoped evidence renders empty/truncated tail states from returned evidence', async ({
+  page,
+}) => {
+  const requests = apiRequests(page)
+  await installMountMocks(page, {
+    search: (url) => {
+      const mount = url.searchParams.get('mount')
+      const query = url.searchParams.get('q') ?? ''
+      if (!mount) {
+        return { json: searchBody(SNAPSHOT, [hit('a/src/all.c', 0, 0, 'all')]) }
+      }
+      if (query === 'tail-truncated') {
+        return {
+          json: {
+            ...searchBody(SNAPSHOT, [], {
+              next_offset: null,
+              complete: false,
+              truncated: true,
+              candidate_files: 2,
+              scanned_files: 2,
+            }),
+            mount,
+          },
+        }
+      }
+      return {
+        json: {
+          ...searchBody(SNAPSHOT, [], {
+            next_offset: null,
+            complete: true,
+            truncated: false,
+            candidate_files: 2,
+            scanned_files: 2,
+          }),
+          mount,
+        },
+      }
+    },
+  })
+  await openApp(page)
+  await page.locator('#search').fill('empty-complete')
+  await page.locator('#search').press('Enter')
+  await page.locator('#search-mount').selectOption('b')
+  await expect(page.locator('.search-scope')).toContainText('Full-text scope: b')
+  await expect(page.locator('.search-scope')).toHaveAttribute('data-mount', 'b')
+  await expect(page.locator('.search-scope')).toHaveAttribute('data-snapshot', SNAPSHOT)
+  await expect(page.locator('.search-scope-empty')).toBeVisible()
+  await expect(page.locator('.search-scope-empty')).toContainText('No matches in mount b')
+  await expect(page.locator('.search-scope-partial')).toHaveCount(0)
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  await page.locator('#search').fill('tail-truncated')
+  await page.locator('#search').press('Enter')
+  await expect(page.locator('.search-scope-partial.search-scope-truncated')).toBeVisible()
+  await expect(page.locator('.search-scope-partial')).toContainText('truncated')
+  await expect(page.locator('.search-scope-partial')).toContainText('No Load more')
+  await expect(page.locator('.search-scope-empty')).toBeVisible()
+  await expect(page.locator('.search-more')).toHaveCount(0)
+  const scopedReqs = searchRequests(requests).filter((req) => req.searchParams.has('mount'))
+  expect(scopedReqs).toHaveLength(2)
+  for (const req of scopedReqs) {
+    expect(req.searchParams.get('scope_evidence')).toBe('1')
+    expect(req.searchParams.get('mount')).toBe('b')
+    expect(req.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  }
+})
+
+test('late invalid scope-evidence responses are gated by mount/mode/URL epoch and never pollute the new view', async ({
+  page,
+}) => {
+  const requests = apiRequests(page)
+  let releaseLate!: () => void
+  const lateGate = new Promise<void>((resolve) => {
+    releaseLate = resolve
+  })
+  let markLateStarted!: () => void
+  const lateStarted = new Promise<void>((resolve) => {
+    markLateStarted = resolve
+  })
+  let lateResponse = false
+  await installMountMocks(page, {
+    searchGate: (url) => {
+      if (
+        url.searchParams.get('q') === 'late' &&
+        url.searchParams.get('mount') === 'a' &&
+        url.searchParams.get('offset') === '0'
+      ) {
+        markLateStarted()
+        return lateGate
+      }
+      return Promise.resolve()
+    },
+    search: (url) => {
+      const mount = url.searchParams.get('mount')
+      const query = url.searchParams.get('q') ?? ''
+      if (!mount) {
+        return { json: searchBody(SNAPSHOT, [hit('a/src/all.c', 0, 0, 'all')]) }
+      }
+      if (query === 'late' && lateResponse) {
+        return {
+          json: {
+            ...searchBody(SNAPSHOT, [hit(`${mount}/src/late.c`, 0, 0, 'late invalid')]),
+            __rawScopeResponse: true,
+          },
+        }
+      }
+      return {
+        json: {
+          ...searchBody(SNAPSHOT, [hit(`${mount}/src/ok.c`, 0, 0, `${mount} ${query}`)]),
+          mount,
+        },
+      }
+    },
+  })
+  await openApp(page)
+  await page.locator('#search').fill('late')
+  await page.locator('#search').press('Enter')
+  await page.locator('#search-mount').selectOption('a')
+  await lateStarted
+  // Switch to mount b while mount a's response is still pending.
+  await page.locator('#search-mount').selectOption('b')
+  await expect(page.locator('.hit .tx')).toHaveText(['b late'])
+  await expect(page.locator('.search-scope')).toContainText('Full-text scope: b')
+  const bUrl = page.url()
+  // Release late mount-a response as invalid old 8 fields: it must be dropped.
+  lateResponse = true
+  releaseLate()
+  await page.waitForTimeout(200)
+  await expect(page.locator('.hit .tx')).toHaveText(['b late'])
+  await expect(page.locator('.search-scope')).toContainText('Full-text scope: b')
+  await expect(page.locator('.search-scope-evidence-error')).toHaveCount(0)
+  await expect(page.locator('.search-mount-error')).toHaveCount(0)
+  expect(page.url()).toBe(bUrl)
+  expect(new URL(page.url()).searchParams.get('mount')).toBe('b')
+  expect(searchRequests(requests).filter((req) => !req.searchParams.has('mount'))).toHaveLength(1)
+  const scopedReqs = searchRequests(requests).filter((req) => req.searchParams.has('mount'))
+  expect(scopedReqs).toHaveLength(2)
+  expect(scopedReqs.every((req) => req.searchParams.get('scope_evidence') === '1')).toBe(true)
+  expect(scopedReqs.map((req) => req.searchParams.get('mount'))).toEqual(['a', 'b'])
 })

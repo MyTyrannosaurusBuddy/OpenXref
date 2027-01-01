@@ -1,4 +1,4 @@
-# 固定快照 mount-owned 全文检索（#272 库层 API / #273 HTTP selector / #275 Web 薄 UI / #309 opt-in scope 证据 / #311 context item 显式 mount）
+# 固定快照 mount-owned 全文检索（#272 库层 API / #273 HTTP selector / #275 Web 薄 UI / #309 opt-in scope 证据 / #311 context item 显式 mount / #313 Web scope 证据）
 
 同系列 #278 的固定快照 mount-owned 精确 basename Top-K 库层入口见
 [`mount-owned-basename-top-k.md`](mount-owned-basename-top-k.md)。#309 仅给既有
@@ -120,9 +120,9 @@ HTTP 请求/错误映射与范围见 `docs/api-v1.md` §3 和 `docs/api/openapi-
   captured clean workspace provenance 后发请求（见
   `docs/web-mount-file-history.md`），与 Full 搜索的 mount selector 及普通
   单仓 `File history` 相互独立，不改变本票行为。
-- **验证**：hermetic mock 浏览器测试 `web/tests/web-mount-search.spec.ts`（18 项，
+- **验证**：hermetic mock 浏览器测试 `web/tests/web-mount-search.spec.ts`（24 项，
   `npm run test:ui`）与真实 Git A/B/多 mount/TCP/Chromium
-  `web/tests/web-mount-search-real.e2e.ts`（7 项，`playwright.real.config.ts` /
+  `web/tests/web-mount-search-real.e2e.ts`（11 项，`playwright.real.config.ts` /
   CI package job），独立 raw `git show` blob oracle 对拍固定 pin、分页、CRLF Unicode
   点击坐标、global top-K 被其它 mount 占满时 scoped 真实结果、subset/unsupported/
   plain/wrong pin、真实浏览器 Enter 控制与显式 clear 正控、真实 Unicode subset fixture
@@ -136,7 +136,64 @@ HTTP 请求/错误映射与范围见 `docs/api-v1.md` §3 和 `docs/api/openapi-
   unscoped；无 query 的合法 scoped URL 保留 URL/pending，验证后首次查询恰一次 scoped；
   unknown/empty/missing pin/wrong pin 无 query URL 进入可交互 unresolved，Enter 零请求，
   显式 clear 回普通欢迎页后首次查询恰一次 unscoped）、乱序发现与首屏/续页、模式切换/
-  browser back 和实际 HTTP 请求审计（无隐式 fallback/cookie/跨 pin）。
+  browser back 和实际 HTTP 请求审计（无隐式 fallback/cookie/跨 pin）；并含 #313
+  scope_evidence=1 每页请求记录/同 pin GET 对拍、真实 500/501 per-file cap 尾页区别、
+  真实 TCP 旧 8 字段 wire fixture 拒绝及合成负控/续页保留矩阵（见下）。
+
+## Web Full 搜索 scope 证据校验（#313）
+
+仅补齐现有 Web Full 显式 mount 入口对既有 #309 HTTP opt-in 的消费与验证，不修改
+HTTP evaluator、不新增 endpoint/capability、不改变其它搜索模式、catalog discovery
+或自动换代逻辑：
+
+- **请求**：显式 mount Full 首屏与 Load more 每次都在原 `q/limit/offset/pin/mount`
+  GET 后追加字面 `scope_evidence=1`，所有参数仍精确一次编码（空格/Unicode NFC/NFD/
+  `+`/字面 `%`/`%2B` 原样保留）；明确选择 All mounts 时不发送 `mount` 或
+  `scope_evidence`，旧 8 字段响应与流程（含 Load more）逐字节不变。每次合法显式动作
+  仍只有原有的一次 search GET（既有 pinned workspace catalog 生命周期可继续），
+  不重复、不新增 probe/fallback、不自动重试/清 mount/换 pin。
+- **响应闭集与范围校验**：显式 scoped 响应必须为闭集 9 字段
+  `snapshot_id/mount/hits/next_offset/complete/truncated/candidate_files/scanned_files/
+  full_scan`；返回 `mount` 必须是规范字面 workspace-relative mount 且字面等于原请求
+  mount，`snapshot_id` 必须字面等于原 pin；`hits` 长度 <= 有效 limit 100，每条为闭集
+  11 字段 hit（UTF-8 字符串、非负安全整数坐标、nullable 非负 highlight），hit path
+  必须在返回 mount 的精确 `/` segment boundary 下，若当前已有 pin 匹配的 catalog 还
+  验证最长 segment-boundary ownership（复用现有 pin catalog，不新增数据请求、不做
+  浏览器后过滤、不补造 mount、不重复 evaluator）。同时校验 `scanned_files <=
+  candidate_files`、非空 hits 要求 `scanned_files > 0`、`complete=true` 要求
+  `truncated=false` 且 `next_offset=null`、`truncated=true` 要求 `complete=false`、
+  数字 `next_offset` 仅允许非空 hits、`<=10000` 且精确等于 `请求 offset + hits.length`；
+  合法的空 hits 且 `next_offset=null`、`complete=false/truncated=true` 尾页（如 501
+  per-file cap）仍被接受并如实呈现；非 JSON/HTML 200、旧 8 字段（包括实际正确按
+  mount 过滤的 normal/empty/partial）、缺/null/错/非规范 mount、错 pin、额外/缺字段、
+  错误 hit shape/计数/offset 全部 fail-closed。不得渲染未验证页或声称 scoped/empty/
+  complete/no matches。
+- **提交/续页失败与 UI**：首屏失效不提交 results/count/offset/Load more/scoped empty
+  或 complete 状态；Load more 失效不追加任何行、不改变已验证页计数/offset/partial
+  状态，保留先前已验页且明确提示失败。失败显示 typed `.search-scope-evidence-error`
+  （`role=alert`、`data-error-code=search_scope_evidence_unavailable`、
+  `data-http-status=502`、`data-requested-mount/pin/query`、`data-failure-kind=
+  first-page|continuation`，含 `No unscoped fallback`），保留 pin/mount/q/URL；
+  `.search-scope-evidence-retry` 显式重试同 pin/mount/q/offset 的恰一次 scoped GET
+  （含 `scope_evidence=1`），`.search-scope-evidence-clear` 只在显式点击后发恰一次
+  unscoped GET 并清 URL scope，绝不直接 fallback 到 All mounts。`.search-scope`
+  （新增 `data-snapshot`）、`.search-scope-empty`、`.search-scope-partial` 只由实际
+  返回且已验证的 scope 证据渲染。保留 #275/#302 的 `viewEpoch`/`searchSeq`/取消/
+  selection 与 pending/unresolved mount 的 URL/history/focus 生命周期，晚到 success/
+  error 按当前 URL/epoch gate 丢弃，缺 pin 不自动选择当前快照。
+- **测试**：`web/tests/web-mount-search.spec.ts`（24 项，hermetic）覆盖全矩阵响应
+  负控（非 JSON 200、旧 8 字段 normal/empty/partial、缺/null/错/非规范 mount、错 pin、
+  额外/缺字段、hit shape/limit/offset/scan 计数/segment boundary/longest ownership、
+  首屏失败不提交 DOM/URL/retry/clear、Load more 失败保留已验证行/meta/offset/partial
+  并显式 retry/clear、All mounts 旧参数含 Load more、晚到无效响应 epoch gate）；真实
+  `web/tests/web-mount-search-real.e2e.ts`（11 项）覆盖真实 Git A/B 多 mount/Unicode/
+  NFC/NFD 字面 mount/空格/+/%/dirty live/subset 固定 pin 上 scoped 首屏+续页与同
+  pin/mount GET `scope_evidence=1` 逐行/DOM 对拍、实际 TCP 请求记录每页
+  `scope_evidence=1`/无 fallback/All mounts 旧参数、500/501 per-file cap 尾页空结果
+  `complete=true,truncated=false` vs
+  `complete=false,truncated=true,next_offset=null` 且无 continuation 的区别、以及
+  真实 TCP 正确过滤但旧 8 字段 wire fixture 的 normal/empty 拒绝（不读取/恢复旧敏感
+  历史）。HTTP 契约、库层 evaluator、context/MCP/CLI 与其它 Web 搜索模式不变。
 
 ## API
 
@@ -294,7 +351,7 @@ commit SHA 在两平台一致；Linux/macOS 常规 CI 执行 workspace 测试。
   返回旧 8 字段，不能通过新 scoped schema）负控见
   `crates/xref-index/tests/mount_owned_search.rs`、
   `crates/xref-server/tests/search_mount_selector.rs` 与
-  `tools/test_api_v1_schema.py`。
+  `tools/test_api_v1_schema.py`。Web 侧消费与验证见上方 #313 小节。
 
 ## Context search item 显式 mount（#311 HTTP；#312 MCP 薄适配）
 

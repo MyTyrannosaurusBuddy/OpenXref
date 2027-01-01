@@ -47,6 +47,12 @@ interface SearchResponse {
   scanned_files: number
   full_scan: boolean
 }
+/** Validated #309 evaluator-resolved scope evidence returned by an explicit
+ * mount Full search request (`scope_evidence=1`). */
+interface ScopedFullSearchEvidence {
+  mount: string
+  snapshot_id: string
+}
 interface SymbolHit {
   symbol_id: number
   name: string
@@ -3116,6 +3122,18 @@ async function runSearch(
   } catch (e) {
     if (isStale()) return
     if (mode === 'full' && requestMount !== null) {
+      if (isSearchScopeEvidenceError(e)) {
+        resultsEl.replaceChildren(
+          makeScopedScopeEvidenceErrorBox({
+            error: e,
+            query,
+            mount: requestMount,
+            pin: requestPin,
+            continuation: false,
+          }),
+        )
+        return
+      }
       if (
         isScopedMountSnapshotError(e) ||
         isScopedMountApiError(e)
@@ -3250,7 +3268,7 @@ async function runSearch(
 }
 
 type OffsetSearchPage =
-  | { kind: 'full'; res: SearchResponse }
+  | { kind: 'full'; res: SearchResponse; scopeEvidence?: ScopedFullSearchEvidence }
   | { kind: 'symbols'; res: SymbolSearchResponse }
   | { kind: 'files'; res: FileSearchResponse }
 type SearchPage =
@@ -4285,6 +4303,98 @@ function makeScopedSearchErrorBox(
   box.appendChild(clear)
   void mount
   return box
+}
+
+function isSearchScopeEvidenceError(error: unknown): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    error.code === 'search_scope_evidence_unavailable'
+  )
+}
+
+/** Typed failure for a missing/invalid #309 scope-evidence response. It never
+ * commits the unverified page and never falls back to All mounts; the user
+ * keeps the exact pin/mount/query and can explicitly retry or clear scope. */
+function makeScopedScopeEvidenceErrorBox(options: {
+  error: ApiError
+  query: string
+  mount: string
+  pin: string
+  continuation: boolean
+}): HTMLElement {
+  const { error, query, mount, pin, continuation } = options
+  const box = el(
+    'div',
+    'search-scope-evidence-error search-scope-evidence-unavailable search-mount-error error',
+  )
+  box.setAttribute('role', 'alert')
+  box.dataset.httpStatus = String(error.status)
+  box.dataset.errorCode = error.code
+  box.dataset.requestedMount = mount
+  box.dataset.requestedPin = pin
+  box.dataset.requestedQuery = query
+  box.dataset.scopeEvidence = 'unavailable'
+  box.dataset.failureKind = continuation ? 'continuation' : 'first-page'
+  if (continuation) box.classList.add('search-scope-evidence-continuation')
+  const message = continuation
+    ? `Typed scope evidence unavailable (${error.status} ${error.code}): ${error.message}. ` +
+      `Load more for mount ${JSON.stringify(mount)} at the verified offset was rejected; no rows were appended and the verified hit count, offset and Load more state were preserved. ` +
+      `Requested pin ${JSON.stringify(pin)} and query ${JSON.stringify(query)} were preserved. ` +
+      'Retry this scoped continuation or clear the mount scope explicitly. No unscoped fallback was performed.'
+    : `Typed scope evidence unavailable (${error.status} ${error.code}): ${error.message}. ` +
+      'This explicit-mount Full search page was rejected; no rows, counts, offset, Load more, scoped empty or complete state were committed. ' +
+      `Requested pin ${JSON.stringify(pin)}, mount ${JSON.stringify(mount)} and query ${JSON.stringify(query)} were preserved. ` +
+      'Retry the same scoped request or clear the mount scope explicitly. No unscoped fallback was performed.'
+  box.appendChild(el('div', 'search-scope-evidence-error-message', message))
+  const retry = el(
+    'button',
+    'file-link search-scope-evidence-retry search-scope-evidence-error-retry',
+    continuation ? 'Retry scoped Load more' : 'Retry scoped search',
+  )
+  retry.type = 'button'
+  retry.onclick = () => {
+    if (
+      searchMode !== 'full' ||
+      searchMount !== mount ||
+      searchPin !== pin ||
+      searchQuery !== query
+    ) {
+      return
+    }
+    if (continuation) {
+      clearScopedContinuationEvidenceError()
+      void loadMoreSearch()
+    } else {
+      void runSearch(query, false, 'full')
+    }
+  }
+  box.appendChild(retry)
+  const clear = el(
+    'button',
+    'file-link search-scope-evidence-clear search-scope-evidence-error-clear search-mount-error-clear',
+    'Clear mount scope',
+  )
+  clear.type = 'button'
+  clear.onclick = () => {
+    if (searchMode !== 'full' || searchMount !== mount || searchPin !== pin) {
+      return
+    }
+    invalidatePendingMountScope()
+    invalidateUnresolvedMountScope()
+    selectedMount = null
+    syncMountSelectorUi()
+    if (snapshotId) void runSearch(query, true, 'full')
+  }
+  box.appendChild(clear)
+  return box
+}
+
+function clearScopedContinuationEvidenceError() {
+  for (const node of Array.from(
+    resultsEl.querySelectorAll('.search-scope-evidence-continuation'),
+  )) {
+    node.remove()
+  }
 }
 
 function invalidateAllSearchUiForScopeChange() {
@@ -5832,6 +5942,288 @@ function registerResultRow(
   }
 }
 
+function scopedSearchEvidenceError(detail: string): ApiError {
+  return new ApiError(
+    `Explicit mount full-text search response does not provide valid scope evidence: ${detail}. ` +
+      'No unscoped fallback, fabricated mount, browser post-filter or unverified row was accepted.',
+    502,
+    'search_scope_evidence_unavailable',
+  )
+}
+
+function scopedMountOwner(
+  path: string,
+  mounts: MountOption[],
+): string | null {
+  let owner: string | null = null
+  let ownerBytes = -1
+  for (const option of mounts) {
+    if (path !== option.mount && !path.startsWith(`${option.mount}/`)) continue
+    const size = mountPathEncoder.encode(option.mount).length
+    if (size > ownerBytes) {
+      owner = option.mount
+      ownerBytes = size
+    }
+  }
+  return owner
+}
+
+/** #313 fail-closed #309 nine-field scope-evidence validation for Web Full
+ * search. Mirrors the client-provable #310 constraints plus longest mount
+ * ownership when the existing pinned catalog is available; it never issues a
+ * probe, re-scans or post-filters hits. */
+function validateScopedSearchResponse(
+  payload: unknown,
+  ctx: {
+    requestPin: string
+    mount: string
+    requestedOffset: number
+    expectedLimit: number
+    catalog: WorkspaceMountCatalogState | null
+  },
+): { res: SearchResponse; scopeEvidence: ScopedFullSearchEvidence } {
+  const fail = (detail: string): never => {
+    throw scopedSearchEvidenceError(detail)
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    fail('response is not a JSON object')
+  }
+  const obj = payload as Record<string, unknown>
+  const topFields = [
+    'snapshot_id',
+    'mount',
+    'hits',
+    'next_offset',
+    'complete',
+    'truncated',
+    'candidate_files',
+    'scanned_files',
+    'full_scan',
+  ]
+  const topKeys = Object.keys(obj)
+  if (
+    topKeys.length !== topFields.length ||
+    topFields.some((key) => !Object.prototype.hasOwnProperty.call(obj, key))
+  ) {
+    fail(
+      'response does not have the closed nine-field explicit-mount shape; an old eight-field or extra/missing-field response is not accepted',
+    )
+  }
+  const snapshot = obj.snapshot_id
+  if (typeof snapshot !== 'string' || snapshot.length === 0) {
+    fail('snapshot_id is not a non-empty string')
+  }
+  if (!isUtf8EncodableText(snapshot as string)) {
+    fail('snapshot_id is not valid UTF-8 text')
+  }
+  if (snapshot !== ctx.requestPin) {
+    fail('snapshot_id echo does not equal the captured request pin')
+  }
+  const mount = obj.mount
+  if (typeof mount !== 'string' || mount.length === 0) {
+    fail('mount evidence is missing/not a non-empty string')
+  }
+  if (!isUtf8EncodableText(mount as string)) {
+    fail('mount evidence is not valid UTF-8 text')
+  }
+  const mountError = canonicalMountPathError(mount as string)
+  if (mountError !== null) {
+    fail(`mount evidence is not a canonical literal mount (${mountError})`)
+  }
+  if (mount !== ctx.mount) {
+    fail('mount evidence does not literally equal the requested mount')
+  }
+  const catalog = ctx.catalog
+  if (catalog) {
+    if (!catalog.mounts.some((option) => option.mount === ctx.mount)) {
+      fail('requested mount is not in the verified workspace catalog/selection')
+    }
+  }
+  const rawHits = obj.hits
+  if (!Array.isArray(rawHits)) fail('hits is not an array')
+  const hits = rawHits as unknown[]
+  if (hits.length > ctx.expectedLimit) {
+    fail(
+      `hits length ${hits.length} exceeds the requested page limit ${ctx.expectedLimit}`,
+    )
+  }
+  const hitFields = [
+    'path',
+    'kind',
+    'text',
+    'start_byte',
+    'end_byte',
+    'start_line',
+    'start_character',
+    'end_line',
+    'end_character',
+    'highlight_start',
+    'highlight_end',
+  ]
+  const validatedHits: SearchHit[] = []
+  for (let index = 0; index < hits.length; index += 1) {
+    const entry = hits[index]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail(`hits[${index}] is not an object`)
+    }
+    const row = entry as Record<string, unknown>
+    const keys = Object.keys(row)
+    if (
+      keys.length !== hitFields.length ||
+      hitFields.some((key) => !Object.prototype.hasOwnProperty.call(row, key))
+    ) {
+      fail(`hits[${index}] does not have the closed eleven-field hit shape`)
+    }
+    const pathValue = row.path
+    if (typeof pathValue !== 'string' || !isUtf8EncodableText(pathValue)) {
+      fail(`hits[${index}].path is not a UTF-8 string`)
+    }
+    if (
+      pathValue !== mount &&
+      !(pathValue as string).startsWith(`${mount as string}/`)
+    ) {
+      fail(
+        `hits[${index}].path is not under the echoed mount at a '/' segment boundary`,
+      )
+    }
+    if (catalog && scopedMountOwner(pathValue as string, catalog.mounts) !== mount) {
+      fail(
+        `hits[${index}].path is not longest-owned by the requested mount in the verified catalog`,
+      )
+    }
+    const kindValue = row.kind
+    if (typeof kindValue !== 'string' || !isUtf8EncodableText(kindValue)) {
+      fail(`hits[${index}].kind is not a UTF-8 string`)
+    }
+    const textValue = row.text
+    if (typeof textValue !== 'string' || !isUtf8EncodableText(textValue)) {
+      fail(`hits[${index}].text is not a UTF-8 string`)
+    }
+    const numericFields = [
+      'start_byte',
+      'end_byte',
+      'start_line',
+      'start_character',
+      'end_line',
+      'end_character',
+    ] as const
+    for (const field of numericFields) {
+      const value = row[field]
+      if (
+        typeof value !== 'number' ||
+        !Number.isSafeInteger(value) ||
+        value < 0
+      ) {
+        fail(`hits[${index}].${field} is not a non-negative integer`)
+      }
+    }
+    for (const field of ['highlight_start', 'highlight_end'] as const) {
+      const value = row[field]
+      if (
+        value !== null &&
+        (typeof value !== 'number' ||
+          !Number.isSafeInteger(value) ||
+          value < 0)
+      ) {
+        fail(`hits[${index}].${field} is not null or a non-negative integer`)
+      }
+    }
+    validatedHits.push({
+      path: pathValue as string,
+      kind: kindValue as string,
+      text: textValue as string,
+      start_line: row.start_line as number,
+      start_character: row.start_character as number,
+      end_line: row.end_line as number,
+      end_character: row.end_character as number,
+      highlight_start: row.highlight_start as number | null,
+      highlight_end: row.highlight_end as number | null,
+    })
+  }
+  const complete = obj.complete
+  if (typeof complete !== 'boolean') fail('complete is not a boolean')
+  const truncated = obj.truncated
+  if (typeof truncated !== 'boolean') fail('truncated is not a boolean')
+  const nextOffsetRaw = obj.next_offset
+  let nextOffset: number | null = null
+  if (nextOffsetRaw !== null) {
+    if (
+      typeof nextOffsetRaw === 'number' &&
+      Number.isSafeInteger(nextOffsetRaw) &&
+      nextOffsetRaw >= 0
+    ) {
+      nextOffset = nextOffsetRaw
+    } else {
+      fail('next_offset is not null or a non-negative integer')
+    }
+  }
+  const candidateFiles = obj.candidate_files
+  if (
+    typeof candidateFiles !== 'number' ||
+    !Number.isSafeInteger(candidateFiles) ||
+    candidateFiles < 0
+  ) {
+    fail('candidate_files is not a non-negative integer')
+  }
+  const scannedFiles = obj.scanned_files
+  if (
+    typeof scannedFiles !== 'number' ||
+    !Number.isSafeInteger(scannedFiles) ||
+    scannedFiles < 0
+  ) {
+    fail('scanned_files is not a non-negative integer')
+  }
+  const fullScan = obj.full_scan
+  if (typeof fullScan !== 'boolean') fail('full_scan is not a boolean')
+  if ((scannedFiles as number) > (candidateFiles as number)) {
+    fail('scanned_files exceeds candidate_files')
+  }
+  if (validatedHits.length > 0 && scannedFiles === 0) {
+    fail('non-empty hits require scanned_files > 0')
+  }
+  if (complete === true && (truncated === true || nextOffset !== null)) {
+    fail('complete=true requires truncated=false and next_offset=null')
+  }
+  if (truncated === true && complete === true) {
+    fail('truncated=true requires complete=false')
+  }
+  if (nextOffset !== null) {
+    if (complete === true) {
+      fail('numeric next_offset requires complete=false')
+    }
+    if (nextOffset > 10000) {
+      fail('numeric next_offset exceeds 10000')
+    }
+    if (validatedHits.length === 0) {
+      fail('empty hits cannot carry a numeric next_offset')
+    }
+    if (nextOffset !== ctx.requestedOffset + validatedHits.length) {
+      fail(
+        `numeric next_offset must equal requested offset ${ctx.requestedOffset} plus hits length ${validatedHits.length}`,
+      )
+    }
+  }
+  if (ctx.requestedOffset < 0 || !Number.isSafeInteger(ctx.requestedOffset)) {
+    fail('requested offset is not a non-negative integer')
+  }
+  return {
+    res: {
+      snapshot_id: snapshot as string,
+      hits: validatedHits,
+      next_offset: nextOffset,
+      complete: complete as boolean,
+      truncated: truncated as boolean,
+      candidate_files: candidateFiles as number,
+      scanned_files: scannedFiles as number,
+      full_scan: fullScan as boolean,
+    },
+    scopeEvidence: {
+      mount: mount as string,
+      snapshot_id: snapshot as string,
+    },
+  }
+}
+
 async function fetchSearchPage(
   mode: SearchMode,
   query: string,
@@ -5952,6 +6344,41 @@ async function fetchSearchPage(
     return { kind: 'symbol-qualified', res }
   }
   const pin = requestPin ? `&snapshot_id=${qs(requestPin)}` : ''
+  if (mode === 'full' && mount !== null) {
+    if (!requestPin) throw new SnapshotError('snapshot not initialized')
+    // #313: append the literal opt-in scope_evidence=1 after the original
+    // q/limit/offset/pin/mount request shape. Every explicit mount Full GET
+    // (first page and Load more) must carry evaluator-resolved nine-field
+    // evidence and is validated fail-closed before anything is committed.
+    let raw: unknown
+    try {
+      raw = await api<unknown>(
+        `/api/v1/search?q=${qs(query)}&limit=100&offset=${offset}${pin}&mount=${qs(mount)}&scope_evidence=1`,
+        { requireSnapshot: false },
+      )
+    } catch (e) {
+      if (e instanceof SyntaxError) {
+        throw scopedSearchEvidenceError('response body is not valid JSON')
+      }
+      throw e
+    }
+    const catalog = mountCatalogForCurrentSnapshot()
+    const validated = validateScopedSearchResponse(raw, {
+      requestPin,
+      mount,
+      requestedOffset: offset,
+      expectedLimit: 100,
+      catalog:
+        catalog && catalog.pin === requestPin && catalog.status === 'available'
+          ? catalog
+          : null,
+    })
+    return {
+      kind: 'full',
+      res: validated.res,
+      scopeEvidence: validated.scopeEvidence,
+    }
+  }
   if (mode === 'defs' || mode === 'symbol') {
     const role = mode === 'defs' ? '&role=definition' : ''
     const res = await api<SymbolSearchResponse>(
@@ -6039,6 +6466,7 @@ async function loadMoreSearch() {
     button.disabled = true
     button.textContent = 'Loading…'
   }
+  clearScopedContinuationEvidenceError()
   try {
     const res = await fetchSearchPage(
       mode,
@@ -6066,13 +6494,33 @@ async function loadMoreSearch() {
     if (
       epoch !== viewEpoch ||
       searchSeq !== searchRequestSeq ||
+      searchQuery !== query ||
+      searchMode !== mode ||
+      searchOffset !== offset ||
       snapshotId !== requestPin ||
       searchPin !== requestPin ||
-      searchMount !== requestMount
+      searchMount !== requestMount ||
+      (mode === 'full' && selectedMount !== requestMount)
     ) {
       return
     }
     if (mode === 'full' && requestMount !== null) {
+      if (isSearchScopeEvidenceError(e)) {
+        const box = makeScopedScopeEvidenceErrorBox({
+          error: e,
+          query,
+          mount: requestMount,
+          pin: requestPin,
+          continuation: true,
+        })
+        const more = resultsEl.querySelector('.search-more')
+        if (more && more.parentElement === resultsEl) {
+          resultsEl.insertBefore(box, more)
+        } else {
+          resultsEl.appendChild(box)
+        }
+        return
+      }
       if (isScopedMountSnapshotError(e) || isScopedMountApiError(e)) {
         if (isScopedMountUnresolvedError(e)) {
           setUnresolvedMountScope({
@@ -6243,7 +6691,7 @@ function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
     resultsEl.replaceChildren()
   }
   if (page.kind === 'full') {
-    renderFullResults(page.res, append)
+    renderFullResults(page.res, append, page.scopeEvidence)
   } else if (page.kind === 'symbols') {
     renderSymbolResults(page.res, append)
   } else {
@@ -6331,7 +6779,11 @@ function directoryCursorErrorMessage(reason: CursorPageFailureReason): string {
   }
 }
 
-function updateScopedSearchNotices(mount: string, res: SearchResponse) {
+function updateScopedSearchNotices(
+  evidence: ScopedFullSearchEvidence,
+  res: SearchResponse,
+) {
+  const mount = evidence.mount
   const meta = resultsEl.querySelector('.meta')
   let scope = resultsEl.querySelector<HTMLElement>('.search-scope')
   if (!scope) {
@@ -6343,6 +6795,7 @@ function updateScopedSearchNotices(mount: string, res: SearchResponse) {
     )
   }
   scope.dataset.mount = mount
+  scope.dataset.snapshot = evidence.snapshot_id
   scope.textContent =
     `Full-text scope: ${mount} · only captured files owned by this exact mount were searched; no other mounts were queried or post-filtered.`
   let partial = resultsEl.querySelector<HTMLElement>('.search-scope-partial')
@@ -6368,7 +6821,11 @@ function updateScopedSearchNotices(mount: string, res: SearchResponse) {
   }
 }
 
-function renderFullResults(res: SearchResponse, append: boolean) {
+function renderFullResults(
+  res: SearchResponse,
+  append: boolean,
+  scopeEvidence?: ScopedFullSearchEvidence,
+) {
   searchShown += res.hits.length
   const moreNote = paginationNote(res.complete, res.next_offset)
   searchMeta(
@@ -6377,8 +6834,8 @@ function renderFullResults(res: SearchResponse, append: boolean) {
       `${moreNote} · ${res.snapshot_id}`,
     append,
   )
-  if (searchMount !== null) {
-    updateScopedSearchNotices(searchMount, res)
+  if (scopeEvidence) {
+    updateScopedSearchNotices(scopeEvidence, res)
   }
   const groups = new Map<string, SearchHit[]>()
   for (const h of res.hits) {
@@ -6425,11 +6882,12 @@ function renderFullResults(res: SearchResponse, append: boolean) {
     }
   }
   if (res.hits.length === 0 && searchShown === 0) {
-    if (searchMount !== null) {
+    if (scopeEvidence) {
+      const mount = scopeEvidence.mount
       const empty = el(
         'div',
         'loading search-scope-empty',
-        `No matches in mount ${searchMount}. This is not a complete workspace no-match; only mount ${searchMount} was searched and no fallback to All mounts was performed.`,
+        `No matches in mount ${mount}. This is not a complete workspace no-match; only mount ${mount} was searched and no fallback to All mounts was performed.`,
       )
       empty.setAttribute('role', 'status')
       resultsEl.appendChild(empty)
