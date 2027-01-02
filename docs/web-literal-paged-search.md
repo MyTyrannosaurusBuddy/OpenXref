@@ -2,9 +2,11 @@
 
 #317 在 Web 增加显式独立搜索模式 **Literal (paged)**（select value
 `literal-paged`，URL deep link 也接受 `mode=literal` 并规范化为该模式，
-不会静默回落 Full）。它只薄消费已验收的 #315 HTTP
-`GET /api/v1/search/literal` 与 #314 可恢复页；不改库、HTTP、CLI/MCP/context、
-retained router、mount selector、旧 Full/其他模式或 `INDEX_FORMAT=22`。
+不会静默回落 Full）。该 option 追加在既有 select 末尾，不改变既有
+Full→Definition→Symbol 等键盘方向键顺序与旧模式行为。它只薄消费已验收的
+#315 HTTP `GET /api/v1/search/literal` 与 #314 可恢复页；不改库、HTTP、
+CLI/MCP/context、retained router、mount selector、旧 Full/其他模式或
+`INDEX_FORMAT=22`。
 
 ## 显式模式与能力门控
 
