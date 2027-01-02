@@ -3743,3 +3743,24 @@ OpenAPI/semantic controls and `SearchLiteralHttpSchemaTest` validates real
 `xref serve` loopback TCP responses/capabilities. Real anonymous Git A/B raw
 oracle/library parity and deep-page work evidence live in
 `crates/xref-server/tests/search_literal.rs` and `docs/search-literal-http.md`.
+
+The #316 MCP sibling `openxref_search_literal` is a separate closed pass-through
+adapter over the same route: required raw non-empty `snapshot_id` and raw string
+`q`, optional omitted-only strict integer `limit` 1..=200 default 100 (omitted
+absent for HTTP default) and raw string `cursor`; structural/type/unknown-field
+errors are local typed 400 with zero GET, while valid q/cursor strings are
+forwarded once (including empty/semantic-invalid/regex/oversized/cursor token
+strings) for backend typed errors; each structurally valid call sends exactly one
+GET with no preflight/retry/auto-pagination/re-pin/fallback. Its
+`structuredContent` directly equals the closed 14-field #315 response (no
+wrapper) and is validated fail-closed only after 200 (pin mismatch -> typed 409
+snapshot_mismatch, effective limit/continuation binding, shared legacy-parser
+literal/kind/case binding, hit/coordinate/highlight/ordering/work/outcome/cursor
+invariants, empty continuation not global no-match, zero-hit budget terminal,
+old 404/legacy 200 never downgrade success, backend typed errors pass through).
+It is the 28th read-only MCP tool with `idempotentHint=true` and leaves the old
+27 tools unchanged. Real anonymous Git A/B + TCP + stdio coverage lives in
+`crates/xref-cli/tests/mcp_search_literal_serve.rs`; official SDK 1.27.0
+coverage is in `tools/verify_mcp_sdk_interop.py` (128 checks, 28 tools); the
+real-project report verifier preserves the #301..#315 27-tool profile and accepts
+the current 28-tool clean binary.

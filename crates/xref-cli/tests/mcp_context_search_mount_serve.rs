@@ -1120,7 +1120,7 @@ fn owner_from_fixture_catalog(path: &str) -> Option<&'static str> {
 fn assert_required_tools_and_context_schema(client: &mut McpClient) {
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 28);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())

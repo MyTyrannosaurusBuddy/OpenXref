@@ -1963,7 +1963,7 @@ fn mcp_mount_file_history_real_multi_mount_http_parity_unicode_budgets_and_error
     }
     let tools = client.request("tools/list", json!({}))["result"]["tools"].clone();
     let tool_list = tools.as_array().unwrap();
-    assert_eq!(tool_list.len(), 27);
+    assert_eq!(tool_list.len(), 28);
     let tool = tool_list
         .iter()
         .find(|tool| tool["name"] == "openxref_mount_file_history")

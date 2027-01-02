@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+blake3.workspace = true
 axum = "0.8.9"
 http-body-util = "0.1.5"
 protobuf = "3.7.2"

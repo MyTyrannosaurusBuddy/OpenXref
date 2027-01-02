@@ -1068,7 +1068,7 @@ fn assert_files_basename_inventory(init: &Value, listed: &Value) {
         );
     }
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27, "exactly twenty-seven read-only tools");
+    assert_eq!(tools.len(), 28, "exactly twenty-eight read-only tools");
     let names: BTreeSet<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())

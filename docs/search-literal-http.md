@@ -4,9 +4,10 @@
 **显式 opt-in、只读、仅挂在 normal loaded-snapshot main router** 的 HTTP 入口
 `GET /api/v1/search/literal`。它是薄适配层：不实现/复制匹配器，不接受调用方
 预算，不改变旧 `GET /api/v1/search`、`GET /api/v1/search/ast`、retained
-router、CLI、MCP、context、Web、mount selector、query 语法或磁盘索引格式
+router、CLI、context、Web、mount selector、query 语法或磁盘索引格式
 （`INDEX_FORMAT=22` 不变）。它不被加入 retained adapters，也不宣称这些入口
-支持本能力。
+支持本能力。后续 #316 仅增加一个独立只读 MCP 薄适配 `openxref_search_literal`
+消费本路由（见下方 MCP sibling）；本 HTTP 契约/能力/索引/旧工具均不改变。
 
 ## 路由与方法
 
@@ -281,6 +282,54 @@ python -m unittest tools.test_api_v1_schema.SearchLiteralSchemaContractTest -v
 python -m unittest tools.test_api_v1_schema.SearchLiteralHttpSchemaTest -v
 ```
 
-限制：仅 normal loaded-snapshot HTTP 只读 opt-in；不接受调用方预算/offset/
-mount/AST/其它查询语法；不接 retained、CLI、MCP、context、Web；不提供
-Android17 性能或跨部署 SLO 声明。
+## MCP sibling（#316 `openxref_search_literal`）
+
+`xref mcp` 新增第 28 个只读本地工具 `openxref_search_literal`，薄映射本路由；
+不修改 HTTP/库/索引/普通 CLI/Web/context/retained/mount/其它 grammar 或旧 27
+工具的顺序/输入/响应，只新增一项。工具闭集 schema：
+`required=["snapshot_id","q"]`、`additionalProperties=false`、可选 omitted-only
+strict integer `limit` 1..=200（schema default 100；省略不传由 HTTP 默认决定，
+never clamped）、可选 omitted-only raw string `cursor`（schema 只声明 string，
+无 minLength/maxLength）。结构/类型错误（missing/null/bool/float/unknown/
+`offset`/`mount`/`scope_evidence`/`kind`/`literal`/`budget`/URL/extra）本地 typed
+400 且零 GET；合法 string `q`/`cursor`（含空、regex/多 pattern/filter/超长、
+malformed/unsupported-version/wrong-pin/query/kind/case/tampered/非前进/超长
+cursor）原样转发一次并编码一次，由 HTTP 返回 typed 400/409，不在本地预解析、
+trim、NFC/NFD 归一化、大小写折叠、二次 percent decode、重写、本地 cap 或
+cursor 校验/重算中篡改。本地优先级明确为 closed schema → required 非空
+snapshot_id → strict limit → cursor 类型；本地非法（含 wrong pin + invalid
+limit）零 GET，而结构合法请求保留 HTTP pin 优先级。显式 pin 不自动选
+CURRENT；每个可接受调用恰一 GET（参数顺序 snapshot_id,q,optional limit,
+optional cursor，各编码一次），无 capability preflight/retry/自动续页/
+fallback/隐式 pin 或第二 GET。
+
+200 闭集 14 字段 #315 response 直接作为 `structuredContent`/`response`（无
+wrapper，text JSON 相等），validator 仅在 200 后 fail-closed 校验：pin 绑定
+（200 wrong pin → typed 409 `snapshot_mismatch` + re-pin hint）、effective limit
+（省略响应 100）、`continuation` 等于请求是否带 cursor、通过共享 legacy
+`parse_query` 绑定 `literal`/`pattern_kind`/`case_sensitive`（不另造 evaluator、
+不提前取代 backend typed errors）、closed 9-field hits 的 UTF-8 path 顺序/
+非重叠半开 byte range/坐标边界/UTF-16 snippet highlight（同时保留 1-based
+byte `col` 与 0-based half-open UTF-16 highlight 的区别）、fixed coordinates、
+outcome/next_cursor/continuable/global_no_match/budget_exhausted_reason/closed
+23-field work 与固定 #314 counters/预算；不据 opaque cursor 宣称授权、内容匹配
+或全局完整性。空 continuation exhausted 不冒充全局 no-match；零命中
+`budget_exhausted` terminal 且不得循环重试；partial budget 保留 cursor；旧
+server 404 或 legacy 200 shape 不降级成功；backend typed 400/409/413/503/504
+原样透传并带 `_meta.http_status`/retryability；无第二次 GET。工具 annotations
+为 `readOnlyHint=true/destructiveHint=false/idempotentHint=true/openWorldHint=false`
+（stateless replay-stable cursor，非单次消费分页）。测试覆盖在
+`crates/xref-cli/tests/mcp_search_literal_serve.rs`：真实匿名 Git A/B + local TCP
++ stdio、单文件 >1200 命中、全局 >10000 遍历逐页 raw HTTP 对拍与 raw Git
+oracle、Unicode Kelvin/长 s/emoji/CJK/CRLF、字面 `+`/`%`/NFC/NFD、dirty/A/B
+隔离、真实 cursor 续页/重放/错误绑定、空首屏/空 continuation 尾页、本地
+零 GET/一次 GET/typed pass-through、old 404/legacy 200、synthetic budget
+partial/zero-hit（明确非真实超限）与 40+ response-binding negative matrix；
+官方 SDK 1.27.0 `tools/verify_mcp_sdk_interop.py` 新增 discovery/schema/真实
+stdio 调用/直连 HTTP 对拍/续页/错 pin 检查（28 tools、128 checks、A=154/B=145
+proxy requests）；相关历史 report verifier 保留 27-tool 档位并接受当前
+28-tool clean binary。
+
+限制：HTTP 本身仅 normal loaded-snapshot 只读 opt-in；不接受调用方预算/offset/
+mount/AST/其它查询语法；不接 retained、CLI、context、Web；#316 MCP 仅作上述
+薄客户端，不提供 Android17 性能或跨部署 SLO 声明。
