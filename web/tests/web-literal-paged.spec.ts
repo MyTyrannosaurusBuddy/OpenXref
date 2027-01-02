@@ -847,7 +847,7 @@ test.describe('Literal (paged) behavior', () => {
               literal: rawQ,
               limit,
               hits: Array.from({ length: limit }, (_, index) =>
-                literalHit(`a/dense/${index}.txt`, `😀 ${rawQ}`, index + 1, 3, {
+                literalHit(`a/dense/${String(index).padStart(3, '0')}.txt`, `😀 ${rawQ}`, index + 1, 3, {
                   start_byte: index * 20 + 2,
                   end_byte: index * 20 + 2 + rawQ.length,
                   highlight_start: 3,
@@ -951,12 +951,12 @@ test.describe('Literal (paged) behavior', () => {
     // Click opens the fixed snapshot line only; 1-based UTF-8 byte col is not
     // passed as a UTF-16 char parameter.
     await first.click()
-    await expect(page.locator('#filebar')).toContainText('a/dense/0.txt')
+    await expect(page.locator('#filebar')).toContainText('a/dense/000.txt')
     const fileRequests = requests.filter((r) => pathOf(r.url) === '/api/v1/file')
-    expect(fileRequests.at(-1)!.url.searchParams.get('path')).toBe('a/dense/0.txt')
+    expect(fileRequests.at(-1)!.url.searchParams.get('path')).toBe('a/dense/000.txt')
     expect(fileRequests.at(-1)!.url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
     const fileUrl = new URL(page.url())
-    expect(fileUrl.searchParams.get('path')).toBe('a/dense/0.txt')
+    expect(fileUrl.searchParams.get('path')).toBe('a/dense/000.txt')
     expect(fileUrl.searchParams.get('line')).toBe('1')
     expect(fileUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
     expect(fileUrl.searchParams.has('char')).toBe(false)
@@ -974,6 +974,46 @@ test.describe('Literal (paged) behavior', () => {
     expect(restored.url.searchParams.has('cursor')).toBe(false)
     expect(restored.url.searchParams.get('q')).toBe(rawQ)
     expect(restored.url.searchParams.get('limit')).toBe('7')
+
+    // Forward returns to the pinned file URL; Back again restores literal
+    // first page; refresh keeps mode/q/explicit pin intent and starts from
+    // the first page with no cursor (page limit control returns to default).
+    await page.goForward()
+    await expect(page.locator('#filebar')).toContainText('a/dense/000.txt')
+    expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    const backAgainPromise = page.waitForResponse(
+      (response) =>
+        pathOf(new URL(response.url())) === ENDPOINT &&
+        response.request().method() === 'GET',
+    )
+    await page.goBack()
+    expect((await backAgainPromise).status()).toBe(200)
+    await expect(page.locator('.literal-paged-hit')).toHaveCount(7)
+    const reloadPromise = page.waitForResponse(
+      (response) =>
+        pathOf(new URL(response.url())) === ENDPOINT &&
+        response.request().method() === 'GET',
+    )
+    await page.reload()
+    const reloaded = await reloadPromise
+    expect(reloaded.status()).toBe(200)
+    const reloadedBody = (await reloaded.json()) as LiteralPagedResponse
+    expect(reloadedBody.snapshot_id).toBe(SNAPSHOT)
+    expect(reloadedBody.continuation).toBe(false)
+    expect(reloadedBody.literal).toBe(rawQ)
+    expect(reloadedBody.hits).toHaveLength(100)
+    const reloadReq = literalRequests(requests).at(-1)!
+    expect(reloadReq.url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(reloadReq.url.searchParams.get('q')).toBe(rawQ)
+    expect(reloadReq.url.searchParams.get('limit')).toBe('100')
+    expect(reloadReq.url.searchParams.has('cursor')).toBe(false)
+    await expect(page.locator('#search-mode')).toHaveValue('literal-paged')
+    const reloadedUrl = new URL(page.url())
+    expect(reloadedUrl.searchParams.get('mode')).toBe('literal-paged')
+    expect(reloadedUrl.searchParams.get('q')).toBe(rawQ)
+    expect(reloadedUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(reloadedUrl.searchParams.has('cursor')).toBe(false)
+    await expect(page.locator('.literal-paged-hit')).toHaveCount(100)
   })
 
   test('manual Next page replaces bounded DOM, retries same cursor, rejects repeated input cursor and hands off terminal focus', async ({
