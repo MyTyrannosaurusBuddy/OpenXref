@@ -10854,11 +10854,19 @@ cap 与 8 字段响应）、`/api/v1/search/ast`、retained router、CLI/MCP/con
   scope 变化立即失效旧 session 与 stale 响应；行只打开固定 pin + 1-based
   line，UTF-8 byte col 不混作 UTF-16 char。HTTP/库/CLI/MCP/context/retained/
   mount/AST/其他 grammar 均不改；详见 `docs/web-literal-paged-search.md`。
-  测试：`web/tests/web-literal-paged.spec.ts`（15 tests）与真实匿名 Git A/B +
+  Literal URL/历史恢复带 `mount`（合法/未知/空值）在发任何 search GET 前建立
+  pending/unresolved Full scope 并显示 mount block，切回 Full 恢复未清除 scope
+  （已验证/pending 恢复 scoped Full，unresolved/空值转 Full 提示）；显式 Clear
+  后才单次首屏。URL/历史恢复缺/空 `snapshot_id` 显示显式 pin prompt 零请求，
+  Enter/刷新/Back/Forward 不可自动绑定 loaded/CURRENT，用户显式点击 loaded
+  snapshot 动作后才写 exact pin 并发一次首屏；旧 pin 仍 pinned-unavailable 零
+  literal GET；正常欢迎页手动新建 Literal 搜索不受影响。
+  测试：`web/tests/web-literal-paged.spec.ts`（19 tests）与真实匿名 Git A/B +
   actual TCP + Chromium raw blob oracle 的
-  `web/tests/web-literal-paged-real.e2e.ts`（4 tests：1,250 单文件 7 页、
+  `web/tests/web-literal-paged-real.e2e.ts`（5 tests：1,250 单文件 7 页、
   12,258 全局 62 页、Unicode/CRLF/+%/NFC/NFD/phrase/dirty/A-B pin/刷新导航、
-  mount unresolved 零 GET、capability-off unavailable）。
+  mount unresolved 零 GET、capability-off unavailable、真实多 mount Literal
+  URL 恢复与显式 pin prompt）。
 - **Capabilities/schema 契约**：默认 capabilities 变为 **36 endpoints / 34
   features / 76 limits**（3 条独立可选 mount 路由全注册时最多 39/37/76）；
   `endpoints` 增加 `/api/v1/search/literal`、固定 feature

@@ -1730,4 +1730,308 @@ test.describe('Literal (paged) behavior', () => {
     expect(fullReqs.at(-1)!.url.searchParams.get('mount')).toBeNull()
     await expect(page.locator('.literal-paged-more')).toHaveCount(0)
   })
+
+  test('literal URL restore with a verified mount blocks zero search GET across reload/Back, explicit clear runs one unscoped literal GET, and Full restores the uncleared scope', async ({
+    page,
+  }) => {
+    const requests = apiRequests(page)
+    await installMocks(page, {})
+    const literalUrl = `./?q=needle&mode=literal-paged&snapshot_id=${SNAPSHOT}&mount=a`
+    await page.goto(literalUrl)
+    const block = page.locator('.literal-paged-mount-block')
+    await expect(block).toBeVisible()
+    await expect(block).toHaveAttribute('data-mount-state', 'selected')
+    await expect(block).toHaveAttribute('data-requested-mount', 'a')
+    await expect(page.locator('#search-mode')).toHaveValue('literal-paged')
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+    expect(new URL(page.url()).searchParams.get('mount')).toBe('a')
+    expect(new URL(page.url()).searchParams.get('mode')).toBe('literal-paged')
+
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(60)
+    await expect(block).toBeVisible()
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+
+    await page.reload()
+    await expect(page.locator('.literal-paged-mount-block')).toHaveAttribute(
+      'data-mount-state',
+      'selected',
+    )
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+
+    // Switching to Full restores the verified scoped intent and issues only
+    // the scoped Full GET (no literal GET).
+    await page.selectOption('#search-mode', 'full')
+    await expect(page.locator('.search-scope')).toContainText('Full-text scope: a')
+    const fullReq = legacySearchRequests(requests).at(-1)!
+    expect(fullReq.url.searchParams.get('mount')).toBe('a')
+    expect(fullReq.url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(fullReq.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(literalRequests(requests)).toHaveLength(0)
+    const fullUrl = new URL(page.url())
+    expect(fullUrl.searchParams.get('mount')).toBe('a')
+    expect(fullUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+    // Back to the literal URL still blocks with zero new search GET.
+    const legacyBeforeBack = legacySearchRequests(requests).length
+    await page.goBack()
+    await expect(page.locator('.literal-paged-mount-block')).toHaveAttribute(
+      'data-mount-state',
+      'selected',
+    )
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests).length).toBe(legacyBeforeBack)
+
+    await page.locator('.literal-paged-mount-clear').click()
+    await expect(page.locator('.literal-paged-hit')).toHaveCount(1)
+    expect(literalRequests(requests)).toHaveLength(1)
+    const clearedReq = literalRequests(requests)[0]
+    expect(clearedReq.url.searchParams.has('mount')).toBe(false)
+    expect(clearedReq.url.searchParams.get('q')).toBe('needle')
+    expect(clearedReq.url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    const clearedUrl = new URL(page.url())
+    expect(clearedUrl.searchParams.get('mode')).toBe('literal-paged')
+    expect(clearedUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(clearedUrl.searchParams.has('mount')).toBe(false)
+  })
+
+  test('literal URL restore with unknown or empty mount blocks zero GET and switching Full preserves unresolved scope', async ({
+    page,
+  }) => {
+    const requests = apiRequests(page)
+    await installMocks(page, {})
+    await page.goto(
+      `./?q=needle&mode=literal-paged&snapshot_id=${SNAPSHOT}&mount=missing`,
+    )
+    const unresolved = page.locator('.literal-paged-mount-block')
+    await expect(unresolved).toHaveAttribute('data-mount-state', 'unresolved')
+    await expect(unresolved).toHaveAttribute('data-requested-mount', 'missing')
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+
+    await page.selectOption('#search-mode', 'full')
+    const fullPrompt = page.locator('.search-mount-unavailable')
+    await expect(fullPrompt).toBeVisible()
+    await expect(fullPrompt).toContainText('missing')
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+    const fullPromptUrl = new URL(page.url())
+    expect(fullPromptUrl.searchParams.has('mode')).toBe(false)
+    expect(fullPromptUrl.searchParams.get('mount')).toBe('missing')
+    expect(fullPromptUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+    await page.goto(
+      `./?q=needle&mode=literal-paged&snapshot_id=${SNAPSHOT}&mount=`,
+    )
+    const emptyBlock = page.locator('.literal-paged-mount-block')
+    await expect(emptyBlock).toHaveAttribute('data-mount-state', 'unresolved')
+    await expect(emptyBlock).toHaveAttribute('data-requested-mount', '')
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(60)
+    expect(literalRequests(requests)).toHaveLength(0)
+
+    await page.locator('.literal-paged-mount-clear').click()
+    await expect(page.locator('.literal-paged-hit')).toHaveCount(1)
+    expect(literalRequests(requests)).toHaveLength(1)
+    expect(literalRequests(requests)[0].url.searchParams.has('mount')).toBe(false)
+    expect(new URL(page.url()).searchParams.has('mount')).toBe(false)
+  })
+
+  test('literal URL mount pending verification switched to Full restores scoped Full exactly once with zero literal GET', async ({
+    page,
+  }) => {
+    const requests = apiRequests(page)
+    let gateEnabled = false
+    let releaseGate: (() => void) | null = null
+    let gatePromise = Promise.resolve()
+    await installMocks(page, {
+      workspaceGate: async () => {
+        if (gateEnabled) await gatePromise
+      },
+    })
+    gateEnabled = true
+    gatePromise = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    await page.goto(
+      `./?q=needle&mode=literal-paged&snapshot_id=${SNAPSHOT}&mount=a`,
+    )
+    const block = page.locator('.literal-paged-mount-block')
+    await expect(block).toHaveAttribute('data-mount-state', 'pending')
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+
+    await page.selectOption('#search-mode', 'full')
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+    releaseGate?.()
+    await expect(page.locator('.search-scope')).toContainText('Full-text scope: a')
+    const fullReq = legacySearchRequests(requests).at(-1)!
+    expect(fullReq.url.searchParams.get('mount')).toBe('a')
+    expect(fullReq.url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(fullReq.url.searchParams.get('scope_evidence')).toBe('1')
+    expect(literalRequests(requests)).toHaveLength(0)
+    const url = new URL(page.url())
+    expect(url.searchParams.get('mount')).toBe('a')
+    expect(url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+  })
+
+  test('missing or empty snapshot_id literal URL shows explicit pin prompt; Enter/refresh/Back/Forward cannot bypass until explicit loaded action one GET', async ({
+    page,
+  }) => {
+    const requests = apiRequests(page)
+    await installMocks(page, {})
+    await page.goto('./?q=needle&mode=literal-paged')
+    const prompt = page.locator('.literal-paged-pin-required')
+    await expect(prompt).toBeVisible()
+    await expect(prompt).toHaveAttribute('data-pin-reason', 'missing')
+    await expect(page.locator('#search-mode')).toHaveValue('literal-paged')
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+
+    // Enter must not implicitly bind the loaded/current snapshot.
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(60)
+    await expect(prompt).toBeVisible()
+    expect(literalRequests(requests)).toHaveLength(0)
+
+    // Refresh keeps the explicit pin prompt with zero literal GET.
+    await page.reload()
+    await expect(page.locator('.literal-paged-pin-required')).toHaveAttribute(
+      'data-pin-reason',
+      'missing',
+    )
+    expect(literalRequests(requests)).toHaveLength(0)
+    expect(legacySearchRequests(requests)).toHaveLength(0)
+
+    // Explicit user action writes the exact pin and issues exactly one first
+    // page GET.
+    const explicitResponse = page.waitForResponse(
+      (response) =>
+        pathOf(new URL(response.url())) === ENDPOINT &&
+        response.request().method() === 'GET',
+    )
+    await page.locator('.literal-paged-use-loaded-pin').click()
+    const explicit = await explicitResponse
+    expect(explicit.status()).toBe(200)
+    expect(literalRequests(requests)).toHaveLength(1)
+    const explicitReq = literalRequests(requests)[0]
+    expect(explicitReq.url.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(explicitReq.url.searchParams.get('q')).toBe('needle')
+    expect(explicitReq.url.searchParams.get('limit')).toBe('100')
+    expect(explicitReq.url.searchParams.has('cursor')).toBe(false)
+    await expect(page.locator('.literal-paged-hit')).toHaveCount(1)
+    const explicitUrl = new URL(page.url())
+    expect(explicitUrl.searchParams.get('mode')).toBe('literal-paged')
+    expect(explicitUrl.searchParams.get('q')).toBe('needle')
+    expect(explicitUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(explicitUrl.searchParams.has('cursor')).toBe(false)
+
+    // Back to the missing-pin URL restores the prompt with zero new GET.
+    await page.goBack()
+    await expect(page.locator('.literal-paged-pin-required')).toHaveAttribute(
+      'data-pin-reason',
+      'missing',
+    )
+    expect(literalRequests(requests)).toHaveLength(1)
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(60)
+    expect(literalRequests(requests)).toHaveLength(1)
+
+    // Forward to the explicit-pin entry restores first page with one GET.
+    const forwardResponse = page.waitForResponse(
+      (response) =>
+        pathOf(new URL(response.url())) === ENDPOINT &&
+        response.request().method() === 'GET',
+    )
+    await page.goForward()
+    const forward = await forwardResponse
+    expect(forward.status()).toBe(200)
+    expect(literalRequests(requests)).toHaveLength(2)
+    expect(literalRequests(requests).at(-1)!.url.searchParams.get('snapshot_id')).toBe(
+      SNAPSHOT,
+    )
+    expect(literalRequests(requests).at(-1)!.url.searchParams.has('cursor')).toBe(
+      false,
+    )
+    await expect(page.locator('.literal-paged-hit')).toHaveCount(1)
+
+    // Refresh of the explicit-pin URL starts first page, no cursor.
+    const reloadResponse = page.waitForResponse(
+      (response) =>
+        pathOf(new URL(response.url())) === ENDPOINT &&
+        response.request().method() === 'GET',
+    )
+    await page.reload()
+    expect((await reloadResponse).status()).toBe(200)
+    expect(literalRequests(requests)).toHaveLength(3)
+    expect(literalRequests(requests).at(-1)!.url.searchParams.get('snapshot_id')).toBe(
+      SNAPSHOT,
+    )
+    expect(literalRequests(requests).at(-1)!.url.searchParams.has('cursor')).toBe(
+      false,
+    )
+
+    // Explicit empty snapshot_id has its own prompt reason and zero GET.
+    await page.goto(`./?q=needle&mode=literal-paged&snapshot_id=`)
+    await expect(page.locator('.literal-paged-pin-required')).toHaveAttribute(
+      'data-pin-reason',
+      'empty',
+    )
+    expect(literalRequests(requests)).toHaveLength(3)
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(60)
+    await page.reload()
+    await expect(page.locator('.literal-paged-pin-required')).toHaveAttribute(
+      'data-pin-reason',
+      'empty',
+    )
+    expect(literalRequests(requests)).toHaveLength(3)
+    const emptyExplicitResponse = page.waitForResponse(
+      (response) =>
+        pathOf(new URL(response.url())) === ENDPOINT &&
+        response.request().method() === 'GET',
+    )
+    await page.locator('.literal-paged-use-loaded-pin').click()
+    expect((await emptyExplicitResponse).status()).toBe(200)
+    expect(literalRequests(requests)).toHaveLength(4)
+    expect(literalRequests(requests).at(-1)!.url.searchParams.get('snapshot_id')).toBe(
+      SNAPSHOT,
+    )
+    expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+
+    // Missing pin + mount keeps the mount intent: explicit pin action writes
+    // the pin but still blocks mount with zero literal GET; only literal
+    // Clear sends one unscoped first page.
+    await page.goto(`./?q=needle&mode=literal-paged&mount=a`)
+    await expect(page.locator('.literal-paged-pin-required')).toHaveAttribute(
+      'data-pin-reason',
+      'missing',
+    )
+    expect(literalRequests(requests)).toHaveLength(4)
+    await page.locator('.literal-paged-use-loaded-pin').click()
+    const pinnedMountBlock = page.locator('.literal-paged-mount-block')
+    await expect(pinnedMountBlock).toHaveAttribute('data-mount-state', 'selected')
+    expect(literalRequests(requests)).toHaveLength(4)
+    const pinnedMountUrl = new URL(page.url())
+    expect(pinnedMountUrl.searchParams.get('snapshot_id')).toBe(SNAPSHOT)
+    expect(pinnedMountUrl.searchParams.get('mount')).toBe('a')
+    await page.locator('.literal-paged-mount-clear').click()
+    await expect(page.locator('.literal-paged-hit')).toHaveCount(1)
+    expect(literalRequests(requests)).toHaveLength(5)
+    expect(literalRequests(requests).at(-1)!.url.searchParams.has('mount')).toBe(
+      false,
+    )
+
+    // Old pin URL still fails closed as pinned-unavailable with zero literal
+    // GET (never rebinds to loaded).
+    await page.goto(`./?q=needle&mode=literal-paged&snapshot_id=old-pin-A`)
+    await expect(page.locator('.snapshot-unavailable')).toBeVisible()
+    expect(literalRequests(requests)).toHaveLength(5)
+  })
 })

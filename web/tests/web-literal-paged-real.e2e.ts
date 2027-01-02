@@ -320,6 +320,9 @@ interface FixtureState {
   genB: string
   commitA: string
   blobsA: BlobEntry[]
+  mountRepo: string
+  mountIndex: string
+  genMount: string
 }
 
 function buildFixture(binary: string): FixtureState {
@@ -355,7 +358,49 @@ function buildFixture(binary: string): FixtureState {
     blobsA.push({ path: rel, content: gitBlob(repo, commitA, rel) })
   }
   blobsA.sort((a, b) => compareUtf8(a.path, b.path))
-  return { tempRoot, repo, index, genA, genB, commitA, blobsA }
+
+  // Small real multi-mount workspace for the Literal URL mount-scope
+  // restoration checks (explicit mount, verified catalog, Full restore).
+  const mountRepo = path.join(tempRoot, 'mount-repo')
+  const mountIndex = path.join(tempRoot, 'index-mount')
+  write(
+    mountRepo,
+    '.repo/manifest.xml',
+    [
+      '<manifest>',
+      '  <project name="shared/project" path="m1" revision="declared/m1"/>',
+      '</manifest>',
+      '',
+    ].join('\n'),
+  )
+  const mountProject = path.join(mountRepo, 'm1')
+  fs.mkdirSync(mountProject, { recursive: true })
+  write(
+    mountProject,
+    'src/a.txt',
+    'needle one in explicit mount\nneedle two in explicit mount\n',
+  )
+  git(mountProject, ['init', '-q'])
+  git(mountProject, ['config', 'user.email', 'web-literal-mount@example.test'])
+  git(mountProject, ['config', 'user.name', 'Web Literal Mount Test'])
+  git(mountProject, ['config', 'core.autocrlf', 'false'])
+  git(mountProject, ['config', 'commit.gpgsign', 'false'])
+  commitAll(mountProject, 'mount initial', '1700010200')
+  runChecked(binary, ['index', mountRepo, '-o', mountIndex])
+  const genMount = fs.readFileSync(path.join(mountIndex, 'CURRENT'), 'utf8').trim()
+
+  return {
+    tempRoot,
+    repo,
+    index,
+    genA,
+    genB,
+    commitA,
+    blobsA,
+    mountRepo,
+    mountIndex,
+    genMount,
+  }
 }
 
 interface PageRecord {
@@ -473,6 +518,7 @@ test.describe.serial('real Git/TCP/Chromium Web Literal (paged) search (#317)', 
   let staticDir = ''
   let serverA: Server | undefined
   let serverB: Server | undefined
+  let serverMount: Server | undefined
 
   test.beforeAll(async () => {
     binary = binaryPath()
@@ -483,11 +529,19 @@ test.describe.serial('real Git/TCP/Chromium Web Literal (paged) search (#317)', 
     fixture = buildFixture(binary)
     serverA = await startServer(binary, fixture.index, fixture.repo, fixture.genA, staticDir)
     serverB = await startServer(binary, fixture.index, fixture.repo, fixture.genB, staticDir)
+    serverMount = await startServer(
+      binary,
+      fixture.mountIndex,
+      fixture.mountRepo,
+      fixture.genMount,
+      staticDir,
+    )
   })
 
   test.afterAll(async () => {
     await stopServer(serverA?.child)
     await stopServer(serverB?.child)
+    await stopServer(serverMount?.child)
   })
 
   test('single file >1200 hits: continuous manual keyboard pages vs raw Git oracle, fixed-pin row open and Back', async ({
@@ -1000,5 +1054,129 @@ test.describe.serial('real Git/TCP/Chromium Web Literal (paged) search (#317)', 
     expect(fullResp.status()).toBe(200)
     expect(legacyRequests.length).toBeGreaterThanOrEqual(1)
     expect(requests.length).toBe(beforeOld)
+  })
+
+  test('real literal URL restore requires explicit pin, preserves verified mount scope with zero literal GET, restores Full scope and only searches after explicit Clear', async ({
+    page,
+  }) => {
+    test.setTimeout(180_000)
+    const requests = recordLiteralRequests(page)
+    const legacyRequests: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (url.pathname === '/api/v1/search') legacyRequests.push(url)
+    })
+
+    // Missing snapshot_id link: explicit prompt, Enter/reload zero literal GET,
+    // explicit loaded action writes exact pin and sends one first page; Back
+    // restores the prompt with zero GET and Forward restores the pinned page.
+    await page.goto(`${serverA!.url}/?q=needle&mode=literal-paged`)
+    const pinPrompt = page.locator('.literal-paged-pin-required')
+    await expect(pinPrompt).toHaveAttribute('data-pin-reason', 'missing')
+    expect(requests).toHaveLength(0)
+    expect(legacyRequests).toHaveLength(0)
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(100)
+    await expect(pinPrompt).toBeVisible()
+    expect(requests).toHaveLength(0)
+    await page.reload()
+    await expect(page.locator('.literal-paged-pin-required')).toHaveAttribute(
+      'data-pin-reason',
+      'missing',
+    )
+    expect(requests).toHaveLength(0)
+
+    const explicitPromise = page.waitForResponse(isLiteralResponse)
+    await page.locator('.literal-paged-use-loaded-pin').click()
+    const explicit = await explicitPromise
+    expect(explicit.status()).toBe(200)
+    expect(requests).toHaveLength(1)
+    expect(requests[0].url.searchParams.get('snapshot_id')).toBe(fixture.genA)
+    expect(requests[0].url.searchParams.get('q')).toBe('needle')
+    expect(requests[0].url.searchParams.has('cursor')).toBe(false)
+    expect(new URL(page.url()).searchParams.get('snapshot_id')).toBe(fixture.genA)
+    await expect(page.locator('.literal-paged-hit').first()).toBeVisible()
+
+    await page.goBack()
+    await expect(page.locator('.literal-paged-pin-required')).toHaveAttribute(
+      'data-pin-reason',
+      'missing',
+    )
+    expect(requests).toHaveLength(1)
+    const forwardPromise = page.waitForResponse(isLiteralResponse)
+    await page.goForward()
+    expect((await forwardPromise).status()).toBe(200)
+    expect(requests).toHaveLength(2)
+    expect(requests[1].url.searchParams.get('snapshot_id')).toBe(fixture.genA)
+    expect(requests[1].url.searchParams.has('cursor')).toBe(false)
+
+    // Fresh real multi-mount Literal URL with explicit verified mount:
+    // zero literal/legacy search GET on load/reload; switch Full restores the
+    // scoped Full search; Back to literal stays blocked; explicit Clear sends
+    // exactly one unscoped literal first page.
+    const beforeMount = requests.length
+    const literalMountUrl = `${serverMount!.url}/?q=needle&mode=literal-paged&snapshot_id=${fixture.genMount}&mount=m1`
+    await page.goto(literalMountUrl)
+    const block = page.locator('.literal-paged-mount-block')
+    await expect(block).toHaveAttribute('data-mount-state', 'selected')
+    await expect(block).toHaveAttribute('data-requested-mount', 'm1')
+    await expect(page.locator('#search-mode')).toHaveValue('literal-paged')
+    expect(requests).toHaveLength(beforeMount)
+    expect(legacyRequests).toHaveLength(0)
+    await page.locator('#search').press('Enter')
+    await page.waitForTimeout(100)
+    await expect(block).toBeVisible()
+    expect(requests).toHaveLength(beforeMount)
+    expect(legacyRequests).toHaveLength(0)
+
+    await page.reload()
+    await expect(page.locator('.literal-paged-mount-block')).toHaveAttribute(
+      'data-mount-state',
+      'selected',
+    )
+    expect(requests).toHaveLength(beforeMount)
+    expect(legacyRequests).toHaveLength(0)
+
+    const fullPromise = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/v1/search' &&
+        response.request().method() === 'GET',
+    )
+    await page.selectOption('#search-mode', 'full')
+    const full = await fullPromise
+    expect(full.status()).toBe(200)
+    const fullReq = legacyRequests.at(-1)!
+    expect(fullReq.searchParams.get('mount')).toBe('m1')
+    expect(fullReq.searchParams.get('snapshot_id')).toBe(fixture.genMount)
+    expect(fullReq.searchParams.get('scope_evidence')).toBe('1')
+    await expect(page.locator('.search-scope')).toContainText('Full-text scope: m1')
+    expect(requests).toHaveLength(beforeMount)
+    const fullUrl = new URL(page.url())
+    expect(fullUrl.searchParams.get('mount')).toBe('m1')
+    expect(fullUrl.searchParams.get('snapshot_id')).toBe(fixture.genMount)
+
+    const legacyBeforeBack = legacyRequests.length
+    await page.goBack()
+    await expect(page.locator('.literal-paged-mount-block')).toHaveAttribute(
+      'data-mount-state',
+      'selected',
+    )
+    expect(requests).toHaveLength(beforeMount)
+    expect(legacyRequests.length).toBe(legacyBeforeBack)
+
+    const clearPromise = page.waitForResponse(isLiteralResponse)
+    await page.locator('.literal-paged-mount-clear').click()
+    const cleared = await clearPromise
+    expect(cleared.status()).toBe(200)
+    expect(requests).toHaveLength(beforeMount + 1)
+    const clearedReq = requests.at(-1)!
+    expect(clearedReq.url.searchParams.has('mount')).toBe(false)
+    expect(clearedReq.url.searchParams.get('q')).toBe('needle')
+    expect(clearedReq.url.searchParams.get('snapshot_id')).toBe(fixture.genMount)
+    await expect(page.locator('.literal-paged-hit').first()).toBeVisible()
+    const clearedUrl = new URL(page.url())
+    expect(clearedUrl.searchParams.get('mode')).toBe('literal-paged')
+    expect(clearedUrl.searchParams.get('snapshot_id')).toBe(fixture.genMount)
+    expect(clearedUrl.searchParams.has('mount')).toBe(false)
   })
 })

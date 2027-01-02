@@ -1111,6 +1111,9 @@ interface UrlState {
   /** Explicit pinned snapshot for a file permalink or exact-filename search
    * history entry (captured loaded snapshot id). */
   snapshot?: string
+  /** True iff the URL carried a snapshot_id key (distinguishes omitted pin
+   * from an explicit empty `snapshot_id=` for Literal (paged) URL restore). */
+  snapshotPresent?: boolean
   /** Literal container input for qualified symbol history entries. */
   container?: string
   /** Explicit exact mount selector for Full-text search history entries. Only
@@ -1150,6 +1153,7 @@ function readUrlState(): UrlState {
     line: positiveInt(params.get('line')),
     char: positiveInt(params.get('char')),
     snapshot: params.get('snapshot_id') || undefined,
+    snapshotPresent: params.has('snapshot_id'),
     container: params.has('container') ? params.get('container') ?? '' : undefined,
     mount: params.has('mount') ? params.get('mount') ?? '' : undefined,
   }
@@ -2792,11 +2796,16 @@ function showSymbolQualifiedModeUnavailable() {
   resultsEl.appendChild(box)
 }
 
-function prepareLiteralPagedBlockedState(query: string) {
+function prepareLiteralPagedBlockedState(
+  query: string,
+  opts: { bumpEpoch?: boolean } = {},
+) {
   invalidateLiteralPagedSearch()
-  ++searchRequestSeq
-  ++viewEpoch
-  ++detailEpoch
+  if (opts.bumpEpoch !== false) {
+    ++searchRequestSeq
+    ++viewEpoch
+    ++detailEpoch
+  }
   searchMode = 'literal-paged'
   searchModeEl.value = 'literal-paged'
   syncSymbolQualifiedContainerInput()
@@ -2820,8 +2829,11 @@ function prepareLiteralPagedBlockedState(query: string) {
   syncLiteralPagedUi()
 }
 
-function showLiteralPagedModeUnavailable(query = '') {
-  prepareLiteralPagedBlockedState(query)
+function showLiteralPagedModeUnavailable(
+  query = '',
+  opts: { bumpEpoch?: boolean } = {},
+) {
+  prepareLiteralPagedBlockedState(query, opts)
   const issue = literalPagedCapabilityIssue ?? 'capabilities_unavailable'
   const box = el(
     'div',
@@ -2844,8 +2856,7 @@ function showLiteralPagedModeUnavailable(query = '') {
   resultsEl.replaceChildren(box)
 }
 
-function showLiteralPagedMountBlocked(query: string) {
-  prepareLiteralPagedBlockedState(query)
+function renderLiteralPagedMountBlockBox(query: string): HTMLElement {
   const pending = pendingMountScope
   const unresolved = unresolvedMountScope
   const mount =
@@ -2892,6 +2903,7 @@ function showLiteralPagedMountBlocked(query: string) {
     clear.setAttribute('aria-disabled', 'true')
     invalidatePendingMountScope()
     invalidateUnresolvedMountScope()
+    invalidateLiteralPagedUrlPinPrompt()
     selectedMount = null
     syncMountSelectorUi()
     if (!snapshotId) {
@@ -2901,6 +2913,127 @@ function showLiteralPagedMountBlocked(query: string) {
     void runSearch(query, true, 'literal-paged')
   }
   box.appendChild(clear)
+  return box
+}
+
+function showLiteralPagedMountBlocked(
+  query: string,
+  opts: { bumpEpoch?: boolean } = {},
+) {
+  prepareLiteralPagedBlockedState(query, opts)
+  resultsEl.replaceChildren(renderLiteralPagedMountBlockBox(query))
+}
+
+interface LiteralPagedUrlPinPrompt {
+  token: number
+  query: string
+  reason: 'missing' | 'empty'
+  urlState: UrlState
+  mountPresent: boolean
+}
+
+let literalPagedUrlPinPrompt: LiteralPagedUrlPinPrompt | null = null
+let literalPagedUrlPinPromptToken = 0
+
+function invalidateLiteralPagedUrlPinPrompt() {
+  literalPagedUrlPinPromptToken += 1
+  literalPagedUrlPinPrompt = null
+}
+
+function setLiteralPagedUrlPinPrompt(input: {
+  query: string
+  reason: 'missing' | 'empty'
+  urlState: UrlState
+  mountPresent: boolean
+}): LiteralPagedUrlPinPrompt {
+  const token = ++literalPagedUrlPinPromptToken
+  const prompt: LiteralPagedUrlPinPrompt = {
+    token,
+    query: input.query,
+    reason: input.reason,
+    urlState: input.urlState,
+    mountPresent: input.mountPresent,
+  }
+  literalPagedUrlPinPrompt = prompt
+  return prompt
+}
+
+function showLiteralPagedPinRequiredPrompt(
+  prompt: LiteralPagedUrlPinPrompt,
+  opts: { bumpEpoch?: boolean } = {},
+) {
+  prepareLiteralPagedBlockedState(prompt.query, opts)
+  const box = el(
+    'div',
+    'literal-paged-pin-required basename-unavailable',
+  )
+  box.setAttribute('role', 'alert')
+  box.dataset.pinReason = prompt.reason
+  box.appendChild(
+    el(
+      'div',
+      'error',
+      prompt.reason === 'empty'
+        ? 'Literal (paged) URL has an empty snapshot_id pin.'
+        : 'Literal (paged) URL is missing the explicit snapshot_id pin.',
+    ),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'basename-unavailable-note literal-paged-pin-required-note',
+      'No search request was sent and the loaded snapshot was not selected automatically (no CURRENT fallback). Enter, refresh and Back/Forward keep this prompt. Choose the loaded snapshot explicitly below or open a URL with an exact snapshot_id pin.',
+    ),
+  )
+  const useLoaded = el(
+    'button',
+    'file-link literal-paged-use-loaded-pin',
+    snapshotId
+      ? `Search loaded snapshot ${snapshotId} explicitly`
+      : 'Search loaded snapshot explicitly',
+  )
+  useLoaded.type = 'button'
+  let applying = false
+  useLoaded.onclick = () => {
+    if (applying || !useLoaded.isConnected) return
+    if (literalPagedUrlPinPrompt?.token !== prompt.token) return
+    if (!snapshotId) {
+      showSnapshotError(new SnapshotError('snapshot not initialized'))
+      return
+    }
+    applying = true
+    useLoaded.setAttribute('aria-disabled', 'true')
+    invalidateLiteralPagedUrlPinPrompt()
+    const explicitState: UrlState = {
+      ...prompt.urlState,
+      q: prompt.query,
+      mode: 'literal-paged',
+      snapshot: snapshotId,
+      snapshotPresent: true,
+    }
+    if (prompt.urlState.mount !== undefined) {
+      // Preserve the explicit mount intent: write the exact pin, then run the
+      // same literal URL restore so the mount block (not an unscoped search)
+      // remains the next visible state.
+      recordState(explicitState, 'push')
+      void applyUrlState(explicitState, { restoreSearchFocus: false })
+      return
+    }
+    if (!prompt.query) {
+      recordState(explicitState, 'push')
+      currentPath = null
+      clearXref()
+      clearSpanDecorations()
+      show('welcome')
+      resultsEl.replaceChildren()
+      syncMountSelectorUi()
+      return
+    }
+    // runSearch records the captured exact pin in URL/history (push) and
+    // sends this valid first page exactly once.
+    void runSearch(prompt.query, true, 'literal-paged')
+  }
+  box.appendChild(useLoaded)
   resultsEl.replaceChildren(box)
 }
 
@@ -3178,6 +3311,12 @@ async function runSearch(
     return
   }
   if (mode === 'literal-paged') {
+    if (literalPagedUrlPinPrompt !== null) {
+      // A missing/empty-pin Literal URL restore is not a manual new search:
+      // Enter and other triggers must not implicitly bind the loaded snapshot.
+      showLiteralPagedPinRequiredPrompt(literalPagedUrlPinPrompt)
+      return
+    }
     if (!literalPagedCapability) {
       showLiteralPagedModeUnavailable(query)
       return
@@ -4477,7 +4616,7 @@ function showPendingMountScopePlaceholder() {
  * catalog response never mutates a newer intent. */
 async function completePendingMountScope(
   pending: PendingMountScope,
-  opts: { restoreSearchFocus?: boolean } = {},
+  opts: { restoreSearchFocus?: boolean; literalRestore?: boolean } = {},
 ) {
   const catalog = await ensureWorkspaceMountCatalog(snapshotId)
   if (
@@ -4488,31 +4627,119 @@ async function completePendingMountScope(
   ) {
     return
   }
-  if (catalog.status !== 'available') {
+  const literalModeActive =
+    opts.literalRestore === true &&
+    normalizeSearchMode(searchModeEl.value) === 'literal-paged'
+  const failPendingMount = (reason: string) => {
+    if (opts.literalRestore) {
+      if (literalModeActive) {
+        selectedMount = null
+        setUnresolvedMountScope({
+          mount: pending.mount,
+          pin: pending.pin,
+          query: pending.query,
+          reason,
+          urlState: { ...pending.urlState, mode: 'literal-paged' },
+        })
+        syncMountSelectorUi()
+        resultsEl.replaceChildren(
+          renderLiteralPagedMountBlockBox(pending.query),
+        )
+        return
+      }
+      const fullUrlState: UrlState = {
+        q: pending.query,
+        mode: 'full',
+        ...(pending.pin !== null ? { snapshot: pending.pin } : {}),
+        mount: pending.mount,
+      }
+      recordState(fullUrlState, 'push')
+      viewPinnedSnapshotUnavailable = false
+      restoreNormalStats()
+      searchMode = 'full'
+      searchModeEl.value = 'full'
+      syncSymbolQualifiedContainerInput()
+      searchInput.value = pending.query
+      searchQuery = pending.query
+      searchContainer = ''
+      searchMount = null
+      searchPin = snapshotId
+      searchOffset = 0
+      searchShown = 0
+      searchPending = null
+      showMountScopeUnavailable({
+        q: pending.query,
+        mount: pending.mount,
+        pin: pending.pin,
+        reason,
+        urlState: fullUrlState,
+      })
+      return
+    }
     showMountScopeUnavailable({
       q: pending.query,
       mount: pending.mount,
       pin: pending.pin,
-      reason:
-        catalog.reason ||
-        'snapshot has no mount catalog for this workspace; mount filtering is unavailable',
+      reason,
       urlState: pending.urlState,
     })
+  }
+  if (catalog.status !== 'available') {
+    failPendingMount(
+      catalog.reason ||
+        'snapshot has no mount catalog for this workspace; mount filtering is unavailable',
+    )
     return
   }
   if (!catalog.mounts.some((option) => option.mount === pending.mount)) {
-    showMountScopeUnavailable({
-      q: pending.query,
-      mount: pending.mount,
-      pin: pending.pin,
-      reason: `mount ${JSON.stringify(pending.mount)} is not in the captured workspace mount catalog (or captured selection) for this snapshot`,
-      urlState: pending.urlState,
-    })
+    failPendingMount(
+      `mount ${JSON.stringify(pending.mount)} is not in the captured workspace mount catalog (or captured selection) for this snapshot`,
+    )
     return
   }
   invalidatePendingMountScope()
   selectedMount = pending.mount
   syncMountSelectorUi()
+  if (opts.literalRestore) {
+    if (literalModeActive) {
+      // Literal (paged) never searches with a mount: keep the mount block as
+      // the selected (verified) prompt and send zero literal/search GET until
+      // the user explicitly clears scope or switches to Full.
+      resultsEl.replaceChildren(
+        renderLiteralPagedMountBlockBox(pending.query),
+      )
+      syncMountSelectorUi()
+      return
+    }
+    // User selected Full while the literal URL mount was still verifying:
+    // restore the verified Full scoped search and write the exact Full URL.
+    if (!pending.query) {
+      recordState(
+        {
+          mode: 'full',
+          mount: pending.mount,
+          ...(pending.pin !== null ? { snapshot: pending.pin } : {}),
+        },
+        'push',
+      )
+      searchMode = 'full'
+      searchModeEl.value = 'full'
+      syncSymbolQualifiedContainerInput()
+      searchInput.value = ''
+      searchQuery = ''
+      currentPath = null
+      clearXref()
+      clearSpanDecorations()
+      show('welcome')
+      resultsEl.replaceChildren()
+      syncMountSelectorUi()
+      return
+    }
+    await runSearch(pending.query, true, 'full', {
+      restoreSearchFocus: opts.restoreSearchFocus === true,
+    })
+    return
+  }
   if (!pending.query) {
     currentPath = null
     clearXref()
@@ -4540,7 +4767,16 @@ function preservePendingMountScopeOnFullAttempt() {
     // keep the URL/placeholder/input state untouched and issue no request.
     return
   }
-  recordState(pending.urlState, 'push')
+  const literalOrigin = pending.urlState.mode === 'literal-paged'
+  const restoredUrlState: UrlState = literalOrigin
+    ? {
+        q: pending.query,
+        mode: 'full',
+        ...(pending.pin !== null ? { snapshot: pending.pin } : {}),
+        mount: pending.mount,
+      }
+    : pending.urlState
+  recordState(restoredUrlState, 'push')
   viewPinnedSnapshotId = snapshotId || null
   viewPinnedSnapshotUnavailable = false
   restoreNormalStats()
@@ -4559,7 +4795,7 @@ function preservePendingMountScopeOnFullAttempt() {
     mount: pending.mount,
     pin: snapshotId || null,
     query: pending.query,
-    urlState: pending.urlState,
+    urlState: restoredUrlState,
     navigationEpoch: viewEpoch,
   })
   showPendingMountScopePlaceholder()
@@ -4573,6 +4809,36 @@ function preservePendingMountScopeOnFullAttempt() {
 function preserveUnresolvedMountScopeOnFullAttempt() {
   const unresolved = unresolvedMountScope
   if (!unresolved) return
+  if (unresolved.urlState.mode === 'literal-paged') {
+    const fullUrlState: UrlState = {
+      q: unresolved.query,
+      mode: 'full',
+      ...(unresolved.pin !== null ? { snapshot: unresolved.pin } : {}),
+      mount: unresolved.mount,
+    }
+    recordState(fullUrlState, 'push')
+    viewPinnedSnapshotUnavailable = false
+    restoreNormalStats()
+    searchMode = 'full'
+    searchModeEl.value = 'full'
+    syncSymbolQualifiedContainerInput()
+    searchInput.value = unresolved.query
+    searchQuery = unresolved.query
+    searchContainer = ''
+    searchMount = null
+    searchPin = snapshotId
+    searchOffset = 0
+    searchShown = 0
+    searchPending = null
+    showMountScopeUnavailable({
+      q: unresolved.query,
+      mount: unresolved.mount,
+      pin: unresolved.pin,
+      reason: unresolved.reason,
+      urlState: fullUrlState,
+    })
+    return
+  }
   const promptAlreadyVisible =
     !resultsEl.hidden &&
     resultsEl.querySelector('.search-mount-unavailable, .search-mount-error') !==
@@ -25156,6 +25422,83 @@ async function loadTree(container: HTMLElement, _path = '') {
 // Init
 // ---------------------------------------------------------------------------
 
+async function restoreLiteralPagedUrlState(
+  state: UrlState,
+  q: string,
+  navigationEpoch: number,
+  opts: { restoreSearchFocus?: boolean } = {},
+): Promise<boolean> {
+  if (!literalPagedCapability) {
+    showLiteralPagedModeUnavailable(q, { bumpEpoch: false })
+    return true
+  }
+  const rawSnapshot = state.snapshot
+  if (!rawSnapshot) {
+    const reason: 'missing' | 'empty' =
+      state.snapshotPresent === true || typeof state.snapshot === 'string'
+        ? 'empty'
+        : 'missing'
+    if (state.mount !== undefined) {
+      selectedMount = null
+      setUnresolvedMountScope({
+        mount: state.mount,
+        pin: null,
+        query: q,
+        reason:
+          reason === 'empty'
+            ? 'Literal (paged) URL has an empty snapshot_id pin'
+            : 'Literal (paged) URL is missing the explicit snapshot_id pin',
+        urlState: { ...state, mode: 'literal-paged' },
+      })
+      syncMountSelectorUi()
+    }
+    const prompt = setLiteralPagedUrlPinPrompt({
+      query: q,
+      reason,
+      urlState: { ...state, mode: 'literal-paged' },
+      mountPresent: state.mount !== undefined,
+    })
+    showLiteralPagedPinRequiredPrompt(prompt, { bumpEpoch: false })
+    return true
+  }
+  // A non-empty explicit pin was already checked against snapshotId by the
+  // pinned-snapshot mismatch gate before this handler runs.
+  if (state.mount !== undefined) {
+    prepareLiteralPagedBlockedState(q, { bumpEpoch: false })
+    selectedMount = null
+    invalidateUnresolvedMountScope()
+    invalidatePendingMountScope()
+    syncMountSelectorUi()
+    if (state.mount === '') {
+      setUnresolvedMountScope({
+        mount: '',
+        pin: rawSnapshot,
+        query: q,
+        reason: 'mount selector is empty',
+        urlState: { ...state, mode: 'literal-paged' },
+      })
+      resultsEl.replaceChildren(renderLiteralPagedMountBlockBox(q))
+      syncMountSelectorUi()
+      return true
+    }
+    const pending = setPendingMountScope({
+      mount: state.mount,
+      pin: rawSnapshot,
+      query: q,
+      urlState: { ...state, mode: 'literal-paged' },
+      navigationEpoch,
+    })
+    resultsEl.replaceChildren(renderLiteralPagedMountBlockBox(q))
+    syncMountSelectorUi()
+    await completePendingMountScope(pending, {
+      literalRestore: true,
+      restoreSearchFocus: opts.restoreSearchFocus === true,
+    })
+    return true
+  }
+  return false
+}
+
 async function applyUrlState(
   state = readUrlState(),
   opts: { restoreSearchFocus?: boolean } = {},
@@ -25174,6 +25517,7 @@ async function applyUrlState(
   ++detailEpoch
   searchPending = null
   const navigationEpoch = viewEpoch
+  invalidateLiteralPagedUrlPinPrompt()
   invalidatePathPrefixSearch()
   invalidateLiteralPagedSearch()
   invalidateSymbolPrefixLocation()
@@ -25381,6 +25725,16 @@ async function applyUrlState(
   viewPinnedSnapshotId = state.snapshot ?? null
   viewPinnedSnapshotUnavailable = false
   restoreNormalStats()
+  if (
+    mode === 'literal-paged' &&
+    !state.path &&
+    state.dir === undefined &&
+    (q || state.mount !== undefined)
+  ) {
+    if (await restoreLiteralPagedUrlState(state, q, navigationEpoch, opts)) {
+      return
+    }
+  }
   if (state.path) {
     const line0 = state.line !== undefined ? state.line - 1 : undefined
     const char0 = state.char !== undefined ? state.char - 1 : undefined
@@ -26023,7 +26377,8 @@ async function bootstrap() {
     initial.path ||
     initial.dir !== undefined ||
     (initialMode === 'full' && initial.mount !== undefined) ||
-    (initialMode === 'basename' && initial.mount !== undefined)
+    (initialMode === 'basename' && initial.mount !== undefined) ||
+    (initialMode === 'literal-paged' && initial.mount !== undefined)
   ) {
     // Scoped Full/Exact-filename URLs enter synchronous validation/pending
     // completion even when q is empty; never clear the URL meanwhile.

@@ -48,6 +48,15 @@ CLI/MCP/context、retained router、mount selector、旧 Full/其他模式或
   URL 仅记录 `mode=literal-paged`、`q` 与显式 `snapshot_id`。刷新/在应用内
   Back/Forward/打开结果再 Back 时，以同一显式 pin/query 重新发首屏（无 cursor），
   不切 CURRENT、不改旧模式/scope。
+- **URL/历史恢复必须带显式 pin**：仅在 `mode=literal-paged` 的 URL/历史恢复
+  路径，缺失 `snapshot_id` 或显式空 `snapshot_id=` 不会自动绑定 loaded/
+  CURRENT；显示 `.literal-paged-pin-required`（`role=alert`，
+  `data-pin-reason=missing|empty`）且零 literal/旧 search GET；Enter/刷新/
+  Back/Forward 均保持该提示。提供唯一显式动作 `.literal-paged-use-loaded-pin`
+  （用户主动选择 loaded snapshot），点击后才写入 exact `snapshot_id` 并发一次
+  首屏（若 URL 还带 mount，则先写入 pin 并保持 mount 阻断，仍零 literal GET）。
+  旧 pin 对照仍走既有 pinned-unavailable 零请求；从正常欢迎页手动选择
+  Literal (paged) 新建查询的合法捕获 loaded pin 行为不受影响，旧模式也不变。
 - 同请求重放合法：显式失败后手动重试同一 cursor 或合法同请求返回同一已前进
   `next_cursor` 均可接受；但响应 `next_cursor` 与本次输入 cursor 原始字节相同
   （未前进回显）或等于更早已成功消费的输入 cursor（循环）时 fail-closed
@@ -63,6 +72,14 @@ literal/旧 search GET，显示 `.literal-paged-mount-block`（`role=alert`，�
 （切回 Full 仍按原验证/提示恢复），不静默扩大/缩小搜索、不把无 scope 结果冒充
 scoped。唯一继续动作是显式 `.literal-paged-mount-clear`（"Clear Full mount
 scope and search full snapshot"），点击后才清除 scope 并发一次全快照首屏。
+**Literal URL 恢复携带 `mount`（合法/未知/空值 `mount=`）也在发任何 search GET
+前建立同一 pending/unresolved Full scope 生命周期**：fresh load/刷新/Back/
+Forward 先显示 mount block 且零 literal/旧 search GET；pending 验证成功后保持
+verified scope block，未知/空/不可用 catalog 转为 unresolved block；显式 Clear
+后才发同一 pin/q 单次首屏。切回 Full 时，已验证 mount 恢复 scoped Full 搜索（含
+`scope_evidence=1`），pending 在验证完成后恢复 scoped Full（或验证失败转 Full
+unresolved 提示），unresolved/空值转 Full unresolved 提示并保留未清除 scope；
+不会把 URL mount 直接当成已授权 `selectedMount`，也不改变其他模式。
 
 ## 响应校验与状态语义
 
@@ -126,7 +143,7 @@ UI 使用有界页替换（只保留当前页最多 `limit<=200` 条命中 DOM�
 
 ## 测试与复现
 
-- `web/tests/web-literal-paged.spec.ts`（15 tests，hermetic）：纯 validator
+- `web/tests/web-literal-paged.spec.ts`（19 tests，hermetic）：纯 validator
   正反闭集/坐标/顺序/高亮/outcome/cursor/work 矩阵；capability 解析与旧服务/
   错误响应 unavailable 零 GET；显式 `mode=literal-paged` 与 `mode=literal`
   别名不回落 Full；raw q/limit once-encode、pin/URL/行点击与旧 Full 回归；
@@ -135,8 +152,12 @@ UI 使用有界页替换（只保留当前页最多 `limit<=200` 条命中 DOM�
   pending mount 零 GET 与显式清除；本地 limit 非法/pinned old unavailable
   零 GET；stale 首屏/续页与 q/limit/mode 编辑；旧/畸形/legacy shape/wrong pin
   错误保留旧页或显式错误零 fallback；键盘 Arrow/Enter 打开固定行与旧 Full
-  offset 分页。
-- `web/tests/web-literal-paged-real.e2e.ts`（4 tests，真实匿名 Git A/B +
+  offset 分页；Literal URL 恢复带 verified/unknown/empty mount 零 search GET、
+  refresh/Back/Full 恢复 scope、pending 切 Full 恢复 scoped Full、显式 Clear
+  单次首屏；missing/empty `snapshot_id` 明确 pin prompt、Enter/刷新/Back/
+  Forward 不可绕过、显式 loaded 动作一次 GET、old pin 零 GET、missing pin+
+  mount 保留 mount 阻断。
+- `web/tests/web-literal-paged-real.e2e.ts`（5 tests，真实匿名 Git A/B +
   actual TCP `xref serve` + Chromium，raw `git show` blob oracle）：
   - 单文件 1,250 命中（`dense_needle`）limit=200 连续手工键盘遍历 7 页，
     每页 14 字段/命中逐字段与 raw blob oracle 对拍（含 byte offset/col/UTF-16
@@ -152,6 +173,12 @@ UI 使用有界页替换（只保留当前页最多 `limit<=200` 条命中 DOM�
   - 真实单仓 unresolved mount 阻止零 literal GET、显式清除后一次真实 GET；
     受控去掉 capability 的旧服务语义显示 unavailable 且零 literal/legacy
     GET，旧 Full 仍可用。
+  - 真实匿名 Git 多 mount 固定快照 + 真实 TCP/Chromium：缺 `snapshot_id`
+    Literal URL 显式 pin prompt 零 GET、Enter/刷新不可绕过、显式 loaded 动作
+    写入 exact pin 并一次 GET、Back/Forward 保持零绕过；带 verified mount 的
+    Literal URL fresh/刷新/Back 零 literal/legacy search GET、切回 Full 恢复
+    真实 scoped Full（`mount=m1&scope_evidence=1`）、显式 Clear 后一次真实
+    unscoped literal GET。
 - 不同部署 base：hermetic 用 `/openxref/` 构建（断言请求实际路径
   `/openxref/api/v1/search/literal`），`npm run test:build-base` 覆盖 `/`、
   `/openxref/` 与 `/openxref/xnu/`；real e2e 用 root `/` 构建。

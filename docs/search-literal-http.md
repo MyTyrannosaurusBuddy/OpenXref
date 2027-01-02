@@ -343,7 +343,12 @@ search GET，无 fallback。首屏一次 GET（仅 `snapshot_id,q,limit` 其中 
 1..200），仅显式手动 Next page 原样带服务端 opaque `next_cursor` 一次；无
 自动续页/重试/换 pin/offset 回退，cursor 不进 URL/history/DOM。selected/
 pending/unresolved Full mount 意图阻止并零 GET，须显式清除/取消后才全快照
-检索。200 响应由纯 `web/src/literalPagedSearch.ts` fail-closed 校验闭集 14/9/
+检索；Literal URL 恢复携带 `mount`（含空值）也在发请求前建立 pending/
+unresolved scope 并先显示 mount block，切回 Full 仍恢复未清除 scope；URL/
+历史恢复缺少或空 `snapshot_id` 显示显式 pin prompt 且零请求，Enter/刷新/
+Back/Forward 不可自动绑定 loaded/CURRENT，只有用户显式选择 loaded snapshot
+后才写入 exact pin 并发一次首屏（手动从正常欢迎页新建查询不受影响）。200
+响应由纯 `web/src/literalPagedSearch.ts` fail-closed 校验闭集 14/9/
 8/23 字段、pin/limit/continuation、cursor 形状/前进/输入回显/循环、命中顺序/
 范围/UTF-16 highlight、固定 coordinates、global_no_match/空续页尾/budget
 partial/zero-hit、固定 work/budget；有界页替换只保留当前页，Q 输入/limit/
