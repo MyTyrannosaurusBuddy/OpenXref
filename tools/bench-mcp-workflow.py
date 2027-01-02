@@ -719,6 +719,7 @@ class McpClient:
             "openxref_context",
             "openxref_search",
             "openxref_search_ast",
+            "openxref_search_literal",
             "openxref_symbols_qualified",
             "openxref_symbols_location",
             "openxref_symbols_prefix",
