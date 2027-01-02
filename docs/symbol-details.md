@@ -269,7 +269,7 @@ Searcher pin 调用、`SymbolDetails` 完整字段序列化与 typed error 映�
 - **HEAD/capabilities/范围**：显式 HEAD 405 `Allow: GET` 空 body 零 query
   提取/DB 工作/副作用，其他非 GET 405。capabilities 仅增加
   `/api/v1/symbols/details` endpoint（#286 仅新增 endpoint 无新 feature/limit；
-  当前默认 36/34/76，可选 mount 路由同时启用最多 39/37/76），不暴露 roots/mappings。不扩展
+  当前默认 37/35/76，可选 mount 路由同时启用最多 40/38/76），不暴露 roots/mappings。不扩展
   retained/activation、不自动切换代、不读工作树/CURRENT，无 CLI/Web/MCP/
   context（#307 后新增 HTTP POST /api/v1/context `symbol_details` item，#308
   后在既有 MCP `openxref_context` 增加第八分支薄映射，见文末；Web 不变）、

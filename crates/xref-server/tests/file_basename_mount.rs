@@ -1656,8 +1656,8 @@ async fn default_http_mount_basename_real_git_ab_oracle_work_and_errors() {
     assert_eq!(basename_prefix["prefix"], "shared");
     let (status, _headers, caps, _raw) = http_json(port_b, "GET", "/api/v1/capabilities").await;
     assert_eq!(status, 200, "{caps}");
-    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 36);
-    assert_eq!(caps["features"].as_object().unwrap().len(), 34);
+    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 37);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 35);
     assert_eq!(caps["limits"].as_object().unwrap().len(), 76);
     assert_eq!(caps["features"]["file_basename_top_k"], true);
     assert!(caps["features"].get("file_basename_mount_top_k").is_none());

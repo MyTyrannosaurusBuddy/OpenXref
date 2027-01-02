@@ -17,7 +17,7 @@ use xref_server::{DirectoryHistoryPagesOptions, FileHistoryPagesOptions};
 
 const TARGET: &str = "src/a.c";
 
-const EXPECTED_ENDPOINTS: [&str; 36] = [
+const EXPECTED_ENDPOINTS: [&str; 37] = [
     "/api/v1/capabilities",
     "/api/v1/health",
     "/api/v1/stats",
@@ -41,6 +41,7 @@ const EXPECTED_ENDPOINTS: [&str; 36] = [
     "/api/v1/context",
     "/api/v1/symbols",
     "/api/v1/symbols/name-prefix",
+    "/api/v1/symbols/name-prefix/pages",
     "/api/v1/symbols/location",
     "/api/v1/symbols/details",
     "/api/v1/symbols/relationship-neighborhood",
@@ -464,6 +465,50 @@ async fn capabilities_default_fixed_generation_tcp_contract_build_query_head_and
         .as_str()
         .unwrap()
         .contains("retained"));
+    assert_eq!(caps["features"]["symbol_name_prefix_pages"], true);
+    assert_eq!(caps["symbol_name_prefix_pages"]["enabled"], true);
+    assert_eq!(
+        caps["symbol_name_prefix_pages"]["endpoint"],
+        "/api/v1/symbols/name-prefix/pages"
+    );
+    assert_eq!(
+        caps["symbol_name_prefix_pages"]["retained_router_supported"],
+        false
+    );
+    assert_eq!(caps["symbol_name_prefix_pages"]["limit_default"], 20);
+    assert_eq!(caps["symbol_name_prefix_pages"]["limit_max"], 100);
+    assert_eq!(caps["symbol_name_prefix_pages"]["prefix_max_bytes"], 4096);
+    assert_eq!(caps["symbol_name_prefix_pages"]["cursor_max_bytes"], 4096);
+    assert_eq!(caps["symbol_name_prefix_pages"]["cursor_version"], 1);
+    assert_eq!(
+        caps["symbol_name_prefix_pages"]["response_bytes_max"],
+        2_097_152
+    );
+    assert_eq!(
+        caps["symbol_name_prefix_pages"]["outcomes"],
+        json!(["exhausted", "truncated"])
+    );
+    assert_eq!(
+        caps["symbol_name_prefix_pages"]["cursor_binding"],
+        json!([
+            "snapshot_id",
+            "prefix",
+            "sort_order",
+            "last_key",
+            "cursor_version"
+        ])
+    );
+    assert_eq!(
+        caps["symbol_name_prefix_pages"]["work_fields"]
+            .as_array()
+            .unwrap()
+            .len(),
+        16
+    );
+    assert_eq!(
+        caps["symbol_name_prefix_pages"]["candidate_rows_max_formula"],
+        "limit+1"
+    );
     assert_eq!(caps["symbol_name_substring"]["enabled"], false);
     assert_eq!(caps["symbol_name_qualified"]["enabled"], false);
     assert_eq!(caps["tree_descendant"]["enabled"], false);

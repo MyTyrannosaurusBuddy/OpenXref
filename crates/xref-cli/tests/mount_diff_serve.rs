@@ -1025,8 +1025,8 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
         caps["mount_file_diff_pair"],
         json!({"old_snapshot_id": fx.gen_a, "new_snapshot_id": fx.gen_b})
     );
-    assert_eq!(caps["features"].as_object().unwrap().len(), 35);
-    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 37);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 36);
+    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 38);
     assert_eq!(caps["limits"].as_object().unwrap().len(), 76);
     assert!(caps["endpoints"]
         .as_array()
@@ -1384,8 +1384,8 @@ fn cli_serve_mount_diff_real_tcp_oracle_a_a_and_fail_before_index() {
     assert_eq!(combo_caps["features"]["mount_file_diff"], true);
     assert_eq!(combo_caps["features"]["mount_file_history"], true);
     assert_eq!(combo_caps["features"]["mount_file_blame"], true);
-    assert_eq!(combo_caps["endpoints"].as_array().unwrap().len(), 39);
-    assert_eq!(combo_caps["features"].as_object().unwrap().len(), 37);
+    assert_eq!(combo_caps["endpoints"].as_array().unwrap().len(), 40);
+    assert_eq!(combo_caps["features"].as_object().unwrap().len(), 38);
     assert_eq!(combo_caps["limits"].as_object().unwrap().len(), 76);
     let (status, _, body) = get_json(
         combo_port,

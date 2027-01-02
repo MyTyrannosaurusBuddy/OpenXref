@@ -208,9 +208,9 @@ admission `503 busy` 外 `retryable=false`）：
 
 ## Capabilities 与契约文件
 
-- `GET /api/v1/capabilities` 默认固定 inventory 由 35/33/76 升为
-  **36 endpoints / 34 features / 76 limits**（3 条可选 mount 路由全注册时最多
-  **39/37/76**）：`endpoints` 增加 `/api/v1/search/literal`；固定 features 增加
+- `GET /api/v1/capabilities` #315 曾将默认固定 inventory 升为 36/34/76；当前
+  #319 后为 **37 endpoints / 35 features / 76 limits**（3 条可选 mount 路由全注册时最多
+  **40/38/76**）：#315 的 `endpoints` 增加 `/api/v1/search/literal`；固定 features 增加
   `literal_fulltext_cursor=true`；新增始终存在的闭集 detail 对象
   `literal_fulltext_cursor` 公开 endpoint、`http_only_opt_in=true`、
   `retained_router_supported=false`、limit/literal/cursor/response 上限、固定

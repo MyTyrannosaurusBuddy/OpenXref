@@ -929,14 +929,14 @@ async fn relationship_neighborhood_http_real_git_scip_two_origins_ab_oracle_and_
     ];
     let forbidden_refs: Vec<&str> = forbidden_paths.iter().map(String::as_str).collect();
 
-    // Capabilities: default inventory now 36 endpoints / 34 features / 76 limits.
+    // Capabilities: default inventory now 37 endpoints / 35 features / 76 limits.
     let (status, _, caps) = get_json(server.port, "/api/v1/capabilities");
     assert_eq!(status, 200, "{caps}");
     assert_eq!(caps["snapshot_id"], pin_b.as_str());
     assert_eq!(caps["features"]["relationship_neighborhood"], true);
     assert_eq!(caps["features"]["relationships"], true);
-    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 36);
-    assert_eq!(caps["features"].as_object().unwrap().len(), 34);
+    assert_eq!(caps["endpoints"].as_array().unwrap().len(), 37);
+    assert_eq!(caps["features"].as_object().unwrap().len(), 35);
     assert_eq!(caps["limits"].as_object().unwrap().len(), 76);
     assert!(caps["endpoints"]
         .as_array()

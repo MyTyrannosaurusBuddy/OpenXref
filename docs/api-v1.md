@@ -562,6 +562,16 @@ CPU 重复访问计数）与 `limitation`。既有字段保持不变。详见 §
 `outcomes=["exhausted","has_more","budget_exhausted"]`、五项 `cursor_binding` 与
 `limitation`）；`limits` 76 项不新增 key（预算只在该 detail 中公开，请求参数
 不能放宽），不宣称 retained/CLI/MCP/context/Web 支持。详见 §8.15。
+固定快照符号名前缀可恢复续页 #319 的 `/api/v1/symbols/name-prefix/pages` 也列入
+`endpoints`，固定 `features.symbol_name_prefix_pages=true`，新增顶层闭集 detail
+对象 `symbol_name_prefix_pages`（`enabled`、`endpoint`、`http_only_opt_in=true`、
+`retained_router_supported=false`、`limit_default=20`、`limit_max=100`、
+`prefix_max_bytes=4096`、`cursor_max_bytes=4096`、`cursor_version=1`、
+`response_bytes_max=2097152`、`outcomes=["exhausted","truncated"]`、五项
+`cursor_binding`、16 项 `work_fields`、`candidate_rows_max_formula="limit+1"` 与
+`limitation`）；`limits` 仍 76 项不新增 key，旧 `/api/v1/symbols/name-prefix`
+Top-K 五字段响应与 #228 caps 逐字保留，不宣称 retained/CLI/MCP/context/Web
+支持。详见 §8.16。
 固定快照单目录历史 #93 的 `/api/v1/directory/history` 也列入 `endpoints`，
 独立 `features.directory_history=true`，`limits` 增加
 `directory_history_commit_scan_default=256`、
@@ -607,19 +617,22 @@ capabilities 报告生效值）。详见 §4.7。
 `true`/`false`/`unknown`，`commit=unknown` 时必须 `dirty=unknown`，已知 commit
 无法判定 dirty 时仍可 `unknown`，拒绝 CR/LF；顶层 `index_format` 与
 `/api/v1/workspace.runtime_build`、`/api/v1/stats.build` 同值）、`endpoints`
-（固定 36 项唯一列表，含 `/api/v1/search/literal` 与 #286/#293 路由；列入不等于启用）、
+（固定 37 项唯一列表，含 `/api/v1/search/literal`、`/api/v1/symbols/name-prefix/pages` 与 #286/#293 路由；列入不等于启用）、
 `limits`（76 项，mount/symbol/literal 路由不新增顶层 limit key：61 项编译期固定
 `const` + 15 项运行时效值，schema 强制静态 clamp 范围：`search_execution_deadline_ms`
 `0..u64::MAX`；两组分页历史各自 `page_size_default`/`page_size_max` `1..=100`、
 `commit_scan_limit` `1..=256`、`output_bytes_limit` `1..=262144`、
 `max_active_sessions`/`idle_timeout_ms`/`max_lifetime_ms` `>=1`（上界
 `u64::MAX`，不把默认写死）；`page_size_default <= page_size_max` 由独立
-semantic checker 校验）、`features`（34 项：27 项固定 `true` + 7 项编译期/
-显式 opt-in 动态布尔，含 `relationship_neighborhood=true` 与
-`literal_fulltext_cursor=true`）、`symbol_name_substring`、`file_literal_find`、
-`refs_exact_path`、`symbol_name_qualified`、`tree_descendant`、
-`literal_fulltext_cursor`（闭集固定预算/limits/cursor-binding 说明，永不宣称
-retained/CLI/MCP/context/Web）、`languages`
+semantic checker 校验）、`features`（35 项：28 项固定 `true` + 7 项编译期/
+显式 opt-in 动态布尔，含 `relationship_neighborhood=true`、
+`literal_fulltext_cursor=true` 与 `symbol_name_prefix_pages=true`）、
+`symbol_name_substring`、`file_literal_find`、`refs_exact_path`、
+`symbol_name_qualified`、`tree_descendant`、`literal_fulltext_cursor`（闭集固定
+预算/limits/cursor-binding 说明，永不宣称 retained/CLI/MCP/context/Web）、
+`symbol_name_prefix_pages`（闭集固定 page/prefix/cursor/response limits、outcomes、
+cursor_binding、16 项 work_fields、candidate_rows_max_formula、limitation，
+retained_router_supported=false）、`languages`
 （固定 18 行 L0/L1/L2 能力矩阵），以及仅当 `features.file_diff=true` 时存在的
 `file_diff_pair`（`{old_snapshot_id,new_snapshot_id}`，独立 semantic checker
 强制 `new_snapshot_id == snapshot_id`）。`features.{symbol_name_substring_top_k,
@@ -3266,17 +3279,17 @@ mapping 与 root mismatch；`409 snapshot_revision_unavailable`、
 
 **默认回归与发现（#279）**：默认 `GET /api/v1/file/history` 15 字段 shape、
 status/pin/query/预算行为不变；默认/retained/无 opt-in 的
-`/api/v1/capabilities` 仍为 36 个既有点、34 feature 与 76 limit，不含
+`/api/v1/capabilities` 仍为 37 个既有点、35 feature 与 76 limit，不含
 `/api/v1/file/mount-history` 端点或 `mount_file_history` feature（不假装可用）。
 当且仅当显式 opt-in 路由实际注册时（嵌入方 opt-in 构造或 CLI
 `--mount-history-root` 非空映射），capabilities 仅新增
 `features.mount_file_history=true` 与 `endpoints[]` 中的
-`/api/v1/file/mount-history`（37 端点 / 35 feature，76 limit 不变，不新增
+`/api/v1/file/mount-history`（38 端点 / 36 feature，76 limit 不变，不新增
 detail 对象/limit），两者由 schema 与独立 validator 强制成对；绝不暴露配置的
 绝对 root、授权 mapping 或 repo object storage，默认 CLI serve 仍不启用本
 路由。独立的 `mount_file_blame`（#283/#285）仅在其自身 embedding 构造器或
 `--mount-blame-root` 非空映射实际注册时增加对应 feature/endpoint；与
-`mount_file_history` 互不混用，两者同时启用为 38 端点 / 36 feature，limit
+`mount_file_history` 互不混用，两者同时启用为 39 端点 / 37 feature，limit
 仍 76。普通 `file_history`/`file_history_pages` 字段语义和路由与
 `mount_file_history` 明确独立。契约：
 `docs/api/schemas/capabilities-response.schema.json`（闭合 schema + 可选
@@ -3337,8 +3350,8 @@ unknown provenance 等全部负控在必要条件校验失败时**零 Git 子进
 同名两 mount 正控成功且 trace 恰有两次 `rev-list`、无 status/checkout/fetch/
 remote helper/live HEAD 查询。`crates/xref-cli/tests/mount_history_serve.rs`
 （#266）真实 `xref serve` process + public temp Git + 真实 TCP：无 mapping 默认
-404/static HTML fallback、默认 capabilities 36/34/76 不变、显式 mapping 时
-capabilities 仅新增 feature/endpoint（37/35，limit 76 不变且无 root 泄漏）、既有 single-root
+404/static HTML fallback、默认 capabilities 37/35/76 不变、显式 mapping 时
+capabilities 仅新增 feature/endpoint（38/36，limit 76 不变且无 root 泄漏）、既有 single-root
 #70 与 `--file-history-pages --directory-history-pages` 组合；重复/空/非法
 mapping、相对 root、缺 `=`、非 loopback 在 pool 前启动失败（有界退出），
 合法平台 Windows drive/UNC 与 POSIX 绝对根、含空格/Unicode/`=` 的 root 与
@@ -3423,10 +3436,10 @@ authorized_mount_history_roots, authorized_mount_blame_roots)`。构造函数/CL
 fallback（200 HTML，绝非 mount-blame JSON）。Capabilities 仅在真实注册本
 路由时新增 `features.mount_file_blame=true` 与
 `endpoints[]` 中的 `/api/v1/file/mount-blame`；默认/retained/无 opt-in 保持
-36 endpoints / 34 features / 76 limits，仅 history opt-in 只增加
-`mount_file_history` 与该端点（36→37 endpoints / 34→35 features），本路由单独启用
-同理但 feature/端点为 `mount_file_blame`/mount-blame（36→37/34→35），两者同时
-显式启用为 38 endpoints / 36 features / 76 limits；每个 feature/endpoint 对由 schema/validator 独立
+37 endpoints / 35 features / 76 limits，仅 history opt-in 只增加
+`mount_file_history` 与该端点（37→38 endpoints / 35→36 features），本路由单独启用
+同理但 feature/端点为 `mount_file_blame`/mount-blame（37→38/35→36），两者同时
+显式启用为 39 endpoints / 37 features / 76 limits；每个 feature/endpoint 对由 schema/validator 独立
 双向耦合，绝不暴露 root、授权 mapping、project 列表、object storage、host
 path 或 Git stderr。capabilities 的 `limits` 不新增 blame/mount-blame 限制
 （既有 `blame_max_lines=200`、`blame_max_output_bytes=262144`、
@@ -3590,8 +3603,8 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
   mount-history/blame、paged/symbol/tree/h2c/static/CORS 等旗标保持语义并可共存；
   单仓 `--file-diff-old-snapshot` 与 mount-diff 不支持同进程组合，启动前非零拒绝
   并指明两个 flag；A=A 复用实际同一 serving pool Arc，不同代独立 required reader lease。
-- **capabilities**：默认仍 36 endpoints / 34 features / 76 limits；仅注册时增加
-  `/api/v1/file/mount-diff`、`features.mount_file_diff=true`（37/35/76）与闭集
+- **capabilities**：默认仍 37 endpoints / 35 features / 76 limits；仅注册时增加
+  `/api/v1/file/mount-diff`、`features.mount_file_diff=true`（38/36/76）与闭集
   `mount_file_diff_pair{old_snapshot_id,new_snapshot_id}`（new 必须等于顶层
   `snapshot_id`，A=A 允许），不暴露 roots/mappings/limits。与现有
   `file_diff_pair`/mount-history/mount-blame 独立。
@@ -3677,8 +3690,8 @@ serving Searcher（不再二次 checkout，容量 1 的同一 pool A=A 连续请
 - **capabilities**：默认增加该 endpoint、`features.relationship_neighborhood=true`
   与 5 个编译期 limits（`relationship_neighborhood_depth_default=1`、
   `depth_max=2`、`nodes_max=64`、`edges_max=100`、
-  `output_bytes_max=262144`）；默认 capabilities 为 36 endpoints / 34 features /
-  76 limits，可选 mount 路由各自独立增加 endpoint+feature（最多 39/37/76）。
+  `output_bytes_max=262144`）；默认 capabilities 为 37 endpoints / 35 features /
+  76 limits，可选 mount 路由各自独立增加 endpoint+feature（最多 40/38/76）。
 - **测试**：`crates/xref-server/tests/relationship_neighborhood.rs`（真实临时 Git
   + SCIP importer 两 origins A/B、Unicode/空格/+/%2B、外部 placeholder、long raw、
   diamond/cycle/self-loop/parallel flags、incoming/outgoing、depth1 与 #63
@@ -5497,7 +5510,7 @@ Unicode 归一化，也不新增全表扫描、重排、SQL 元数据读取或�
   retained 仍只选择驻留固定 generation（错误 pin 409 `snapshot_mismatch` 在
   admission 前拒绝，不冷加载/不回落 default/不读 `CURRENT`）。未启用/旧服务
   不新增 capability 位：`features.file_basename_top_k=true`、
-  `basename_limit_default/max`、默认 36 endpoints / 34 features / 76 limits
+  `basename_limit_default/max`、默认 37 endpoints / 35 features / 76 limits
   保持不变；旧 server 不支持 `mount` 时仍按严格白名单拒绝，客户端应按该能力/
   接口契约使用，不假定旧进程支持。
 
@@ -5540,7 +5553,7 @@ Unicode 归一化，也不新增全表扫描、重排、SQL 元数据读取或�
 **Capabilities**：`endpoints` 包含 `/api/v1/files/basename`，
 `features.file_basename_top_k=true`，`limits.basename_limit_default=20`、
 `limits.basename_limit_max=100`；#300 不新增 capability feature/limit key，
-默认 36 endpoints / 34 features / 76 limits 不变，旧 HTTP 能力保持诚实。
+默认 37 endpoints / 35 features / 76 limits 不变，旧 HTTP 能力保持诚实。
 
 **Web 显式「精确文件名」模式（#88，`web/src/main.ts` / `style.css` / `index.html`）**：
 仅在 `capabilities.features.file_basename_top_k === true` 时启用并显示下拉选项；
@@ -5797,8 +5810,8 @@ FileBasenameContractHttpSchemaTest -v`。
 `GET /api/v1/files/basename` 200 为上述两 schema 的 `oneOf`，参数新增可选
 `mount`（`type:string,minLength:1`），404 `not_found` 与 409
 `snapshot_mismatch/mount_search_catalog_unavailable/mount_search_catalog_unsupported`
-沿 #273 固定安全 envelope；不新增 capability feature/limit key（仍 36 endpoints/
-34 features/76 limits）。`tools/test_api_v1_schema.py` 的
+沿 #273 固定安全 envelope；不新增 capability feature/limit key（仍 37 endpoints/
+35 features/76 limits）。`tools/test_api_v1_schema.py` 的
 `check_file_basename_mount_data_semantics` 独立验证 mount 路径/UTF-8 字节/
 字面回显/owner、闭集 7/8 字段、`candidate_entries_accessed` 恰 K+1/len 关系、
 独立 binary-search `selector_validation_probes` oracle 与可选 catalog/selection
@@ -6462,8 +6475,8 @@ admission/worker 语义。
 + 空 body，零 query 解析/DB 查询/副作用；其他非 GET 方法 405。
 `/api/v1/capabilities` 仅新增 `endpoints[]` 中的
 `/api/v1/symbols/details`，不新增 feature key/limit，也不改已有项语义；
-默认 36 endpoints / 34 features / 76 limits（#283/#285 可选 mount 路由同时
-启用时最多 38/36/76；再加 optional mount-diff 为 39/37/76），绝不暴露 roots/mappings/路径。范围仅 HTTP/default
+默认 37 endpoints / 35 features / 76 limits（#283/#285 可选 mount 路由同时
+启用时最多 39/37/76；再加 optional mount-diff 为 40/38/76），绝不暴露 roots/mappings/路径。范围仅 HTTP/default
 只读与契约/测试；无 CLI/Web/MCP/context、retained 扩张、导入、index format/
 schema migration、graph/call 推断或部署/授权扩大。
 
@@ -10867,8 +10880,8 @@ cap 与 8 字段响应）、`/api/v1/search/ast`、retained router、CLI/MCP/con
   12,258 全局 62 页、Unicode/CRLF/+%/NFC/NFD/phrase/dirty/A-B pin/刷新导航、
   mount unresolved 零 GET、capability-off unavailable、真实多 mount Literal
   URL 恢复与显式 pin prompt）。
-- **Capabilities/schema 契约**：默认 capabilities 变为 **36 endpoints / 34
-  features / 76 limits**（3 条独立可选 mount 路由全注册时最多 39/37/76）；
+- **Capabilities/schema 契约**：默认 capabilities 变为 **37 endpoints / 35
+  features / 76 limits**（3 条独立可选 mount 路由全注册时最多 40/38/76）；
   `endpoints` 增加 `/api/v1/search/literal`、固定 feature
   `literal_fulltext_cursor=true`、新增顶层闭集 detail
   `literal_fulltext_cursor`（`enabled`、`endpoint`、
@@ -10906,3 +10919,79 @@ cap 与 8 字段响应）、`/api/v1/search/ast`、retained router、CLI/MCP/con
   复现：`cargo test --locked -p xref-server --test search_literal`、
   `cargo test --locked -p xref-server --lib literal_search_`、
   `python -m unittest tools.test_api_v1_schema.SearchLiteralSchemaContractTest -v`。
+
+## 8.16 `GET /api/v1/symbols/name-prefix/pages`（#319 固定快照符号名前缀可恢复续页 HTTP 适配）
+
+独立 opt-in、只读路由，仅挂在 normal loaded-snapshot main router；薄适配已验收
+#318 `Searcher::symbol_name_prefix_page`。不修改旧 `/api/v1/symbols/name-prefix`
+Top-K（#102/#103/#228 五字段响应/schema/caps 逐字保留）、旧 `/api/v1/symbols`
+offset、`/api/v1/symbols/name-substring`、`/api/v1/symbols/name-qualified`、
+retained adapters、CLI/MCP/context/Web 或 `INDEX_FORMAT=22`。详见
+`docs/symbol-name-prefix-pages-http.md` 与 #318 `docs/symbol-name-prefix-pages.md`。
+
+- **方法与 HEAD**：GET 唯一允许方法；专用 HEAD 恒 `405` + `Allow: GET` + 空 body，
+  零 query 提取/pin/limit/prefix/cursor 校验/admission/数据库工作（malformed/
+  未知 query 亦零工作）；其他非 GET 方法 `405` 空 body。仍走共享 `run()`。
+- **严格请求白名单**：仅 `snapshot_id,prefix,limit,cursor`，key/value 各
+  percent/form 解码一次；未知（含 `offset`/`mount`/`page_size`/`budget`）、
+  once decode 后重复 key（含编码变体）、malformed/truncated percent、非法
+  UTF-8 均 admission 前 typed `400 bad_request`。缺失/空 pin `400 bad_request`；
+  任意非空错 pin（含 padded/空白/`CURRENT`/旧代）`409 snapshot_mismatch` 于
+  limit/prefix/cursor 之前，不 trim/不重开/不切 CURRENT/不重试。`limit` 严格
+  ASCII 十进制 `1..=100` 默认 20，never clamped（合法前导零按数值）；`prefix`
+  必填字面 UTF-8 字节前缀，空/NUL/>4096 bytes typed 400，无 trim/大小写折叠/
+  NFC-NFD 归一化，`%/_/*` 普通字符。`cursor` 为 opaque ASCII `spp1` token
+  (<=4096 bytes)；`cursor=` 显式空值与损坏/篡改/非法 key/超长一样 `400
+  invalid_cursor`；版本 `sppN` N!=1 `400 unsupported_cursor_version`；cursor
+  token pin 不等于 loaded 为 `409 snapshot_mismatch`（message 明确为 cursor
+  snapshot pin mismatch，区别于 request pin/加载代不匹配）；不同 prefix 为
+  `409 cursor_prefix_mismatch`。cursor 只作 continuation binding，adapter 原样
+  转发不解析/不重算；无密钥 checksum 只作完整性/binding 验证，不是授权或
+  服务签发证明；200 响应若 `next_cursor` 与输入 cursor 字节相同则 `500
+  internal`。
+- **成功响应闭集**：`docs/api/schemas/symbol-name-prefix-pages-response.schema.json`
+  定义 9 字段：`snapshot_id,prefix,limit,continuation,entries,outcome,
+  next_cursor,global_no_match,work`。`entries[]` 为闭集 6 字段 identity
+  （`symbol_id,name,scheme,kind,lang,container`），严格 `(name UTF-8 bytes,
+  symbol_id)` 升序，同名不同 ID 不合并，不 join/filter location；`symbol_id`
+  是 JSON integer 并保留完整 signed i64 wire 精度 `-2^63..=2^63-1`，不强制
+  正数、不是 IEEE-754 safe-integer-only 契约。`outcome` 仅 `exhausted|
+  truncated`；只有 `truncated` + 恰 `limit` entries + `candidate_rows_accessed
+  == limit+1` 才可携带 `next_cursor`，terminal 必为 null；无 total/exact 声明，
+  不虚构 complete/truncated 字段；adapter 序列化前 fail-closed 校验耦合，
+  不一致 `500 internal`。`global_no_match` 仅首屏（`continuation=false`）空
+  exhausted 为 true；续页空 exhausted tail 为 false。`work` 闭集 16 字段
+  （algorithm/cursor_version/limit/continuation、key lookup/same-name/range
+  probes/rows/VmStep、candidate_rows_accessed/entries_returned/sqlite_vm_steps），
+  强制各行/段/步数关系与 `candidate_rows_accessed <= limit+1`。固定响应字节
+  上限 `2097152` bytes，超限 `413 response_too_large` 脱敏 error envelope
+  （无 entries/work/next_cursor，无部分 200）；storage/序列化/invariant 失败
+  `500 internal` 脱敏（不泄 SQL/路径/环境/库原文）；503 `busy` 沿用共享 admission。
+- **Capabilities/schema 契约**：默认 capabilities 由 #315 的 36/34/76 变为
+  **37 endpoints / 35 features / 76 limits**（三条独立可选 mount 路由全注册时
+  最多 40/38/76）；`endpoints` 增加 `/api/v1/symbols/name-prefix/pages`，固定
+  feature `symbol_name_prefix_pages=true`，新闭集 detail `symbol_name_prefix_pages`
+  （enabled/endpoint/http_only_opt_in=true/retained_router_supported=false/
+  limit_default=20/limit_max=100/prefix_max_bytes=4096/cursor_max_bytes=4096/
+  cursor_version=1/response_bytes_max=2097152/outcomes=["exhausted","truncated"]/
+  cursor_binding 五项/work_fields 16 项/candidate_rows_max_formula="limit+1"/
+  limitation）；顶层 `limits` 仍 76 项不新增 key，旧 #228 caps/response 保留。
+  `openapi-v1.yaml` 增加 GET/HEAD path、参数、200/400/409/413/500/503 与错误码；
+  `error.schema.json` 沿用既有错误码（无新造 code）。
+- **测试与证据**：`crates/xref-server/src/lib.rs` 单测覆盖 typed 错误映射、
+  cursor 回声/internal、200 页耦合 invariant 与 2 MiB 413 脱敏；
+  `crates/xref-server/tests/symbol_name_prefix_pages.rs` 真实匿名 Git A/B +
+  真实匿名 SCIP cpp-dual A/B + 独立 SQLite oracle + #318 library 逐字段/序列化
+  字节 parity + 真实本地 TCP + 严格 query/错误优先级/HEAD/旧路由/no-write；
+  synthetic dense 10k/100k 通过真实 HTTP output cursor 全量遍历（10000→101 页
+  10020 identities；100000→1001 页 100020 identities，limit=100），每页候选
+  <=101，10k/100k 实测首屏 1123 VM steps、纯同名 continuation 恒 1130、bucket
+  末尾跨段 1146，深页不随已访问前缀线性增长；高 i64 ID（>2^53/i64::MAX
+  邻域）后接低 ID 后继 name 跨桶 K/K+1 与 i64::MIN/负/0/2^53+1/i64::MAX
+  JSON 十进制精度均有测试；>5000 长 name 有界 cursor、>2 MiB name 413。
+  `tools/test_api_v1_schema.py` 新增 `check_symbol_name_prefix_pages_data_semantics`
+  独立 semantic checker/负控、`SymbolNamePrefixPagesSchemaContractTest` 与
+  `SymbolNamePrefixPagesHttpSchemaTest`（实际 `xref serve` 进程 + 真实 TCP +
+  真实匿名 Git A/B + 注入 dense 10k/高 i64 低后继/Unicode/长 name/2 MiB 超限行
+  + 独立 SQLite oracle 对拍、旧路由/capabilities/no-write）。不宣称 Android17
+  全树性能或 retained/CLI/MCP/context/Web 支持。

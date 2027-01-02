@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openxref.local/api/v1/symbol-name-prefix-pages-response.schema.json",
+  "title": "OpenXref API v1 fixed-snapshot resumable symbol-name prefix page response",
+  "description": "Closed nine-field response contract for the explicit opt-in normal loaded-snapshot GET /api/v1/symbols/name-prefix/pages route (#319), a thin HTTP adapter over #318 xref-index Searcher::symbol_name_prefix_page. Distinct from legacy GET /api/v1/symbols/name-prefix Top-K (#102/#103/#228 unchanged five-field response), legacy /api/v1/symbols offset pagination, substring and qualified routes; mounted only on the normal loaded-snapshot main router and never added to retained routers, CLI, MCP, context or Web; no schema/index-format change. Request query keys are a strict once-decoded whitelist: snapshot_id (required non-empty exact loaded pin; missing/empty is typed 400 bad_request and any non-empty mismatch, including padded/CURRENT/old pins, is typed 409 snapshot_mismatch without trim or CURRENT fallback), prefix (required literal UTF-8 byte prefix; empty/missing/NUL/>4096 UTF-8 bytes is typed 400 bad_request, no trim/case folding/Unicode normalization, %/_/* are ordinary characters), optional limit (strict ASCII decimal digits 1..=100 default 20, never clamped) and optional cursor (opaque ASCII spp1 continuation token max 4096 bytes; empty/malformed/corrupt/unsupported-version/oversized or invalid-key tokens are typed 400 invalid_cursor/unsupported_cursor_version; cursor pin mismatch is 409 snapshot_mismatch with cursor-specific message distinct from loaded-generation request pin mismatch; cursor prefix mismatch is 409 cursor_prefix_mismatch). Validation order is raw query syntax/once decode -> explicit non-empty snapshot_id -> loaded pin equality (409) -> limit -> prefix -> cursor integrity/binding/key, with no reopen/switch CURRENT/auto-retry. Successful 200 fields: snapshot_id (actual loaded pin), prefix (literal decoded echo), limit (effective 1..=100), continuation (request supplied a cursor), entries (closed six-field identity rows symbol_id/name/scheme/kind/lang/container ordered strictly by name UTF-8 bytes ascending then signed i64 symbol_id ascending; same-name different IDs preserved, orphan/no-location identities included, no location join/filter; symbol_id is a JSON integer preserving full signed i64 wire range -2^63..=2^63-1 without forcing positivity or IEEE-754 safe-integer restriction), outcome (exhausted|truncated), next_cursor (opaque bounded ASCII spp1 token or null; non-null iff outcome=truncated; checksum is unkeyed integrity/binding validation only, never authorization or service-issuance proof; adapter never parses/recomputes it), global_no_match (true ONLY for first-page continuation=false empty exhausted; an empty continuation exhausted tail has global_no_match=false and only proves no remaining identities after the cursor key; outcome=truncated never matches), and closed sixteen-field work counters. No total/exact count is returned or implied; completed/truncated flags are not fabricated beyond the explicit outcome and strict derived global_no_match/next_cursor coupling. Response serialization cap is fixed at 2097152 bytes: an oversized successful page returns typed 413 response_too_large sanitized error envelope (error/code/retryable only, no partial entries/work/next_cursor), and the stateless adapter has no cursor state to advance. Errors use closed error.schema.json envelope (retryable=false except 503 busy): 400 bad_request/invalid_cursor/unsupported_cursor_version; 409 snapshot_mismatch/cursor_prefix_mismatch; 413 response_too_large; 500 sanitized internal; 503 busy. HEAD is explicit 405 + Allow: GET + empty body with zero query extraction/admission/database work; other non-GET methods are 405. JSON Schema alone does not express arithmetic work couplings, byte-prefix ordering or real oracle truth: independent check_symbol_name_prefix_pages_data_semantics in tools/test_api_v1_schema.py plus Rust/Python real TCP Git/SCIP/dense fixtures enforce them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "prefix",
+    "limit",
+    "continuation",
+    "entries",
+    "outcome",
+    "next_cursor",
+    "global_no_match",
+    "work"
+  ],
+  "properties": {
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.(?![\\s\\S]))(?!\\.\\.(?![\\s\\S]))(?![\\s\\S]*[/\\\\:\\u0000])[\\s\\S]+$(?![\\s\\S])",
+      "description": "Actual loaded fixed snapshot generation id echoed by the server; non-empty loaded safe generation component mirroring segments::is_safe_component (not '.' or '..', no slash, backslash, colon or NUL), while legal loaded LF/CR/whitespace ids are allowed and never trimmed."
+    },
+    "prefix": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[^\\u0000]*$(?![\\s\\S])",
+      "description": "Literal decoded UTF-8 prefix echo; non-empty, NUL-free and <=4096 UTF-8 bytes (maxLength is only a code-point upper bound; helper enforces exact UTF-8 byte length). No trim, case folding, Unicode normalization or wildcard semantics; % _ * are ordinary bytes; NFC and NFD are distinct; form + becomes space and literal + uses %2B; decoded exactly once."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Effective page limit requested by caller (default 20 when omitted; strict ASCII decimal 1..=100, never clamped; leading zeros parse numerically and echo numeric value)."
+    },
+    "continuation": {
+      "type": "boolean",
+      "description": "True iff the request supplied a cursor query parameter (even if the continuation page is the empty exhausted tail); false for a first page. Mirrors work.continuation."
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/entry"
+      },
+      "description": "Matching stored symbol identities ordered strictly by name UTF-8 bytes ascending then signed i64 symbol_id ascending; same-name distinct IDs preserved; every name byte-literally starts with prefix; len(entries)<=limit, truncated requires len==limit; truncated false with len==limit is legal exact-K exhausted when no K+1 exists (oracle-verified). No location/path/total/cursor/work-in-entry field is returned."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "exhausted",
+        "truncated"
+      ],
+      "description": "exhausted: no matching identity remains after this page (next_cursor null; only first-page empty exhausted is a proven global no-match). truncated: limit entries returned and a K+1 lookahead proved more exist (requires exactly limit entries and non-null next_cursor; candidate_rows_accessed == limit+1)."
+    },
+    "next_cursor": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^spp1\\.[0-9a-z.-]+$(?![\\s\\S])",
+      "description": "Opaque bounded ASCII continuation token (spp1 version binding exact snapshot pin, exact prefix hash, fixed sort order name-bytes/symbol-id, last key id+name hash, and unkeyed BLAKE3 payload checksum; max 4096 bytes) or null. Non-null iff outcome=truncated; null for exhausted. The adapter forwards #318's token byte-for-byte, never parses/recomputes/resigns it, and a 200 cursor identical to the input cursor is rejected as typed internal. The checksum is integrity/binding validation only, never authorization or service-issuance proof."
+    },
+    "global_no_match": {
+      "type": "boolean",
+      "description": "True ONLY when continuation=false AND outcome=exhausted AND entries is empty (a complete first page proved no matching identity in the fixed snapshot for this literal prefix). False for every non-empty page, every truncated page and every continuation page including an empty exhausted tail (which only proves no remaining identities after the resume key, not a global no-match)."
+    },
+    "work": {
+      "$ref": "#/$defs/work"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "truncated"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entries": {
+            "minItems": 1
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "exhausted"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "properties": {
+          "next_cursor": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "next_cursor"
+        ]
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "const": "truncated"
+          },
+          "entries": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "entries": {
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "entries"
+        ]
+      },
+      "then": {
+        "properties": {
+          "outcome": {
+            "const": "exhausted"
+          },
+          "next_cursor": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "global_no_match": {
+            "const": true
+          }
+        },
+        "required": [
+          "global_no_match"
+        ]
+      },
+      "then": {
+        "properties": {
+          "continuation": {
+            "const": false
+          },
+          "outcome": {
+            "const": "exhausted"
+          },
+          "entries": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "continuation": {
+            "const": true
+          }
+        },
+        "required": [
+          "continuation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "global_no_match": {
+            "const": false
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol_id",
+        "name",
+        "scheme",
+        "kind",
+        "lang",
+        "container"
+      ],
+      "properties": {
+        "symbol_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807,
+          "description": "SQLite INTEGER PRIMARY KEY symbol id scoped to the loaded snapshot, serialized as a JSON integer with full signed i64 wire precision across -2^63..=2^63-1 (not forced positive, not an IEEE-754 safe-integer-only contract; clients must parse exact integers rather than round through binary64). Same-name different IDs are legal and preserved; IDs are unique within one page."
+        },
+        "name": {
+          "type": "string",
+          "description": "Opaque stored symbol name text; no invented non-empty/CR/LF/length restriction beyond the store, and must byte-literally start with echoed UTF-8 prefix and participate in strict (name UTF-8 bytes, symbol_id) ascending order (helper-enforced)."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "Opaque stored symbol scheme (no enum restriction beyond the store)."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Opaque stored symbol kind (no enum restriction beyond the store)."
+        },
+        "lang": {
+          "type": "string",
+          "description": "Opaque stored symbol language; empty string is legal (e.g. external identity); no enum restriction."
+        },
+        "container": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Stored container text, or JSON null when SQL container IS NULL; empty string is legal; no enum restriction."
+        }
+      }
+    },
+    "work": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "cursor_version",
+        "limit",
+        "continuation",
+        "cursor_key_lookup_probes",
+        "cursor_key_lookup_rows_accessed",
+        "cursor_key_lookup_sqlite_vm_steps",
+        "same_name_seek_probes",
+        "same_name_rows_accessed",
+        "same_name_sqlite_vm_steps",
+        "range_seek_probes",
+        "range_rows_accessed",
+        "range_sqlite_vm_steps",
+        "candidate_rows_accessed",
+        "entries_returned",
+        "sqlite_vm_steps"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sqlite_symbols_name_keyset_two_segment_seek_v1",
+          "description": "Stable work-accounting algorithm identifier for #318/#319 two-segment keyset seeks over existing idx_symbols_name."
+        },
+        "cursor_version": {
+          "const": 1,
+          "description": "Cursor/token format version (spp1) bound into every continuation token."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Effective page limit echoed from the request (default 20; strict 1..=100, never clamped)."
+        },
+        "continuation": {
+          "type": "boolean",
+          "description": "True iff the request supplied a cursor query parameter; equals top-level continuation."
+        },
+        "cursor_key_lookup_probes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Continuation cursor key primary-key lookup probes: 0 on a first page, exactly 1 on a continuation page."
+        },
+        "cursor_key_lookup_rows_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Rows read for cursor key validation: 0 on a first page, exactly 1 on a continuation page (not a prefix candidate row)."
+        },
+        "cursor_key_lookup_sqlite_vm_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Measured SQLite StatementStatus::VmStep count for the cursor key primary-key lookup; 0 iff probes=0 and >=1 when probes=1."
+        },
+        "same_name_seek_probes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Same-name continuation seek probes (name = ? AND id > ?): 0 on a first page, exactly 1 on a continuation page."
+        },
+        "same_name_rows_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 101,
+          "description": "Candidate rows read from the same-name seek segment (including at most one lookahead), independently <= limit+1; 0 on a first page. Its SQL LIMIT is independently fixed to limit+1."
+        },
+        "same_name_sqlite_vm_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Measured SQLite StatementStatus::VmStep count for the same-name seek statement; 0 iff probes=0 and >=1 when probes=1."
+        },
+        "range_seek_probes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Prefix/next-name range seek probes: exactly 1 on a first page; on a continuation page 0 iff the same-name segment alone filled the page plus lookahead, else exactly 1."
+        },
+        "range_rows_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 101,
+          "description": "Candidate rows read from the range seek segment (first-page prefix range or continuation next-name range), independently <= limit+1; its SQL LIMIT is limit+1 on a first page and only the remaining budget limit+1-candidate_rows_so_far on a continuation page. 0 iff probes=0."
+        },
+        "range_sqlite_vm_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Measured SQLite StatementStatus::VmStep count for the range seek statement; 0 iff probes=0 and >=1 when probes=1."
+        },
+        "candidate_rows_accessed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 101,
+          "description": "Total prefix candidate rows read across same-name + range segments; machine-verifiable invariant: equals same_name_rows_accessed + range_rows_accessed, equals entries_returned + (outcome==truncated ? 1 : 0), and is independently hard-capped at limit+1. Cursor key lookup rows are reported separately."
+        },
+        "entries_returned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Number of identity entries returned in entries; equals entries.length and <= limit (== limit when outcome=truncated)."
+        },
+        "sqlite_vm_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "description": "Measured sum of SQLite StatementStatus::VmStep counts for all statements executed on this page (cursor key lookup + executed same-name/range seek segments); equals cursor_key_lookup_sqlite_vm_steps + same_name_sqlite_vm_steps + range_sqlite_vm_steps."
+        }
+      },
+      "description": "Closed sixteen-field, serializable, machine-verifiable per-page SQLite work counter contract (not wall-clock time). Every page executes at most three bounded statements; candidate rows are independently capped at limit+1 and per-segment probes/rows/VmStep counts are separated. Semantic checkers enforce exact probe/row/step/candidate/entry relationships; actual values come from the #318 library and real SQLite StatementStatus::VmStep counts."
+    }
+  }
+}

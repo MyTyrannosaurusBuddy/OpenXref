@@ -63,7 +63,8 @@ use xref_index::search::{
     FileLiteralOutcome, FileLiteralQueryError, LiteralSearchError, LiteralSearchOutcome,
     LiteralSearchPage, LiteralSearchRequest, MountOwnedSearchError, QueryError,
     SearchDeadlineExceeded, SearchReadBudget, SearchReadBudgetError, Searcher, SearcherPool,
-    SymbolLocationQueryError, SymbolLocationResolution, SymbolPrefixQueryError,
+    SymbolLocationQueryError, SymbolLocationResolution, SymbolPrefixPage, SymbolPrefixPageError,
+    SymbolPrefixPageOutcome, SymbolPrefixPageRequest, SymbolPrefixQueryError,
     SymbolQualifiedOutcome, SymbolQualifiedQueryError, SymbolSubstringOutcome,
     SymbolSubstringQueryError, TreeEntry, TreePageCursor, DEFAULT_AST_PLANNER_BUDGET,
     DEFAULT_BASENAME_LIMIT, DEFAULT_DIRECTORY_DESCENDANT_LIMIT, DEFAULT_FILE_LITERAL_LIMIT,
@@ -72,9 +73,10 @@ use xref_index::search::{
     LITERAL_SEARCH_CURSOR_VERSION, MAX_BASENAME_LIMIT, MAX_DIRECTORY_DESCENDANT_LIMIT,
     MAX_DIRECTORY_DESCENDANT_PATH_BYTES, MAX_FILE_LITERAL_LIMIT, MAX_FILE_LITERAL_NEEDLE_BYTES,
     MAX_FILE_LITERAL_SCAN_BYTES, MAX_LITERAL_SEARCH_CURSOR_BYTES, MAX_LITERAL_SEARCH_LIMIT,
-    MAX_LITERAL_SEARCH_QUERY_BYTES, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_LIMIT,
-    MAX_SYMBOL_QUALIFIED_BYTES, MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS,
-    MAX_SYMBOL_SUBSTRING_BYTES, MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS,
+    MAX_LITERAL_SEARCH_QUERY_BYTES, MAX_PATH_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES,
+    MAX_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_PAGE_CURSOR_BYTES, MAX_SYMBOL_QUALIFIED_BYTES,
+    MAX_SYMBOL_QUALIFIED_LIMIT, MAX_SYMBOL_QUALIFIED_SCAN_ROWS, MAX_SYMBOL_SUBSTRING_BYTES,
+    MAX_SYMBOL_SUBSTRING_LIMIT, MAX_SYMBOL_SUBSTRING_SCAN_ROWS, SYMBOL_PREFIX_PAGE_CURSOR_VERSION,
 };
 use xref_index::store::{
     FileMeta, RefPathCursor, RefPathPage, RefPathQueryError, RelationshipDirection,
@@ -120,6 +122,13 @@ const MAX_FILE_LINES: usize = 5_000;
 const DEFAULT_FILE_LINES: usize = 2_000;
 const MAX_SPANS: usize = 20_000;
 const MAX_TREE_DEPTH: usize = 3;
+/// Independent opt-in resumable symbol-name prefix page route (#319), a thin
+/// normal loaded-snapshot adapter over #318 `Searcher::symbol_name_prefix_page`.
+/// Registered on the default main router only; not added to retained routers,
+/// CLI, MCP, context or Web.
+pub const SYMBOL_NAME_PREFIX_PAGES_ENDPOINT: &str = "/api/v1/symbols/name-prefix/pages";
+/// Fixed response-size hard cap for the opt-in symbol-name prefix page route.
+const SYMBOL_NAME_PREFIX_PAGES_RESPONSE_BYTES_MAX: usize = 2 * 1024 * 1024;
 /// Independent loopback-opt-in HTTP route for #108 literal symbol-name
 /// substring Top-K (#109). Registered always; disabled by default with typed
 /// `symbol_name_substring_unavailable` and `features.symbol_name_substring_top_k=false`.
@@ -1803,7 +1812,7 @@ pub fn router_with_workers_and_tree_descendants(
 /// `static_dir` the default router returns 404 for this unregistered path; with
 /// a configured `static_dir` the existing SPA static fallback serves
 /// `index.html` HTML, never mount-history JSON. Default capabilities remain
-/// unchanged (36 endpoints / 34 features / 76 limits); only when this route is
+/// unchanged (37 endpoints / 35 features / 76 limits); only when this route is
 /// explicitly registered does `GET /api/v1/capabilities` add
 /// `features.mount_file_history=true` and the `/api/v1/file/mount-history`
 /// endpoint (never roots/mappings/limits), and `GET /api/v1/file/history`
@@ -1861,7 +1870,7 @@ pub fn router_with_workers_and_mount_file_history(
 /// `--mount-blame-root MOUNT=ABSOLUTE_LOCAL_ROOT` (#285) with its own roots.
 /// Without `static_dir` an unregistered path returns 404;
 /// with `static_dir` the existing SPA fallback serves HTML, never mount-blame
-/// JSON. Default capabilities remain 36 endpoints / 34 features / 76 limits;
+/// JSON. Default capabilities remain 37 endpoints / 35 features / 76 limits;
 /// only when this route is actually registered does `GET /api/v1/capabilities`
 /// add `features.mount_file_blame=true` and
 /// `/api/v1/file/mount-blame` (independent of `mount_file_history` and never
@@ -2219,6 +2228,10 @@ fn router_with_workers_settings_with_mount_history(
         .route(
             "/api/v1/symbols/name-prefix",
             get(v1_symbols_name_prefix).head(v1_symbols_name_prefix_head_not_allowed),
+        )
+        .route(
+            SYMBOL_NAME_PREFIX_PAGES_ENDPOINT,
+            get(v1_symbols_name_prefix_pages).head(v1_symbols_name_prefix_pages_head_not_allowed),
         )
         .route(
             "/api/v1/symbols/location",
@@ -9413,6 +9426,276 @@ fn v1_symbols_name_prefix_in(
     })))
 }
 
+/// `HEAD /api/v1/symbols/name-prefix/pages` is explicitly rejected with `405`
+/// and `Allow: GET`, with zero query extraction or database work.
+async fn v1_symbols_name_prefix_pages_head_not_allowed() -> Response {
+    let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    response
+}
+
+#[derive(Deserialize)]
+struct V1SymbolsNamePrefixPages {
+    snapshot_id: Option<String>,
+    prefix: Option<String>,
+    limit: Option<String>,
+    cursor: Option<String>,
+}
+
+/// Strict once-decoded query whitelist for
+/// `GET /api/v1/symbols/name-prefix/pages`: only `snapshot_id`, `prefix`,
+/// `limit` and `cursor` are accepted. Keys and values must each decode once as
+/// valid UTF-8 with valid percent escapes; validation never writes decoded
+/// values back and there is no second decode. Unknown, duplicate and malformed
+/// parameters are typed 400 before admission.
+fn validate_symbols_name_prefix_pages_query_parameters(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_query_component(raw_key).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid query parameters: malformed percent-encoding in query parameter name"
+                    .to_string(),
+            )
+        })?;
+        if !matches!(key.as_str(), "snapshot_id" | "prefix" | "limit" | "cursor") {
+            return Err(ApiError::bad_request(format!(
+                "query parameter {key:?} is not accepted by {SYMBOL_NAME_PREFIX_PAGES_ENDPOINT}; only snapshot_id, prefix, limit and cursor are supported"
+            )));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate query parameter {key:?} is not accepted by {SYMBOL_NAME_PREFIX_PAGES_ENDPOINT}"
+            )));
+        }
+        if percent_decode_query_component(raw_value).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "invalid value for query parameter {key:?}: malformed percent-encoding or invalid UTF-8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn symbol_name_prefix_pages_outcome_str(outcome: SymbolPrefixPageOutcome) -> &'static str {
+    match outcome {
+        SymbolPrefixPageOutcome::Exhausted => "exhausted",
+        SymbolPrefixPageOutcome::Truncated => "truncated",
+    }
+}
+
+/// Split #318 typed library errors for HTTP. Query/limit/prefix errors are 400
+/// bad_request; cursor syntax/checksum/version/key errors keep their typed 400
+/// codes; snapshot pin mismatch (request or cursor) is 409 snapshot_mismatch;
+/// cursor prefix binding is 409 cursor_prefix_mismatch; storage/internal
+/// failures become a sanitized generic 500 without SQL/path/environment text.
+/// A cursor token is only an opaque continuation binding: its unkeyed checksum
+/// provides integrity/binding validation, not authorization or service
+/// issuance proof.
+fn symbol_name_prefix_pages_api_error(error: SymbolPrefixPageError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        SymbolPrefixPageError::InvalidLimit { .. }
+        | SymbolPrefixPageError::InvalidPrefix { .. } => ApiError::bad_request(message),
+        SymbolPrefixPageError::SnapshotMismatch { .. } => ApiError::conflict(message),
+        SymbolPrefixPageError::InvalidCursor { .. }
+        | SymbolPrefixPageError::InvalidCursorKey { .. }
+        | SymbolPrefixPageError::CursorTooLarge { .. } => ApiError::invalid_cursor(message),
+        SymbolPrefixPageError::UnsupportedCursorVersion { .. } => {
+            ApiError::unsupported_cursor_version(message)
+        }
+        SymbolPrefixPageError::CursorSnapshotMismatch { .. } => ApiError::conflict(message),
+        SymbolPrefixPageError::CursorPrefixMismatch => ApiError::cursor_prefix_mismatch(message),
+        SymbolPrefixPageError::Storage { .. } => {
+            ApiError::internal("symbol name prefix page query failed".to_string())
+        }
+    }
+}
+
+fn symbol_name_prefix_pages_response_json(page: &SymbolPrefixPage, continuation: bool) -> Value {
+    let entries: Vec<Value> = page
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "symbol_id": entry.symbol_id,
+                "name": &entry.name,
+                "scheme": &entry.scheme,
+                "kind": &entry.kind,
+                "lang": &entry.lang,
+                "container": &entry.container,
+            })
+        })
+        .collect();
+    let outcome = symbol_name_prefix_pages_outcome_str(page.outcome);
+    let global_no_match = !continuation
+        && page.outcome == SymbolPrefixPageOutcome::Exhausted
+        && page.entries.is_empty();
+    json!({
+        "snapshot_id": &page.snapshot_id,
+        "prefix": &page.prefix,
+        "limit": page.limit,
+        "continuation": continuation,
+        "entries": entries,
+        "outcome": outcome,
+        "next_cursor": &page.next_cursor,
+        "global_no_match": global_no_match,
+        "work": {
+            "algorithm": page.work.algorithm,
+            "cursor_version": page.work.cursor_version,
+            "limit": page.work.limit,
+            "continuation": page.work.continuation,
+            "cursor_key_lookup_probes": page.work.cursor_key_lookup_probes,
+            "cursor_key_lookup_rows_accessed": page.work.cursor_key_lookup_rows_accessed,
+            "cursor_key_lookup_sqlite_vm_steps": page.work.cursor_key_lookup_sqlite_vm_steps,
+            "same_name_seek_probes": page.work.same_name_seek_probes,
+            "same_name_rows_accessed": page.work.same_name_rows_accessed,
+            "same_name_sqlite_vm_steps": page.work.same_name_sqlite_vm_steps,
+            "range_seek_probes": page.work.range_seek_probes,
+            "range_rows_accessed": page.work.range_rows_accessed,
+            "range_sqlite_vm_steps": page.work.range_sqlite_vm_steps,
+            "candidate_rows_accessed": page.work.candidate_rows_accessed,
+            "entries_returned": page.work.entries_returned,
+            "sqlite_vm_steps": page.work.sqlite_vm_steps,
+        },
+    })
+}
+
+/// Guard against a 200 continuation response echoing the supplied cursor
+/// byte-for-byte (no progress). The opaque token is only compared, never
+/// parsed, recomputed or treated as an authorization/service-issued proof.
+fn symbol_name_prefix_pages_ensure_advancing_cursor(
+    input_cursor: Option<&str>,
+    next_cursor: Option<&str>,
+) -> Result<(), ApiError> {
+    if let (Some(input), Some(next)) = (input_cursor, next_cursor) {
+        if input.as_bytes() == next.as_bytes() {
+            return Err(ApiError::internal(
+                "symbol name prefix page continuation cursor did not advance".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn symbol_name_prefix_pages_validate_page(
+    page: &SymbolPrefixPage,
+    continuation: bool,
+    input_cursor: Option<&str>,
+) -> Result<(), ApiError> {
+    let truncated = page.outcome == SymbolPrefixPageOutcome::Truncated;
+    if page.next_cursor.is_some() != truncated {
+        return Err(ApiError::internal(
+            "symbol name prefix page outcome does not match next_cursor presence".to_string(),
+        ));
+    }
+    if page.entries.len() > page.limit
+        || (truncated && page.entries.len() != page.limit)
+        || page.work.entries_returned != page.entries.len()
+        || page.work.limit != page.limit
+        || page.work.continuation != continuation
+    {
+        return Err(ApiError::internal(
+            "symbol name prefix page entry/work invariant failed".to_string(),
+        ));
+    }
+    let expected_candidates = if truncated {
+        page.limit.saturating_add(1)
+    } else {
+        page.entries.len()
+    };
+    if page.work.candidate_rows_accessed != expected_candidates {
+        return Err(ApiError::internal(
+            "symbol name prefix page candidate-row invariant failed".to_string(),
+        ));
+    }
+    if let Some(token) = &page.next_cursor {
+        if token.is_empty()
+            || !token.is_ascii()
+            || token.len() > MAX_SYMBOL_PREFIX_PAGE_CURSOR_BYTES
+        {
+            return Err(ApiError::internal(
+                "symbol name prefix page cursor token invariant failed".to_string(),
+            ));
+        }
+    }
+    symbol_name_prefix_pages_ensure_advancing_cursor(input_cursor, page.next_cursor.as_deref())?;
+    Ok(())
+}
+
+fn symbol_name_prefix_pages_response_bytes(
+    page: &SymbolPrefixPage,
+    continuation: bool,
+    input_cursor: Option<&str>,
+) -> Result<Vec<u8>, ApiError> {
+    symbol_name_prefix_pages_validate_page(page, continuation, input_cursor)?;
+    let value = symbol_name_prefix_pages_response_json(page, continuation);
+    let bytes = serde_json::to_vec(&value).map_err(|_| {
+        ApiError::internal("failed to serialize symbol name prefix page response".to_string())
+    })?;
+    if bytes.len() > SYMBOL_NAME_PREFIX_PAGES_RESPONSE_BYTES_MAX {
+        return Err(ApiError::too_large(format!(
+            "symbol name prefix page response exceeds the fixed limit of {SYMBOL_NAME_PREFIX_PAGES_RESPONSE_BYTES_MAX} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+async fn v1_symbols_name_prefix_pages(
+    State(st): State<Shared>,
+    ApiQuery(p): ApiQuery<V1SymbolsNamePrefixPages>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    validate_symbols_name_prefix_pages_query_parameters(raw.as_deref())?;
+    run(&st, move |s| v1_symbols_name_prefix_pages_in(s, p)).await
+}
+
+/// Read-only resumable symbol-name prefix page endpoint over the already-loaded
+/// immutable snapshot (#319). Thin adapter over #318
+/// `Searcher::symbol_name_prefix_page`; it validates the explicit pin, strict
+/// limit, literal prefix and opaque cursor only through the library, forwards
+/// entries/outcome/next_cursor/work field-for-field, and never opens/switches
+/// CURRENT, retries, parses/recomputes the cursor or fabricates a total.
+fn v1_symbols_name_prefix_pages_in(
+    searcher: &Searcher,
+    p: V1SymbolsNamePrefixPages,
+) -> Result<Response, ApiError> {
+    let snapshot_id = match p.snapshot_id.as_deref() {
+        Some(pin) if !pin.is_empty() => pin,
+        _ => return Err(ApiError::bad_request(
+            "snapshot_id is required for /api/v1/symbols/name-prefix/pages and must be non-empty"
+                .to_string(),
+        )),
+    };
+    check_snapshot(searcher, Some(snapshot_id))?;
+    let limit = parse_symbol_name_prefix_limit(p.limit.as_deref())?;
+    let prefix = p.prefix.as_deref().unwrap_or("");
+    let request = SymbolPrefixPageRequest {
+        limit,
+        cursor: p.cursor.clone(),
+    };
+    let page = searcher
+        .symbol_name_prefix_page(snapshot_id, prefix, request)
+        .map_err(symbol_name_prefix_pages_api_error)?;
+    let continuation = p.cursor.is_some();
+    let bytes = symbol_name_prefix_pages_response_bytes(&page, continuation, p.cursor.as_deref())?;
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
+}
+
 /// `HEAD /api/v1/symbols/name-substring` is explicitly rejected with `405`
 /// and `Allow: GET`, with zero query extraction or database work.
 async fn v1_symbols_name_substring_head_not_allowed() -> Response {
@@ -12029,6 +12312,49 @@ fn literal_search_capabilities_detail() -> Value {
     })
 }
 
+fn symbol_name_prefix_pages_capabilities_detail() -> Value {
+    json!({
+        "enabled": true,
+        "endpoint": SYMBOL_NAME_PREFIX_PAGES_ENDPOINT,
+        "http_only_opt_in": true,
+        "retained_router_supported": false,
+        "limit_default": DEFAULT_SYMBOL_PREFIX_LIMIT,
+        "limit_max": MAX_SYMBOL_PREFIX_LIMIT,
+        "prefix_max_bytes": MAX_SYMBOL_PREFIX_BYTES,
+        "cursor_max_bytes": MAX_SYMBOL_PREFIX_PAGE_CURSOR_BYTES,
+        "cursor_version": SYMBOL_PREFIX_PAGE_CURSOR_VERSION,
+        "response_bytes_max": SYMBOL_NAME_PREFIX_PAGES_RESPONSE_BYTES_MAX,
+        "outcomes": ["exhausted", "truncated"],
+        "cursor_binding": [
+            "snapshot_id",
+            "prefix",
+            "sort_order",
+            "last_key",
+            "cursor_version",
+        ],
+        "work_fields": [
+            "algorithm",
+            "cursor_version",
+            "limit",
+            "continuation",
+            "cursor_key_lookup_probes",
+            "cursor_key_lookup_rows_accessed",
+            "cursor_key_lookup_sqlite_vm_steps",
+            "same_name_seek_probes",
+            "same_name_rows_accessed",
+            "same_name_sqlite_vm_steps",
+            "range_seek_probes",
+            "range_rows_accessed",
+            "range_sqlite_vm_steps",
+            "candidate_rows_accessed",
+            "entries_returned",
+            "sqlite_vm_steps",
+        ],
+        "candidate_rows_max_formula": "limit+1",
+        "limitation": "Fixed-snapshot literal UTF-8 byte-prefix keyset pages over one explicit snapshot_id using existing idx_symbols_name two-segment bounded seeks (no OFFSET/LIKE/temporary sort/full scan/schema change). No total or exact-count claim; only a first-page (no input cursor) empty exhausted response is a global no-match, while an empty continuation exhausted tail is not. Cursor is an opaque bounded ASCII token bound to snapshot pin, exact prefix, sort order, last key and version; its unkeyed checksum is integrity/binding validation only, never authorization or service-issuance proof. HTTP-only normal loaded-snapshot adapter; not supported by retained routers, CLI, MCP, context or Web; old /api/v1/symbols/name-prefix Top-K remains unchanged.",
+    })
+}
+
 async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiError> {
     let build = xref_index::build_info();
     let page_limits = st
@@ -12075,6 +12401,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "/api/v1/context",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            SYMBOL_NAME_PREFIX_PAGES_ENDPOINT,
             "/api/v1/symbols/location",
             SYMBOL_DETAILS_ENDPOINT,
             RELATIONSHIP_NEIGHBORHOOD_ENDPOINT,
@@ -12174,6 +12501,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "definition_search": true,
             "symbol_search": true,
             "symbol_name_prefix_top_k": true,
+            "symbol_name_prefix_pages": true,
             "symbol_location_by_id": true,
             "symbol_name_substring_top_k": st.symbol_name_substring,
             "symbol_name_qualified_top_k": st.symbol_name_qualified,
@@ -12211,6 +12539,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
             "limitation": "Bounded single-cursor literal substring scan of at most 4096 symbol rows per query; outcome budget_exhausted is partial and does not prove a symbol is absent, and this is not a full-index substring search for large indexes.",
         },
         "literal_fulltext_cursor": literal_search_capabilities_detail(),
+        "symbol_name_prefix_pages": symbol_name_prefix_pages_capabilities_detail(),
         "file_literal_find": {
             "enabled": true,
             "endpoint": FILE_FIND_ENDPOINT,
@@ -12261,7 +12590,7 @@ async fn v1_capabilities(State(st): State<Shared>) -> Result<Json<Value>, ApiErr
         // #279 minimal discovery for the explicit opt-in route: advertise the
         // feature flag and endpoint only when the route is actually registered.
         // Default/retained/no-opt-in capabilities stay byte-shape compatible
-        // (36 endpoints / 34 features); never expose roots or authorization
+        // (37 endpoints / 35 features); never expose roots or authorization
         // mappings and never add limits or detail objects.
         if let Some(features) = caps.get_mut("features").and_then(Value::as_object_mut) {
             features.insert("mount_file_history".to_string(), json!(true));
@@ -17191,6 +17520,310 @@ mod tests {
         assert!(!error.contains("SELECT"), "{body}");
         assert!(!error.contains("private"), "{body}");
         assert!(!error.contains("secret-token"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn symbol_name_prefix_pages_error_mapping_invariants_and_sanitized_cap() {
+        use xref_index::search::{
+            SymbolPrefixEntry, SymbolPrefixPageWork, SYMBOL_PREFIX_PAGE_ALGORITHM,
+        };
+
+        let invalid_limit =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::InvalidLimit {
+                limit: 0,
+                max: 100,
+            });
+        assert_eq!(invalid_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit.code, "bad_request");
+        let invalid_prefix =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::InvalidPrefix {
+                message: "empty".to_string(),
+            });
+        assert_eq!(invalid_prefix.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_prefix.code, "bad_request");
+        let mismatch =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::SnapshotMismatch {
+                requested: "pin-A".to_string(),
+                loaded: "pin-B".to_string(),
+            });
+        assert_eq!(mismatch.status, StatusCode::CONFLICT);
+        assert_eq!(mismatch.code, "snapshot_mismatch");
+        let invalid_cursor =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::InvalidCursor {
+                reason: "bad".to_string(),
+            });
+        assert_eq!(invalid_cursor.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_cursor.code, "invalid_cursor");
+        let invalid_key =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::InvalidCursorKey {
+                reason: "unknown id".to_string(),
+            });
+        assert_eq!(invalid_key.status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_key.code, "invalid_cursor");
+        let too_large_cursor =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::CursorTooLarge {
+                length: 4097,
+                max: 4096,
+            });
+        assert_eq!(too_large_cursor.status, StatusCode::BAD_REQUEST);
+        assert_eq!(too_large_cursor.code, "invalid_cursor");
+        let wrong_version =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::UnsupportedCursorVersion {
+                version: "spp2".to_string(),
+            });
+        assert_eq!(wrong_version.status, StatusCode::BAD_REQUEST);
+        assert_eq!(wrong_version.code, "unsupported_cursor_version");
+        let cursor_pin =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::CursorSnapshotMismatch {
+                requested: "pin-A".to_string(),
+                loaded: "pin-B".to_string(),
+            });
+        assert_eq!(cursor_pin.status, StatusCode::CONFLICT);
+        assert_eq!(cursor_pin.code, "snapshot_mismatch");
+        assert!(cursor_pin.message.contains("cursor"));
+        let cursor_prefix =
+            symbol_name_prefix_pages_api_error(SymbolPrefixPageError::CursorPrefixMismatch);
+        assert_eq!(cursor_prefix.status, StatusCode::CONFLICT);
+        assert_eq!(cursor_prefix.code, "cursor_prefix_mismatch");
+        let storage = symbol_name_prefix_pages_api_error(SymbolPrefixPageError::Storage {
+            message: "SELECT name FROM symbols failed near /private/index.sqlite secret-token"
+                .to_string(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.code, "internal");
+        assert!(!storage.message.contains("SELECT"));
+        assert!(!storage.message.contains("private"));
+        assert!(!storage.message.contains("secret-token"));
+        let response = storage.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("entries").is_none());
+        assert!(body.get("next_cursor").is_none());
+        assert!(body.get("work").is_none());
+        let error = body["error"].as_str().unwrap();
+        assert!(!error.contains("SELECT"), "{body}");
+        assert!(!error.contains("private"), "{body}");
+        assert!(!error.contains("secret-token"), "{body}");
+
+        // Cursor echo guard compares bytes only; equal input/next is internal,
+        // any different/null transition is legal.
+        for (input, next) in [
+            (Some("spp1.a"), Some("spp1.a")),
+            (None, Some("spp1.a")),
+            (Some("spp1.a"), Some("spp1.b")),
+        ] {
+            let result = symbol_name_prefix_pages_ensure_advancing_cursor(input, next);
+            if input == next {
+                let error = result.unwrap_err();
+                assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(error.code, "internal");
+            } else {
+                assert!(result.is_ok(), "{input:?} -> {next:?}");
+            }
+        }
+        assert!(symbol_name_prefix_pages_ensure_advancing_cursor(Some("spp1.a"), None).is_ok());
+
+        fn work(
+            limit: usize,
+            entries: usize,
+            candidates: usize,
+            continuation: bool,
+        ) -> SymbolPrefixPageWork {
+            SymbolPrefixPageWork {
+                algorithm: SYMBOL_PREFIX_PAGE_ALGORITHM,
+                cursor_version: SYMBOL_PREFIX_PAGE_CURSOR_VERSION,
+                limit,
+                continuation,
+                cursor_key_lookup_probes: usize::from(continuation),
+                cursor_key_lookup_rows_accessed: usize::from(continuation),
+                cursor_key_lookup_sqlite_vm_steps: usize::from(continuation),
+                same_name_seek_probes: usize::from(continuation),
+                same_name_rows_accessed: if continuation {
+                    entries + usize::from(candidates > entries)
+                } else {
+                    0
+                },
+                same_name_sqlite_vm_steps: usize::from(continuation),
+                range_seek_probes: usize::from(
+                    !continuation || candidates > entries && candidates > 0,
+                ),
+                range_rows_accessed: if continuation {
+                    usize::from(candidates > entries)
+                } else {
+                    entries
+                },
+                range_sqlite_vm_steps: 1,
+                candidate_rows_accessed: candidates,
+                entries_returned: entries,
+                sqlite_vm_steps: 2,
+            }
+        }
+        fn entry(id: i64, name: &str) -> SymbolPrefixEntry {
+            SymbolPrefixEntry {
+                symbol_id: id,
+                name: name.to_string(),
+                scheme: "l1".to_string(),
+                kind: "function".to_string(),
+                lang: "c".to_string(),
+                container: None,
+            }
+        }
+        let valid_truncated = SymbolPrefixPage {
+            snapshot_id: "gen-x".to_string(),
+            prefix: "a".to_string(),
+            limit: 1,
+            entries: vec![entry(1, "a")],
+            outcome: SymbolPrefixPageOutcome::Truncated,
+            next_cursor: Some("spp1.next".to_string()),
+            work: work(1, 1, 2, false),
+        };
+        let bytes = symbol_name_prefix_pages_response_bytes(&valid_truncated, false, None).unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload.as_object().unwrap().len(), 9);
+        assert_eq!(payload["outcome"], "truncated");
+        assert_eq!(payload["global_no_match"], false);
+        assert_eq!(payload["work"].as_object().unwrap().len(), 16);
+        assert_eq!(payload["entries"][0]["symbol_id"], 1);
+
+        let valid_exhausted = SymbolPrefixPage {
+            snapshot_id: "gen-x".to_string(),
+            prefix: "a".to_string(),
+            limit: 7,
+            entries: vec![],
+            outcome: SymbolPrefixPageOutcome::Exhausted,
+            next_cursor: None,
+            work: work(7, 0, 0, false),
+        };
+        let bytes = symbol_name_prefix_pages_response_bytes(&valid_exhausted, false, None).unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["global_no_match"], true);
+        let valid_tail = SymbolPrefixPage {
+            work: work(7, 0, 0, true),
+            ..valid_exhausted.clone()
+        };
+        let bytes =
+            symbol_name_prefix_pages_response_bytes(&valid_tail, true, Some("spp1.in")).unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["global_no_match"], false);
+        assert_eq!(payload["continuation"], true);
+
+        // Fail-closed adapter invariants: next_cursor <-> truncated, truncated
+        // requires exactly limit entries, candidate rows K+1 only truncated,
+        // work counters echo the page; inconsistencies are internal 500.
+        let invalid_pages: Vec<(&str, SymbolPrefixPage, bool, Option<&str>)> = vec![
+            (
+                "exhausted with cursor",
+                SymbolPrefixPage {
+                    outcome: SymbolPrefixPageOutcome::Exhausted,
+                    next_cursor: Some("spp1.x".to_string()),
+                    ..valid_truncated.clone()
+                },
+                false,
+                None,
+            ),
+            (
+                "truncated without cursor",
+                SymbolPrefixPage {
+                    next_cursor: None,
+                    ..valid_truncated.clone()
+                },
+                false,
+                None,
+            ),
+            (
+                "truncated fewer than limit entries",
+                SymbolPrefixPage {
+                    limit: 2,
+                    entries: vec![entry(1, "a")],
+                    work: work(2, 1, 3, false),
+                    ..valid_truncated.clone()
+                },
+                false,
+                None,
+            ),
+            (
+                "truncated candidate rows not K+1",
+                SymbolPrefixPage {
+                    work: SymbolPrefixPageWork {
+                        candidate_rows_accessed: 1,
+                        entries_returned: 1,
+                        ..work(1, 1, 2, false)
+                    },
+                    ..valid_truncated.clone()
+                },
+                false,
+                None,
+            ),
+            (
+                "work entries mismatch",
+                SymbolPrefixPage {
+                    work: SymbolPrefixPageWork {
+                        entries_returned: 0,
+                        ..work(1, 1, 2, false)
+                    },
+                    ..valid_truncated.clone()
+                },
+                false,
+                None,
+            ),
+            (
+                "work continuation mismatch",
+                SymbolPrefixPage {
+                    work: SymbolPrefixPageWork {
+                        continuation: true,
+                        ..work(1, 1, 2, false)
+                    },
+                    ..valid_truncated.clone()
+                },
+                false,
+                None,
+            ),
+        ];
+        for (label, page, continuation, input) in invalid_pages {
+            let error = symbol_name_prefix_pages_response_bytes(&page, continuation, input)
+                .expect_err(label);
+            assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR, "{label}");
+            assert_eq!(error.code, "internal", "{label}");
+        }
+        let echo =
+            symbol_name_prefix_pages_response_bytes(&valid_truncated, true, Some("spp1.next"))
+                .unwrap_err();
+        assert_eq!(echo.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(echo.code, "internal");
+
+        // Fixed 2 MiB serialized response cap: 413 response_too_large with a
+        // closed sanitized error envelope (no entries/work/next_cursor, no
+        // partial page).
+        let huge = SymbolPrefixPage {
+            snapshot_id: "gen-x".to_string(),
+            prefix: "a".to_string(),
+            limit: 1,
+            entries: vec![entry(1, &format!("a{}", "x".repeat(2_200_000)))],
+            outcome: SymbolPrefixPageOutcome::Exhausted,
+            next_cursor: None,
+            work: work(1, 1, 1, false),
+        };
+        let error = symbol_name_prefix_pages_response_bytes(&huge, false, None).unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code, "response_too_large");
+        assert!(error
+            .message
+            .contains("symbol name prefix page response exceeds the fixed limit of 2097152 bytes"));
+        let response = error.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        assert_eq!(body["code"], "response_too_large");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("entries").is_none());
+        assert!(body.get("next_cursor").is_none());
+        assert!(body.get("work").is_none());
     }
 
     #[tokio::test]

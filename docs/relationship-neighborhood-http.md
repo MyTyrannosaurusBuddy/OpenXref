@@ -105,8 +105,8 @@ SQLite/Git provenance（真实测试用独立 raw SQLite/BFS oracle）。
 `/api/v1/symbols/relationship-neighborhood`、`features.relationship_neighborhood=true`
 与 5 个编译期 limits：`relationship_neighborhood_depth_default=1`、`depth_max=2`、
 `nodes_max=64`、`edges_max=100`、`output_bytes_max=262144`；默认 capabilities 为
-36 endpoints / 34 features / 76 limits。可选 mount 路由各自独立增加 endpoint+
-feature（最多 39/37/76）；不暴露 roots/mappings/路径。
+37 endpoints / 35 features / 76 limits。可选 mount 路由各自独立增加 endpoint+
+feature（最多 40/38/76）；不暴露 roots/mappings/路径。
 
 ## 测试
 

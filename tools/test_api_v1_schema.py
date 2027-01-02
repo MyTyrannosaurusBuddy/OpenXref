@@ -92,6 +92,9 @@ SCHEMAS = {
     "mount_blame": load_schema("mount-blame-response.schema.json"),
     "directory_history": load_schema("directory-history-response.schema.json"),
     "symbol_name_prefix": load_schema("symbol-name-prefix-response.schema.json"),
+    "symbol_name_prefix_pages": load_schema(
+        "symbol-name-prefix-pages-response.schema.json"
+    ),
     "symbol_name_substring": load_schema("symbol-name-substring-response.schema.json"),
     "symbol_name_qualified": load_schema("symbol-name-qualified-response.schema.json"),
     "symbol_location": load_schema("symbol-location-response.schema.json"),
@@ -1577,6 +1580,7 @@ class ApiSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -2999,6 +3003,7 @@ class HistoryPagesContractTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -14729,6 +14734,7 @@ class RelationshipsDataContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -17029,6 +17035,7 @@ fn main() {
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -18277,6 +18284,7 @@ class ContextBatchContractTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -19488,12 +19496,12 @@ class SearchLiteralSchemaContractTest(unittest.TestCase):
         info = " ".join(spec["info"]["description"].split())
         self.assertIn("#315", info)
         self.assertIn("search-literal-response.schema.json", info)
-        self.assertIn("36 endpoints / 34 features / 76 limits", info)
+        self.assertIn("37 endpoints / 35 features / 76 limits", info)
         caps_desc = " ".join(
             spec["paths"]["/api/v1/capabilities"]["get"]["description"].split()
         )
         self.assertIn("/api/v1/search/literal", caps_desc)
-        self.assertIn("36 unique default entries", caps_desc)
+        self.assertIn("37 unique default entries", caps_desc)
         self.assertIn("literal_fulltext_cursor", caps_desc)
 
 
@@ -19569,8 +19577,8 @@ class SearchLiteralHttpSchemaTest(unittest.TestCase):
             self.assertEqual(status, 200, caps)
             validate("capabilities", caps)
             check_capabilities_data_semantics(caps)
-            self.assertEqual(len(caps["endpoints"]), 36)
-            self.assertEqual(len(caps["features"]), 34)
+            self.assertEqual(len(caps["endpoints"]), 37)
+            self.assertEqual(len(caps["features"]), 35)
             self.assertEqual(len(caps["limits"]), 76)
             self.assertIn("/api/v1/search/literal", caps["endpoints"])
             self.assertIs(caps["features"]["literal_fulltext_cursor"], True)
@@ -19580,7 +19588,7 @@ class SearchLiteralHttpSchemaTest(unittest.TestCase):
 
 
 CAPABILITIES_INDEX_FORMAT = 22
-CAPABILITIES_ENDPOINTS = ['/api/v1/capabilities', '/api/v1/health', '/api/v1/stats', '/api/v1/search', '/api/v1/search/ast', '/api/v1/search/literal', '/api/v1/file', '/api/v1/file/find', '/api/v1/file/history', '/api/v1/directory/history', '/api/v1/file/history/pages', '/api/v1/directory/history/pages', '/api/v1/file/blame', '/api/v1/file/diff', '/api/v1/file/symbols', '/api/v1/tree', '/api/v1/tree/descendants', '/api/v1/include', '/api/v1/xref', '/api/v1/xref/spans', '/api/v1/context', '/api/v1/symbols', '/api/v1/symbols/name-prefix', '/api/v1/symbols/location', '/api/v1/symbols/details', '/api/v1/symbols/relationship-neighborhood', '/api/v1/symbols/name-substring', '/api/v1/symbols/name-qualified', '/api/v1/files', '/api/v1/files/prefix', '/api/v1/files/basename', '/api/v1/files/basename-prefix', '/api/v1/refs', '/api/v1/relationships', '/api/v1/workspace', '/api/v1/snapshots']
+CAPABILITIES_ENDPOINTS = ['/api/v1/capabilities', '/api/v1/health', '/api/v1/stats', '/api/v1/search', '/api/v1/search/ast', '/api/v1/search/literal', '/api/v1/file', '/api/v1/file/find', '/api/v1/file/history', '/api/v1/directory/history', '/api/v1/file/history/pages', '/api/v1/directory/history/pages', '/api/v1/file/blame', '/api/v1/file/diff', '/api/v1/file/symbols', '/api/v1/tree', '/api/v1/tree/descendants', '/api/v1/include', '/api/v1/xref', '/api/v1/xref/spans', '/api/v1/context', '/api/v1/symbols', '/api/v1/symbols/name-prefix', '/api/v1/symbols/name-prefix/pages', '/api/v1/symbols/location', '/api/v1/symbols/details', '/api/v1/symbols/relationship-neighborhood', '/api/v1/symbols/name-substring', '/api/v1/symbols/name-qualified', '/api/v1/files', '/api/v1/files/prefix', '/api/v1/files/basename', '/api/v1/files/basename-prefix', '/api/v1/refs', '/api/v1/relationships', '/api/v1/workspace', '/api/v1/snapshots']
 CAPABILITIES_MOUNT_HISTORY_ENDPOINT = '/api/v1/file/mount-history'
 CAPABILITIES_MOUNT_BLAME_ENDPOINT = '/api/v1/file/mount-blame'
 CAPABILITIES_MOUNT_DIFF_ENDPOINT = '/api/v1/file/mount-diff'
@@ -19594,7 +19602,7 @@ CAPABILITIES_ALL_ENDPOINTS = CAPABILITIES_ENDPOINTS + [
     CAPABILITIES_MOUNT_BLAME_ENDPOINT,
     CAPABILITIES_MOUNT_DIFF_ENDPOINT,
 ]
-CAPABILITIES_FIXED_FEATURE_KEYS = ['context_batch', 'context_relationships', 'definition_search', 'directory_history', 'file_basename_prefix_top_k', 'file_basename_top_k', 'file_blame', 'file_history', 'file_literal_find', 'file_outline', 'file_path_prefix_cursor', 'file_path_search', 'full_text', 'include_resolution', 'literal_fulltext_cursor', 'query_ast_text_path', 'references', 'refs_exact_path', 'refs_keyset_cursor', 'relationships', 'relationship_neighborhood', 'snapshot_catalog', 'symbol_location_by_id', 'symbol_name_prefix_top_k', 'symbol_search', 'tree_direct_children_pagination', 'workspace_catalog']
+CAPABILITIES_FIXED_FEATURE_KEYS = ['context_batch', 'context_relationships', 'definition_search', 'directory_history', 'file_basename_prefix_top_k', 'file_basename_top_k', 'file_blame', 'file_history', 'file_literal_find', 'file_outline', 'file_path_prefix_cursor', 'file_path_search', 'full_text', 'include_resolution', 'literal_fulltext_cursor', 'query_ast_text_path', 'references', 'refs_exact_path', 'refs_keyset_cursor', 'relationships', 'relationship_neighborhood', 'snapshot_catalog', 'symbol_location_by_id', 'symbol_name_prefix_pages', 'symbol_name_prefix_top_k', 'symbol_search', 'tree_direct_children_pagination', 'workspace_catalog']
 CAPABILITIES_DYNAMIC_FEATURE_KEYS = ['cors', 'directory_history_pages', 'file_diff', 'file_history_pages', 'symbol_name_qualified_top_k', 'symbol_name_substring_top_k', 'tree_descendant_top_k']
 CAPABILITIES_OPTIONAL_FEATURE_KEYS = ['mount_file_history', 'mount_file_blame', 'mount_file_diff']
 CAPABILITIES_DEFAULT_LIMITS = {'basename_limit_default': 20, 'basename_limit_max': 100, 'basename_prefix_limit_default': 20, 'basename_prefix_limit_max': 100, 'blame_max_lines': 200, 'blame_max_output_bytes': 262144, 'blame_timeout_ms': 5000, 'context_batch_deadline_ms': 5000, 'context_body_read_timeout_ms': 5000, 'context_items_max': 16, 'context_request_bytes_max': 262144, 'context_response_bytes_max': 2097152, 'context_work_file_bytes_max': 8388608, 'diff_context_lines': 3, 'diff_max_lines': 2000, 'diff_max_output_bytes': 262144, 'diff_timeout_ms': 5000, 'directory_history_commit_scan_default': 256, 'directory_history_commit_scan_max': 4096, 'directory_history_output_bytes_default': 262144, 'directory_history_output_bytes_max': 1048576, 'directory_history_pages_commit_scan_limit': 256, 'directory_history_pages_idle_timeout_ms': 300000, 'directory_history_pages_max_active_sessions': 32, 'directory_history_pages_max_lifetime_ms': 1800000, 'directory_history_pages_output_bytes_limit': 262144, 'directory_history_pages_page_size_default': 20, 'directory_history_pages_page_size_max': 100, 'file_find_limit_default': 20, 'file_find_limit_max': 200, 'file_find_needle_max_bytes': 4096, 'file_find_path_max_bytes': 4096, 'file_find_scan_budget_bytes': 8388608, 'file_lines_max': 5000, 'file_symbols_max': 2000, 'files_limit_max': 500, 'history_commit_scan_default': 256, 'history_commit_scan_max': 4096, 'history_limit_default': 20, 'history_limit_max': 100, 'history_output_bytes_default': 262144, 'history_output_bytes_max': 1048576, 'history_pages_commit_scan_limit': 256, 'history_pages_idle_timeout_ms': 300000, 'history_pages_max_active_sessions': 32, 'history_pages_max_lifetime_ms': 1800000, 'history_pages_output_bytes_limit': 262144, 'history_pages_page_size_default': 20, 'history_pages_page_size_max': 100, 'offset_max': 10000, 'refs_limit_max': 1000, 'relationship_limit_default': 20, 'relationship_limit_max': 100, 'relationship_neighborhood_depth_default': 1, 'relationship_neighborhood_depth_max': 2, 'relationship_neighborhood_edges_max': 100, 'relationship_neighborhood_nodes_max': 64, 'relationship_neighborhood_output_bytes_max': 262144, 'search_execution_deadline_ms': 5000, 'search_limit_max': 200, 'spans_max': 20000, 'symbol_name_prefix_limit_default': 20, 'symbol_name_prefix_limit_max': 100, 'symbol_name_qualified_limit_default': 20, 'symbol_name_qualified_limit_max': 100, 'symbol_name_qualified_max_bytes': 4096, 'symbol_name_qualified_scan_rows': 4096, 'symbol_name_substring_limit_default': 20, 'symbol_name_substring_limit_max': 100, 'symbol_name_substring_max_bytes': 4096, 'symbol_name_substring_scan_rows': 4096, 'symbols_limit_max': 500, 'tree_descendant_limit_default': 20, 'tree_descendant_limit_max': 100, 'tree_descendant_max_bytes': 4096, 'tree_page_size_max': 500}
@@ -19629,6 +19637,22 @@ CAPABILITIES_DETAIL_STATIC = {
         'outcomes': ['exhausted', 'has_more', 'budget_exhausted'],
         'response_bytes_max': 2097152,
         'retained_router_supported': False,
+    },
+    'symbol_name_prefix_pages': {
+        'candidate_rows_max_formula': 'limit+1',
+        'cursor_binding': ['snapshot_id', 'prefix', 'sort_order', 'last_key', 'cursor_version'],
+        'cursor_max_bytes': 4096,
+        'cursor_version': 1,
+        'endpoint': '/api/v1/symbols/name-prefix/pages',
+        'http_only_opt_in': True,
+        'limit_default': 20,
+        'limit_max': 100,
+        'limitation': 'Fixed-snapshot literal UTF-8 byte-prefix keyset pages over one explicit snapshot_id using existing idx_symbols_name two-segment bounded seeks (no OFFSET/LIKE/temporary sort/full scan/schema change). No total or exact-count claim; only a first-page (no input cursor) empty exhausted response is a global no-match, while an empty continuation exhausted tail is not. Cursor is an opaque bounded ASCII token bound to snapshot pin, exact prefix, sort order, last key and version; its unkeyed checksum is integrity/binding validation only, never authorization or service-issuance proof. HTTP-only normal loaded-snapshot adapter; not supported by retained routers, CLI, MCP, context or Web; old /api/v1/symbols/name-prefix Top-K remains unchanged.',
+        'outcomes': ['exhausted', 'truncated'],
+        'prefix_max_bytes': 4096,
+        'response_bytes_max': 2097152,
+        'retained_router_supported': False,
+        'work_fields': ['algorithm', 'cursor_version', 'limit', 'continuation', 'cursor_key_lookup_probes', 'cursor_key_lookup_rows_accessed', 'cursor_key_lookup_sqlite_vm_steps', 'same_name_seek_probes', 'same_name_rows_accessed', 'same_name_sqlite_vm_steps', 'range_seek_probes', 'range_rows_accessed', 'range_sqlite_vm_steps', 'candidate_rows_accessed', 'entries_returned', 'sqlite_vm_steps'],
     },
 }
 CAPABILITIES_LANGUAGES = [
@@ -19713,6 +19737,10 @@ def _expected_capabilities(
         "literal_fulltext_cursor": {
             "enabled": True,
             **CAPABILITIES_DETAIL_STATIC["literal_fulltext_cursor"],
+        },
+        "symbol_name_prefix_pages": {
+            "enabled": True,
+            **CAPABILITIES_DETAIL_STATIC["symbol_name_prefix_pages"],
         },
         "languages": copy.deepcopy(CAPABILITIES_LANGUAGES),
     }
@@ -19876,6 +19904,20 @@ def check_capabilities_data_semantics(
         raise AssertionError(
             "literal_fulltext_cursor must equal the fixed closed endpoint/limit/"
             f"budget/cursor contract: {literal_caps!r}"
+        )
+    if features.get("symbol_name_prefix_pages") is not True:
+        raise AssertionError("features.symbol_name_prefix_pages must be true")
+    pages_caps = payload.get("symbol_name_prefix_pages")
+    if not isinstance(pages_caps, dict):
+        raise AssertionError("symbol_name_prefix_pages must be an object")
+    expected_pages_caps = {
+        "enabled": True,
+        **CAPABILITIES_DETAIL_STATIC["symbol_name_prefix_pages"],
+    }
+    if pages_caps != expected_pages_caps:
+        raise AssertionError(
+            "symbol_name_prefix_pages must equal the fixed closed endpoint/limit/"
+            f"cursor/work contract: {pages_caps!r}"
         )
     pair_present = "file_diff_pair" in payload
     if not isinstance(features["file_diff"], bool):
@@ -20116,19 +20158,20 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 "symbol_name_qualified",
                 "tree_descendant",
                 "literal_fulltext_cursor",
+                "symbol_name_prefix_pages",
                 "languages",
             },
         )
-        self.assertEqual(len(CAPABILITIES_ENDPOINTS), 36)
-        self.assertEqual(len(set(CAPABILITIES_ENDPOINTS)), 36)
-        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 39)
-        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 39)
+        self.assertEqual(len(CAPABILITIES_ENDPOINTS), 37)
+        self.assertEqual(len(set(CAPABILITIES_ENDPOINTS)), 37)
+        self.assertEqual(len(CAPABILITIES_ALL_ENDPOINTS), 40)
+        self.assertEqual(len(set(CAPABILITIES_ALL_ENDPOINTS)), 40)
         self.assertEqual(
             schema["properties"]["endpoints"]["items"]["enum"],
             CAPABILITIES_ALL_ENDPOINTS,
         )
-        self.assertEqual(schema["properties"]["endpoints"]["minItems"], 36)
-        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 39)
+        self.assertEqual(schema["properties"]["endpoints"]["minItems"], 37)
+        self.assertEqual(schema["properties"]["endpoints"]["maxItems"], 40)
         self.assertEqual(len(CAPABILITIES_DEFAULT_LIMITS), 76)
         self.assertEqual(len(CAPABILITIES_FIXED_LIMIT_KEYS), 61)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_LIMIT_KEYS), 15)
@@ -20159,7 +20202,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             self.assertEqual(
                 set(optional_feature_schema), {"const", "description"}
             )
-        self.assertEqual(len(CAPABILITIES_FIXED_FEATURE_KEYS), 27)
+        self.assertEqual(len(CAPABILITIES_FIXED_FEATURE_KEYS), 28)
         self.assertEqual(len(CAPABILITIES_DYNAMIC_FEATURE_KEYS), 7)
         self.assertEqual(len(CAPABILITIES_OPTIONAL_FEATURE_KEYS), 3)
         self.assertEqual(len(CAPABILITIES_LANGUAGES), 18)
@@ -20395,6 +20438,50 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             lambda c: c["endpoints"].remove("/api/v1/search/literal"),
         )
         rejected(
+            "symbol prefix pages detail missing",
+            lambda c: c.pop("symbol_name_prefix_pages"),
+        )
+        rejected(
+            "symbol prefix pages feature missing",
+            lambda c: c["features"].pop("symbol_name_prefix_pages"),
+        )
+        rejected(
+            "symbol prefix pages endpoint missing",
+            lambda c: c["endpoints"].remove("/api/v1/symbols/name-prefix/pages"),
+        )
+        rejected(
+            "symbol prefix pages retained support claimed",
+            lambda c: c["symbol_name_prefix_pages"].update(
+                {"retained_router_supported": True}
+            ),
+        )
+        rejected(
+            "symbol prefix pages endpoint changed",
+            lambda c: c["symbol_name_prefix_pages"].update(
+                {"endpoint": "/api/v1/symbols/name-prefix"}
+            ),
+        )
+        rejected(
+            "symbol prefix pages work fields changed",
+            lambda c: c["symbol_name_prefix_pages"].update(
+                {"work_fields": ["algorithm"]}
+            ),
+        )
+        rejected(
+            "symbol prefix pages limit changed",
+            lambda c: c["symbol_name_prefix_pages"].update({"limit_max": 200}),
+        )
+        rejected(
+            "symbol prefix pages response cap changed",
+            lambda c: c["symbol_name_prefix_pages"].update(
+                {"response_bytes_max": 2097151}
+            ),
+        )
+        rejected(
+            "symbol prefix pages empty limitation",
+            lambda c: c["symbol_name_prefix_pages"].update({"limitation": ""}),
+        )
+        rejected(
             "file_diff true without pair",
             lambda c: c["features"].update({"file_diff": True}),
         )
@@ -20475,8 +20562,8 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
         )
         validate("capabilities", all_dynamic)
         check_capabilities_data_semantics(all_dynamic)
-        self.assertEqual(len(all_dynamic["endpoints"]), 39)
-        self.assertEqual(len(all_dynamic["features"]), 37)
+        self.assertEqual(len(all_dynamic["endpoints"]), 40)
+        self.assertEqual(len(all_dynamic["features"]), 38)
         self.assertEqual(len(all_dynamic["limits"]), 76)
         self.assertIn("/api/v1/file/mount-history", all_dynamic["endpoints"])
         self.assertIn("/api/v1/file/mount-blame", all_dynamic["endpoints"])
@@ -20514,8 +20601,8 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
         )
         validate("capabilities", both_mounts_payload)
         check_capabilities_data_semantics(both_mounts_payload)
-        self.assertEqual(len(both_mounts_payload["endpoints"]), 38)
-        self.assertEqual(len(both_mounts_payload["features"]), 36)
+        self.assertEqual(len(both_mounts_payload["endpoints"]), 39)
+        self.assertEqual(len(both_mounts_payload["features"]), 37)
         rejected(
             "mount_file_history false",
             lambda c: c["features"].update({"mount_file_history": False}),
@@ -20542,7 +20629,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 lambda c: c["features"].pop("mount_file_history"),
             ),
             (
-                "mount-history missing default endpoint (36 endpoints)",
+                "mount-history missing default endpoint (37 endpoints)",
                 lambda c: c["endpoints"].pop(0),
             ),
         ):
@@ -20564,7 +20651,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 lambda c: c["features"].pop("mount_file_blame"),
             ),
             (
-                "mount-blame missing default endpoint (36 endpoints)",
+                "mount-blame missing default endpoint (37 endpoints)",
                 lambda c: c["endpoints"].pop(0),
             ),
             (
@@ -20701,6 +20788,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -20712,7 +20800,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/capabilities"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -21038,7 +21126,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
             self._assert_index_unchanged()
 
     def test_optin_mount_history_capability_discovery_only_when_registered(self) -> None:
-        # Default/no opt-in stays byte-shape compatible: 36 endpoints, 34
+        # Default/no opt-in stays byte-shape compatible: 37 endpoints, 35
         # features, 76 limits and no mount_file_history claim.
         with XrefServe(self.index, self.repo) as server:
             caps_default = self._capabilities(server)
@@ -21049,7 +21137,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 caps_default,
                 _expected_capabilities(self.gen_c, build_default),
             )
-            self.assertEqual(len(caps_default["endpoints"]), 36)
+            self.assertEqual(len(caps_default["endpoints"]), 37)
             self.assertNotIn("mount_file_history", caps_default["features"])
             self.assertNotIn("mount_file_blame", caps_default["features"])
             self.assertNotIn(
@@ -21077,7 +21165,7 @@ class CapabilitiesContractHttpSchemaTest(unittest.TestCase):
                 ),
             )
             self.assertIs(caps["features"]["mount_file_history"], True)
-            self.assertEqual(len(caps["endpoints"]), 37)
+            self.assertEqual(len(caps["endpoints"]), 38)
             self.assertIn("/api/v1/file/mount-history", caps["endpoints"])
             self.assertNotIn("/api/v1/file/mount-blame", caps["endpoints"])
             self.assertNotIn("mount_file_blame", caps["features"])
@@ -22787,6 +22875,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -22798,7 +22887,7 @@ class StatsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/stats"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -23398,6 +23487,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -23409,7 +23499,7 @@ class HealthContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/health"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -25080,6 +25170,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -25091,7 +25182,7 @@ class SymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -27090,6 +27181,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -27101,7 +27193,7 @@ class FilesContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/files"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -30046,6 +30138,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -30057,7 +30150,7 @@ class TreeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/tree"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -32180,6 +32273,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -32191,7 +32285,7 @@ class IncludeContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/include"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -33575,6 +33669,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -33586,7 +33681,7 @@ class FileSymbolsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/file/symbols"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -35509,6 +35604,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -35520,7 +35616,7 @@ class TreeDescendantsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/tree/descendants"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -38081,6 +38177,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -38092,7 +38189,7 @@ class FileBlameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/file/blame"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -41954,6 +42051,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -41965,7 +42063,7 @@ class FileHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"]["/api/v1/file/history"]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -46396,6 +46494,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -46407,7 +46506,7 @@ class FileDiffContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -50305,6 +50404,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -50316,7 +50416,7 @@ class DirectoryHistoryContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -52907,6 +53007,7 @@ class SymbolNamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/health",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -52928,7 +53029,7 @@ class SymbolNamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -58006,6 +58107,7 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/health",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -58027,7 +58129,7 @@ class FileBasenameContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -59091,8 +59193,8 @@ class FileBasenameMountHttpSchemaTest(unittest.TestCase):
             self.assertEqual(status, 200, caps)
             validate("capabilities", caps)
             check_capabilities_data_semantics(caps)
-            self.assertEqual(len(caps["endpoints"]), 36)
-            self.assertEqual(len(caps["features"]), 34)
+            self.assertEqual(len(caps["endpoints"]), 37)
+            self.assertEqual(len(caps["features"]), 35)
             self.assertEqual(len(caps["limits"]), 76)
             self.assertIs(caps["features"]["file_basename_top_k"], True)
             self.assertIn("/api/v1/files/basename", caps["endpoints"])
@@ -62282,6 +62384,7 @@ class FileBasenamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/health",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -62303,7 +62406,7 @@ class FileBasenamePrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get"})
         op = path["get"]
@@ -65240,6 +65343,7 @@ class SymbolLocationContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/health",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -65261,7 +65365,7 @@ class SymbolLocationContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsLocation")
@@ -67140,7 +67244,7 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
 
         # OpenAPI/error/capabilities contract and inventory counts.
         spec = openapi_spec()
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         self.assertIn(self.ROUTE, spec["paths"])
         path = spec["paths"][self.ROUTE]
         op = path["get"]
@@ -67197,10 +67301,10 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
         self.assertIn("symbol-details-response.schema.json", info)
         caps_schema = SCHEMAS["capabilities"]
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 39
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 40
         )
-        self.assertEqual(caps_schema["properties"]["endpoints"]["minItems"], 36)
-        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 39)
+        self.assertEqual(caps_schema["properties"]["endpoints"]["minItems"], 37)
+        self.assertEqual(caps_schema["properties"]["endpoints"]["maxItems"], 40)
         self.assertIn(
             self.ROUTE, caps_schema["properties"]["endpoints"]["items"]["enum"]
         )
@@ -67381,9 +67485,9 @@ class SymbolDetailsContractHttpSchemaTest(unittest.TestCase):
             caps = json.loads(caps_body)
             validate("capabilities", caps)
             check_capabilities_data_semantics(caps)
-            self.assertEqual(len(caps["endpoints"]), 36)
+            self.assertEqual(len(caps["endpoints"]), 37)
             self.assertIn(self.ROUTE, caps["endpoints"])
-            self.assertEqual(len(caps["features"]), 34)
+            self.assertEqual(len(caps["features"]), 35)
             self.assertEqual(len(caps["limits"]), 76)
             pin = query_encode(self.gen_b)
             status, _headers, loc_body = server_b.raw(
@@ -68335,6 +68439,7 @@ class FilesPrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/health",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -68356,7 +68461,7 @@ class FilesPrefixContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getFilesPrefix")
@@ -71979,6 +72084,7 @@ class SymbolNameSubstringContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/health",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -72000,7 +72106,7 @@ class SymbolNameSubstringContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         op = spec["paths"][self.ROUTE]["get"]
         self.assertEqual(set(spec["paths"][self.ROUTE]), {"get"})
         self.assertEqual(op["operationId"], "getSymbolsNameSubstring")
@@ -74641,6 +74747,7 @@ class SymbolNameQualifiedContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/health",
             "/api/v1/symbols",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -74662,7 +74769,7 @@ class SymbolNameQualifiedContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -78591,6 +78698,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -78602,7 +78710,7 @@ class SnapshotsContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -81195,6 +81303,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/file/mount-diff",
             "/api/v1/directory/history",
             "/api/v1/symbols/name-prefix",
+            "/api/v1/symbols/name-prefix/pages",
             "/api/v1/symbols/location",
             "/api/v1/symbols/details",
             "/api/v1/symbols/relationship-neighborhood",
@@ -81206,7 +81315,7 @@ class SearchAstContractHttpSchemaTest(unittest.TestCase):
             "/api/v1/snapshots",
         }
         self.assertEqual(set(spec["paths"]), expected_paths)
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         path_item = spec["paths"][self.ROUTE]
         self.assertEqual(set(path_item), {"get"})
         op = path_item["get"]
@@ -83111,8 +83220,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         default_payload = _expected_capabilities("gen-example", build)
         validate("capabilities", default_payload)
         check_capabilities_data_semantics(default_payload)
-        self.assertEqual(len(default_payload["endpoints"]), 36)
-        self.assertEqual(len(default_payload["features"]), 34)
+        self.assertEqual(len(default_payload["endpoints"]), 37)
+        self.assertEqual(len(default_payload["features"]), 35)
         self.assertEqual(len(default_payload["limits"]), 76)
         self.assertNotIn(
             "/api/v1/file/mount-history", default_payload["endpoints"]
@@ -83123,10 +83232,10 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         self.assertNotIn("mount_file_history", default_payload["features"])
         self.assertNotIn("mount_file_blame", default_payload["features"])
         self.assertEqual(
-            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 39
+            len(caps_schema["properties"]["endpoints"]["items"]["enum"]), 40
         )
         self.assertEqual(
-            caps_schema["properties"]["endpoints"]["maxItems"], 39
+            caps_schema["properties"]["endpoints"]["maxItems"], 40
         )
         for endpoint in (
             "/api/v1/file/mount-history",
@@ -83152,8 +83261,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", optin_payload)
         check_capabilities_data_semantics(optin_payload)
-        self.assertEqual(len(optin_payload["endpoints"]), 37)
-        self.assertEqual(len(optin_payload["features"]), 35)
+        self.assertEqual(len(optin_payload["endpoints"]), 38)
+        self.assertEqual(len(optin_payload["features"]), 36)
         self.assertNotIn("mount_file_blame", optin_payload["features"])
         self.assertNotIn(
             "/api/v1/file/mount-blame", optin_payload["endpoints"]
@@ -83163,8 +83272,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", blame_payload)
         check_capabilities_data_semantics(blame_payload)
-        self.assertEqual(len(blame_payload["endpoints"]), 37)
-        self.assertEqual(len(blame_payload["features"]), 35)
+        self.assertEqual(len(blame_payload["endpoints"]), 38)
+        self.assertEqual(len(blame_payload["features"]), 36)
         self.assertNotIn("mount_file_history", blame_payload["features"])
         self.assertNotIn(
             "/api/v1/file/mount-history", blame_payload["endpoints"]
@@ -83177,8 +83286,8 @@ class MountHistorySchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", both_payload)
         check_capabilities_data_semantics(both_payload)
-        self.assertEqual(len(both_payload["endpoints"]), 38)
-        self.assertEqual(len(both_payload["features"]), 36)
+        self.assertEqual(len(both_payload["endpoints"]), 39)
+        self.assertEqual(len(both_payload["features"]), 37)
         self.assertEqual(len(both_payload["limits"]), 76)
 
 
@@ -83608,13 +83717,13 @@ class MountBlameSchemaContractTest(unittest.TestCase):
     def test_mount_blame_capabilities_schema_independent_coupling(self) -> None:
         build = {"version": "0.1.0", "commit": "a" * 40, "dirty": "false"}
         for kwargs, endpoint_count, feature_count, expect_history, expect_blame in (
-            ({}, 36, 34, False, False),
-            ({"mount_file_history": True}, 37, 35, True, False),
-            ({"mount_file_blame": True}, 37, 35, False, True),
+            ({}, 37, 35, False, False),
+            ({"mount_file_history": True}, 38, 36, True, False),
+            ({"mount_file_blame": True}, 38, 36, False, True),
             (
                 {"mount_file_history": True, "mount_file_blame": True},
-                38,
-                36,
+                39,
+                37,
                 True,
                 True,
             ),
@@ -85905,8 +86014,8 @@ class MountFileDiffSchemaContractTest(unittest.TestCase):
         )
         validate("capabilities", caps)
         check_capabilities_data_semantics(caps)
-        self.assertEqual(len(caps["endpoints"]), 37)
-        self.assertEqual(len(caps["features"]), 35)
+        self.assertEqual(len(caps["endpoints"]), 38)
+        self.assertEqual(len(caps["features"]), 36)
         self.assertEqual(len(caps["limits"]), 76)
         self.assertEqual(caps["mount_file_diff_pair"], pair)
         self.assertIn("/api/v1/file/mount-diff", caps["endpoints"])
@@ -86306,7 +86415,7 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
 
     def test_relationship_neighborhood_openapi_docs_and_capabilities_contract(self) -> None:
         spec = openapi_spec()
-        self.assertEqual(len(spec["paths"]), 39)
+        self.assertEqual(len(spec["paths"]), 40)
         self.assertIn(self.ROUTE, spec["paths"])
         path = spec["paths"][self.ROUTE]
         self.assertEqual(set(path), {"get", "head"})
@@ -86385,8 +86494,8 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
         caps = _expected_capabilities("gen-x", build)
         validate("capabilities", caps)
         check_capabilities_data_semantics(caps)
-        self.assertEqual(len(caps["endpoints"]), 36)
-        self.assertEqual(len(caps["features"]), 34)
+        self.assertEqual(len(caps["endpoints"]), 37)
+        self.assertEqual(len(caps["features"]), 35)
         self.assertEqual(len(caps["limits"]), 76)
         self.assertIn(self.ROUTE, caps["endpoints"])
         self.assertIs(caps["features"]["relationship_neighborhood"], True)
@@ -86480,6 +86589,2017 @@ class RelationshipNeighborhoodSchemaContractTest(unittest.TestCase):
         )
         self.assertIn("explicit non-GET 405 handler with Allow: GET", caps_schema_text)
         self.assertNotIn("GET-only routes use axum default HEAD", caps_schema_text)
+
+
+# --- #319 fixed-snapshot resumable symbol-name prefix pages HTTP contract ---
+
+SYMBOL_PREFIX_PAGES_TOP_KEYS = frozenset(
+    {
+        "snapshot_id",
+        "prefix",
+        "limit",
+        "continuation",
+        "entries",
+        "outcome",
+        "next_cursor",
+        "global_no_match",
+        "work",
+    }
+)
+SYMBOL_PREFIX_PAGES_ENTRY_KEYS = frozenset(
+    {"symbol_id", "name", "scheme", "kind", "lang", "container"}
+)
+SYMBOL_PREFIX_PAGES_WORK_KEYS = frozenset(
+    {
+        "algorithm",
+        "cursor_version",
+        "limit",
+        "continuation",
+        "cursor_key_lookup_probes",
+        "cursor_key_lookup_rows_accessed",
+        "cursor_key_lookup_sqlite_vm_steps",
+        "same_name_seek_probes",
+        "same_name_rows_accessed",
+        "same_name_sqlite_vm_steps",
+        "range_seek_probes",
+        "range_rows_accessed",
+        "range_sqlite_vm_steps",
+        "candidate_rows_accessed",
+        "entries_returned",
+        "sqlite_vm_steps",
+    }
+)
+SYMBOL_PREFIX_PAGES_ALGORITHM = "sqlite_symbols_name_keyset_two_segment_seek_v1"
+SYMBOL_PREFIX_PAGES_CURSOR_VERSION = 1
+SYMBOL_PREFIX_PAGES_LIMIT_DEFAULT = 20
+SYMBOL_PREFIX_PAGES_LIMIT_MAX = 100
+SYMBOL_PREFIX_PAGES_PREFIX_MAX_BYTES = 4096
+SYMBOL_PREFIX_PAGES_CURSOR_MAX_BYTES = 4096
+SYMBOL_PREFIX_PAGES_RESPONSE_BYTES_MAX = 2097152
+SYMBOL_PREFIX_PAGES_UNSET = object()
+
+
+def _symbol_prefix_pages_utf8(value: object, label: str) -> bytes:
+    if not isinstance(value, str):
+        raise AssertionError(f"{label} must be a string: {value!r}")
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise AssertionError(f"{label} is not valid UTF-8 text: {value!r}") from exc
+
+
+def _symbol_prefix_pages_canonical_i64(field: str, label: str) -> int:
+    if not re.fullmatch(r"-?(0|[1-9][0-9]*)", field):
+        raise AssertionError(f"{label} is not canonical signed decimal: {field!r}")
+    if field == "-0":
+        raise AssertionError(f"{label} must not encode negative zero")
+    value = int(field)
+    if not FILE_HISTORY_I64_MIN <= value <= FILE_HISTORY_I64_MAX:
+        raise AssertionError(f"{label} overflows signed i64: {field!r}")
+    return value
+
+
+def _symbol_prefix_pages_token_parts(token: str, snapshot_id: str) -> None:
+    if (
+        not isinstance(token, str)
+        or not token
+        or len(token) > SYMBOL_PREFIX_PAGES_CURSOR_MAX_BYTES
+        or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token)
+        or not token.startswith("spp1.")
+    ):
+        raise AssertionError(
+            f"next_cursor must be bounded ASCII spp1 token <=4096 bytes: {token!r}"
+        )
+    parts = token.split(".")
+    if len(parts) != 7 or parts[0] != "spp1":
+        raise AssertionError(f"next_cursor field count/version invalid: {token!r}")
+    pin_hex, prefix_hash, sort_code, last_id_field, name_hash, checksum = parts[1:]
+    if (
+        not pin_hex
+        or len(pin_hex) % 2 != 0
+        or any(ch not in "0123456789abcdef" for ch in pin_hex)
+    ):
+        raise AssertionError(f"next_cursor pin hex malformed: {pin_hex!r}")
+    try:
+        token_pin = bytes.fromhex(pin_hex).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AssertionError(f"next_cursor pin hex is not UTF-8: {exc}") from exc
+    if token_pin != snapshot_id:
+        raise AssertionError(
+            f"next_cursor pin {token_pin!r} != response snapshot_id {snapshot_id!r}"
+        )
+    for label, value in (
+        ("prefix_hash", prefix_hash),
+        ("name_hash", name_hash),
+        ("checksum", checksum),
+    ):
+        if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+            raise AssertionError(
+                f"next_cursor {label} must be 64 lowercase hex characters: {value!r}"
+            )
+    if sort_code != "nid1":
+        raise AssertionError(f"next_cursor sort descriptor invalid: {sort_code!r}")
+    _symbol_prefix_pages_canonical_i64(last_id_field, "next_cursor symbol id")
+
+
+def check_symbol_name_prefix_pages_data_semantics(
+    payload: object,
+    *,
+    expected_snapshot_id: str | None = None,
+    requested_snapshot_id: object = SYMBOL_PREFIX_PAGES_UNSET,
+    expected_prefix: object = SYMBOL_PREFIX_PAGES_UNSET,
+    requested_prefix: object = SYMBOL_PREFIX_PAGES_UNSET,
+    expected_limit: int | None = None,
+    expected_continuation: bool | None = None,
+    expected_outcome: str | None = None,
+    expected_entries: list | None = None,
+    expected_next_cursor: object = SYMBOL_PREFIX_PAGES_UNSET,
+    expected_work: dict | None = None,
+) -> None:
+    """Independent cross-field semantic checker for GET /api/v1/symbols/name-prefix/pages.
+
+    JSON Schema bounds closed shapes/types/enums/ranges. This helper enforces
+    the #318/#319 cross-field invariants JSON Schema cannot express: UTF-8
+    byte lengths for prefix, strict byte-literal prefix membership and
+    (name bytes, signed i64 symbol_id) order with unique IDs per page, signed
+    i64 full-range integer checks (not forced positive), outcome/next_cursor/
+    entry-count/global_no_match coupling, opaque spp1 token format and pin/key
+    encoding binding (the adapter never parses/recomputes it; unkeyed checksum
+    is integrity/binding validation only, not authorization/service issuance),
+    and all machine-verifiable work counter relationships (probe/row/step/
+    candidate/entry limits and sums). Optional context checks exact request
+    echo/oracle entries/work.
+    """
+    if not isinstance(payload, dict):
+        raise AssertionError("symbol name prefix pages payload must be an object")
+    if set(payload) != SYMBOL_PREFIX_PAGES_TOP_KEYS:
+        raise AssertionError(
+            f"symbol name prefix pages top-level fields mismatch: missing={sorted(SYMBOL_PREFIX_PAGES_TOP_KEYS - set(payload))} extra={sorted(set(payload) - SYMBOL_PREFIX_PAGES_TOP_KEYS)}"
+        )
+    snapshot_id = payload["snapshot_id"]
+    if not isinstance(snapshot_id, str) or not snapshot_id:
+        raise AssertionError(f"snapshot_id must be a non-empty string: {snapshot_id!r}")
+    _symbol_prefix_pages_utf8(snapshot_id, "snapshot_id")
+    if snapshot_id in (".", "..") or any(
+        ch in snapshot_id for ch in ("/", "\\", ":", "\x00")
+    ):
+        raise AssertionError(f"snapshot_id must be a safe generation component: {snapshot_id!r}")
+    if expected_snapshot_id is not None and snapshot_id != expected_snapshot_id:
+        raise AssertionError(
+            f"snapshot_id {snapshot_id!r} != expected {expected_snapshot_id!r}"
+        )
+    if requested_snapshot_id is not SYMBOL_PREFIX_PAGES_UNSET:
+        if not isinstance(requested_snapshot_id, str) or not requested_snapshot_id:
+            raise AssertionError(
+                f"requested snapshot_id must be non-empty string: {requested_snapshot_id!r}"
+            )
+        if snapshot_id != requested_snapshot_id:
+            raise AssertionError(
+                f"snapshot_id echo {snapshot_id!r} != raw requested pin {requested_snapshot_id!r}"
+            )
+    prefix = payload["prefix"]
+    if not isinstance(prefix, str) or not prefix:
+        raise AssertionError(f"prefix must be a non-empty string: {prefix!r}")
+    prefix_bytes = _symbol_prefix_pages_utf8(prefix, "prefix")
+    if len(prefix_bytes) > SYMBOL_PREFIX_PAGES_PREFIX_MAX_BYTES:
+        raise AssertionError(
+            f"prefix exceeds {SYMBOL_PREFIX_PAGES_PREFIX_MAX_BYTES} UTF-8 bytes: {len(prefix_bytes)}"
+        )
+    if "\x00" in prefix:
+        raise AssertionError("prefix must not contain NUL")
+    if expected_prefix is not SYMBOL_PREFIX_PAGES_UNSET:
+        if not isinstance(expected_prefix, str):
+            raise AssertionError(f"expected_prefix must be str: {expected_prefix!r}")
+        if prefix != expected_prefix:
+            raise AssertionError(f"prefix {prefix!r} != expected {expected_prefix!r}")
+    if requested_prefix is not SYMBOL_PREFIX_PAGES_UNSET:
+        if not isinstance(requested_prefix, str) or not requested_prefix:
+            raise AssertionError(
+                f"requested prefix must be non-empty string: {requested_prefix!r}"
+            )
+        req_bytes = _symbol_prefix_pages_utf8(requested_prefix, "requested_prefix")
+        if len(req_bytes) > SYMBOL_PREFIX_PAGES_PREFIX_MAX_BYTES or "\x00" in requested_prefix:
+            raise AssertionError("requested prefix violates prefix bounds")
+        if prefix != requested_prefix:
+            raise AssertionError(
+                f"prefix echo {prefix!r} != raw requested prefix {requested_prefix!r}"
+            )
+    limit = payload["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= SYMBOL_PREFIX_PAGES_LIMIT_MAX:
+        raise AssertionError(
+            f"limit must be integer 1..={SYMBOL_PREFIX_PAGES_LIMIT_MAX}: {limit!r}"
+        )
+    if expected_limit is not None and limit != expected_limit:
+        raise AssertionError(f"limit {limit} != expected {expected_limit!r}")
+    continuation = payload["continuation"]
+    if not isinstance(continuation, bool):
+        raise AssertionError("continuation must be boolean")
+    if expected_continuation is not None and continuation is not expected_continuation:
+        raise AssertionError(
+            f"continuation {continuation!r} != expected {expected_continuation!r}"
+        )
+    outcome = payload["outcome"]
+    if outcome not in ("exhausted", "truncated"):
+        raise AssertionError(f"outcome must be exhausted|truncated: {outcome!r}")
+    if expected_outcome is not None and outcome != expected_outcome:
+        raise AssertionError(f"outcome {outcome!r} != expected {expected_outcome!r}")
+    entries = payload["entries"]
+    if not isinstance(entries, list) or len(entries) > limit:
+        raise AssertionError(
+            f"entries must be array of at most limit={limit}: {type(entries).__name__}"
+        )
+    seen_ids: set[int] = set()
+    previous_key: tuple[bytes, int] | None = None
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise AssertionError(f"entries[{index}] must be an object")
+        if set(entry) != SYMBOL_PREFIX_PAGES_ENTRY_KEYS:
+            raise AssertionError(
+                f"entries[{index}] fields mismatch: {sorted(entry)}"
+            )
+        symbol_id = entry["symbol_id"]
+        if (
+            isinstance(symbol_id, bool)
+            or not isinstance(symbol_id, int)
+            or not FILE_HISTORY_I64_MIN <= symbol_id <= FILE_HISTORY_I64_MAX
+        ):
+            raise AssertionError(
+                f"entries[{index}].symbol_id must be signed i64 integer: {symbol_id!r}"
+            )
+        if symbol_id in seen_ids:
+            raise AssertionError(
+                f"entries[{index}].symbol_id {symbol_id!r} duplicates an earlier identity"
+            )
+        seen_ids.add(symbol_id)
+        fields: dict[str, bytes] = {}
+        for field in ("name", "scheme", "kind", "lang"):
+            fields[field] = _symbol_prefix_pages_utf8(
+                entry[field], f"entries[{index}].{field}"
+            )
+        container = entry["container"]
+        if container is not None:
+            _symbol_prefix_pages_utf8(container, f"entries[{index}].container")
+        name_bytes = fields["name"]
+        if not name_bytes.startswith(prefix_bytes):
+            raise AssertionError(
+                f"entries[{index}].name {entry['name']!r} does not byte-literally start with prefix {prefix!r}"
+            )
+        key = (name_bytes, symbol_id)
+        if previous_key is not None and not previous_key < key:
+            raise AssertionError(
+                f"entries[{index}] breaks strict (name UTF-8 bytes, symbol_id) ascending order"
+            )
+        previous_key = key
+    next_cursor = payload["next_cursor"]
+    if next_cursor is not None:
+        _symbol_prefix_pages_token_parts(next_cursor, snapshot_id)
+    if expected_next_cursor is not SYMBOL_PREFIX_PAGES_UNSET and (
+        next_cursor != expected_next_cursor
+    ):
+        raise AssertionError(
+            f"next_cursor {next_cursor!r} != expected {expected_next_cursor!r}"
+        )
+    expected_global_no_match = (
+        not continuation and outcome == "exhausted" and len(entries) == 0
+    )
+    if payload["global_no_match"] is not expected_global_no_match:
+        raise AssertionError(
+            "global_no_match must be true ONLY for first-page (continuation=false) empty exhausted; empty continuation tail is not a global no-match"
+        )
+    if outcome == "truncated":
+        if len(entries) != limit or next_cursor is None:
+            raise AssertionError(
+                "outcome=truncated requires exactly limit entries and non-null next_cursor"
+            )
+    else:
+        if next_cursor is not None:
+            raise AssertionError("outcome=exhausted requires null next_cursor")
+        if len(entries) == 0 and next_cursor is not None:
+            raise AssertionError("empty exhausted must not issue next_cursor")
+    work = payload["work"]
+    if not isinstance(work, dict) or set(work) != SYMBOL_PREFIX_PAGES_WORK_KEYS:
+        raise AssertionError("work must be the closed sixteen-field object")
+    if work["algorithm"] != SYMBOL_PREFIX_PAGES_ALGORITHM:
+        raise AssertionError(f"work.algorithm mismatch: {work['algorithm']!r}")
+    if isinstance(work["cursor_version"], bool) or work["cursor_version"] != SYMBOL_PREFIX_PAGES_CURSOR_VERSION:
+        raise AssertionError("work.cursor_version must be 1")
+    if isinstance(work["limit"], bool) or work["limit"] != limit:
+        raise AssertionError("work.limit must equal response limit")
+    if not isinstance(work["continuation"], bool) or work["continuation"] is not continuation:
+        raise AssertionError("work.continuation must equal response continuation")
+    numeric_fields = [
+        "cursor_key_lookup_probes",
+        "cursor_key_lookup_rows_accessed",
+        "cursor_key_lookup_sqlite_vm_steps",
+        "same_name_seek_probes",
+        "same_name_rows_accessed",
+        "same_name_sqlite_vm_steps",
+        "range_seek_probes",
+        "range_rows_accessed",
+        "range_sqlite_vm_steps",
+        "candidate_rows_accessed",
+        "entries_returned",
+        "sqlite_vm_steps",
+    ]
+    for field in numeric_fields:
+        value = work[field]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= U64_MAX
+        ):
+            raise AssertionError(f"work.{field} must be non-negative integer: {value!r}")
+    if work["entries_returned"] != len(entries):
+        raise AssertionError("work.entries_returned must equal entries length")
+    expected_candidate = len(entries) + (1 if outcome == "truncated" else 0)
+    if work["candidate_rows_accessed"] != expected_candidate:
+        raise AssertionError(
+            f"work.candidate_rows_accessed {work['candidate_rows_accessed']} != entries+lookahead {expected_candidate}"
+        )
+    if work["candidate_rows_accessed"] > limit + 1:
+        raise AssertionError("work.candidate_rows_accessed exceeds limit+1")
+    if (
+        work["same_name_rows_accessed"] + work["range_rows_accessed"]
+        != work["candidate_rows_accessed"]
+    ):
+        raise AssertionError("same_name + range rows must equal candidate_rows_accessed")
+    if work["same_name_rows_accessed"] > limit + 1 or work["range_rows_accessed"] > limit + 1:
+        raise AssertionError("segment rows independently exceed limit+1")
+    if not 0 <= work["cursor_key_lookup_probes"] <= 1 or not 0 <= work["same_name_seek_probes"] <= 1 or not 0 <= work["range_seek_probes"] <= 1:
+        raise AssertionError("seek probes must be 0 or 1")
+    if continuation:
+        if (
+            work["cursor_key_lookup_probes"] != 1
+            or work["cursor_key_lookup_rows_accessed"] != 1
+            or work["same_name_seek_probes"] != 1
+        ):
+            raise AssertionError("continuation requires key lookup 1/1 and same-name probe 1")
+        if work["cursor_key_lookup_sqlite_vm_steps"] <= 0 or work["same_name_sqlite_vm_steps"] <= 0:
+            raise AssertionError("continuation probe VM steps must be >0")
+        expected_range_probes = (
+            0
+            if outcome == "truncated" and work["same_name_rows_accessed"] == limit + 1
+            else 1
+        )
+    else:
+        if (
+            work["cursor_key_lookup_probes"] != 0
+            or work["cursor_key_lookup_rows_accessed"] != 0
+            or work["cursor_key_lookup_sqlite_vm_steps"] != 0
+            or work["same_name_seek_probes"] != 0
+            or work["same_name_rows_accessed"] != 0
+            or work["same_name_sqlite_vm_steps"] != 0
+        ):
+            raise AssertionError("first page must have zero key lookup/same-name work")
+        if work["range_seek_probes"] != 1 or work["range_rows_accessed"] != work["candidate_rows_accessed"]:
+            raise AssertionError("first page must use one range seek for all candidates")
+        expected_range_probes = 1
+    if work["range_seek_probes"] != expected_range_probes:
+        raise AssertionError(
+            f"work.range_seek_probes {work['range_seek_probes']} != expected {expected_range_probes}"
+        )
+    if work["range_seek_probes"] == 0:
+        if work["range_rows_accessed"] != 0 or work["range_sqlite_vm_steps"] != 0:
+            raise AssertionError("zero range probe requires zero range rows/steps")
+    elif work["range_sqlite_vm_steps"] <= 0:
+        raise AssertionError("range probe requires VM steps >0")
+    if (
+        work["sqlite_vm_steps"]
+        != work["cursor_key_lookup_sqlite_vm_steps"]
+        + work["same_name_sqlite_vm_steps"]
+        + work["range_sqlite_vm_steps"]
+    ):
+        raise AssertionError("work.sqlite_vm_steps must equal sum of all statement steps")
+    if work["sqlite_vm_steps"] <= 0:
+        raise AssertionError("work.sqlite_vm_steps must be >0")
+    if expected_entries is not None and entries != expected_entries:
+        raise AssertionError(
+            f"entries mismatch against independent SQLite oracle: actual_len={len(entries)} expected_len={len(expected_entries) if isinstance(expected_entries, list) else type(expected_entries).__name__}"
+        )
+    if expected_work is not None and work != expected_work:
+        raise AssertionError("work mismatch against expected counter contract")
+
+
+def symbol_prefix_pages_test_work(
+    limit: int = 20,
+    *,
+    continuation: bool = False,
+    entries: int = 0,
+    outcome: str = "exhausted",
+    same_rows: int | None = None,
+    range_probes: int | None = None,
+) -> dict:
+    truncated = outcome == "truncated"
+    candidate = entries + (1 if truncated else 0)
+    if continuation:
+        key_probes = 1
+        key_rows = 1
+        key_steps = 8
+        same_probes = 1
+        if same_rows is None:
+            same_rows = candidate
+        if range_probes is None:
+            range_probes = 0 if truncated and same_rows == limit + 1 else 1
+        range_rows = candidate - same_rows
+        if range_rows < 0:
+            raise AssertionError("same_rows exceeds candidate rows")
+    else:
+        key_probes = 0
+        key_rows = 0
+        key_steps = 0
+        same_probes = 0
+        same_rows = 0
+        range_probes = 1
+        range_rows = candidate
+    same_steps = 99 if same_probes else 0
+    range_steps = 100 if range_probes else 0
+    return {
+        "algorithm": SYMBOL_PREFIX_PAGES_ALGORITHM,
+        "cursor_version": SYMBOL_PREFIX_PAGES_CURSOR_VERSION,
+        "limit": limit,
+        "continuation": continuation,
+        "cursor_key_lookup_probes": key_probes,
+        "cursor_key_lookup_rows_accessed": key_rows,
+        "cursor_key_lookup_sqlite_vm_steps": key_steps,
+        "same_name_seek_probes": same_probes,
+        "same_name_rows_accessed": same_rows,
+        "same_name_sqlite_vm_steps": same_steps,
+        "range_seek_probes": range_probes,
+        "range_rows_accessed": range_rows,
+        "range_sqlite_vm_steps": range_steps,
+        "candidate_rows_accessed": candidate,
+        "entries_returned": entries,
+        "sqlite_vm_steps": key_steps + same_steps + range_steps,
+    }
+
+
+def symbol_prefix_pages_test_cursor(
+    snapshot_id: str = "gen-example",
+    *,
+    prefix_hash: str = "a" * 64,
+    sort_code: str = "nid1",
+    last_id: str = "1",
+    name_hash: str = "b" * 64,
+    checksum: str = "c" * 64,
+) -> str:
+    return ".".join(
+        [
+            "spp1",
+            snapshot_id.encode("utf-8").hex(),
+            prefix_hash,
+            sort_code,
+            last_id,
+            name_hash,
+            checksum,
+        ]
+    )
+
+
+def symbol_prefix_pages_test_entry(
+    symbol_id: int = 1,
+    name: str = "alpha",
+    scheme: str = "l1",
+    kind: str = "function",
+    lang: str = "c",
+    container: str | None = None,
+) -> dict:
+    return {
+        "symbol_id": symbol_id,
+        "name": name,
+        "scheme": scheme,
+        "kind": kind,
+        "lang": lang,
+        "container": container,
+    }
+
+
+def symbol_prefix_pages_test_payload(
+    *,
+    snapshot_id: str = "gen-example",
+    prefix: str = "alpha",
+    limit: int = 20,
+    continuation: bool = False,
+    entries: list[dict] | None = None,
+    outcome: str = "exhausted",
+    next_cursor: str | None = None,
+    global_no_match: bool | None = None,
+    work: dict | None = None,
+) -> dict:
+    entries = list(entries or [])
+    if global_no_match is None:
+        global_no_match = (
+            not continuation and outcome == "exhausted" and len(entries) == 0
+        )
+    return {
+        "snapshot_id": snapshot_id,
+        "prefix": prefix,
+        "limit": limit,
+        "continuation": continuation,
+        "entries": entries,
+        "outcome": outcome,
+        "next_cursor": next_cursor,
+        "global_no_match": global_no_match,
+        "work": (
+            work
+            if work is not None
+            else symbol_prefix_pages_test_work(limit, continuation=continuation, entries=len(entries), outcome=outcome)
+        ),
+    }
+
+
+class SymbolNamePrefixPagesSchemaContractTest(unittest.TestCase):
+    """Closed schema/OpenAPI/capabilities negative-control contract for #319."""
+
+    def _assert_valid(self, payload: dict, **kwargs: object) -> None:
+        validate("symbol_name_prefix_pages", payload)
+        check_symbol_name_prefix_pages_data_semantics(payload, **kwargs)
+
+    def test_schema_positive_shapes(self) -> None:
+        empty = symbol_prefix_pages_test_payload()
+        self.assertIs(empty["global_no_match"], True)
+        self._assert_valid(empty)
+
+        tail = symbol_prefix_pages_test_payload(
+            continuation=True,
+            work=symbol_prefix_pages_test_work(20, continuation=True),
+        )
+        self.assertIs(tail["global_no_match"], False)
+        self._assert_valid(tail)
+
+        cursor = symbol_prefix_pages_test_cursor("gen-example")
+        truncated = symbol_prefix_pages_test_payload(
+            limit=1,
+            entries=[symbol_prefix_pages_test_entry()],
+            outcome="truncated",
+            next_cursor=cursor,
+        )
+        self._assert_valid(truncated)
+
+        crossing = symbol_prefix_pages_test_payload(
+            limit=7,
+            continuation=True,
+            entries=[
+                symbol_prefix_pages_test_entry(index + 1, "alpha")
+                for index in range(7)
+            ],
+            outcome="truncated",
+            next_cursor=cursor,
+            work=symbol_prefix_pages_test_work(
+                7,
+                continuation=True,
+                entries=7,
+                outcome="truncated",
+                same_rows=3,
+                range_probes=1,
+            ),
+        )
+        self._assert_valid(crossing)
+
+        signed = symbol_prefix_pages_test_payload(
+            prefix="a",
+            limit=6,
+            entries=[
+                symbol_prefix_pages_test_entry(FILE_HISTORY_I64_MIN, "a"),
+                symbol_prefix_pages_test_entry(-2, "a"),
+                symbol_prefix_pages_test_entry(0, "a"),
+                symbol_prefix_pages_test_entry(9007199254740993, "a"),
+                symbol_prefix_pages_test_entry(9007199254740995, "a"),
+                symbol_prefix_pages_test_entry(FILE_HISTORY_I64_MAX, "a"),
+            ],
+        )
+        self._assert_valid(signed)
+
+        unicode_entry = symbol_prefix_pages_test_entry(
+            7, "caf\u00e9 \U0010ffff", scheme="scip", kind="external", lang="", container=None
+        )
+        unicode_page = symbol_prefix_pages_test_payload(
+            prefix="caf\u00e9 \U0010ffff",
+            limit=7,
+            entries=[unicode_entry],
+        )
+        self._assert_valid(unicode_page)
+
+    def test_schema_closed_and_semantic_negative_controls(self) -> None:
+        base = symbol_prefix_pages_test_payload(
+            limit=1,
+            entries=[symbol_prefix_pages_test_entry()],
+            outcome="truncated",
+            next_cursor=symbol_prefix_pages_test_cursor("gen-example"),
+        )
+        self._assert_valid(base)
+        schema = SCHEMAS["symbol_name_prefix_pages"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), SYMBOL_PREFIX_PAGES_TOP_KEYS)
+        self.assertFalse(schema["$defs"]["entry"]["additionalProperties"])
+        self.assertFalse(schema["$defs"]["work"]["additionalProperties"])
+        self.assertEqual(
+            set(schema["$defs"]["work"]["required"]),
+            SYMBOL_PREFIX_PAGES_WORK_KEYS,
+        )
+
+        schema_rejections = [
+            ("extra total", lambda p: p.update({"total": 1})),
+            ("missing work", lambda p: p.pop("work")),
+            ("missing global_no_match", lambda p: p.pop("global_no_match")),
+            ("outcome complete", lambda p: p.update({"outcome": "complete"})),
+            ("outcome unknown", lambda p: p.update({"outcome": "has_more"})),
+            ("work extra field", lambda p: p["work"].update({"wall_ms": 1})),
+            (
+                "work algorithm changed",
+                lambda p: p["work"].update({"algorithm": "legacy"}),
+            ),
+            (
+                "work version changed",
+                lambda p: p["work"].update({"cursor_version": 2}),
+            ),
+            ("work rows too large", lambda p: p["work"].update({"candidate_rows_accessed": 102})),
+            ("entry extra field", lambda p: p["entries"][0].update({"path": "a.c"})),
+            (
+                "entry symbol_id below i64 min",
+                lambda p: p["entries"][0].update(
+                    {"symbol_id": FILE_HISTORY_I64_MIN - 1}
+                ),
+            ),
+            (
+                "entry symbol_id above i64 max",
+                lambda p: p["entries"][0].update(
+                    {"symbol_id": FILE_HISTORY_I64_MAX + 1}
+                ),
+            ),
+            ("entry symbol_id bool", lambda p: p["entries"][0].update({"symbol_id": True})),
+            ("limit zero", lambda p: p.update({"limit": 0})),
+            ("limit 101", lambda p: p.update({"limit": 101})),
+            ("limit bool", lambda p: p.update({"limit": True})),
+            ("snapshot slash", lambda p: p.update({"snapshot_id": "gen/x"})),
+            ("snapshot dotdot", lambda p: p.update({"snapshot_id": ".."})),
+            ("prefix empty", lambda p: p.update({"prefix": ""})),
+            ("prefix too long code points", lambda p: p.update({"prefix": "x" * 4097})),
+            ("prefix NUL", lambda p: p.update({"prefix": "a\x00b"})),
+            (
+                "next_cursor wrong prefix",
+                lambda p: p.update({"next_cursor": "lsf1." + "a" * 64}),
+            ),
+            (
+                "next_cursor non-ascii",
+                lambda p: p.update({"next_cursor": "spp1.\u00e9"}),
+            ),
+        ]
+        for label, mutate in schema_rejections:
+            bad = copy.deepcopy(base)
+            mutate(bad)
+            self.assertTrue(
+                list(VALIDATORS["symbol_name_prefix_pages"].iter_errors(bad)),
+                f"schema accepted negative control: {label}",
+            )
+
+        token = symbol_prefix_pages_test_cursor("gen-example")
+        semantic_rejections = [
+            (
+                "truncated without cursor",
+                lambda p: p.update(
+                    {
+                        "entries": [symbol_prefix_pages_test_entry()],
+                        "outcome": "truncated",
+                        "next_cursor": None,
+                        "work": symbol_prefix_pages_test_work(1, entries=1, outcome="truncated"),
+                    }
+                ),
+            ),
+            (
+                "exhausted with cursor",
+                lambda p: p.update(
+                    {
+                        "entries": [symbol_prefix_pages_test_entry()],
+                        "outcome": "exhausted",
+                        "next_cursor": token,
+                        "work": symbol_prefix_pages_test_work(1, entries=1),
+                    }
+                ),
+            ),
+            (
+                "truncated fewer than limit entries",
+                lambda p: p.update(
+                    {
+                        "limit": 2,
+                        "entries": [symbol_prefix_pages_test_entry()],
+                        "outcome": "truncated",
+                        "next_cursor": token,
+                        "work": symbol_prefix_pages_test_work(2, entries=1, outcome="truncated"),
+                    }
+                ),
+            ),
+            (
+                "truncated candidate rows not K+1",
+                lambda p: p.update(
+                    {
+                        "entries": [symbol_prefix_pages_test_entry()],
+                        "outcome": "truncated",
+                        "next_cursor": token,
+                        "work": {
+                            **symbol_prefix_pages_test_work(1, entries=1, outcome="truncated"),
+                            "candidate_rows_accessed": 1,
+                            "range_rows_accessed": 1,
+                        },
+                    }
+                ),
+            ),
+            (
+                "continuation empty exhausted claims global_no_match",
+                lambda p: p.update(
+                    {
+                        "continuation": True,
+                        "entries": [],
+                        "outcome": "exhausted",
+                        "next_cursor": None,
+                        "global_no_match": True,
+                        "work": symbol_prefix_pages_test_work(1, continuation=True),
+                    }
+                ),
+            ),
+            (
+                "first empty exhausted claims not global_no_match",
+                lambda p: p.update(
+                    {
+                        "continuation": False,
+                        "entries": [],
+                        "outcome": "exhausted",
+                        "next_cursor": None,
+                        "global_no_match": False,
+                        "work": symbol_prefix_pages_test_work(1),
+                    }
+                ),
+            ),
+            (
+                "nonempty exhausted claims global_no_match",
+                lambda p: p.update(
+                    {
+                        "continuation": False,
+                        "entries": [symbol_prefix_pages_test_entry()],
+                        "outcome": "exhausted",
+                        "next_cursor": None,
+                        "global_no_match": True,
+                        "work": symbol_prefix_pages_test_work(1, entries=1),
+                    }
+                ),
+            ),
+            (
+                "entries not prefix-literal",
+                lambda p: p.update(
+                    {
+                        "entries": [symbol_prefix_pages_test_entry(1, "beta")],
+                        "outcome": "exhausted",
+                        "next_cursor": None,
+                        "work": symbol_prefix_pages_test_work(1, entries=1),
+                    }
+                ),
+            ),
+            (
+                "entries wrong order",
+                lambda p: p.update(
+                    {
+                        "limit": 2,
+                        "entries": [
+                            symbol_prefix_pages_test_entry(2, "alpha"),
+                            symbol_prefix_pages_test_entry(1, "alpha"),
+                        ],
+                        "outcome": "exhausted",
+                        "next_cursor": None,
+                        "work": symbol_prefix_pages_test_work(2, entries=2),
+                    }
+                ),
+            ),
+            (
+                "duplicate symbol_id in page",
+                lambda p: p.update(
+                    {
+                        "limit": 2,
+                        "entries": [
+                            symbol_prefix_pages_test_entry(1, "alpha"),
+                            symbol_prefix_pages_test_entry(1, "alpha_x"),
+                        ],
+                        "outcome": "exhausted",
+                        "next_cursor": None,
+                        "work": symbol_prefix_pages_test_work(2, entries=2),
+                    }
+                ),
+            ),
+            (
+                "work continuation mismatch",
+                lambda p: p["work"].update({"continuation": True}),
+            ),
+            (
+                "work entries mismatch",
+                lambda p: p["work"].update({"entries_returned": 0}),
+            ),
+            (
+                "work candidate mismatch",
+                lambda p: p["work"].update({"candidate_rows_accessed": 1}),
+            ),
+            (
+                "work candidate exceeds limit+1",
+                lambda p: p.update(
+                    {
+                        "entries": [symbol_prefix_pages_test_entry()],
+                        "outcome": "truncated",
+                        "next_cursor": token,
+                        "work": {
+                            **symbol_prefix_pages_test_work(1, entries=1, outcome="truncated"),
+                            "candidate_rows_accessed": 3,
+                            "range_rows_accessed": 3,
+                        },
+                    }
+                ),
+            ),
+            (
+                "work same+range mismatch",
+                lambda p: p["work"].update({"range_rows_accessed": 0}),
+            ),
+            (
+                "work range probe wrong",
+                lambda p: p["work"].update({"range_seek_probes": 0}),
+            ),
+            (
+                "work key probe on first page",
+                lambda p: p["work"].update({"cursor_key_lookup_probes": 1}),
+            ),
+            (
+                "work total steps mismatch",
+                lambda p: p["work"].update({"sqlite_vm_steps": 1}),
+            ),
+            (
+                "work limit mismatch",
+                lambda p: p["work"].update({"limit": 7}),
+            ),
+            (
+                "cursor pin binding mismatch",
+                lambda p: p.update(
+                    {
+                        "next_cursor": symbol_prefix_pages_test_cursor("gen-other"),
+                    }
+                ),
+            ),
+            (
+                "cursor sort descriptor invalid",
+                lambda p: p.update(
+                    {
+                        "next_cursor": symbol_prefix_pages_test_cursor(
+                            "gen-example", sort_code="nid2"
+                        )
+                    }
+                ),
+            ),
+            (
+                "cursor field count invalid",
+                lambda p: p.update({"next_cursor": "spp1.a.b.c"}),
+            ),
+            (
+                "cursor noncanonical negative zero id",
+                lambda p: p.update(
+                    {
+                        "next_cursor": symbol_prefix_pages_test_cursor(
+                            "gen-example", last_id="-0"
+                        )
+                    }
+                ),
+            ),
+            (
+                "cursor leading zero id",
+                lambda p: p.update(
+                    {
+                        "next_cursor": symbol_prefix_pages_test_cursor(
+                            "gen-example", last_id="01"
+                        )
+                    }
+                ),
+            ),
+            (
+                "entry symbol_id bool",
+                lambda p: p["entries"][0].update({"symbol_id": True}),
+            ),
+        ]
+        for label, mutate in semantic_rejections:
+            bad = copy.deepcopy(base)
+            mutate(bad)
+            with self.assertRaises(AssertionError, msg=label):
+                check_symbol_name_prefix_pages_data_semantics(bad)
+        with self.assertRaises(AssertionError):
+            check_symbol_name_prefix_pages_data_semantics(
+                base, expected_snapshot_id="gen-expected"
+            )
+        with self.assertRaises(AssertionError):
+            check_symbol_name_prefix_pages_data_semantics(
+                base, requested_snapshot_id="gen-other"
+            )
+        with self.assertRaises(AssertionError):
+            check_symbol_name_prefix_pages_data_semantics(
+                base, expected_entries=[]
+            )
+        with self.assertRaises(AssertionError):
+            check_symbol_name_prefix_pages_data_semantics(
+                base, expected_work={"algorithm": "wrong"}
+            )
+
+    def test_openapi_schema_capabilities_and_docs_contract(self) -> None:
+        spec = openapi_spec()
+        path = "/api/v1/symbols/name-prefix/pages"
+        self.assertIn(path, spec["paths"])
+        self.assertEqual(len(spec["paths"]), 40)
+        route = spec["paths"][path]
+        self.assertEqual(set(route), {"get", "head"})
+        op = route["get"]
+        self.assertEqual(op["operationId"], "getSymbolsNamePrefixPages")
+        params = {param["name"]: param for param in op["parameters"]}
+        self.assertEqual(set(params), {"snapshot_id", "prefix", "limit", "cursor"})
+        self.assertIs(params["snapshot_id"]["required"], True)
+        self.assertIs(params["prefix"]["required"], True)
+        self.assertIs(params["limit"]["required"], False)
+        self.assertIs(params["cursor"]["required"], False)
+        self.assertEqual(params["limit"]["schema"]["minimum"], 1)
+        self.assertEqual(params["limit"]["schema"]["maximum"], 100)
+        self.assertEqual(params["limit"]["schema"]["default"], 20)
+        self.assertEqual(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "./schemas/symbol-name-prefix-pages-response.schema.json",
+        )
+        for status in ("200", "400", "409", "413", "500", "503"):
+            self.assertIn(status, op["responses"])
+        codes_400 = op["responses"]["400"]["content"]["application/json"]["schema"][
+            "allOf"
+        ][1]["properties"]["code"]["enum"]
+        for code in ("bad_request", "invalid_cursor", "unsupported_cursor_version"):
+            self.assertIn(code, codes_400)
+        codes_409 = op["responses"]["409"]["content"]["application/json"]["schema"][
+            "allOf"
+        ][1]["properties"]["code"]["enum"]
+        for code in ("snapshot_mismatch", "cursor_prefix_mismatch"):
+            self.assertIn(code, codes_409)
+        self.assertEqual(
+            op["responses"]["413"]["content"]["application/json"]["schema"]["allOf"][1][
+                "properties"
+            ]["code"]["const"],
+            "response_too_large",
+        )
+        desc = " ".join(op["description"].split())
+        for needle in (
+            "#319",
+            "Searcher::symbol_name_prefix_page",
+            "symbol-name-prefix-pages-response.schema.json",
+            "global_no_match",
+            "next_cursor",
+            "2097152",
+            "response_too_large",
+            "retained",
+            "i64",
+            "exhausted|truncated",
+            "snapshot_mismatch",
+            "cursor_prefix_mismatch",
+            "invalid_cursor",
+            "unsupported_cursor_version",
+        ):
+            self.assertIn(needle, desc)
+        head = route["head"]
+        self.assertEqual(head["operationId"], "getSymbolsNamePrefixPagesHead")
+        self.assertEqual(
+            head["responses"]["405"]["headers"]["Allow"]["schema"]["const"], "GET"
+        )
+        self.assertNotIn("content", head["responses"]["405"])
+        info = " ".join(spec["info"]["description"].split())
+        self.assertIn("#319", info)
+        self.assertIn("37 endpoints / 35 features / 76 limits", info)
+        self.assertIn("symbol-name-prefix-pages-response.schema.json", info)
+        caps_desc = " ".join(
+            spec["paths"]["/api/v1/capabilities"]["get"]["description"].split()
+        )
+        self.assertIn("37 unique default entries", caps_desc)
+        self.assertIn(path, caps_desc)
+        self.assertIn("symbol_name_prefix_pages", caps_desc)
+        self.assertIn("37 endpoints, 35 features, 76 limits", caps_desc)
+
+        schema = SCHEMAS["symbol_name_prefix_pages"]
+        self.assertEqual(
+            schema["$id"],
+            "https://openxref.local/api/v1/symbol-name-prefix-pages-response.schema.json",
+        )
+        Draft202012Validator.check_schema(schema)
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), SYMBOL_PREFIX_PAGES_TOP_KEYS)
+        props = schema["properties"]
+        self.assertEqual(props["outcome"]["enum"], ["exhausted", "truncated"])
+        self.assertEqual(props["limit"]["minimum"], 1)
+        self.assertEqual(props["limit"]["maximum"], 100)
+        self.assertEqual(props["entries"]["maxItems"], 100)
+        self.assertIs(props["entries"]["uniqueItems"], True)
+        self.assertEqual(props["next_cursor"]["maxLength"], 4096)
+        self.assertIn("spp1", props["next_cursor"]["pattern"])
+        entry_props = schema["$defs"]["entry"]["properties"]
+        self.assertEqual(
+            entry_props["symbol_id"]["minimum"], FILE_HISTORY_I64_MIN
+        )
+        self.assertEqual(
+            entry_props["symbol_id"]["maximum"], FILE_HISTORY_I64_MAX
+        )
+        self.assertIn("i64", entry_props["symbol_id"]["description"])
+        work_props = schema["$defs"]["work"]["properties"]
+        self.assertEqual(set(work_props), SYMBOL_PREFIX_PAGES_WORK_KEYS)
+        self.assertEqual(work_props["algorithm"]["const"], SYMBOL_PREFIX_PAGES_ALGORITHM)
+        self.assertEqual(work_props["cursor_version"]["const"], 1)
+        self.assertEqual(work_props["candidate_rows_accessed"]["maximum"], 101)
+        self.assertEqual(work_props["same_name_rows_accessed"]["maximum"], 101)
+        self.assertEqual(work_props["range_rows_accessed"]["maximum"], 101)
+        self.assertEqual(work_props["entries_returned"]["maximum"], 100)
+        self.assertEqual(work_props["cursor_key_lookup_probes"]["maximum"], 1)
+
+        caps = _expected_capabilities(
+            "gen-example",
+            {"version": "0.1.0", "commit": "unknown", "dirty": "unknown"},
+        )
+        validate("capabilities", caps)
+        check_capabilities_data_semantics(caps)
+        self.assertEqual(len(caps["endpoints"]), 37)
+        self.assertEqual(len(caps["features"]), 35)
+        self.assertEqual(len(caps["limits"]), 76)
+        self.assertIn(path, caps["endpoints"])
+        self.assertIs(caps["features"]["symbol_name_prefix_pages"], True)
+        self.assertEqual(
+            caps["symbol_name_prefix_pages"],
+            {"enabled": True, **CAPABILITIES_DETAIL_STATIC["symbol_name_prefix_pages"]},
+        )
+        self.assertIs(caps["features"]["symbol_name_prefix_top_k"], True)
+        self.assertEqual(caps["limits"]["symbol_name_prefix_limit_default"], 20)
+        self.assertEqual(caps["limits"]["symbol_name_prefix_limit_max"], 100)
+        self.assertEqual(
+            set(caps["symbol_name_prefix_pages"]["work_fields"]),
+            SYMBOL_PREFIX_PAGES_WORK_KEYS,
+        )
+        self.assertIs(
+            caps["symbol_name_prefix_pages"]["retained_router_supported"], False
+        )
+        docs_text = " ".join(
+            (ROOT / "docs" / "api-v1.md").read_text(encoding="utf-8").split()
+        )
+        for needle in (
+            "GET /api/v1/symbols/name-prefix/pages",
+            "symbol_name_prefix_pages",
+            "37 endpoints / 35 features / 76 limits",
+        ):
+            self.assertIn(needle, docs_text)
+        route_doc = " ".join(
+            (ROOT / "docs" / "symbol-name-prefix-pages-http.md")
+            .read_text(encoding="utf-8")
+            .split()
+        )
+        for needle in (
+            "GET /api/v1/symbols/name-prefix/pages",
+            "Searcher::symbol_name_prefix_page",
+            "symbol-name-prefix-pages-response.schema.json",
+            "response_too_large",
+            "global_no_match",
+            "retained_router_supported=false",
+        ):
+            self.assertIn(needle, route_doc)
+
+
+@unittest.skipUnless(BINARY.exists(), f"missing xref binary: {BINARY}")
+class SymbolNamePrefixPagesHttpSchemaTest(unittest.TestCase):
+    """Actual xref serve TCP + real Git A/B + dense/high-i64/Unicode/cap contract."""
+
+    ROUTE = "/api/v1/symbols/name-prefix/pages"
+    DENSE_COUNT = 10000
+    DENSE_NEXT = 20
+
+    @classmethod
+    def _db_path(cls, index: Path, gen: str) -> Path:
+        return index / "generations" / gen / "index.sqlite"
+
+    @classmethod
+    def _inject_rows(cls, index: Path, gen: str) -> None:
+        rows: list[tuple] = []
+
+        def add(
+            row_id: int,
+            name: str,
+            *,
+            scheme: str = "l1",
+            lang: str = "c",
+            kind: str = "function",
+            container: str | None = None,
+        ) -> None:
+            rows.append(
+                (
+                    row_id,
+                    scheme,
+                    f"http_pages_key_{row_id}",
+                    None,
+                    lang,
+                    name,
+                    kind,
+                    container,
+                    "l1",
+                    "exact",
+                )
+            )
+
+        for offset in range(cls.DENSE_COUNT):
+            add(100_000 + offset, "http_dense_dup")
+        for offset in range(cls.DENSE_NEXT):
+            add(110_000 + offset, "http_dense_dup_next")
+        high_base = FILE_HISTORY_I64_MAX - 2000
+        for offset in range(10):
+            add(high_base + offset, "http_cross_hi", container="high bucket")
+        for offset in range(10):
+            add(500_000 + offset, "http_cross_hi_next", container="low bucket")
+        for offset, row_id in enumerate(
+            [
+                FILE_HISTORY_I64_MIN,
+                -2,
+                0,
+                9_007_199_254_740_993,
+                9_007_199_254_740_995,
+                FILE_HISTORY_I64_MAX,
+            ]
+        ):
+            add(row_id, "http_edge_ids")
+        extras = [
+            "http_alpha",
+            "http_alpha_beta",
+            "http_Alpha",
+            "http_alph",
+            "http_alphb",
+            "http_%_literal",
+            "http_a_b",
+            "http_a%b",
+            "http_star*name",
+            "http_caf\u00e9",
+            "http_cafe\u0301",
+            "http_cafeteria",
+            "http_\u4e2d\u6587",
+            "http_emoji\U0001f600",
+            "http_emoji\U0001f601",
+            "http_max\U0010ffff",
+            "http_max\U0010ffff_tail",
+            "http_max\U0010fffe",
+            "  http_spaces  ",
+            "http_space name",
+            "http_plus+name",
+            "http_percent%lit",
+            "http_double%25",
+            "http_dup_pages",
+            "http_pages_dirty",
+        ]
+        for offset, name in enumerate(extras):
+            add(120_000 + offset, name)
+        for offset in range(8):
+            add(120_100 + offset, "http_dup_pages")
+        add(121_000, "http_long_ok_" + "y" * 5000)
+        add(121_001, "http_long_ok_" + "z" * 5000)
+        add(121_100, "http_hugecap_" + "H" * 2_200_000)
+        add(121_101, "http_hugecap_zzz")
+        db = cls._db_path(index, gen)
+        con = sqlite3.connect(db)
+        try:
+            con.execute("BEGIN")
+            con.executemany(
+                "INSERT INTO symbols(id, scheme, key, raw_symbol, lang, name, kind, container, origin, confidence) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        root = Path(cls.tmp.name)
+        cls.repo = root / "repo"
+        cls.index = root / "index"
+        repo = cls.repo
+        index = cls.index
+        init_git_repo(repo)
+        git_run(repo, "config", "core.quotepath", "false")
+        git_run(repo, "config", "core.precomposeunicode", "false")
+        write_repo_file(
+            repo,
+            "src/a.c",
+            "int http_pages_alpha_keep(void) { return 1; }\n"
+            "int http_pages_alpha_old(void) { return 2; }\n",
+        )
+        write_repo_file(
+            repo,
+            "src/b.c",
+            "int http_pages_alpha_remove(void) { return 3; }\n",
+        )
+        write_repo_file(
+            repo,
+            "src/c.c",
+            "int http_Alpha_case(void) { return 4; }\n"
+            "int http_pages_alpha_extra(void) { return 5; }\n",
+        )
+        for offset in range(4):
+            write_repo_file(
+                repo,
+                f"src/dup_{offset}.c",
+                f"int http_pages_alpha_dup(void) {{ return {offset}; }}\n",
+            )
+        git_run(repo, "add", "-A")
+        git_run(repo, "commit", "-q", "-m", "http pages A")
+        cls.gen_a = build_xref_index(repo, index, timeout=180)
+        write_repo_file(
+            repo,
+            "src/a.c",
+            "int http_pages_alpha_new(void) { return 1; }\n"
+            "int http_pages_alpha_keep(void) { return 2; }\n",
+        )
+        write_repo_file(
+            repo,
+            "src/b.c",
+            "int http_beta_only(void) { return 3; }\n",
+        )
+        write_repo_file(
+            repo,
+            "src/c.c",
+            "int http_Alpha_case(void) { return 4; }\n"
+            "int http_pages_alpha_extra(void) { return 5; }\n"
+            "int http_pages_alpha_added(void) { return 6; }\n",
+        )
+        write_repo_file(
+            repo,
+            "src/dup_4.c",
+            "int http_pages_alpha_dup(void) { return 4; }\n",
+        )
+        git_run(repo, "add", "-A")
+        git_run(repo, "commit", "-q", "-m", "http pages B")
+        cls.gen_b = build_xref_index(repo, index, timeout=180)
+        assert cls.gen_a != cls.gen_b
+        cls._inject_rows(index, cls.gen_b)
+        # Dirty live worktree after B must never leak into fixed snapshots.
+        write_repo_file(
+            repo, "src/dirty.c", "int http_pages_alpha_dirty(void) { return 9; }\n"
+        )
+        cls.current_before = (index / "CURRENT").read_bytes()
+        cls.generations_before = sorted(
+            entry.name for entry in (index / "generations").iterdir()
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "index") and hasattr(cls, "current_before"):
+            (cls.index / "CURRENT").write_bytes(cls.current_before)
+        if hasattr(cls, "tmp"):
+            cls.tmp.cleanup()
+
+    def _rows(self, gen: str) -> list[dict]:
+        con = sqlite3.connect(
+            f"file:{self._db_path(self.index, gen)}?mode=ro", uri=True
+        )
+        try:
+            raw = con.execute(
+                "SELECT id, name, scheme, kind, lang, container FROM symbols"
+            ).fetchall()
+        finally:
+            con.close()
+        return [
+            {
+                "symbol_id": row[0],
+                "name": row[1],
+                "scheme": row[2],
+                "kind": row[3],
+                "lang": row[4],
+                "container": row[5],
+            }
+            for row in raw
+        ]
+
+    def _oracle(self, gen: str, prefix: str) -> list[dict]:
+        prefix_bytes = prefix.encode("utf-8")
+        matches = [
+            row
+            for row in self._rows(gen)
+            if row["name"].encode("utf-8").startswith(prefix_bytes)
+        ]
+        matches.sort(key=lambda row: (row["name"].encode("utf-8"), row["symbol_id"]))
+        return matches
+
+    @classmethod
+    def _url(
+        cls,
+        snapshot: str,
+        prefix: str,
+        limit: int | str | None = None,
+        cursor: str | None = None,
+        extra: str = "",
+    ) -> str:
+        parts = [
+            f"snapshot_id={query_encode(snapshot)}",
+            f"prefix={query_encode(prefix)}",
+        ]
+        if limit is not None:
+            parts.append(f"limit={query_encode(str(limit))}")
+        if cursor is not None:
+            parts.append(f"cursor={query_encode(cursor)}")
+        return cls.ROUTE + "?" + "&".join(parts) + extra
+
+    @staticmethod
+    def _assert_error(
+        server: object,
+        target: str,
+        expected_status: int,
+        expected_code: str,
+        label: str,
+    ) -> dict:
+        status, headers, body = server.raw("GET", target)
+        assert status == expected_status, (label, target, status, body[:500])
+        assert headers.get("content-type") == "application/json", (label, headers)
+        error = json.loads(body)
+        validate("error", error)
+        assert set(error) == {"error", "code", "retryable"}, (label, error)
+        assert error["code"] == expected_code, (label, target, error)
+        assert error["retryable"] is False, (label, error)
+        assert isinstance(error["error"], str) and error["error"], (label, error)
+        assert "entries" not in error and "work" not in error and "next_cursor" not in error, (label, error)
+        return error
+
+    def _assert_page(
+        self,
+        page: object,
+        *,
+        gen: str,
+        prefix: str,
+        limit: int,
+        continuation: bool,
+        entries: list[dict] | None = None,
+        outcome: str | None = None,
+    ) -> None:
+        validate("symbol_name_prefix_pages", page)
+        kwargs: dict = {
+            "expected_snapshot_id": gen,
+            "expected_prefix": prefix,
+            "requested_snapshot_id": gen,
+            "requested_prefix": prefix,
+            "expected_limit": limit,
+            "expected_continuation": continuation,
+        }
+        if entries is not None:
+            kwargs["expected_entries"] = entries
+        if outcome is not None:
+            kwargs["expected_outcome"] = outcome
+        check_symbol_name_prefix_pages_data_semantics(page, **kwargs)
+
+    def _traverse(
+        self,
+        server: object,
+        gen: str,
+        prefix: str,
+        limit: int,
+    ) -> list[dict]:
+        oracle = self._oracle(gen, prefix)
+        pages: list[dict] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        start = 0
+        while True:
+            target = self._url(gen, prefix, limit, cursor)
+            status, headers, page = server.get(target)
+            self.assertEqual(status, 200, (target, page))
+            self.assertEqual(headers.get("content-type"), "application/json")
+            remaining = len(oracle) - start
+            expected_len = min(remaining, limit)
+            expected_truncated = remaining > limit
+            self._assert_page(
+                page,
+                gen=gen,
+                prefix=prefix,
+                limit=limit,
+                continuation=cursor is not None,
+                entries=oracle[start : start + expected_len],
+                outcome="truncated" if expected_truncated else "exhausted",
+            )
+            if expected_truncated:
+                next_cursor = page["next_cursor"]
+                self.assertIsNotNone(next_cursor)
+                if cursor is not None:
+                    self.assertNotEqual(cursor, next_cursor)
+                self.assertNotIn(next_cursor, seen_cursors)
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+                start += expected_len
+                pages.append(page)
+            else:
+                self.assertIsNone(page["next_cursor"])
+                pages.append(page)
+                break
+        self.assertEqual(start + len(pages[-1]["entries"]), len(oracle))
+        return pages
+
+    def test_actual_xref_serve_git_ab_full_traversal_capabilities_legacy_and_errors(
+        self,
+    ) -> None:
+        with XrefServe(
+            self.index, self.repo, ("--snapshot", self.gen_a)
+        ) as server_a, XrefServe(self.index, self.repo) as server_b:
+            self.assertEqual(server_a.snapshot_id(), self.gen_a)
+            self.assertEqual(server_b.snapshot_id(), self.gen_b)
+
+            status, _headers, caps = server_b.get("/api/v1/capabilities")
+            self.assertEqual(status, 200, caps)
+            validate("capabilities", caps)
+            check_capabilities_data_semantics(caps)
+            self.assertEqual(len(caps["endpoints"]), 37)
+            self.assertEqual(len(caps["features"]), 35)
+            self.assertEqual(len(caps["limits"]), 76)
+            self.assertIn(self.ROUTE, caps["endpoints"])
+            self.assertIs(caps["features"]["symbol_name_prefix_pages"], True)
+            self.assertIs(caps["features"]["symbol_name_prefix_top_k"], True)
+            self.assertEqual(
+                caps["symbol_name_prefix_pages"],
+                {"enabled": True, **CAPABILITIES_DETAIL_STATIC["symbol_name_prefix_pages"]},
+            )
+            self.assertEqual(caps["limits"]["symbol_name_prefix_limit_default"], 20)
+            self.assertEqual(caps["limits"]["symbol_name_prefix_limit_max"], 100)
+
+            # Real Git A/B full traversal at limits 1/7/100 against SQLite oracle.
+            for limit in (1, 7, 100):
+                a_pages = self._traverse(
+                    server_a, self.gen_a, "http_pages_alpha", limit
+                )
+                b_pages = self._traverse(
+                    server_b, self.gen_b, "http_pages_alpha", limit
+                )
+                self.assertGreaterEqual(len(a_pages), 1)
+                self.assertGreaterEqual(len(b_pages), 1)
+                self.assertEqual(
+                    b_pages[-1]["outcome"], "exhausted"
+                )
+                self.assertGreater(len(self._oracle(self.gen_b, "http_pages_alpha")), len(self._oracle(self.gen_a, "http_pages_alpha")))
+            a_oracle = self._oracle(self.gen_a, "http_pages_alpha")
+            b_oracle = self._oracle(self.gen_b, "http_pages_alpha")
+            self.assertIn("http_pages_alpha_old", [e["name"] for e in a_oracle])
+            self.assertNotIn("http_pages_alpha_old", [e["name"] for e in b_oracle])
+            self.assertIn("http_pages_alpha_added", [e["name"] for e in b_oracle])
+
+            # Replay and page-size change keep the #318 key boundary.
+            status, _, first7 = server_b.get(
+                self._url(self.gen_b, "http_pages_alpha", 7)
+            )
+            self.assertEqual(status, 200)
+            self._assert_page(
+                first7,
+                gen=self.gen_b,
+                prefix="http_pages_alpha",
+                limit=7,
+                continuation=False,
+            )
+            token = first7["next_cursor"]
+            self.assertIsNotNone(token)
+            status, _, second7a = server_b.get(
+                self._url(self.gen_b, "http_pages_alpha", 7, token)
+            )
+            status2, _, second7b = server_b.get(
+                self._url(self.gen_b, "http_pages_alpha", 7, token)
+            )
+            self.assertEqual((status, status2), (200, 200))
+            self.assertEqual(second7a, second7b)
+            status, _, smaller = server_b.get(
+                self._url(self.gen_b, "http_pages_alpha", 3, token)
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(smaller["limit"], 3)
+            self.assertEqual(
+                smaller["entries"][:2], b_oracle[7:9]
+            )
+            status, _, empties = server_b.get(
+                self._url(self.gen_b, "http_pages_alpha_dirty", None)
+            )
+            self.assertEqual(status, 200)
+            self._assert_page(
+                empties,
+                gen=self.gen_b,
+                prefix="http_pages_alpha_dirty",
+                limit=20,
+                continuation=False,
+                entries=[],
+                outcome="exhausted",
+            )
+            self.assertIs(empties["global_no_match"], True)
+
+            # Old pin/cursor/wrong prefix errors; request pin distinct from cursor pin.
+            status, _, a_first = server_a.get(
+                self._url(self.gen_a, "http_pages_alpha", 1)
+            )
+            self.assertEqual(status, 200)
+            a_token = a_first["next_cursor"]
+            self.assertIsNotNone(a_token)
+            cursor_pin_error = self._assert_error(
+                server_b,
+                self._url(self.gen_b, "http_pages_alpha", None, a_token),
+                409,
+                "snapshot_mismatch",
+                "cursor cross-pin",
+            )
+            self.assertIn("cursor", cursor_pin_error["error"])
+            request_pin_error = self._assert_error(
+                server_b,
+                self._url(self.gen_a, "http_pages_alpha"),
+                409,
+                "snapshot_mismatch",
+                "loaded generation pin mismatch",
+            )
+            self.assertNotIn("cursor", request_pin_error["error"])
+            self._assert_error(
+                server_b,
+                self._url(self.gen_b, "http_pages_alpha_keep", None, token),
+                409,
+                "cursor_prefix_mismatch",
+                "cursor cross-prefix",
+            )
+
+            # Legacy Top-K route response/schema unchanged; /symbols offset unchanged.
+            status, _, legacy = server_b.get(
+                f"/api/v1/symbols/name-prefix?snapshot_id={query_encode(self.gen_b)}"
+                f"&prefix={query_encode('http_pages_alpha')}&limit=7"
+            )
+            self.assertEqual(status, 200, legacy)
+            validate("symbol_name_prefix", legacy)
+            self.assertEqual(
+                set(legacy), {"snapshot_id", "prefix", "limit", "entries", "truncated"}
+            )
+            self.assertIs(legacy["truncated"], True)
+            self.assertEqual(len(legacy["entries"]), 7)
+            self._assert_error(
+                server_b,
+                f"/api/v1/symbols/name-prefix?snapshot_id={query_encode(self.gen_b)}"
+                f"&prefix=http_pages_alpha&cursor={query_encode(token)}",
+                400,
+                "bad_request",
+                "legacy prefix route has no cursor",
+            )
+            status, _, old_symbols = server_b.get(
+                f"/api/v1/symbols?name={query_encode('http_pages_alpha_keep')}"
+                f"&offset=0&limit=10&snapshot_id={query_encode(self.gen_b)}"
+            )
+            self.assertEqual(status, 200, old_symbols)
+            self.assertEqual(old_symbols["snapshot_id"], self.gen_b)
+            self.assertIsInstance(old_symbols["symbols"], list)
+
+            # Strict raw query errors before pin and typed error precedence.
+            raw_errors = [
+                (f"{self.ROUTE}?snapshot_id=wrong&prefix=http&%ZZ=1", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id=wrong&prefix=%ZZ", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id=wrong&prefix=%FF", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}&prefix=http&offset=1", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}&prefix=http&mount=x", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}&prefix=http&%6ffset=1", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}&prefix=http&%70refix=http", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}&snapshot%5Fid={query_encode(self.gen_b)}&prefix=http", 400, "bad_request"),
+                (f"{self.ROUTE}?prefix=http&limit=0&cursor=bad", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id=&prefix=http&limit=0&cursor=bad", 400, "bad_request"),
+                (self._url("wrong-pin", "", 0, "bad"), 409, "snapshot_mismatch"),
+                (self._url("CURRENT", "http", 20, None), 409, "snapshot_mismatch"),
+                (self._url(" " + self.gen_b, "http", 20, None), 409, "snapshot_mismatch"),
+                (self._url(self.gen_b, "http", 0, None), 400, "bad_request"),
+                (self._url(self.gen_b, "http", 101, None), 400, "bad_request"),
+                (self._url(self.gen_b, "http", "-1", None), 400, "bad_request"),
+                (self._url(self.gen_b, "http", "+1", None), 400, "bad_request"),
+                (self._url(self.gen_b, "http", "1.0", None), 400, "bad_request"),
+                (self._url(self.gen_b, "http", "1e2", None), 400, "bad_request"),
+                (self._url(self.gen_b, "http", "", None), 400, "bad_request"),
+                (self._url(self.gen_b, "http", "9" * 30, None), 400, "bad_request"),
+                (self._url(self.gen_b, "", 7, "bad"), 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}&prefix=a%00b&limit=7&cursor=bad", 400, "bad_request"),
+                (f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}&prefix={'x' * 4097}&limit=7&cursor=bad", 400, "bad_request"),
+                (self._url(self.gen_b, "http_pages_alpha", 7, ""), 400, "invalid_cursor"),
+                (self._url(self.gen_b, "http_pages_alpha", 7, "not-a-cursor"), 400, "invalid_cursor"),
+                (self._url(self.gen_b, "http_pages_alpha", 7, token[:-1] + ("0" if token[-1] != "0" else "1")), 400, "invalid_cursor"),
+                (self._url(self.gen_b, "http_pages_alpha", 7, "spp2" + token[4:]), 400, "unsupported_cursor_version"),
+                (self._url(self.gen_b, "http_pages_alpha", 7, token + "0"), 400, "invalid_cursor"),
+            ]
+            for index, (target, expected_status, expected_code) in enumerate(raw_errors):
+                self._assert_error(
+                    server_b,
+                    target,
+                    expected_status,
+                    expected_code,
+                    f"raw error {index}",
+                )
+            for limit_raw, expected_limit in (
+                ("00020", 20),
+                ("000000000000000000000000000000000000000000000000000000000020", 20),
+            ):
+                status, _, page = server_b.get(
+                    self._url(self.gen_b, "http_pages_alpha", limit_raw)
+                )
+                self.assertEqual(status, 200, page)
+                self.assertEqual(page["limit"], expected_limit)
+                self._assert_page(
+                    page,
+                    gen=self.gen_b,
+                    prefix="http_pages_alpha",
+                    limit=expected_limit,
+                    continuation=False,
+                )
+
+            # Raw form decoding exactly once.
+            status, _, space_page = server_b.get(
+                f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}"
+                "&prefix=http_space+name&limit=10"
+            )
+            self.assertEqual(status, 200, space_page)
+            self.assertEqual(space_page["prefix"], "http_space name")
+            self.assertEqual(space_page["entries"][0]["name"], "http_space name")
+            status, _, plus_page = server_b.get(
+                f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}"
+                "&prefix=http_plus%2Bname&limit=10"
+            )
+            self.assertEqual(status, 200, plus_page)
+            self.assertEqual(plus_page["prefix"], "http_plus+name")
+            status, _, pct_page = server_b.get(
+                f"{self.ROUTE}?snapshot_id={query_encode(self.gen_b)}"
+                "&prefix=http_double%2525&limit=10"
+            )
+            self.assertEqual(status, 200, pct_page)
+            self.assertEqual(pct_page["prefix"], "http_double%25")
+            self.assertEqual(pct_page["entries"][0]["name"], "http_double%25")
+
+            # HEAD explicit 405 + Allow GET empty body even malformed; other methods 405.
+            for target in (
+                self._url(self.gen_b, "http_pages_alpha", None),
+                f"{self.ROUTE}?snapshot_id=wrong&prefix=%ZZ&limit=999&offset=1",
+            ):
+                status, headers, body = server_b.raw("HEAD", target)
+                self.assertEqual(status, 405)
+                self.assertEqual(headers.get("allow"), "GET")
+                self.assertEqual(body, b"")
+            for method in ("POST", "PUT", "DELETE"):
+                status, _headers, body = server_b.raw(
+                    method, self._url(self.gen_b, "http_pages_alpha")
+                )
+                self.assertEqual(status, 405, method)
+                self.assertEqual(body, b"")
+
+            self.assertEqual((self.index / "CURRENT").read_bytes(), self.current_before)
+            self.assertEqual(
+                sorted(e.name for e in (self.index / "generations").iterdir()),
+                self.generations_before,
+            )
+
+    def test_actual_xref_serve_dense_output_cursor_high_low_ids_unicode_and_cap(
+        self,
+    ) -> None:
+        with XrefServe(self.index, self.repo) as server:
+            self.assertEqual(server.snapshot_id(), self.gen_b)
+            # Full >10k dense same-name traversal through genuine HTTP output
+            # cursors at limit=100, compared field-for-field to SQLite oracle.
+            dense_oracle = self._oracle(self.gen_b, "http_dense_dup")
+            self.assertEqual(
+                len(dense_oracle), self.DENSE_COUNT + self.DENSE_NEXT
+            )
+            dense_pages = self._traverse(
+                server, self.gen_b, "http_dense_dup", 100
+            )
+            self.assertEqual(
+                len(dense_pages), (self.DENSE_COUNT + self.DENSE_NEXT + 99) // 100
+            )
+            self.assertGreaterEqual(len(dense_pages), 100)
+            pure_steps: list[int] = []
+            boundary_steps: int | None = None
+            first_steps = dense_pages[0]["work"]["sqlite_vm_steps"]
+            for page_number, page in enumerate(dense_pages, 1):
+                work = page["work"]
+                self.assertLessEqual(work["candidate_rows_accessed"], 101)
+                if page["outcome"] == "truncated":
+                    self.assertEqual(work["candidate_rows_accessed"], 101)
+                    self.assertEqual(work["entries_returned"], 100)
+                    if work["range_seek_probes"] == 0:
+                        pure_steps.append(work["sqlite_vm_steps"])
+                    else:
+                        boundary_steps = work["sqlite_vm_steps"]
+                if page_number in (1, 10, 100, 900):
+                    self.assertLess(work["sqlite_vm_steps"], 20000)
+            self.assertTrue(pure_steps)
+            self.assertEqual(len(set(pure_steps)), 1)
+            self.assertLess(pure_steps[0], 20000)
+            if boundary_steps is not None:
+                self.assertLessEqual(boundary_steps, pure_steps[0] + 200)
+            self.assertLessEqual(pure_steps[0], first_steps + 200)
+            # Genuine output-cursor replay and page-size change on dense data.
+            dense_token = dense_pages[0]["next_cursor"]
+            status, _, dense_replay_a = server.get(
+                self._url(self.gen_b, "http_dense_dup", 100, dense_token)
+            )
+            status2, _, dense_replay_b = server.get(
+                self._url(self.gen_b, "http_dense_dup", 100, dense_token)
+            )
+            self.assertEqual((status, status2), (200, 200))
+            self.assertEqual(dense_replay_a, dense_replay_b)
+            self.assertEqual(dense_replay_a, dense_pages[1])
+            status, _, dense_small = server.get(
+                self._url(self.gen_b, "http_dense_dup", 7, dense_token)
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(dense_small["limit"], 7)
+            self.assertEqual(dense_small["entries"], dense_oracle[100:107])
+
+            # High i64 same-name IDs + low-ID lexicographic successor bucket
+            # across real output cursors (no id lower-bound carry).
+            cross_pages = self._traverse(
+                server, self.gen_b, "http_cross_hi", 7
+            )
+            self.assertEqual(len(cross_pages), 3)
+            page2_entries = cross_pages[1]["entries"]
+            self.assertEqual(
+                [entry["name"] for entry in page2_entries],
+                ["http_cross_hi"] * 3 + ["http_cross_hi_next"] * 4,
+            )
+            self.assertTrue(
+                all(
+                    entry["symbol_id"] > 9007199254740992
+                    for entry in page2_entries[:3]
+                )
+            )
+            self.assertTrue(
+                all(500000 <= entry["symbol_id"] < 500010 for entry in page2_entries[3:])
+            )
+            self.assertEqual(cross_pages[1]["work"]["same_name_rows_accessed"], 3)
+            self.assertEqual(cross_pages[1]["work"]["range_rows_accessed"], 5)
+            self.assertEqual(cross_pages[1]["work"]["candidate_rows_accessed"], 8)
+            status, _, cross_page2_raw = server.raw(
+                "GET",
+                self._url(
+                    self.gen_b,
+                    "http_cross_hi",
+                    7,
+                    cross_pages[0]["next_cursor"],
+                ),
+            )
+            self.assertEqual(status, 200)
+            cross_text = cross_page2_raw.decode("utf-8")
+            for expected_id in [
+                FILE_HISTORY_I64_MAX - 1993,
+                FILE_HISTORY_I64_MAX - 1992,
+                FILE_HISTORY_I64_MAX - 1991,
+                500000,
+                500003,
+            ]:
+                self.assertIn(f'"symbol_id":{expected_id}', cross_text)
+
+            # Signed i64 wire precision >2^53 / min / max / negative / zero.
+            status, _, edge_raw = server.raw(
+                "GET", self._url(self.gen_b, "http_edge_ids", 100)
+            )
+            self.assertEqual(status, 200)
+            edge_text = edge_raw.decode("utf-8")
+            edge_page = json.loads(edge_text)
+            self._assert_page(
+                edge_page,
+                gen=self.gen_b,
+                prefix="http_edge_ids",
+                limit=100,
+                continuation=False,
+                entries=self._oracle(self.gen_b, "http_edge_ids"),
+            )
+            for expected_id in [
+                FILE_HISTORY_I64_MIN,
+                -2,
+                0,
+                9007199254740993,
+                9007199254740995,
+                FILE_HISTORY_I64_MAX,
+            ]:
+                self.assertIn(f'"symbol_id":{expected_id}', edge_text)
+
+            # Unicode/NFC/NFD/space/percent/plus/max-scalar/boundary traversals.
+            for prefix in (
+                "http_alpha",
+                "http_alph",
+                "http_alphb",
+                "http_%_",
+                "http_a_b",
+                "http_a%b",
+                "http_star*",
+                "http_caf\u00e9",
+                "http_cafe\u0301",
+                "http_cafe",
+                "http_\u4e2d\u6587",
+                "http_emoji\U0001f600",
+                "http_emoji\U0001f601",
+                "http_max\U0010ffff",
+                "http_max\U0010fffe",
+                "  http_spaces  ",
+                "http_space name",
+                "http_plus+name",
+                "http_percent%",
+                "http_double%",
+                "http_double%25",
+                "http_dup_pages",
+                "http_no_such_prefix",
+            ):
+                pages = self._traverse(server, self.gen_b, prefix, 7)
+                self.assertGreaterEqual(len(pages), 1)
+
+            # Long name (>5000 bytes) bounded token; >2 MiB response cap typed 413.
+            status, _, long_first = server.get(
+                self._url(self.gen_b, "http_long_ok_", 1)
+            )
+            self.assertEqual(status, 200, long_first)
+            self._assert_page(
+                long_first,
+                gen=self.gen_b,
+                prefix="http_long_ok_",
+                limit=1,
+                continuation=False,
+                entries=self._oracle(self.gen_b, "http_long_ok_")[:1],
+                outcome="truncated",
+            )
+            long_token = long_first["next_cursor"]
+            self.assertTrue(long_token.isascii())
+            self.assertLessEqual(len(long_token), 4096)
+            status, _, long_tail = server.get(
+                self._url(self.gen_b, "http_long_ok_", 1, long_token)
+            )
+            self.assertEqual(status, 200, long_tail)
+            self._assert_page(
+                long_tail,
+                gen=self.gen_b,
+                prefix="http_long_ok_",
+                limit=1,
+                continuation=True,
+                entries=self._oracle(self.gen_b, "http_long_ok_")[1:],
+                outcome="exhausted",
+            )
+            cap_error = self._assert_error(
+                server,
+                self._url(self.gen_b, "http_hugecap_", 1),
+                413,
+                "response_too_large",
+                "actual binary response cap",
+            )
+            self.assertIn("fixed limit of 2097152 bytes", cap_error["error"])
+            status, _, after_cap = server.get(
+                self._url(self.gen_b, "http_pages_alpha", 7)
+            )
+            self.assertEqual(status, 200)
+            self._assert_page(
+                after_cap,
+                gen=self.gen_b,
+                prefix="http_pages_alpha",
+                limit=7,
+                continuation=False,
+            )
+            self.assertGreater(after_cap["work"]["sqlite_vm_steps"], 0)
+
+            self.assertEqual((self.index / "CURRENT").read_bytes(), self.current_before)
+            self.assertEqual(
+                sorted(e.name for e in (self.index / "generations").iterdir()),
+                self.generations_before,
+            )
+
+
+    def test_actual_xref_serve_scip_ab_same_name_identities_and_pins(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        try:
+            root = Path(tmp.name)
+            repo = root / "repo"
+            index = root / "index"
+            init_git_repo(repo)
+            git_run(repo, "config", "core.quotepath", "false")
+            write_repo_file(
+                repo,
+                "src/a.c",
+                "int http_scip_choose(void) { return 0; }\n",
+            )
+            git_run(repo, "add", "-A")
+            git_run(repo, "commit", "-q", "-m", "scip pages A")
+            build_xref_index(repo, index, timeout=180)
+            def write_scip(name: str, symbol: str) -> Path:
+                occ = pb_occurrence(0, 4, 20, symbol, 1)
+                doc = pb_document(
+                    "src/a.c", [occ], [pb_symbol_information(symbol, [])]
+                )
+                path = root / name
+                path.write_bytes(pb_index(f"file://{repo}", [doc]))
+                return path
+
+            scip_a = write_scip(
+                "a.scip", "cxx . . $ http_scip_choose(0123456789abcdef)."
+            )
+            scip_b = write_scip(
+                "b.scip", "cxx . . $ http_scip_choose(fedcba9876543210)."
+            )
+            import_context_scip(index, scip_a, "origin-A")
+            gen_a = (index / "CURRENT").read_text(encoding="utf-8").strip()
+            import_context_scip(index, scip_b, "origin-B")
+            gen_b = (index / "CURRENT").read_text(encoding="utf-8").strip()
+            self.assertNotEqual(gen_a, gen_b)
+            current_before = (index / "CURRENT").read_bytes()
+            gens_before = sorted(e.name for e in (index / "generations").iterdir())
+
+            def oracle(gen: str) -> list[dict]:
+                con = sqlite3.connect(
+                    f"file:{index / 'generations' / gen / 'index.sqlite'}?mode=ro",
+                    uri=True,
+                )
+                try:
+                    raw = con.execute(
+                        "SELECT id, name, scheme, kind, lang, container FROM symbols"
+                    ).fetchall()
+                finally:
+                    con.close()
+                rows = [
+                    {
+                        "symbol_id": row[0],
+                        "name": row[1],
+                        "scheme": row[2],
+                        "kind": row[3],
+                        "lang": row[4],
+                        "container": row[5],
+                    }
+                    for row in raw
+                    if row[1].encode("utf-8").startswith(b"http_scip_choose")
+                ]
+                rows.sort(
+                    key=lambda row: (row["name"].encode("utf-8"), row["symbol_id"])
+                )
+                return rows
+
+            oracle_a = oracle(gen_a)
+            oracle_b = oracle(gen_b)
+            scip_b_rows = [row for row in oracle_b if row["scheme"] == "scip"]
+            self.assertEqual(len(scip_b_rows), 2)
+            self.assertNotEqual(scip_b_rows[0]["symbol_id"], scip_b_rows[1]["symbol_id"])
+            self.assertEqual(scip_b_rows[0]["name"], scip_b_rows[1]["name"])
+            self.assertTrue(all(row["name"].startswith("http_scip_choose") for row in oracle_a))
+
+            def traverse(server: object, gen: str, rows: list[dict], limit: int) -> list[dict]:
+                pages: list[dict] = []
+                cursor: str | None = None
+                start = 0
+                while True:
+                    status, _headers, page = server.get(
+                        self._url(gen, "http_scip_choose", limit, cursor)
+                    )
+                    self.assertEqual(status, 200, page)
+                    remaining = len(rows) - start
+                    expected_len = min(remaining, limit)
+                    expected_truncated = remaining > limit
+                    validate("symbol_name_prefix_pages", page)
+                    check_symbol_name_prefix_pages_data_semantics(
+                        page,
+                        expected_snapshot_id=gen,
+                        requested_snapshot_id=gen,
+                        expected_prefix="http_scip_choose",
+                        requested_prefix="http_scip_choose",
+                        expected_limit=limit,
+                        expected_continuation=cursor is not None,
+                        expected_entries=rows[start : start + expected_len],
+                        expected_outcome="truncated" if expected_truncated else "exhausted",
+                    )
+                    pages.append(page)
+                    if expected_truncated:
+                        cursor = page["next_cursor"]
+                        self.assertIsNotNone(cursor)
+                        start += expected_len
+                    else:
+                        self.assertIsNone(page["next_cursor"])
+                        start += expected_len
+                        break
+                self.assertEqual(start, len(rows))
+                return pages
+
+            with XrefServe(index, repo, ("--snapshot", gen_a)) as server_a, XrefServe(
+                index, repo, ("--snapshot", gen_b)
+            ) as server_b:
+                self.assertEqual(server_a.snapshot_id(), gen_a)
+                self.assertEqual(server_b.snapshot_id(), gen_b)
+                pages_a = traverse(server_a, gen_a, oracle_a, 1)
+                pages_b = traverse(server_b, gen_b, oracle_b, 1)
+                self.assertEqual(pages_b[-1]["outcome"], "exhausted")
+                self.assertGreaterEqual(len(pages_b), 2)
+                b_token = pages_b[0]["next_cursor"]
+                self.assertIsNotNone(b_token)
+                replay = server_b.get(self._url(gen_b, "http_scip_choose", 1, b_token))
+                self.assertEqual(replay[2], pages_b[1])
+                err = self._assert_error(
+                    server_a,
+                    self._url(gen_a, "http_scip_choose", 1, b_token),
+                    409,
+                    "snapshot_mismatch",
+                    "scip cursor pin",
+                )
+                self.assertIn("cursor", err["error"])
+                self._assert_error(
+                    server_b,
+                    self._url(gen_a, "http_scip_choose", 1, b_token),
+                    409,
+                    "snapshot_mismatch",
+                    "scip old pin",
+                )
+                self.assertGreaterEqual(len(pages_a), 1)
+            self.assertEqual((index / "CURRENT").read_bytes(), current_before)
+            self.assertEqual(
+                sorted(e.name for e in (index / "generations").iterdir()), gens_before
+            )
+        finally:
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

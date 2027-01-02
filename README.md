@@ -307,7 +307,7 @@ Web fixed-snapshot mount file history (#279): the existing explicit opt-in
 MOUNT=ABSOLUTE_LOCAL_ROOT` or embedder opt-in constructor) is discoverable in
 `GET /api/v1/capabilities` only when actually registered:
 `features.mount_file_history=true` plus the `/api/v1/file/mount-history`
-endpoint (default/retained/no-opt-in capabilities remain 36 endpoints / 34
+endpoint (default/retained/no-opt-in capabilities remain 37 endpoints / 35
 features / 76 limits with neither; no absolute roots, authorization mappings or
 object storage metadata are exposed). The Web file view always shows a
 distinct `Mount history` entry (`.mount-history-open`) as a discovery /
@@ -355,8 +355,8 @@ Non-empty blame roots require a loopback `--bind` (IPv4/IPv6 `127.0.0.1`/`::1`;
 wildcard/non-loopback fail before bind/index load); default no-opt-in CLI/
 retained/default routers remain unchanged. Capabilities add only
 `features.mount_file_blame=true` and `/api/v1/file/mount-blame` when the route
-is actually registered (default 36/34/76; either route alone 37/35; both
-38/36, limits stay 76; no roots, mappings or repository metadata exposed). The
+is actually registered (default 37/35/76; either route alone 38/36; both
+39/37, limits stay 76; no roots, mappings or repository metadata exposed). The
 route strictly requires `snapshot_id,path,start_line,end_line`, rejects all
 unknown/duplicate/budget/selection parameters, fixes budgets to 200 lines /
 262144 bytes / 5000 ms, delegates to #281
@@ -447,9 +447,29 @@ sanitized 500; explicit HEAD is 405 `Allow: GET` empty-body with zero work.
 No name lookup, CURRENT/other-generation fallback, live worktree read,
 retained/activation expansion, CLI/Web/MCP/context or automatic pagination
 is added. Capabilities add only the `/api/v1/symbols/details` endpoint
-(current default 36 endpoints / 34 features / 76 limits; optional mount routes
-extend up to 39/37/76). See [docs/api-v1.md](docs/api-v1.md) §8.5.1 and
+(current default 37 endpoints / 35 features / 76 limits; optional mount routes
+extend up to 40/38/76). See [docs/api-v1.md](docs/api-v1.md) §8.5.1 and
 [docs/symbol-details.md](docs/symbol-details.md).
+
+Fixed-snapshot resumable symbol-name prefix pages HTTP (#319): the explicit
+opt-in normal loaded-snapshot `GET /api/v1/symbols/name-prefix/pages` is a thin
+adapter over #318 `Searcher::symbol_name_prefix_page`. It has a strict
+once-decoded four-key query whitelist (`snapshot_id,prefix,limit,cursor`), pin
+priority over limit/prefix/cursor, literal UTF-8 byte prefix bounds, opaque
+spp1 continuation binding (no replay re-pin/auto-skip; checksum is unkeyed
+integrity only, not authorization), closed nine-field response with six-field
+identity entries, signed i64 JSON precision, outcome/next_cursor/global_no_match
+semantics and sixteen-field machine-verifiable SQLite work counters, and a
+fixed 2097152-byte response cap (`413 response_too_large`). Explicit HEAD is 405
+`Allow: GET` empty-body with zero work; storage is sanitized 500. Legacy
+`/api/v1/symbols/name-prefix`, `/api/v1/symbols` offset, substring/qualified,
+retained routers, CLI/MCP/context/Web and index format are unchanged; no
+Android17 performance claim. Capabilities add endpoint/feature/detail
+`symbol_name_prefix_pages` (`retained_router_supported=false`; default
+37 endpoints / 35 features / 76 limits). See
+[docs/api-v1.md](docs/api-v1.md) §8.16,
+[docs/symbol-name-prefix-pages-http.md](docs/symbol-name-prefix-pages-http.md)
+and [docs/api/schemas/symbol-name-prefix-pages-response.schema.json](docs/api/schemas/symbol-name-prefix-pages-response.schema.json).
 
 Directory results keep pagination keyboard-safe: activating `Load more` parks
 focus on an operable directory row while the page is in flight (disabling a
