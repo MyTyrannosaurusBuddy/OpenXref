@@ -1135,6 +1135,7 @@ fn assert_required_tools_and_context_schema(client: &mut McpClient) {
             "openxref_relationships",
             "openxref_search",
             "openxref_search_ast",
+            "openxref_search_literal",
             "openxref_context",
             "openxref_symbols_qualified",
             "openxref_symbols_location",

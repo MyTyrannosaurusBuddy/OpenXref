@@ -1157,6 +1157,7 @@ fn mcp_search_mount_real_git_ab_stdio_tcp_oracle_pages_and_errors() {
             "openxref_relationships",
             "openxref_search",
             "openxref_search_ast",
+            "openxref_search_literal",
             "openxref_context",
             "openxref_symbols_qualified",
             "openxref_symbols_location",

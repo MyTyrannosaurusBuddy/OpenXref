@@ -10107,6 +10107,7 @@ fn mcp_stdio_workspace_discover_pinned_schema_local_validation_encoding_and_type
         "re-pin",
         "openxref_search",
         "openxref_search_ast",
+        "openxref_search_literal",
         "openxref_context",
         "openxref_symbols_qualified",
         "openxref_symbols_location",
