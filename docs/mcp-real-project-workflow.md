@@ -324,7 +324,7 @@ python tools/test_bench_mcp_real_project.py -v
   `openxref_file_history_pages`、`openxref_directory_history_pages`、
   `openxref_include` 与 `openxref_workspace` 等不支持工具。
 - 历史 #160/#161 归档与冻结任务/取样保持十工具记录；当前执行器工具发现已更新
-  为二十八工具（保留 `openxref_file_find`、`openxref_file_blame`、
+  为二十九工具（保留 `openxref_file_find`、`openxref_file_blame`、
   `openxref_file_history`、`openxref_file_diff`、`openxref_directory_history`、
   `openxref_file_history_pages`、`openxref_directory_history_pages`、
   `openxref_search_ast`、`openxref_include`、`openxref_file_symbols`、
@@ -332,11 +332,11 @@ python tools/test_bench_mcp_real_project.py -v
   `openxref_symbol_details`、#296 新增只读 `openxref_relationship_neighborhood`、
   #298 新增只读 `openxref_mount_file_diff`、#299 新增只读
   `openxref_mount_file_blame`、#301 新增只读 `openxref_mount_file_history` 与
-  #316 新增只读 `openxref_search_literal`）。
+  #316 新增只读 `openxref_search_literal`、#320 新增只读 `openxref_symbols_prefix_pages`）。
   #303 不新增 tool，仅扩展现有 `openxref_files_basename` 的 optional literal
   string `mount`（scoped #300 七字段响应/work 校验，无 mount 时旧五字段行为
   完全兼容；本地结构非法零请求、旧 server 400/五字段诚实 typed 错误）；当前
-  为二十八工具，历史 22–27 tool 档位保持不变。
+  为二十九工具，历史 22–28 tool 档位保持不变。
   验证器强制同一固定 binary 的 A/B 两个 session 使用完全相同的 exact
   inventory，并按 binary build commit 绑定：
   `8dfdec541ea0c9253ab2827664d664786cb89afd` 必须为历史十工具，#163 基线
@@ -378,8 +378,11 @@ python tools/test_bench_mcp_real_project.py -v
   `41fc1a8...`、`071fa03...`、`a58ed84...`、`362a36d...`、`7c6e784...`、
   `5b939d6...`、`c314277...`、`fff2380...`、`d288685...`、`bbe7b1e...`、
   `245a21f...`、`3443b9d...`，完整 SHA 集合在 verifier）保持历史 27 档；
-  其它当前 clean binary 必须为当前二十八工具（含 #316 新增
-  `openxref_search_literal`，以及 `openxref_symbol_details`、
+  #316..#319 11 个精确历史 28 工具提交（`683951e...`、`40942a7...`、`7e707ef...`、
+  `4fcbb0e...`、`f061cf0...`、`ca3b524...`、`eb92046...`、`a6288dc...`、`623075c...`、
+  `10f906a...`、`b6c8ba2...`，完整 SHA 集合在 verifier）保持历史 28 档；
+  其它当前 clean binary 必须为当前二十九工具（含 #320 新增
+  `openxref_symbols_prefix_pages`，以及 #316 `openxref_search_literal`、`openxref_symbol_details`、
   `openxref_relationship_neighborhood`、`openxref_mount_file_diff`、
   `openxref_mount_file_blame`、`openxref_mount_file_history` 和既有全部工具）；
   A/B 混合、旧档冒充、降档或替换均拒绝，历史归档原样通过。

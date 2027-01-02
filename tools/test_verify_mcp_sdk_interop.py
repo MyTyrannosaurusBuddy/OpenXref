@@ -79,9 +79,9 @@ class FixtureAndOracleTest(unittest.TestCase):
         self.assertEqual(self.files_a, M.build_fixture_files("A", self.marker))
         self.assertNotEqual(self.files_a, self.files_b)
 
-    def test_required_tool_inventory_is_twenty_eight_with_search_literal(self) -> None:
-        self.assertEqual(len(M.REQUIRED_TOOLS), 28)
-        self.assertEqual(len(set(M.REQUIRED_TOOLS)), 28)
+    def test_required_tool_inventory_is_twenty_nine_with_symbols_prefix_pages(self) -> None:
+        self.assertEqual(len(M.REQUIRED_TOOLS), 29)
+        self.assertEqual(len(set(M.REQUIRED_TOOLS)), 29)
         self.assertIn("openxref_file_history_pages", M.REQUIRED_TOOLS)
         self.assertIn("openxref_directory_history_pages", M.REQUIRED_TOOLS)
         self.assertIn("openxref_search_ast", M.REQUIRED_TOOLS)
@@ -89,6 +89,11 @@ class FixtureAndOracleTest(unittest.TestCase):
         self.assertEqual(
             M.REQUIRED_TOOLS.index("openxref_search_literal"),
             M.REQUIRED_TOOLS.index("openxref_search_ast") + 1,
+        )
+        self.assertIn("openxref_symbols_prefix_pages", M.REQUIRED_TOOLS)
+        self.assertEqual(
+            M.REQUIRED_TOOLS.index("openxref_symbols_prefix_pages"),
+            M.REQUIRED_TOOLS.index("openxref_symbols_prefix") + 1,
         )
         self.assertIn("openxref_include", M.REQUIRED_TOOLS)
         self.assertIn("openxref_file_symbols", M.REQUIRED_TOOLS)
@@ -561,14 +566,15 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["sdk"]["version"], "1.27.0")
         self.assertIn(report["protocol"]["negotiated_protocol_version"], M.SUPPORTED_PROTOCOL_VERSIONS)
-        self.assertEqual(report["tools"]["count"], 28)
-        self.assertEqual(len(report["checks"]), 128)
+        self.assertEqual(report["tools"]["count"], 29)
+        self.assertEqual(len(report["checks"]), 131)
         self.assertEqual(report["tools"]["names"], list(M.REQUIRED_TOOLS))
         self.assertIs(report["tools"]["annotations_all_read_only_no_open_world"], True)
         self.assertIs(report["tools"]["file_history_pages_idempotent_hint"], False)
         self.assertIs(report["tools"]["directory_history_pages_idempotent_hint"], False)
         self.assertIs(report["tools"]["search_ast_idempotent_hint"], True)
         self.assertIs(report["tools"]["search_literal_idempotent_hint"], True)
+        self.assertIs(report["tools"]["symbols_prefix_pages_idempotent_hint"], True)
         self.assertIs(report["tools"]["include_idempotent_hint"], True)
         self.assertIs(report["tools"]["file_symbols_idempotent_hint"], True)
         self.assertIs(report["tools"]["symbols_substring_idempotent_hint"], True)
@@ -594,6 +600,9 @@ class RealBinarySmokeTest(unittest.TestCase):
             "search_literal",
             "search_literal_cursor_continuation",
             "search_literal_wrong_pin_409",
+            "symbols_prefix_pages",
+            "symbols_prefix_pages_cursor_continuation",
+            "symbols_prefix_pages_wrong_pin_409",
             "include",
             "include_invalid_occurrence",
             "include_wrong_pin_409",
@@ -1525,6 +1534,31 @@ class RealBinarySmokeTest(unittest.TestCase):
         )
         self.assertEqual(checks["search_literal_wrong_pin_409"]["http_status"], 409)
         self.assertEqual(checks["search_literal_wrong_pin_409"]["http_requests"], 1)
+        self.assertEqual(checks["symbols_prefix_pages"]["http_requests"], 1)
+        self.assertEqual(checks["symbols_prefix_pages"]["outcome"], "truncated")
+        self.assertEqual(checks["symbols_prefix_pages"]["entries"], 1)
+        self.assertEqual(
+            checks["symbols_prefix_pages_cursor_continuation"]["limit_change"],
+            "1->2",
+        )
+        self.assertEqual(
+            checks["symbols_prefix_pages_cursor_continuation"]["http_requests"], 1
+        )
+        self.assertIs(
+            checks["symbols_prefix_pages_cursor_continuation"][
+                "cursor_forwarded_unchanged"
+            ],
+            True,
+        )
+        self.assertEqual(
+            checks["symbols_prefix_pages_wrong_pin_409"]["code"], "snapshot_mismatch"
+        )
+        self.assertEqual(
+            checks["symbols_prefix_pages_wrong_pin_409"]["http_status"], 409
+        )
+        self.assertEqual(
+            checks["symbols_prefix_pages_wrong_pin_409"]["http_requests"], 1
+        )
         self.assertEqual(checks["include"]["http_requests"], 2)
         self.assertIs(checks["include"]["heuristic_line_null"], True)
         self.assertEqual(checks["include_invalid_occurrence"]["line"], 1)
@@ -1536,8 +1570,8 @@ class RealBinarySmokeTest(unittest.TestCase):
         self.assertIs(report["cleanup_ok"], True)
         self.assertIn("cleanup_timeout_s", report["cleanup"])
         self.assertIn("cleanup_ms", report["cleanup"])
-        self.assertEqual(report["proxy_requests"]["a_count"], 154)
-        self.assertEqual(report["proxy_requests"]["b_count"], 145)
+        self.assertEqual(report["proxy_requests"]["a_count"], 156)
+        self.assertEqual(report["proxy_requests"]["b_count"], 146)
         self.assertEqual(checks["file_symbols"]["http_requests"], 2)
         self.assertEqual(checks["file_symbols_missing_404"]["http_requests"], 1)
         self.assertEqual(checks["file_symbols_wrong_pin_409"]["http_requests"], 1)

@@ -359,7 +359,7 @@ TWENTY_FIVE_TOOL_BASELINE_COMMITS = {
 # Known #299/#300 clean commits with the exact twenty-six-tool inventory
 # (adds openxref_mount_file_blame only; openxref_mount_file_history did not
 # exist yet; #300 did not touch mcp.rs and shares the same blob). Preserve
-# archived 26-tool reports without accepting them as the current 28-tool
+# archived 26-tool reports without accepting them as the current 29-tool
 # inventory.
 TWENTY_SIX_TOOL_BASELINE_COMMITS = {
     "1a8b94cb9ed2e6c30225198280dee36df1ba4670",
@@ -368,7 +368,7 @@ TWENTY_SIX_TOOL_BASELINE_COMMITS = {
 # Known #301 through #315 clean commits with the exact twenty-seven-tool
 # inventory (adds openxref_mount_file_history only; openxref_search_literal did
 # not exist yet). Preserve archived 27-tool reports without accepting them as
-# the current 28-tool inventory.
+# the current 29-tool inventory.
 TWENTY_SEVEN_TOOL_BASELINE_COMMITS = {
     "0f56d27784dc7cfe88c68e3a2d9328fdf5ee06d2",
     "dede117e29b8b0206fa1a09c2d33bb72d5bd5533",
@@ -394,6 +394,23 @@ TWENTY_SEVEN_TOOL_BASELINE_COMMITS = {
     "bbe7b1eed5260ded81480b8b588fbbdd182a48a7",
     "245a21f1cc0b14ca96622a4c4c9dee7117838649",
     "3443b9d11fd0c80d2dc2435b83feedac4a4cbbc4",
+}
+# Known #316 through #319 clean commits with the exact twenty-eight-tool
+# inventory (adds openxref_search_literal only; openxref_symbols_prefix_pages
+# did not exist yet). Preserve archived 28-tool reports without accepting them
+# as the current 29-tool inventory.
+TWENTY_EIGHT_TOOL_BASELINE_COMMITS = {
+    "683951e684f02c3dc3be772dfd882412a8c2d516",
+    "40942a79664c9a4c5c728f0eea354f3381481b66",
+    "7e707ef0e8ed13361b398f2cc03b1f8352083f5d",
+    "4fcbb0e0cfb6fe722acf9e3749da660bbcfd6f30",
+    "f061cf0cb0256a9be63f0d7b4678f6414350b767",
+    "ca3b5241de13f2d6258707d564d91daa3cbd2212",
+    "eb920465f44e9bcea92951241ff4b7ece271d820",
+    "a6288dc13467dd943d52c2a109b76b4a908abbeb",
+    "623075cc668c2ac1ca1d5c10d0e67bd8355e512d",
+    "10f906a2cb208b3976d8e04b80cfdea2a7e14258",
+    "b6c8ba29db41204d37b9e881bffffba4b0512b94",
 }
 HISTORICAL_TOOL_NAMES = sorted(TOOL_NAMES)
 ELEVEN_TOOL_NAMES = sorted(TOOL_NAMES | {"openxref_file_find"})
@@ -421,8 +438,11 @@ TWENTY_SIX_TOOL_NAMES = sorted(
 TWENTY_SEVEN_TOOL_NAMES = sorted(
     set(TWENTY_SIX_TOOL_NAMES) | {"openxref_mount_file_history"}
 )
-CURRENT_TOOL_NAMES = sorted(
+TWENTY_EIGHT_TOOL_NAMES = sorted(
     set(TWENTY_SEVEN_TOOL_NAMES) | {"openxref_search_literal"}
+)
+CURRENT_TOOL_NAMES = sorted(
+    set(TWENTY_EIGHT_TOOL_NAMES) | {"openxref_symbols_prefix_pages"}
 )
 EXPECTED_TOOL_NAMES = CURRENT_TOOL_NAMES
 
@@ -1116,8 +1136,10 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
     # (adds openxref_mount_file_blame only; no openxref_mount_file_history);
     # the known #301..#315 clean commits expose twenty-seven
     # (adds openxref_mount_file_history only; no openxref_search_literal);
-    # every other current clean binary exposes twenty-eight
-    # (adds openxref_search_literal).
+    # the known #316..#319 clean commits expose twenty-eight
+    # (adds openxref_search_literal only; no openxref_symbols_prefix_pages);
+    # every other current clean binary exposes twenty-nine
+    # (adds openxref_symbols_prefix_pages).
     early_binary = require_dict(report.get("binary"), "binary_invalid", "report.binary")
     early_build = require_dict(early_binary.get("build_info"), "binary_invalid", "binary.build_info")
     binary_build_commit = early_build.get("commit")
@@ -1169,6 +1191,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         expected_inventory = TWENTY_SIX_TOOL_NAMES
     elif binary_build_commit in TWENTY_SEVEN_TOOL_BASELINE_COMMITS:
         expected_inventory = TWENTY_SEVEN_TOOL_NAMES
+    elif binary_build_commit in TWENTY_EIGHT_TOOL_BASELINE_COMMITS:
+        expected_inventory = TWENTY_EIGHT_TOOL_NAMES
     else:
         expected_inventory = CURRENT_TOOL_NAMES
     expected_inventory_count = len(expected_inventory)
@@ -1191,7 +1215,8 @@ def verify_report(report: Any, tasks_doc: dict[str, Any], corpus_manifest: dict[
         25: "historical twenty-five (#297/#298 baseline)",
         26: "historical twenty-six (#299 baseline)",
         27: "historical twenty-seven (#301..#315 baseline)",
-        28: "current twenty-eight (#316)",
+        28: "historical twenty-eight (#316..#319 baseline)",
+        29: "current twenty-nine (#320)",
     }[expected_inventory_count]
     setup = require_dict(sdk.get("session_setup"), "sdk_mismatch", "sdk.session_setup")
     inventories: dict[str, list[str]] = {}

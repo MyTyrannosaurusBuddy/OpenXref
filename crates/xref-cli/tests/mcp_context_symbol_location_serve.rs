@@ -1248,7 +1248,7 @@ fn mcp_context_symbol_location_real_git_scip_ab_oracle_errors_caps_and_pins() {
     // item branches including symbol_location, relationship_neighborhood and symbol_details.
     let listed = client_b.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 29);
     let context_tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_context")
@@ -2303,7 +2303,7 @@ fn mcp_context_symbol_details_real_git_scip_ab_parity_errors_cursor_and_pins() {
     // 27-tool discovery order/tail pin unchanged; openxref_context declares 8 branches.
     let listed = client_b.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 29);
     let tool_names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())

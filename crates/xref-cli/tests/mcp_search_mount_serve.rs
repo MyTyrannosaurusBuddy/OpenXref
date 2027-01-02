@@ -1142,7 +1142,7 @@ fn mcp_search_mount_real_git_ab_stdio_tcp_oracle_pages_and_errors() {
     // tools/list 保持原 27 工具顺序，仅 openxref_search 增加可选 mount 属性。
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 29);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -1162,6 +1162,7 @@ fn mcp_search_mount_real_git_ab_stdio_tcp_oracle_pages_and_errors() {
             "openxref_symbols_qualified",
             "openxref_symbols_location",
             "openxref_symbols_prefix",
+            "openxref_symbols_prefix_pages",
             "openxref_file_find",
             "openxref_file_blame",
             "openxref_file_history",

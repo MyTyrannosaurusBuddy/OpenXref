@@ -9,6 +9,7 @@ import http.client
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import socket
@@ -16,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import unittest
@@ -1380,6 +1382,108 @@ class XrefServe:
         status, _headers, body = http_raw(self.port, "GET", "/api/v1/stats")
         assert status == 200, (status, body[:200])
         return json.loads(body)["snapshot_id"]
+
+
+class McpStdioClient:
+    """Minimal real `xref mcp` stdio client for schema/actual-adapter tests."""
+
+    def __init__(self, backend_url: str):
+        self.proc = subprocess.Popen(
+            [str(BINARY), "mcp", "--backend", backend_url],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._stderr_lines: list[str] = []
+        self.next_id = 0
+
+        def pump_stdout() -> None:
+            assert self.proc.stdout is not None
+            for line in self.proc.stdout:
+                self._queue.put(line)
+
+        def pump_stderr() -> None:
+            assert self.proc.stderr is not None
+            for line in self.proc.stderr:
+                self._stderr_lines.append(line)
+
+        threading.Thread(target=pump_stdout, daemon=True).start()
+        threading.Thread(target=pump_stderr, daemon=True).start()
+
+    def _recv(self, expected_id: int, timeout: float) -> dict:
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise AssertionError(
+                    f"timed out waiting for MCP response id={expected_id}; stderr={''.join(self._stderr_lines)}"
+                )
+            try:
+                line = self._queue.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                continue
+            value = json.loads(line)
+            assert value.get("jsonrpc") == "2.0" and value.get("id") == expected_id, (
+                expected_id,
+                value,
+            )
+            return value
+
+    def _send(self, text: str) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(text + "\n")
+        self.proc.stdin.flush()
+
+    def request(self, method: str, params: dict | None = None, timeout: float = 120.0) -> dict:
+        self.next_id += 1
+        message: dict = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        self._send(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
+        return self._recv(self.next_id, timeout)
+
+    def init(self) -> dict:
+        return self.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "schema-prefix-pages-test", "version": "1.0"},
+            },
+        )
+
+    def call_tool(self, name: str, arguments: dict, timeout: float = 120.0) -> dict:
+        response = self.request(
+            "tools/call", {"name": name, "arguments": arguments}, timeout=timeout
+        )
+        return response["result"]
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                if self.proc.stdin is not None:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def write_repo_file(root: Path, rel: str, text: str) -> None:
@@ -88453,6 +88557,153 @@ class SymbolNamePrefixPagesHttpSchemaTest(unittest.TestCase):
                 self.generations_before,
             )
 
+
+    def test_actual_xref_serve_mcp_exact_response_boundary_and_direct_parity(self) -> None:
+        con = sqlite3.connect(self._db_path(self.index, self.gen_b))
+        try:
+            max_low_id = con.execute(
+                "SELECT COALESCE(MAX(CASE WHEN id < 1000000000000 THEN id ELSE 0 END), 0) FROM symbols"
+            ).fetchone()[0]
+        finally:
+            con.close()
+        row_id = max_low_id + 10_000
+
+        def set_cap_name(length: int) -> None:
+            con = sqlite3.connect(self._db_path(self.index, self.gen_b))
+            try:
+                con.execute("BEGIN")
+                con.execute(
+                    "INSERT OR REPLACE INTO symbols(id, scheme, key, raw_symbol, lang, name, kind, container, origin, confidence) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        row_id,
+                        "l1",
+                        f"mcp_cap_key_{row_id}",
+                        None,
+                        "c",
+                        "mcp_cap_" + "C" * length,
+                        "function",
+                        None,
+                        "l1",
+                        "exact",
+                    ),
+                )
+                con.commit()
+            finally:
+                con.close()
+
+        def delete_cap_row() -> None:
+            con = sqlite3.connect(self._db_path(self.index, self.gen_b))
+            try:
+                con.execute("DELETE FROM symbols WHERE id = ?", (row_id,))
+                con.commit()
+            finally:
+                con.close()
+
+        target = 2_097_152
+        try:
+            length = 2_095_000
+            exact_length: int | None = None
+            for _ in range(8):
+                set_cap_name(length)
+                with XrefServe(self.index, self.repo) as server:
+                    status, _headers, raw_body = server.raw(
+                        "GET", self._url(self.gen_b, "mcp_cap_", 1)
+                    )
+                if status == 200:
+                    if len(raw_body) == target:
+                        exact_length = length
+                        break
+                    length += target - len(raw_body)
+                elif status == 413:
+                    length -= 2048
+                else:
+                    self.fail(f"unexpected boundary probe status {status}: {raw_body[:200]}")
+            self.assertIsNotNone(exact_length, "could not find exact 2 MiB response boundary")
+            assert exact_length is not None  # for type checkers
+
+            set_cap_name(exact_length)
+            with XrefServe(self.index, self.repo) as server:
+                status, headers, raw_body = server.raw(
+                    "GET", self._url(self.gen_b, "mcp_cap_", 1)
+                )
+                self.assertEqual(status, 200, raw_body[:200])
+                self.assertEqual(headers.get("content-type"), "application/json")
+                self.assertEqual(len(raw_body), target)
+                direct = json.loads(raw_body)
+                validate("symbol_name_prefix_pages", direct)
+                check_symbol_name_prefix_pages_data_semantics(
+                    direct,
+                    expected_snapshot_id=self.gen_b,
+                    requested_snapshot_id=self.gen_b,
+                    expected_prefix="mcp_cap_",
+                    requested_prefix="mcp_cap_",
+                    expected_limit=1,
+                    expected_continuation=False,
+                    expected_outcome="exhausted",
+                )
+                self.assertEqual(len(direct["entries"]), 1)
+                self.assertEqual(direct["entries"][0]["symbol_id"], row_id)
+                self.assertEqual(len(direct["entries"][0]["name"].encode("utf-8")), 8 + exact_length)
+                client = McpStdioClient(f"http://127.0.0.1:{server.port}")
+                try:
+                    init = client.init()
+                    self.assertIn("openxref_symbols_prefix_pages", init["result"]["instructions"])
+                    listed = client.request("tools/list", {})["result"]["tools"]
+                    self.assertEqual(len(listed), 29)
+                    args = {"snapshot_id": self.gen_b, "prefix": "mcp_cap_", "limit": 1}
+                    result = client.call_tool("openxref_symbols_prefix_pages", args)
+                    self.assertIs(result["isError"], False)
+                    self.assertEqual(result["structuredContent"], direct)
+                    self.assertEqual(
+                        json.loads(result["content"][0]["text"]), direct
+                    )
+                    self.assertEqual(
+                        len(result["content"][0]["text"].encode("utf-8")), target
+                    )
+                finally:
+                    client.close()
+
+            set_cap_name(exact_length + 1)
+            with XrefServe(self.index, self.repo) as server:
+                status, _headers, raw_error = server.raw(
+                    "GET", self._url(self.gen_b, "mcp_cap_", 1)
+                )
+                self.assertEqual(status, 413, raw_error[:200])
+                direct_error = json.loads(raw_error)
+                self.assertEqual(direct_error["code"], "response_too_large")
+                client = McpStdioClient(f"http://127.0.0.1:{server.port}")
+                try:
+                    client.init()
+                    args = {"snapshot_id": self.gen_b, "prefix": "mcp_cap_", "limit": 1}
+                    first = client.call_tool("openxref_symbols_prefix_pages", args)
+                    second = client.call_tool("openxref_symbols_prefix_pages", args)
+                    self.assertEqual(first, second)
+                    self.assertIs(first["isError"], True)
+                    self.assertEqual(first["structuredContent"], direct_error)
+                    self.assertEqual(first["_meta"]["http_status"], 413)
+                    self.assertIs(first["structuredContent"]["retryable"], False)
+                    self.assertNotIn("entries", first["structuredContent"])
+                    self.assertNotIn("work", first["structuredContent"])
+                    self.assertNotIn("next_cursor", first["structuredContent"])
+                    self.assertEqual(
+                        json.loads(first["content"][0]["text"]),
+                        first["structuredContent"],
+                    )
+                    status, _headers, after = server.get(
+                        self._url(self.gen_b, "http_pages_alpha", 7)
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(after["limit"], 7)
+                finally:
+                    client.close()
+        finally:
+            delete_cap_row()
+        self.assertEqual((self.index / "CURRENT").read_bytes(), self.current_before)
+        self.assertEqual(
+            sorted(e.name for e in (self.index / "generations").iterdir()),
+            self.generations_before,
+        )
 
     def test_actual_xref_serve_scip_ab_same_name_identities_and_pins(self) -> None:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

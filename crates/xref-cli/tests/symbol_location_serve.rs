@@ -1539,6 +1539,7 @@ fn mcp_stdio_symbols_location_real_git_ab_proxy_states_and_errors() {
         "openxref_symbols_qualified",
         "openxref_symbols_location",
         "openxref_symbols_prefix",
+        "openxref_symbols_prefix_pages",
         "openxref_file_find",
     ] {
         assert!(instructions.contains(needle), "{needle}: {instructions}");
@@ -1554,7 +1555,7 @@ fn mcp_stdio_symbols_location_real_git_ab_proxy_states_and_errors() {
     }
     let listed = client_a.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 29);
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == "openxref_symbols_location")

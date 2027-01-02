@@ -740,7 +740,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         self.assertEqual(len(V.TWENTY_FIVE_TOOL_NAMES), 25)
         self.assertEqual(len(V.TWENTY_SIX_TOOL_NAMES), 26)
         self.assertEqual(len(V.TWENTY_SEVEN_TOOL_NAMES), 27)
-        self.assertEqual(len(V.CURRENT_TOOL_NAMES), 28)
+        self.assertEqual(len(V.TWENTY_EIGHT_TOOL_NAMES), 28)
+        self.assertEqual(len(V.CURRENT_TOOL_NAMES), 29)
         self.assertEqual(
             V.SIXTEEN_TOOL_BASELINE_COMMITS,
             {
@@ -872,6 +873,22 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
                 "3443b9d11fd0c80d2dc2435b83feedac4a4cbbc4",
             },
         )
+        self.assertEqual(
+            V.TWENTY_EIGHT_TOOL_BASELINE_COMMITS,
+            {
+                "683951e684f02c3dc3be772dfd882412a8c2d516",
+                "40942a79664c9a4c5c728f0eea354f3381481b66",
+                "7e707ef0e8ed13361b398f2cc03b1f8352083f5d",
+                "4fcbb0e0cfb6fe722acf9e3749da660bbcfd6f30",
+                "f061cf0cb0256a9be63f0d7b4678f6414350b767",
+                "ca3b5241de13f2d6258707d564d91daa3cbd2212",
+                "eb920465f44e9bcea92951241ff4b7ece271d820",
+                "a6288dc13467dd943d52c2a109b76b4a908abbeb",
+                "623075cc668c2ac1ca1d5c10d0e67bd8355e512d",
+                "10f906a2cb208b3976d8e04b80cfdea2a7e14258",
+                "b6c8ba29db41204d37b9e881bffffba4b0512b94",
+            },
+        )
         self.assertIn("openxref_file_diff", V.FOURTEEN_TOOL_NAMES)
         self.assertNotIn("openxref_directory_history", V.FOURTEEN_TOOL_NAMES)
         self.assertIn("openxref_directory_history", V.FIFTEEN_TOOL_NAMES)
@@ -916,7 +933,11 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         self.assertIn("openxref_mount_file_history", V.CURRENT_TOOL_NAMES)
         self.assertIn("openxref_mount_file_history", V.TWENTY_SEVEN_TOOL_NAMES)
         self.assertNotIn("openxref_search_literal", V.TWENTY_SEVEN_TOOL_NAMES)
+        self.assertIn("openxref_search_literal", V.TWENTY_EIGHT_TOOL_NAMES)
         self.assertIn("openxref_search_literal", V.CURRENT_TOOL_NAMES)
+        self.assertNotIn("openxref_symbols_prefix_pages", V.TWENTY_SEVEN_TOOL_NAMES)
+        self.assertNotIn("openxref_symbols_prefix_pages", V.TWENTY_EIGHT_TOOL_NAMES)
+        self.assertIn("openxref_symbols_prefix_pages", V.CURRENT_TOOL_NAMES)
         self.assertNotIn("openxref_file_diff", V.THIRTEEN_TOOL_NAMES)
 
         # Exact #163 baseline 73e9e06 accepts only the exact eleven-tool set.
@@ -1174,11 +1195,27 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             self.assertIn("openxref_mount_file_history", names_twenty_seven)
             self.assertNotIn("openxref_search_literal", names_twenty_seven)
 
-        # Every other clean commit is the current twenty-eight-tool profile.
+        # Every known #316..#319 28-tool clean commit accepts only the exact
+        # twenty-eight-tool profile (adds search_literal, no symbols_prefix_pages).
+        for commit in sorted(V.TWENTY_EIGHT_TOOL_BASELINE_COMMITS):
+            twenty_eight = copy.deepcopy(self.report)
+            twenty_eight["binary"]["build_info"]["commit"] = commit
+            for side in ("a", "b"):
+                twenty_eight["sdk"]["session_setup"][side]["tools_listed"] = 28
+                twenty_eight["sdk"]["session_setup"][side]["tool_names"] = list(V.TWENTY_EIGHT_TOOL_NAMES)
+            self.assertTrue(
+                V.verify_report(twenty_eight, self.tasks, self.corpus_manifest)["ok"],
+                commit,
+            )
+            names_twenty_eight = twenty_eight["sdk"]["session_setup"]["a"]["tool_names"]
+            self.assertIn("openxref_search_literal", names_twenty_eight)
+            self.assertNotIn("openxref_symbols_prefix_pages", names_twenty_eight)
+
+        # Every other clean commit is the current twenty-nine-tool profile.
         current = copy.deepcopy(self.report)
         current["binary"]["build_info"]["commit"] = "b0b2ba0970a7eea96e37296beffa5b8044267a26"
         for side in ("a", "b"):
-            current["sdk"]["session_setup"][side]["tools_listed"] = 28
+            current["sdk"]["session_setup"][side]["tools_listed"] = 29
             current["sdk"]["session_setup"][side]["tool_names"] = list(V.CURRENT_TOOL_NAMES)
         names = current["sdk"]["session_setup"]["a"]["tool_names"]
         self.assertIn("openxref_file_find", names)
@@ -1190,6 +1227,7 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         self.assertIn("openxref_directory_history_pages", names)
         self.assertIn("openxref_search_ast", names)
         self.assertIn("openxref_search_literal", names)
+        self.assertIn("openxref_symbols_prefix_pages", names)
         self.assertIn("openxref_include", names)
         self.assertIn("openxref_file_symbols", names)
         self.assertIn("openxref_symbols_substring", names)
@@ -1224,7 +1262,7 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         expect("old baseline as seventeen", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 17, V.SEVENTEEN_TOOL_NAMES))
         expect("old baseline as eighteen", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 18, V.EIGHTEEN_TOOL_NAMES))
         expect("old baseline as nineteen", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 19, V.NINETEEN_TOOL_NAMES))
-        expect("old baseline as current twenty-eight", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 28, V.CURRENT_TOOL_NAMES))
+        expect("old baseline as current twenty-nine", lambda r: set_inventory(r, V.HISTORICAL_BASELINE_COMMIT, 29, V.CURRENT_TOOL_NAMES))
 
         # 73e9e06 baseline cannot claim twelve or any later profile.
         for count, names, label in (
@@ -1236,7 +1274,7 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             (17, V.SEVENTEEN_TOOL_NAMES, "seventeen"),
             (18, V.EIGHTEEN_TOOL_NAMES, "eighteen"),
             (19, V.NINETEEN_TOOL_NAMES, "nineteen"),
-            (28, V.CURRENT_TOOL_NAMES, "twenty_eight"),
+            (29, V.CURRENT_TOOL_NAMES, "twenty_nine"),
             (25, V.TWENTY_FIVE_TOOL_NAMES, "twenty_five"),
             (24, V.TWENTY_FOUR_TOOL_NAMES, "twenty_four"),
             (23, V.TWENTY_THREE_TOOL_NAMES, "twenty_three"),
@@ -1257,7 +1295,7 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             (17, V.SEVENTEEN_TOOL_NAMES, "seventeen"),
             (18, V.EIGHTEEN_TOOL_NAMES, "eighteen"),
             (19, V.NINETEEN_TOOL_NAMES, "nineteen"),
-            (28, V.CURRENT_TOOL_NAMES, "twenty_eight"),
+            (29, V.CURRENT_TOOL_NAMES, "twenty_nine"),
             (25, V.TWENTY_FIVE_TOOL_NAMES, "twenty_five"),
             (24, V.TWENTY_FOUR_TOOL_NAMES, "twenty_four"),
             (23, V.TWENTY_THREE_TOOL_NAMES, "twenty_three"),
@@ -1279,7 +1317,7 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
                 (16, V.SIXTEEN_TOOL_NAMES, "sixteen"),
                 (17, V.SEVENTEEN_TOOL_NAMES, "seventeen"),
                 (19, V.NINETEEN_TOOL_NAMES, "nineteen"),
-                (28, V.CURRENT_TOOL_NAMES, "twenty_eight"),
+                (29, V.CURRENT_TOOL_NAMES, "twenty_nine"),
                 (25, V.TWENTY_FIVE_TOOL_NAMES, "twenty_five"),
                 (24, V.TWENTY_FOUR_TOOL_NAMES, "twenty_four"),
                 (23, V.TWENTY_THREE_TOOL_NAMES, "twenty_three"),
@@ -1304,7 +1342,7 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
                 (16, V.SIXTEEN_TOOL_NAMES, "sixteen"),
                 (17, V.SEVENTEEN_TOOL_NAMES, "seventeen"),
                 (19, V.NINETEEN_TOOL_NAMES, "nineteen"),
-                (28, V.CURRENT_TOOL_NAMES, "twenty_eight"),
+                (29, V.CURRENT_TOOL_NAMES, "twenty_nine"),
             (25, V.TWENTY_FIVE_TOOL_NAMES, "twenty_five"),
             (24, V.TWENTY_FOUR_TOOL_NAMES, "twenty_four"),
                 (23, V.TWENTY_THREE_TOOL_NAMES, "twenty_three"),
@@ -1363,9 +1401,9 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             ),
         )
         expect(
-            "#174 baseline as current twenty-eight",
+            "#174 baseline as current twenty-nine",
             lambda r: set_inventory(
-                r, V.FIFTEEN_TOOL_BASELINE_COMMIT, 28, V.CURRENT_TOOL_NAMES
+                r, V.FIFTEEN_TOOL_BASELINE_COMMIT, 29, V.CURRENT_TOOL_NAMES
             ),
         )
         expect(
@@ -1412,8 +1450,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
                 lambda r, c=commit: set_inventory(r, c, 23, V.TWENTY_THREE_TOOL_NAMES),
             )
             expect(
-                f"#176 {label} as current twenty-eight",
-                lambda r, c=commit: set_inventory(r, c, 28, V.CURRENT_TOOL_NAMES),
+                f"#176 {label} as current twenty-nine",
+                lambda r, c=commit: set_inventory(r, c, 29, V.CURRENT_TOOL_NAMES),
             )
             expect(
                 f"#176 {label} as fifteen",
@@ -1447,7 +1485,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         # missing/replaced/mixed inventories rejected.
         current_commit = "b0b2ba0970a7eea96e37296beffa5b8044267a26"
         for count, names, tier in (
-            (28, V.HISTORICAL_TOOL_NAMES, "twenty_eight_bad_names"),
+            (29, V.HISTORICAL_TOOL_NAMES, "twenty_nine_bad_names"),
+            (28, V.TWENTY_EIGHT_TOOL_NAMES, "twenty_eight"),
             (27, V.TWENTY_SEVEN_TOOL_NAMES, "twenty_seven"),
             (26, V.TWENTY_SIX_TOOL_NAMES, "twenty_six"),
             (25, V.HISTORICAL_TOOL_NAMES, "twenty_five_bad_names"),
@@ -1473,32 +1512,32 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
                 lambda r, cnt=count, n=names: set_inventory(r, current_commit, cnt, n),
             )
         expect(
-            "current twenty-eight replace relationship_neighborhood with duplicate include",
+            "current twenty-nine replace relationship_neighborhood with duplicate include",
             lambda r: set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_relationship_neighborhood"]
                 + ["openxref_include"],
             ),
         )
         expect(
-            "current twenty-eight replace symbols_substring with duplicate include",
+            "current twenty-nine replace symbols_substring with duplicate include",
             lambda r: set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_symbols_substring"]
                 + ["openxref_include"],
             ),
         )
 
         def mixed_ab(report):
-            set_inventory(report, current_commit, 28, V.CURRENT_TOOL_NAMES)
+            set_inventory(report, current_commit, 29, V.CURRENT_TOOL_NAMES)
             report["sdk"]["session_setup"]["a"]["tools_listed"] = 17
             report["sdk"]["session_setup"]["a"]["tool_names"] = list(V.SEVENTEEN_TOOL_NAMES)
 
-        expect("current mixed A17/B28", mixed_ab)
+        expect("current mixed A17/B29", mixed_ab)
 
         def mixed_old_current(report):
             report["binary"]["build_info"]["commit"] = V.ELEVEN_TOOL_BASELINE_COMMIT
@@ -1519,21 +1558,21 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         expect("2ebdf92 mixed A12/B13", mixed_twelve_current)
 
         def current_drop_search_ast_one(report):
-            set_inventory(report, current_commit, 28, V.CURRENT_TOOL_NAMES)
+            set_inventory(report, current_commit, 29, V.CURRENT_TOOL_NAMES)
             report["sdk"]["session_setup"]["b"]["tools_listed"] = 17
             report["sdk"]["session_setup"]["b"]["tool_names"] = list(V.SEVENTEEN_TOOL_NAMES)
 
         expect("current drop search_ast on B only", current_drop_search_ast_one)
 
         def old_tier_disguised_as_current(report):
-            set_inventory(report, V.HISTORICAL_BASELINE_COMMIT, 28, V.CURRENT_TOOL_NAMES)
+            set_inventory(report, V.HISTORICAL_BASELINE_COMMIT, 29, V.CURRENT_TOOL_NAMES)
 
-        expect("old 8dfdec5 disguised as current twenty-eight", old_tier_disguised_as_current)
+        expect("old 8dfdec5 disguised as current twenty-nine", old_tier_disguised_as_current)
 
         def sixteen_tier_disguised_as_current(report):
-            set_inventory(report, "5773a8cc898a30f0da4e126aa50fa802099d367f", 28, V.CURRENT_TOOL_NAMES)
+            set_inventory(report, "5773a8cc898a30f0da4e126aa50fa802099d367f", 29, V.CURRENT_TOOL_NAMES)
 
-        expect("old #176 5773a8c disguised as current twenty-eight", sixteen_tier_disguised_as_current)
+        expect("old #176 5773a8c disguised as current twenty-nine", sixteen_tier_disguised_as_current)
 
         # P2 regression controls: known 18-tool SHAs cannot claim current 20,
         # classes; current SHA cannot claim 19/18; A/B mixed tiers and
@@ -1548,8 +1587,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             ("c93ee32", "c93ee3252492dab0472358b77e0d5761c5fb82a7"),
         ):
             expect(
-                f"#245 {label} as current twenty-eight",
-                lambda r, c=commit: set_inventory(r, c, 28, V.CURRENT_TOOL_NAMES),
+                f"#245 {label} as current twenty-nine",
+                lambda r, c=commit: set_inventory(r, c, 29, V.CURRENT_TOOL_NAMES),
             )
             expect(
                 f"#245 {label} as twenty-three",
@@ -1577,7 +1616,7 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         expect("c93ee32 mixed A18/B19", eight_then_current)
 
         def current_then_eight(report):
-            set_inventory(report, current_commit, 28, V.CURRENT_TOOL_NAMES)
+            set_inventory(report, current_commit, 29, V.CURRENT_TOOL_NAMES)
             report["sdk"]["session_setup"]["b"]["tools_listed"] = 19
             report["sdk"]["session_setup"]["b"]["tool_names"] = list(V.NINETEEN_TOOL_NAMES)
 
@@ -1616,8 +1655,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             ("1c1ce90", "1c1ce90f88a0c0bb0c9d86979277fdbc162286de"),
         ):
             expect(
-                f"#247 {label} as current twenty-eight",
-                lambda r, c=commit: set_inventory(r, c, 28, V.CURRENT_TOOL_NAMES),
+                f"#247 {label} as current twenty-nine",
+                lambda r, c=commit: set_inventory(r, c, 29, V.CURRENT_TOOL_NAMES),
             )
             expect(
                 f"#247 {label} as twenty-three",
@@ -1659,30 +1698,30 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         def current_duplicate_substring(report):
             names = list(V.CURRENT_TOOL_NAMES)
             names[names.index("openxref_symbols_substring")] = "openxref_include"
-            set_inventory(report, current_commit, 27, names)
+            set_inventory(report, current_commit, 28, names)
 
-        expect("current twenty-eight replace symbols_substring with duplicate", current_duplicate_substring)
+        expect("current twenty-nine replace symbols_substring with duplicate", current_duplicate_substring)
 
         def current_duplicate_files_basename(report):
             names = list(V.CURRENT_TOOL_NAMES)
             names[names.index("openxref_files_basename")] = "openxref_include"
-            set_inventory(report, current_commit, 27, names)
+            set_inventory(report, current_commit, 28, names)
 
-        expect("current twenty-eight replace files_basename with duplicate", current_duplicate_files_basename)
+        expect("current twenty-nine replace files_basename with duplicate", current_duplicate_files_basename)
 
         def current_replace_relationship_neighborhood(report):
             names = list(V.CURRENT_TOOL_NAMES)
             names[names.index("openxref_relationship_neighborhood")] = "openxref_include"
-            set_inventory(report, current_commit, 27, names)
+            set_inventory(report, current_commit, 28, names)
 
-        expect("current twenty-eight replace relationship_neighborhood with duplicate", current_replace_relationship_neighborhood)
+        expect("current twenty-nine replace relationship_neighborhood with duplicate", current_replace_relationship_neighborhood)
 
         def current_replace_mount_file_diff(report):
             names = list(V.CURRENT_TOOL_NAMES)
             names[names.index("openxref_mount_file_diff")] = "openxref_include"
-            set_inventory(report, current_commit, 27, names)
+            set_inventory(report, current_commit, 28, names)
 
-        expect("current twenty-eight replace mount_file_diff with duplicate", current_replace_mount_file_diff)
+        expect("current twenty-nine replace mount_file_diff with duplicate", current_replace_mount_file_diff)
 
         # #251 regression controls: every known 20-tool merged SHA accepts only
         # exact TWENTY_TOOL_NAMES and rejects current 22 / 21 / 19 / replaced names.
@@ -1698,8 +1737,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             ("2bdabb7", "2bdabb777122f5aa8848dcb3cb41284aeb55d4c5"),
         ):
             expect(
-                f"#249 {label} as current twenty-eight",
-                lambda r, c=commit: set_inventory(r, c, 28, V.CURRENT_TOOL_NAMES),
+                f"#249 {label} as current twenty-nine",
+                lambda r, c=commit: set_inventory(r, c, 29, V.CURRENT_TOOL_NAMES),
             )
             expect(
                 f"#249 {label} as twenty-three",
@@ -1747,8 +1786,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             ("c68ce93", "c68ce9318a81e700f4efaef0e69009f30528853b"),
         ):
             expect(
-                f"#251 {label} as current twenty-eight",
-                lambda r, c=commit: set_inventory(r, c, 28, V.CURRENT_TOOL_NAMES),
+                f"#251 {label} as current twenty-nine",
+                lambda r, c=commit: set_inventory(r, c, 29, V.CURRENT_TOOL_NAMES),
             )
             expect(
                 f"#251 {label} as twenty-three",
@@ -1785,8 +1824,8 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
         ):
             self.assertIn(commit, V.TWENTY_TWO_TOOL_BASELINE_COMMITS)
             expect(
-                f"#253 {label} as current twenty-eight",
-                lambda r, c=commit: set_inventory(r, c, 28, V.CURRENT_TOOL_NAMES),
+                f"#253 {label} as current twenty-nine",
+                lambda r, c=commit: set_inventory(r, c, 29, V.CURRENT_TOOL_NAMES),
             )
             expect(
                 f"#253 {label} as twenty-three",
@@ -1812,96 +1851,116 @@ class ReportVerifierNegativeControlTest(unittest.TestCase):
             set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_symbol_details"],
             )
-        expect("current twenty-eight missing symbol_details", current_missing_symbol_details)
+        expect("current twenty-nine missing symbol_details", current_missing_symbol_details)
 
         def current_missing_relationship_neighborhood(r):
             set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_relationship_neighborhood"],
             )
-        expect("current twenty-eight missing relationship_neighborhood", current_missing_relationship_neighborhood)
+        expect("current twenty-nine missing relationship_neighborhood", current_missing_relationship_neighborhood)
 
         def current_missing_mount_file_diff(r):
             set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_mount_file_diff"],
             )
-        expect("current twenty-eight missing mount_file_diff", current_missing_mount_file_diff)
+        expect("current twenty-nine missing mount_file_diff", current_missing_mount_file_diff)
 
         def current_missing_mount_file_blame(r):
             set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_mount_file_blame"],
             )
-        expect("current twenty-eight missing mount_file_blame", current_missing_mount_file_blame)
+        expect("current twenty-nine missing mount_file_blame", current_missing_mount_file_blame)
 
         def current_replace_mount_file_blame(report):
             names = list(V.CURRENT_TOOL_NAMES)
             names[names.index("openxref_mount_file_blame")] = "openxref_include"
-            set_inventory(report, current_commit, 27, names)
+            set_inventory(report, current_commit, 28, names)
 
-        expect("current twenty-eight replace mount_file_blame with duplicate", current_replace_mount_file_blame)
+        expect("current twenty-nine replace mount_file_blame with duplicate", current_replace_mount_file_blame)
 
         def current_missing_mount_file_history(r):
             set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_mount_file_history"],
             )
-        expect("current twenty-eight missing mount_file_history", current_missing_mount_file_history)
+        expect("current twenty-nine missing mount_file_history", current_missing_mount_file_history)
 
         def current_replace_mount_file_history(report):
             names = list(V.CURRENT_TOOL_NAMES)
             names[names.index("openxref_mount_file_history")] = "openxref_include"
-            set_inventory(report, current_commit, 27, names)
+            set_inventory(report, current_commit, 28, names)
 
-        expect("current twenty-eight replace mount_file_history with duplicate", current_replace_mount_file_history)
+        expect("current twenty-nine replace mount_file_history with duplicate", current_replace_mount_file_history)
 
         def current_missing_search_literal(r):
             set_inventory(
                 r,
                 current_commit,
-                27,
+                28,
                 [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_search_literal"],
             )
-        expect("current twenty-eight missing search_literal", current_missing_search_literal)
+        expect("current twenty-nine missing search_literal", current_missing_search_literal)
 
         def current_replace_search_literal(report):
             names = list(V.CURRENT_TOOL_NAMES)
             names[names.index("openxref_search_literal")] = "openxref_include"
-            set_inventory(report, current_commit, 27, names)
+            set_inventory(report, current_commit, 28, names)
 
-        expect("current twenty-eight replace search_literal with duplicate", current_replace_search_literal)
+        expect("current twenty-nine replace search_literal with duplicate", current_replace_search_literal)
+
+        def current_missing_symbols_prefix_pages(r):
+            set_inventory(
+                r,
+                current_commit,
+                28,
+                [name for name in V.CURRENT_TOOL_NAMES if name != "openxref_symbols_prefix_pages"],
+            )
+        expect("current twenty-nine missing symbols_prefix_pages", current_missing_symbols_prefix_pages)
+
+        def current_replace_symbols_prefix_pages(report):
+            names = list(V.CURRENT_TOOL_NAMES)
+            names[names.index("openxref_symbols_prefix_pages")] = "openxref_include"
+            set_inventory(report, current_commit, 28, names)
+
+        expect("current twenty-nine replace symbols_prefix_pages with duplicate", current_replace_symbols_prefix_pages)
+
+        def current_historical_twenty_eight(r):
+            set_inventory(r, current_commit, 28, V.TWENTY_EIGHT_TOOL_NAMES)
+        expect("current twenty-nine claiming historical twenty-eight", current_historical_twenty_eight)
 
         def current_historical_twenty_seven(r):
             set_inventory(r, current_commit, 27, V.TWENTY_SEVEN_TOOL_NAMES)
-        expect("current twenty-eight claiming historical twenty-seven", current_historical_twenty_seven)
+        expect("current twenty-nine claiming historical twenty-seven", current_historical_twenty_seven)
 
         def current_historical_twenty_six(r):
             set_inventory(r, current_commit, 26, V.TWENTY_SIX_TOOL_NAMES)
-        expect("current twenty-eight claiming historical twenty-six", current_historical_twenty_six)
+        expect("current twenty-nine claiming historical twenty-six", current_historical_twenty_six)
 
         def current_historical_twenty_three(r):
             set_inventory(r, current_commit, 23, V.TWENTY_THREE_TOOL_NAMES)
-        expect("current twenty-eight claiming historical twenty-three", current_historical_twenty_three)
+        expect("current twenty-nine claiming historical twenty-three", current_historical_twenty_three)
 
         def current_historical_twenty_four(r):
             set_inventory(r, current_commit, 24, V.TWENTY_FOUR_TOOL_NAMES)
-        expect("current twenty-eight claiming historical twenty-four", current_historical_twenty_four)
+        expect("current twenty-nine claiming historical twenty-four", current_historical_twenty_four)
 
         def current_historical_twenty_five(r):
             set_inventory(r, current_commit, 25, V.TWENTY_FIVE_TOOL_NAMES)
-        expect("current twenty-eight claiming historical twenty-five", current_historical_twenty_five)
+        expect("current twenty-nine claiming historical twenty-five", current_historical_twenty_five)
 
     def test_dirty_binary_or_bad_build_info_rejected(self):
         def dirty(r):

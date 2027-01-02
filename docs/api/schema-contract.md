@@ -3787,6 +3787,26 @@ work evidence (first page 1123 VM steps, pure same-name continuation 1130,
 bucket-end 1146, candidate rows <=101) and legacy route regressions. See
 `docs/symbol-name-prefix-pages-http.md`.
 
+The #320 MCP sibling `openxref_symbols_prefix_pages` is a separate closed
+pass-through adapter over `GET /api/v1/symbols/name-prefix/pages`: required raw
+non-empty `snapshot_id` and literal UTF-8 non-empty <=4096-byte NUL-free prefix,
+optional omitted-only strict integer `limit` 1..=100 default 20 and optional
+omitted-only non-empty ASCII opaque cursor <=4096 bytes. Closed
+schema/unknown/duplicate/out-of-bounds structural errors are local typed 400
+with zero backend GET; structurally valid calls send exactly one GET with
+byte-literal values once encoded and cursor unchanged, with no capability
+preflight/retry/auto-pagination/re-pin/fallback to old Top-K. `structuredContent`
+directly equals the closed nine-field #319 response (no wrapper, text JSON
+equal) with full signed i64 JSON integer wire precision (`-2^63..=2^63-1`),
+six-field identity rows in strict `(name UTF-8 bytes, symbol_id)` order,
+outcome/next_cursor/global_no_match coupling, closed sixteen-field keyset work
+invariants, and no-progress input cursor echo rejected byte-for-byte without
+parsing the opaque input; 200 wrong pin maps to 409 `snapshot_mismatch`,
+malformed/legacy 200 fails closed as internal, and backend typed
+400/409/413/500/503 errors pass through with `_meta.http_status`/retryability.
+It is the 29th read-only MCP tool (`idempotentHint=true`) and leaves the old 28
+tools' input/response/relative order unchanged.
+
 The #316 MCP sibling `openxref_search_literal` is a separate closed pass-through
 adapter over the same route: required raw non-empty `snapshot_id` and raw string
 `q`, optional omitted-only strict integer `limit` 1..=200 default 100 (omitted

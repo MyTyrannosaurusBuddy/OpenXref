@@ -1000,7 +1000,7 @@ fn assert_search_literal_inventory(init: &Value, listed: &Value) {
         );
     }
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 28, "exactly twenty-eight read-only tools");
+    assert_eq!(tools.len(), 29, "exactly twenty-nine read-only tools");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -1020,6 +1020,7 @@ fn assert_search_literal_inventory(init: &Value, listed: &Value) {
             "openxref_symbols_qualified",
             "openxref_symbols_location",
             "openxref_symbols_prefix",
+            "openxref_symbols_prefix_pages",
             "openxref_file_find",
             "openxref_file_blame",
             "openxref_file_history",

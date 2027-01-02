@@ -723,6 +723,7 @@ class McpClient:
             "openxref_symbols_qualified",
             "openxref_symbols_location",
             "openxref_symbols_prefix",
+            "openxref_symbols_prefix_pages",
             "openxref_file_find",
             "openxref_file_blame",
             "openxref_file_history",

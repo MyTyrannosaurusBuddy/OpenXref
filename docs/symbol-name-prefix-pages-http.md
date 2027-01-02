@@ -236,3 +236,28 @@ XREF_BIN=target/release/xref python3 tools/test_api_v1_schema.py \
 XREF_BIN=target/release/xref python3 tools/test_api_v1_schema.py \
   SymbolNamePrefixPagesHttpSchemaTest -v
 ```
+
+## MCP sibling（#320 `openxref_symbols_prefix_pages`）
+
+#320 新增独立只读 MCP stdio 工具 `openxref_symbols_prefix_pages`，仅薄适配本
+HTTP 端点；旧 `openxref_symbols_prefix` Top-K、其它 tools、旧 HTTP/库、context
+batch、retained/default serving、Web 与索引格式不变。闭集 input schema：
+required raw 非空 `snapshot_id` 与 literal UTF-8 非空 <=4096 bytes 无 NUL
+`prefix`，optional omitted-only strict integer `limit` 1..=100 default 20 与
+optional omitted-only 非空 ASCII opaque `cursor` <=4096 bytes。非法/未知/重复
+结构参数本地 typed 400 `bad_request` 零 backend GET（含 duplicate JSON key）；
+合法调用恰一次 GET，query 顺序 `snapshot_id,prefix[,limit][,cursor]`、各一次
+编码、cursor 原样透传不解析/不重算。成功闭集 9 字段 response 直接作为
+`structuredContent`/`response`（无 wrapper，text JSON 相等），fail-closed
+校验 pin/prefix/limit/continuation echo、6 字段 entries（完整 signed i64 wire
+精度、prefix membership、strict `(name UTF-8 bytes, symbol_id)` 顺序/唯一
+ID）、outcome/next_cursor/global_no_match 与 16 字段 work 关系；200 wrong
+pin -> typed 409 `snapshot_mismatch` + re-pin hint，input cursor 与 next_cursor
+原始字节相同 -> typed internal（不解析输入）；旧 Top-K 200/HTML/畸形 response
+fail-closed internal 不降级，backend typed 400/409/413/500/503 原样透传
+`_meta.http_status`/retryability。真实匿名 Git/SCIP A/B + actual TCP + raw MCP
+stdio、dense 10k/100k、高 i64/低后继、Unicode/NFC/NFD、长 name/413、精确
+2,097,152/2,097,153 响应字节边界与 no-write 证据见
+`crates/xref-cli/tests/mcp_symbols_prefix_pages_serve.rs` 与
+`tools/test_api_v1_schema.py`；官方 SDK 1.27.0 真实 Git A/B 覆盖见
+`tools/verify_mcp_sdk_interop.py`（29 tools、131 checks、A=156/B=146）。
