@@ -6,7 +6,9 @@
 结果。它不是提高旧 cap；#314 本身不新增 HTTP 接口；后续 #315 仅在
 normal loaded-snapshot HTTP main router 增加独立 opt-in 适配
 `GET /api/v1/search/literal`（见 `docs/search-literal-http.md`），不接入
-retained/CLI/MCP/context/Web，不改本库层 API/语义。不新增 server
+retained/CLI/MCP/context，不改本库层 API/语义；后续 #316 仅增加独立只读 MCP
+薄客户端、#317 仅增加 Web 显式 `Literal (paged)` 薄消费模式（见
+`docs/web-literal-paged-search.md`），均不改本库层。不新增 server
 session/cache，不在每页物化或丢弃前页命中，不宣称 Android17 全树/性能收益。
 
 ## API 与类型
@@ -167,10 +169,11 @@ pin/query/cursor 校验先于 deadline gate。
 
 ## 限制
 
-- 本库层条目仅单字面模式；不扩展旧 HTTP/CLI/Web/MCP/context，不修改旧
+- 本库层条目仅单字面模式；不扩展旧 HTTP/CLI/旧 Web/MCP/context，不修改旧
   `GET /api/v1/search` 或自动分页；#315 的独立
   `GET /api/v1/search/literal` 适配层仅显式使用本库层分页，不提供 retained/
-  CLI/MCP/context/Web 支持；未支持 query 形状全部 typed reject，不 fallback。
+  CLI/MCP/context 支持；#316 MCP、#317 Web `Literal (paged)` 只作显式薄消费者，
+  不改变本库层/旧模式；未支持 query 形状全部 typed reject，不 fallback。
 - 旧 `Searcher::search*`、HTTP `offset<=10000`、`PER_FILE_MATCH_CAP=500` 与
   API/CLI/Web/MCP/context 行为逐字节不变；无 index format 变更。
 - 每页允许重建候选 planner、内容解码与 line table，实际成本已计量；未声称

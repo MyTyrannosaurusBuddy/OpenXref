@@ -10736,9 +10736,11 @@ schema/`INDEX_FORMAT`/生产 capture，也不改旧 `/api/v1/file`、`/api/v1/se
 独立显式 opt-in、只读路由，仅挂在 normal loaded-snapshot main router；薄转发
 一次已验收的 #314 `Searcher::search_literal_fulltext_page_with_checkpoint`，
 不实现匹配器，不接受调用方预算，不修改旧 `/api/v1/search`（offset/500/10000
-cap 与 8 字段响应）、`/api/v1/search/ast`、retained router、CLI/MCP/context/Web、
-mount selector、query 语法或 `INDEX_FORMAT=22`。详见
-`docs/search-literal-http.md` 与 `docs/literal-fulltext-resumable.md`。
+cap 与 8 字段响应）、`/api/v1/search/ast`、retained router、CLI/MCP/context/
+旧 Web 模式、mount selector、query 语法或 `INDEX_FORMAT=22`；后续 #317 仅新增
+显式 Web 薄消费模式（见下方 Web bullet）。详见
+`docs/search-literal-http.md`、`docs/literal-fulltext-resumable.md` 与
+`docs/web-literal-paged-search.md`。
 
 - **方法与 HEAD**：`GET` 为唯一允许方法；专用 `HEAD` handler 恒返回 `405` +
   `Allow: GET` + 空 body，不做 query 提取/pin/limit/query/cursor 校验、
@@ -10837,6 +10839,26 @@ mount selector、query 语法或 `INDEX_FORMAT=22`。详见
   续页/错 pin（28 tools、128 checks、A=154/B=145 proxy requests），
   `tools/test_verify_mcp_sdk_interop.py` 同步；real-project report verifier
   保留 #301..#315 27-tool 历史档位并只对当前 28-tool clean binary 接受新集合。
+- **#317 Web 显式 `Literal (paged)` 薄消费（Web-only）**：新增独立模式
+  `literal-paged`（deep link 也识别 `mode=literal`，不回落 Full），仅在
+  `features.literal_fulltext_cursor=true` + endpoints 含本路由 + 顶层闭集
+  detail 精确匹配时启用；旧/未知/错误能力显式 `.literal-paged-unavailable`
+  零本路由/旧 search GET，无 fallback。首屏一次 GET（`snapshot_id,q,limit`
+  1..200），仅手动 Next page 原样带服务端 opaque `next_cursor` 一次，无自动
+  续页/重试/换 pin/offset 回退，cursor 不进入 URL/history/DOM；selected/
+  pending/unresolved Full mount 意图零 GET 并须显式清除/取消。纯
+  `web/src/literalPagedSearch.ts` 对 200 做闭集 14/9/8/23 字段、pin/limit/
+  continuation、cursor 形状/前进/输入回显/循环、顺序/范围/UTF-16 highlight、
+  固定 coordinates、global_no_match/空续页/budget partial/zero-hit、work/
+  budget 校验；有界页替换只保留当前页（`not a total`），q/limit/模式/pin/
+  scope 变化立即失效旧 session 与 stale 响应；行只打开固定 pin + 1-based
+  line，UTF-8 byte col 不混作 UTF-16 char。HTTP/库/CLI/MCP/context/retained/
+  mount/AST/其他 grammar 均不改；详见 `docs/web-literal-paged-search.md`。
+  测试：`web/tests/web-literal-paged.spec.ts`（15 tests）与真实匿名 Git A/B +
+  actual TCP + Chromium raw blob oracle 的
+  `web/tests/web-literal-paged-real.e2e.ts`（4 tests：1,250 单文件 7 页、
+  12,258 全局 62 页、Unicode/CRLF/+%/NFC/NFD/phrase/dirty/A-B pin/刷新导航、
+  mount unresolved 零 GET、capability-off unavailable）。
 - **Capabilities/schema 契约**：默认 capabilities 变为 **36 endpoints / 34
   features / 76 limits**（3 条独立可选 mount 路由全注册时最多 39/37/76）；
   `endpoints` 增加 `/api/v1/search/literal`、固定 feature

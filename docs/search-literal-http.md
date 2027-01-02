@@ -4,10 +4,11 @@
 **显式 opt-in、只读、仅挂在 normal loaded-snapshot main router** 的 HTTP 入口
 `GET /api/v1/search/literal`。它是薄适配层：不实现/复制匹配器，不接受调用方
 预算，不改变旧 `GET /api/v1/search`、`GET /api/v1/search/ast`、retained
-router、CLI、context、Web、mount selector、query 语法或磁盘索引格式
+router、CLI、context、旧 Web 模式、mount selector、query 语法或磁盘索引格式
 （`INDEX_FORMAT=22` 不变）。它不被加入 retained adapters，也不宣称这些入口
 支持本能力。后续 #316 仅增加一个独立只读 MCP 薄适配 `openxref_search_literal`
-消费本路由（见下方 MCP sibling）；本 HTTP 契约/能力/索引/旧工具均不改变。
+消费本路由；#317 仅增加 Web 显式独立 `Literal (paged)` 薄消费模式（见下方
+Web sibling）；HTTP 契约/能力/索引/旧工具/旧 Web 模式均不改变。
 
 ## 路由与方法
 
@@ -332,6 +333,23 @@ stdio 调用/直连 HTTP 对拍/续页/错 pin 检查（28 tools、128 checks、
 proxy requests）；相关历史 report verifier 保留 27-tool 档位并接受当前
 28-tool clean binary。
 
+## Web sibling（#317 显式 `Literal (paged)` 模式）
+
+Web 新增显式独立搜索模式 `Literal (paged)`（`mode=literal-paged`，deep link
+别名 `mode=literal` 规范化到同一模式，不静默回落 Full），仅在
+`features.literal_fulltext_cursor=true`、endpoints 含本路由且顶层闭集 detail
+完整匹配时启用；旧服务/未知/畸形/错误能力显式 unavailable 且零本路由/旧
+search GET，无 fallback。首屏一次 GET（仅 `snapshot_id,q,limit` 其中 limit
+1..200），仅显式手动 Next page 原样带服务端 opaque `next_cursor` 一次；无
+自动续页/重试/换 pin/offset 回退，cursor 不进 URL/history/DOM。selected/
+pending/unresolved Full mount 意图阻止并零 GET，须显式清除/取消后才全快照
+检索。200 响应由纯 `web/src/literalPagedSearch.ts` fail-closed 校验闭集 14/9/
+8/23 字段、pin/limit/continuation、cursor 形状/前进/输入回显/循环、命中顺序/
+范围/UTF-16 highlight、固定 coordinates、global_no_match/空续页尾/budget
+partial/zero-hit、固定 work/budget；有界页替换只保留当前页，Q 输入/limit/
+模式/pin/scope 变化立即失效旧 session 与延迟响应。详见
+`docs/web-literal-paged-search.md`。
+
 限制：HTTP 本身仅 normal loaded-snapshot 只读 opt-in；不接受调用方预算/offset/
-mount/AST/其它查询语法；不接 retained、CLI、context、Web；#316 MCP 仅作上述
-薄客户端，不提供 Android17 性能或跨部署 SLO 声明。
+mount/AST/其它查询语法；不接 retained、CLI、context；#316 MCP 与 #317 Web
+仅作上述薄客户端，不提供 Android17 性能或跨部署 SLO 声明。

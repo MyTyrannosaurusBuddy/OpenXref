@@ -11,6 +11,7 @@
         <div class="brand">OpenXref</div>
         <select id="search-mode" aria-label="Search mode">
           <option value="full">Full</option>
+          <option id="search-mode-literal-paged" value="literal-paged" disabled hidden>Literal (paged)</option>
           <option value="defs">Definition</option>
           <option value="symbol">Symbol</option>
           <option id="search-mode-symbol-prefix" value="symbol-prefix" disabled hidden>Symbol name prefix</option>
@@ -21,6 +22,21 @@
           <option id="search-mode-basename" value="basename" disabled hidden>Exact filename</option>
           <option id="search-mode-basename-prefix" value="basename-prefix" disabled hidden>Filename prefix</option>
         </select>
+        <span id="literal-page-limit-wrap" class="literal-page-limit-wrap" hidden>
+          <label for="literal-page-limit">Page limit</label>
+          <input
+            id="literal-page-limit"
+            type="number"
+            min="1"
+            max="200"
+            step="1"
+            inputmode="numeric"
+            value="100"
+            aria-label="Literal (paged) search page limit"
+            aria-describedby="literal-page-limit-error"
+          />
+          <span id="literal-page-limit-error" class="literal-page-limit-error" role="alert" hidden></span>
+        </span>
         <span id="search-mount-wrap" class="search-mount-wrap" hidden>
           <select id="search-mount" aria-label="Full-text mount scope" hidden></select>
           <button id="search-mount-clear" type="button" class="file-link search-mount-clear" hidden>Clear mount scope</button>

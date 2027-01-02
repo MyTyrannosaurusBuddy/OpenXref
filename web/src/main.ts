@@ -20,6 +20,16 @@ import {
   type RelationshipNeighborhoodEdge,
   type RelationshipNeighborhoodResponse,
 } from './relationshipNeighborhood'
+import {
+  LITERAL_PAGED_DEFAULT_LIMIT,
+  LITERAL_PAGED_ENDPOINT,
+  LITERAL_PAGED_MAX_LIMIT,
+  LiteralPagedResponseError,
+  parseLiteralFulltextCursorCapability,
+  validateLiteralPagedResponse,
+  type LiteralPagedHit,
+  type LiteralPagedResponse,
+} from './literalPagedSearch'
 import './style.css'
 
 // ---------------------------------------------------------------------------
@@ -813,7 +823,11 @@ interface CapabilitiesResponse {
     refs_exact_path?: boolean
     /** #156 fixed-snapshot whole-file literal find. */
     file_literal_find?: boolean
+    /** #315/#317 normal loaded-snapshot explicit cursor literal full-text. */
+    literal_fulltext_cursor?: boolean
   }
+  /** #315 fixed HTTP adapter detail contract, consumed by Literal (paged). */
+  literal_fulltext_cursor?: unknown
   file_diff_pair?: {
     old_snapshot_id?: unknown
     new_snapshot_id?: unknown
@@ -964,6 +978,7 @@ function showPinnedSnapshotUnavailable(pinned: string, current: string | null) {
   invalidatePathPrefixSuggestions()
   invalidateSymbolPrefixSuggestions()
   invalidatePathPrefixSearch()
+  invalidateLiteralPagedSearch()
   viewPinnedSnapshotId = pinned
   viewPinnedSnapshotUnavailable = true
   statsEl.textContent = current
@@ -1104,6 +1119,7 @@ interface UrlState {
 }
 
 function normalizeSearchMode(value: string | null | undefined): SearchMode {
+  if (value === 'literal-paged' || value === 'literal') return 'literal-paged'
   return value === 'defs' ||
     value === 'symbol' ||
     value === 'file' ||
@@ -1270,6 +1286,18 @@ const searchModeSymbolSubstringEl = document.getElementById(
 const searchModeSymbolQualifiedEl = document.getElementById(
   'search-mode-symbol-qualified',
 ) as HTMLOptionElement | null
+const searchModeLiteralPagedEl = document.getElementById(
+  'search-mode-literal-paged',
+) as HTMLOptionElement | null
+const literalPageLimitWrapEl = document.getElementById(
+  'literal-page-limit-wrap',
+) as HTMLSpanElement | null
+const literalPageLimitInputEl = document.getElementById(
+  'literal-page-limit',
+) as HTMLInputElement | null
+const literalPageLimitErrorEl = document.getElementById(
+  'literal-page-limit-error',
+) as HTMLSpanElement | null
 const qualifiedContainerInput = document.getElementById(
   'symbol-qualified-container',
 ) as HTMLInputElement
@@ -1584,6 +1612,10 @@ let fileBasenamePrefixCapability = false
 /** Raw full-path prefix search is enabled only when capabilities.endpoints
  * advertises the #74 route. */
 let filePathPrefixCapability = false
+/** #315/#317 explicit Literal (paged) requires features.literal_fulltext_cursor,
+ * endpoints /api/v1/search/literal and the closed fixed detail contract. */
+let literalPagedCapability = false
+let literalPagedCapabilityIssue: string | null = 'capabilities_unavailable'
 /** Symbol-name prefix mode (#106) requires both #103 candidates and #105
  * single-identity location lookup; neither feature degrades to another mode. */
 let symbolNamePrefixCapability = false
@@ -2025,9 +2057,13 @@ function parseRelationshipNeighborhoodCapability(caps: CapabilitiesResponse): {
 }
 
 async function loadDirectoryPaginationCapability() {
-  // Capability rediscovery invalidates any open/in-flight #297 panel so a
-  // changed capability set can never leave stale loading/result DOM behind.
+  // Capability rediscovery invalidates any open/in-flight #297 panel and
+  // #317 continuation so a changed capability set can never leave stale
+  // loading/result DOM behind.
   invalidateRelationshipNeighborhoodPanel()
+  invalidateLiteralPagedSearch()
+  literalPagedCapability = false
+  literalPagedCapabilityIssue = 'capabilities_unavailable'
   directoryPaginationMode = 'unknown'
   directoryPageSizeMax = DIRECTORY_PAGE_SIZE
   directoryCapabilityError = null
@@ -2104,6 +2140,9 @@ async function loadDirectoryPaginationCapability() {
     filePathPrefixCapability =
       Array.isArray(caps.endpoints) &&
       caps.endpoints.includes('/api/v1/files/prefix')
+    const literalCap = parseLiteralFulltextCursorCapability(caps)
+    literalPagedCapability = literalCap.available
+    literalPagedCapabilityIssue = literalCap.issue
     symbolNamePrefixCapability = caps.features?.symbol_name_prefix_top_k === true
     symbolNameSubstringCapability =
       caps.features?.symbol_name_substring_top_k === true
@@ -2151,6 +2190,8 @@ async function loadDirectoryPaginationCapability() {
       fileBasenameCapability = false
       fileBasenamePrefixCapability = false
       filePathPrefixCapability = false
+      literalPagedCapability = false
+      literalPagedCapabilityIssue = 'capabilities_unavailable'
       symbolNamePrefixCapability = false
       symbolNameSubstringCapability = false
       symbolNameQualifiedCapability = false
@@ -2185,6 +2226,8 @@ async function loadDirectoryPaginationCapability() {
     fileBasenameCapability = false
     fileBasenamePrefixCapability = false
     filePathPrefixCapability = false
+    literalPagedCapability = false
+    literalPagedCapabilityIssue = 'capabilities_unavailable'
     symbolNamePrefixCapability = false
     symbolNameSubstringCapability = false
     symbolNameQualifiedCapability = false
@@ -2234,7 +2277,12 @@ function syncBasenameModeOptions() {
     searchModeSymbolQualifiedEl.disabled = !available
     searchModeSymbolQualifiedEl.hidden = !available
   }
+  if (searchModeLiteralPagedEl) {
+    searchModeLiteralPagedEl.disabled = !literalPagedCapability
+    searchModeLiteralPagedEl.hidden = !literalPagedCapability
+  }
   syncSymbolQualifiedContainerInput()
+  syncLiteralPagedUi()
 }
 
 function syncSymbolQualifiedContainerInput() {
@@ -2244,6 +2292,52 @@ function syncSymbolQualifiedContainerInput() {
   qualifiedContainerInput.hidden = !active
   qualifiedContainerInput.disabled = !active
   if (!active) qualifiedContainerImeComposing = false
+}
+
+function syncLiteralPagedUi() {
+  const active =
+    normalizeSearchMode(searchModeEl.value) === 'literal-paged' &&
+    literalPagedCapability
+  if (literalPageLimitWrapEl) literalPageLimitWrapEl.hidden = !active
+  if (!active) setLiteralPageLimitError(null)
+}
+
+function setLiteralPageLimitError(message: string | null) {
+  if (literalPageLimitErrorEl) {
+    literalPageLimitErrorEl.hidden = message === null
+    literalPageLimitErrorEl.textContent = message ?? ''
+  }
+  if (literalPageLimitInputEl) {
+    if (message === null) {
+      literalPageLimitInputEl.removeAttribute('aria-invalid')
+    } else {
+      literalPageLimitInputEl.setAttribute('aria-invalid', 'true')
+    }
+  }
+}
+
+function readLiteralPageLimitInput():
+  | { ok: true; limit: number }
+  | { ok: false; message: string } {
+  const raw = literalPageLimitInputEl?.value ?? String(LITERAL_PAGED_DEFAULT_LIMIT)
+  if (!/^[1-9][0-9]*$/.test(raw)) {
+    return {
+      ok: false,
+      message: `Page limit must be a whole number between 1 and ${LITERAL_PAGED_MAX_LIMIT}; received ${JSON.stringify(raw)}.`,
+    }
+  }
+  const value = Number(raw)
+  if (
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > LITERAL_PAGED_MAX_LIMIT
+  ) {
+    return {
+      ok: false,
+      message: `Page limit must be a whole number between 1 and ${LITERAL_PAGED_MAX_LIMIT}; received ${JSON.stringify(raw)}.`,
+    }
+  }
+  return { ok: true, limit: value }
 }
 
 /** Absolute source line (0-based) of the first line in the editor. */
@@ -2518,6 +2612,7 @@ type SearchMode =
   | 'symbol-prefix'
   | 'symbol-substring'
   | 'symbol-qualified'
+  | 'literal-paged'
 type FileBasenameMode = 'basename' | 'basename-prefix'
 
 function isFileBasenameMode(mode: SearchMode): mode is FileBasenameMode {
@@ -2534,7 +2629,8 @@ function isLiteralSearchMode(mode: SearchMode): boolean {
     isPathPrefixMode(mode) ||
     mode === 'symbol-prefix' ||
     mode === 'symbol-substring' ||
-    mode === 'symbol-qualified'
+    mode === 'symbol-qualified' ||
+    mode === 'literal-paged'
   )
 }
 
@@ -2694,6 +2790,177 @@ function showSymbolQualifiedModeUnavailable() {
     ),
   )
   resultsEl.appendChild(box)
+}
+
+function prepareLiteralPagedBlockedState(query: string) {
+  invalidateLiteralPagedSearch()
+  ++searchRequestSeq
+  ++viewEpoch
+  ++detailEpoch
+  searchMode = 'literal-paged'
+  searchModeEl.value = 'literal-paged'
+  syncSymbolQualifiedContainerInput()
+  syncMountSelectorUi()
+  searchInput.value = query
+  searchQuery = query
+  searchContainer = ''
+  searchMount = null
+  searchPin = snapshotId
+  searchOffset = 0
+  searchShown = 0
+  searchPending = null
+  resultFocusIndex = 0
+  resultBatch += 1
+  currentPath = null
+  clearXref()
+  clearSpanDecorations()
+  restoreNormalStats()
+  show('results')
+  resultsEl.replaceChildren()
+  syncLiteralPagedUi()
+}
+
+function showLiteralPagedModeUnavailable(query = '') {
+  prepareLiteralPagedBlockedState(query)
+  const issue = literalPagedCapabilityIssue ?? 'capabilities_unavailable'
+  const box = el(
+    'div',
+    'literal-paged-unavailable basename-unavailable',
+  )
+  box.setAttribute('role', 'alert')
+  box.dataset.capabilityIssue = issue
+  box.appendChild(
+    el(
+      'div',
+      'error',
+      'Literal (paged) search is unavailable on this server.',
+    ),
+  )
+  const note =
+    issue === 'capabilities_unavailable'
+      ? 'Capabilities could not be verified (the capabilities request failed or was unavailable). No fallback to Full, legacy search or another snapshot was performed.'
+      : `The server does not advertise the complete literal_fulltext_cursor capability contract (issue: ${issue}). No fallback to Full, legacy search or another snapshot was performed.`
+  box.appendChild(el('div', 'basename-unavailable-note', note))
+  resultsEl.replaceChildren(box)
+}
+
+function showLiteralPagedMountBlocked(query: string) {
+  prepareLiteralPagedBlockedState(query)
+  const pending = pendingMountScope
+  const unresolved = unresolvedMountScope
+  const mount =
+    pending?.mount ?? unresolved?.mount ?? selectedMount ?? ''
+  const mountState =
+    pending !== null
+      ? 'pending'
+      : unresolved !== null
+        ? 'unresolved'
+        : 'selected'
+  const box = el(
+    'div',
+    'literal-paged-mount-block search-mount-unavailable',
+  )
+  box.setAttribute('role', 'alert')
+  box.dataset.mountState = mountState
+  box.dataset.requestedMount = mount
+  box.dataset.requestedPin =
+    pending?.pin ?? unresolved?.pin ?? snapshotId
+  box.appendChild(
+    el(
+      'div',
+      'error',
+      `Literal (paged) searches the full fixed snapshot and does not support mount scope (${mountState} mount ${JSON.stringify(mount)}).`,
+    ),
+  )
+  box.appendChild(
+    el(
+      'div',
+      'literal-paged-mount-block-note search-mount-unavailable-note',
+      'No request was sent and no unscoped result was substituted for a scoped search. Your Full-text scope intent was preserved. Explicitly clear the selected mount or cancel the pending/unresolved scope before searching the full snapshot.',
+    ),
+  )
+  const clear = el(
+    'button',
+    'file-link literal-paged-mount-clear search-mount-unavailable-clear',
+    'Clear Full mount scope and search full snapshot',
+  )
+  clear.type = 'button'
+  let clearing = false
+  clear.onclick = () => {
+    if (clearing || !clear.isConnected) return
+    clearing = true
+    clear.setAttribute('aria-disabled', 'true')
+    invalidatePendingMountScope()
+    invalidateUnresolvedMountScope()
+    selectedMount = null
+    syncMountSelectorUi()
+    if (!snapshotId) {
+      showSnapshotError(new SnapshotError('snapshot not initialized'))
+      return
+    }
+    void runSearch(query, true, 'literal-paged')
+  }
+  box.appendChild(clear)
+  resultsEl.replaceChildren(box)
+}
+
+function showLiteralPagedLimitError(message: string, query: string) {
+  prepareLiteralPagedBlockedState(query)
+  setLiteralPageLimitError(message)
+  const box = el(
+    'div',
+    'literal-paged-error literal-paged-limit-error error',
+  )
+  box.setAttribute('role', 'alert')
+  box.dataset.httpStatus = '0'
+  box.dataset.errorCode = 'invalid_page_limit'
+  box.textContent =
+    `Invalid page limit: ${message} No request was sent and no fallback was performed.`
+  resultsEl.replaceChildren(box)
+}
+
+function renderLiteralPagedModeError(error: unknown, pin: string) {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  const box = el('div', 'literal-paged-error error')
+  box.setAttribute('role', 'alert')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  if (status === 400) {
+    box.textContent = `Invalid Literal (paged) query (400 ${code}): ${message}. No fallback to Full or /api/v1/search was performed.`
+  } else if (status === 409) {
+    box.textContent =
+      `Snapshot mismatch (409 ${code}): ${message}. ` +
+      `No fallback to CURRENT or another snapshot was performed (requested pin ${pin}).`
+  } else if (status === 502) {
+    box.textContent =
+      `Literal (paged) response rejected (502 ${code}): ${message}. ` +
+      'No rows were committed and no fallback was performed.'
+  } else if (status === 503) {
+    box.textContent =
+      `Literal (paged) search temporarily unavailable (503 ${code}): ${message}. ` +
+      'Retry manually; no automatic retry or fallback was performed.'
+  } else if (status === 504) {
+    box.textContent =
+      `Literal (paged) search deadline exceeded (504 ${code}): ${message}. ` +
+      'No partial page or fallback was committed.'
+  } else {
+    box.textContent =
+      `Literal (paged) search failed (${status || 'network'} ${code}): ${message}. ` +
+      'No fallback to Full, /api/v1/search or another snapshot was performed.'
+  }
+  resultsEl.replaceChildren(box)
 }
 
 function renderSymbolQualifiedModeError(error: unknown, pin: string) {
@@ -2868,6 +3135,7 @@ async function runSearch(
       : mode === 'basename'
         ? selectedBasenameMount
         : null
+  let requestLimit = LITERAL_PAGED_DEFAULT_LIMIT
   if (mode === 'full' && pendingMountScope !== null) {
     // A scoped Full URL is still being verified against the pinned workspace
     // catalog. Full submit/Enter/retry/auto triggers must neither drop the
@@ -2908,6 +3176,32 @@ async function runSearch(
   if (!snapshotId) {
     showSnapshotError(new SnapshotError('snapshot not initialized'))
     return
+  }
+  if (mode === 'literal-paged') {
+    if (!literalPagedCapability) {
+      showLiteralPagedModeUnavailable(query)
+      return
+    }
+    if (
+      selectedMount !== null ||
+      pendingMountScope !== null ||
+      unresolvedMountScope !== null
+    ) {
+      // Literal (paged) never sends mount and never silently widens scope:
+      // preserve the Full scope intent and require an explicit clear/cancel.
+      showLiteralPagedMountBlocked(query)
+      return
+    }
+    const limitCheck = readLiteralPageLimitInput()
+    if (!limitCheck.ok) {
+      showLiteralPagedLimitError(limitCheck.message, query)
+      return
+    }
+    requestLimit = limitCheck.limit
+    if (literalPageLimitInputEl) {
+      literalPageLimitInputEl.value = String(requestLimit)
+    }
+    setLiteralPageLimitError(null)
   }
   if ((mode === 'full' || mode === 'basename') && requestMount !== null) {
     const catalog = mountCatalogForCurrentSnapshot()
@@ -2959,6 +3253,7 @@ async function runSearch(
   }
   const requestId = ++searchRequestSeq
   invalidatePathPrefixSearch()
+  invalidateLiteralPagedSearch()
   invalidateSymbolPrefixLocation()
   restoreNormalStats()
   searchMode = mode
@@ -2973,6 +3268,7 @@ async function runSearch(
   searchContainer = requestContainer
   searchMount = requestMount
   searchPin = requestPin
+  searchLimit = requestLimit
   searchOffset = 0
   searchShown = 0
   resultFocusIndex = 0
@@ -3090,6 +3386,20 @@ async function runSearch(
         }
       : null
   if (symbolQualifiedFirstPage) activeSymbolQualifiedFirstPage = symbolQualifiedFirstPage
+  const literalPagedFirstPage =
+    mode === 'literal-paged'
+      ? {
+          requestId,
+          epoch,
+          query,
+          pin: requestPin,
+          limit: requestLimit,
+          placeholder: loadingPlaceholder,
+        }
+      : null
+  if (literalPagedFirstPage) {
+    activeLiteralPagedFirstPage = literalPagedFirstPage
+  }
   const isStale = () =>
     epoch !== viewEpoch ||
     requestId !== searchRequestSeq ||
@@ -3098,6 +3408,7 @@ async function runSearch(
     searchContainer !== requestContainer ||
     searchMount !== requestMount ||
     searchPin !== requestPin ||
+    searchLimit !== requestLimit ||
     snapshotId !== requestPin ||
     (pathPrefixFirstPage !== null &&
       activePathPrefixFirstPage !== pathPrefixFirstPage) ||
@@ -3106,21 +3417,51 @@ async function runSearch(
     (symbolSubstringFirstPage !== null &&
       activeSymbolSubstringFirstPage !== symbolSubstringFirstPage) ||
     (symbolQualifiedFirstPage !== null &&
-      activeSymbolQualifiedFirstPage !== symbolQualifiedFirstPage)
+      activeSymbolQualifiedFirstPage !== symbolQualifiedFirstPage) ||
+    (literalPagedFirstPage !== null &&
+      activeLiteralPagedFirstPage !== literalPagedFirstPage)
   try {
-    const res = await fetchSearchPage(
-      mode,
-      query,
-      0,
-      requestPin,
-      requestContainer,
-      requestMount,
-    )
+    let page: SearchPage
+    if (mode === 'literal-paged') {
+      if (requestMount !== null) {
+        throw new ApiError(
+          'Literal (paged) search must never send mount scope',
+          502,
+          'literal_paged_mount_unsupported',
+        )
+      }
+      const literalRes = await fetchLiteralPagedPage(
+        query,
+        requestLimit,
+        requestPin,
+        null,
+        new Set<string>(),
+      )
+      page = { kind: 'literal-paged', res: literalRes }
+    } else {
+      page = await fetchSearchPage(
+        mode,
+        query,
+        0,
+        requestPin,
+        requestContainer,
+        requestMount,
+      )
+    }
     if (isStale()) return
-    renderSearchPage(mode, res, false)
+    if (page.kind === 'literal-paged') {
+      renderLiteralPagedFirstPage(page.res, query, requestPin, requestLimit)
+    } else {
+      renderSearchPage(mode, page, false)
+    }
     if (opts.restoreSearchFocus) restoreSearchFocus(epoch)
   } catch (e) {
     if (isStale()) return
+    if (mode === 'literal-paged') {
+      renderLiteralPagedModeError(e, requestPin)
+      if (isSnapshotError(e)) showSnapshotError(e)
+      return
+    }
     if (mode === 'full' && requestMount !== null) {
       if (isSearchScopeEvidenceError(e)) {
         resultsEl.replaceChildren(
@@ -3264,6 +3605,12 @@ async function runSearch(
     ) {
       activeSymbolQualifiedFirstPage = null
     }
+    if (
+      literalPagedFirstPage !== null &&
+      activeLiteralPagedFirstPage === literalPagedFirstPage
+    ) {
+      activeLiteralPagedFirstPage = null
+    }
   }
 }
 
@@ -3273,6 +3620,7 @@ type OffsetSearchPage =
   | { kind: 'files'; res: FileSearchResponse }
 type SearchPage =
   | OffsetSearchPage
+  | { kind: 'literal-paged'; res: LiteralPagedResponse }
   | { kind: 'path-prefix'; res: FilePathPrefixResponse }
   | { kind: 'basename'; res: FileBasenameResponse }
   | { kind: 'basename-mount'; res: FileBasenameMountResponse }
@@ -3289,6 +3637,7 @@ let searchMount: string | null = null
 /** Exact snapshot pin captured for the current committed search session;
  * Load more reuses it instead of re-reading a later global snapshot. */
 let searchPin = ''
+let searchLimit = LITERAL_PAGED_DEFAULT_LIMIT
 let searchOffset = 0
 let searchShown = 0
 let searchRequestSeq = 0
@@ -4002,6 +4351,7 @@ function syncMountSelectorUi() {
     selectedForMode !== null &&
     catalog.mounts.some((option) => option.mount === selectedForMode)
   if (searchMountClearEl) searchMountClearEl.hidden = !clearVisible
+  syncLiteralPagedUi()
 }
 
 function resetSearchRequestStateForScopeChange() {
@@ -4400,6 +4750,7 @@ function clearScopedContinuationEvidenceError() {
 function invalidateAllSearchUiForScopeChange() {
   resetSearchRequestStateForScopeChange()
   invalidatePathPrefixSearch()
+  invalidateLiteralPagedSearch()
   invalidateSymbolPrefixLocation()
   invalidateBasenamePrefixSuggestions()
   invalidatePathPrefixSuggestions()
@@ -6232,6 +6583,11 @@ async function fetchSearchPage(
   container: string = searchContainer,
   mount: string | null = null,
 ): Promise<SearchPage> {
+  if (mode === 'literal-paged') {
+    throw new Error(
+      'Literal (paged) search must use the dedicated /api/v1/search/literal continuation path',
+    )
+  }
   if (mode === 'path-prefix') {
     if (!requestPin) throw new SnapshotError('snapshot not initialized')
     // Exactly the two #74 first-page parameters: snapshot_id + raw once-
@@ -6417,6 +6773,11 @@ async function loadMoreSearch() {
   if (!searchQuery || !snapshotId) return
   const query = searchQuery
   const mode = searchMode
+  if (mode === 'literal-paged') {
+    // Literal (paged) owns its manual cursor Next page control; never fall
+    // through to the legacy offset /api/v1/search request path.
+    return
+  }
   const offset = searchOffset
   const requestPin = searchPin || snapshotId
   const requestMount = mode === 'full' ? searchMount : null
@@ -6627,6 +6988,7 @@ function searchPageCursor(
 }
 
 function renderSearchPage(mode: SearchMode, page: SearchPage, append: boolean) {
+  if (page.kind === 'literal-paged') return
   if (page.kind === 'path-prefix') {
     // Manual Path prefix continuation is handled by loadMorePathPrefix, which
     // appends without clearing existing rows; renderSearchPage only renders
@@ -9671,6 +10033,567 @@ async function loadMorePathPrefix() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Explicit fixed-snapshot Literal (paged) search (#317)
+// ---------------------------------------------------------------------------
+
+interface LiteralPagedFirstPageRequest {
+  requestId: number
+  epoch: number
+  query: string
+  pin: string
+  limit: number
+  placeholder: HTMLDivElement
+}
+
+let activeLiteralPagedFirstPage: LiteralPagedFirstPageRequest | null = null
+
+interface LiteralPagedSearchState {
+  query: string
+  pin: string
+  limit: number
+  page: number
+  returnedTotal: number
+  currentHits: number
+  nextCursor: string | null
+  outcome: LiteralPagedResponse['outcome']
+  budgetReason: LiteralPagedResponse['budget_exhausted_reason']
+  consumedCursors: Set<string>
+  loading: boolean
+  pinUnavailable: boolean
+  epoch: number
+  searchSeq: number
+  session: number
+  metaEl: HTMLDivElement
+  contentEl: HTMLDivElement
+  tailEl: HTMLDivElement
+  moreButton: HTMLButtonElement | null
+  errorEl: HTMLDivElement | null
+  terminalEl: HTMLElement | null
+}
+
+let literalPagedState: LiteralPagedSearchState | null = null
+let literalPagedSessionSeq = 0
+let literalPagedRequestSeq = 0
+
+function cancelPendingLiteralPagedFirstPage() {
+  const pending = activeLiteralPagedFirstPage
+  if (!pending) return
+  activeLiteralPagedFirstPage = null
+  if (pending.placeholder.parentElement !== resultsEl) return
+  const inactive = el(
+    'div',
+    'literal-paged-inactive',
+    'This Literal (paged) search is no longer active. Submit a new Literal (paged) search to continue.',
+  )
+  inactive.setAttribute('role', 'status')
+  inactive.tabIndex = -1
+  pending.placeholder.replaceWith(inactive)
+}
+
+function retireLiteralPagedView(state: LiteralPagedSearchState) {
+  state.loading = false
+  if (state.contentEl.parentElement !== resultsEl) return
+  const button = state.moreButton
+  const buttonHadFocus = button !== null && document.activeElement === button
+  if (state.errorEl) {
+    state.errorEl.remove()
+    state.errorEl = null
+  }
+  state.metaEl.dataset.active = 'false'
+  state.metaEl.textContent =
+    `Literal (paged) · page ${state.page} · ${state.currentHits} hits shown · ` +
+    `${state.returnedTotal} returned across manual pages (not a total) · ` +
+    `limit ${state.limit} · search inactive · ${state.pin}`
+  if (state.nextCursor !== null || buttonHadFocus) {
+    const inactive = el(
+      'div',
+      'literal-paged-inactive',
+      'This Literal (paged) result is no longer active for Next page. Submit a new Literal (paged) search to continue.',
+    )
+    inactive.setAttribute('role', 'status')
+    inactive.tabIndex = -1
+    state.tailEl.appendChild(inactive)
+    if (buttonHadFocus) inactive.focus({ preventScroll: true })
+  }
+  if (button) button.remove()
+  state.moreButton = null
+}
+
+function invalidateLiteralPagedSearch() {
+  literalPagedSessionSeq += 1
+  literalPagedRequestSeq += 1
+  cancelPendingLiteralPagedFirstPage()
+  const state = literalPagedState
+  literalPagedState = null
+  if (state) retireLiteralPagedView(state)
+}
+
+async function fetchLiteralPagedPage(
+  query: string,
+  limit: number,
+  pin: string,
+  cursor: string | null,
+  consumedCursors: ReadonlySet<string>,
+): Promise<LiteralPagedResponse> {
+  if (!pin) throw new SnapshotError('snapshot not initialized')
+  let url =
+    `${LITERAL_PAGED_ENDPOINT}?snapshot_id=${qs(pin)}&q=${qs(query)}&limit=${limit}`
+  if (cursor !== null) url += `&cursor=${qs(cursor)}`
+  let raw: unknown
+  try {
+    raw = await api<unknown>(url, { requireSnapshot: false })
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new ApiError(
+        'Literal (paged) response is not valid JSON',
+        502,
+        'literal_paged_invalid_json',
+      )
+    }
+    throw error
+  }
+  try {
+    return validateLiteralPagedResponse(raw, {
+      snapshotId: pin,
+      limit,
+      requestedCursor: cursor,
+      consumedCursors,
+    })
+  } catch (error) {
+    if (error instanceof LiteralPagedResponseError) {
+      if (error.code === 'snapshot_mismatch') {
+        throw new SnapshotError(error.message, 409, 'snapshot_mismatch')
+      }
+      throw new ApiError(
+        error.message,
+        502,
+        'literal_paged_response_mismatch',
+      )
+    }
+    throw error
+  }
+}
+
+function updateLiteralPagedMeta(state: LiteralPagedSearchState) {
+  const outcomeLabel =
+    state.outcome === 'budget_exhausted' && state.budgetReason !== null
+      ? `budget_exhausted (${state.budgetReason})`
+      : state.outcome
+  state.metaEl.dataset.page = String(state.page)
+  state.metaEl.dataset.shown = String(state.currentHits)
+  state.metaEl.dataset.returned = String(state.returnedTotal)
+  state.metaEl.dataset.limit = String(state.limit)
+  state.metaEl.dataset.pin = state.pin
+  state.metaEl.dataset.outcome = state.outcome
+  state.metaEl.dataset.active = 'true'
+  state.metaEl.textContent =
+    `Literal (paged) · page ${state.page} · ${state.currentHits} hits shown · ` +
+    `${state.returnedTotal} returned across manual pages (not a total) · ` +
+    `limit ${state.limit} · outcome ${outcomeLabel} · ${state.pin}`
+  searchShown = state.currentHits
+}
+
+function clearLiteralPagedError(state: LiteralPagedSearchState) {
+  if (state.errorEl) {
+    state.errorEl.remove()
+    state.errorEl = null
+  }
+}
+
+function clearLiteralPagedTerminal(state: LiteralPagedSearchState) {
+  if (state.terminalEl) {
+    state.terminalEl.remove()
+    state.terminalEl = null
+  }
+}
+
+function appendLiteralPagedHitRows(
+  state: LiteralPagedSearchState,
+  hits: LiteralPagedHit[],
+) {
+  const groups = new Map<string, LiteralPagedHit[]>()
+  for (const hit of hits) {
+    const list = groups.get(hit.path) ?? []
+    list.push(hit)
+    groups.set(hit.path, list)
+  }
+  let currentDir = ''
+  for (const [path, pathHits] of groups) {
+    const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'
+    if (dir !== currentDir) {
+      state.contentEl.appendChild(el('div', 'search-dir', dir))
+      currentDir = dir
+    }
+    const group = el('div', 'group literal-paged-group')
+    group.dataset.path = path
+    const title = el('button', 'file-link literal-paged-file', path)
+    title.type = 'button'
+    title.onclick = () =>
+      void openFile(path, undefined, undefined, { snapshot: state.pin })
+    group.appendChild(title)
+    for (const hit of pathHits) {
+      const row = el('button', 'hit literal-paged-hit')
+      row.type = 'button'
+      row.dataset.path = hit.path
+      row.dataset.line = String(hit.line)
+      row.dataset.byteCol = String(hit.col)
+      row.dataset.startByte = String(hit.start_byte)
+      row.dataset.endByte = String(hit.end_byte)
+      row.title =
+        `${hit.path}:${hit.line} (1-based line, 1-based UTF-8 byte column ${hit.col})`
+      const text = el('span', 'tx')
+      // highlight_start/highlight_end are 0-based half-open UTF-16 code-unit
+      // offsets relative to the snippet; JS string indices are UTF-16 units.
+      text.appendChild(highlightRange(hit.text, hit.highlight_start, hit.highlight_end))
+      row.append(el('span', 'ln', String(hit.line)), text)
+      // openFile expects a 0-based line and UTF-16 character. The raw `col`
+      // here is 1-based UTF-8 bytes, so never pass it as a UTF-16 column;
+      // open the exact fixed snapshot line instead.
+      registerResultRow(
+        row,
+        `Open ${hit.path} line ${hit.line}, UTF-8 byte column ${hit.col}: ${hit.text.trim()}`,
+        (intent) =>
+          openFile(hit.path, hit.line - 1, undefined, {
+            focusOnCommitted: intent,
+            snapshot: state.pin,
+          }),
+      )
+      group.appendChild(row)
+    }
+    state.contentEl.appendChild(group)
+  }
+}
+
+function renderLiteralPagedContent(
+  state: LiteralPagedSearchState,
+  res: LiteralPagedResponse,
+) {
+  state.contentEl.replaceChildren()
+  state.contentEl.dataset.page = String(state.page)
+  state.contentEl.dataset.outcome = res.outcome
+  if (
+    res.outcome === 'budget_exhausted' &&
+    res.budget_exhausted_reason !== null &&
+    res.hits.length > 0
+  ) {
+    const partial = el(
+      'div',
+      'literal-paged-partial',
+      `Partial page (budget_exhausted: ${res.budget_exhausted_reason}): the fixed server per-page budget stopped this page before exhaustion. ` +
+        `${res.hits.length} hits returned on this page; more can be requested manually with Next page. This is not a complete result or total.`,
+    )
+    partial.setAttribute('role', 'status')
+    state.contentEl.appendChild(partial)
+  }
+  if (
+    res.outcome === 'exhausted' &&
+    res.global_no_match
+  ) {
+    const empty = el(
+      'div',
+      'literal-paged-empty',
+      'No matches in this fixed snapshot: first-page exhausted response proves a global no-match for this literal query.',
+    )
+    empty.setAttribute('role', 'status')
+    empty.tabIndex = -1
+    state.contentEl.appendChild(empty)
+  }
+  if (res.hits.length > 0) appendLiteralPagedHitRows(state, res.hits)
+}
+
+function renderLiteralPagedTail(
+  state: LiteralPagedSearchState,
+  res: LiteralPagedResponse,
+) {
+  const previousButton = state.moreButton
+  const buttonHadFocus =
+    previousButton !== null && document.activeElement === previousButton
+  clearLiteralPagedError(state)
+  clearLiteralPagedTerminal(state)
+  if (res.next_cursor !== null) {
+    if (!state.moreButton) {
+      const button = el('button', 'file-link literal-paged-more', 'Next page')
+      button.type = 'button'
+      button.setAttribute('aria-disabled', 'false')
+      button.setAttribute('aria-busy', 'false')
+      button.onclick = () => void loadNextLiteralPagedPage()
+      state.moreButton = button
+      state.tailEl.appendChild(button)
+    }
+    const button = state.moreButton
+    button.setAttribute('aria-disabled', 'false')
+    button.setAttribute('aria-busy', 'false')
+    button.textContent = 'Next page'
+    button.setAttribute(
+      'aria-label',
+      `Next page of Literal (paged) search results (page ${state.page + 1})`,
+    )
+    return
+  }
+  if (state.moreButton) {
+    state.moreButton.remove()
+    state.moreButton = null
+  }
+  let terminal: HTMLElement | null = null
+  if (res.outcome === 'exhausted' && res.hits.length === 0) {
+    if (res.continuation) {
+      terminal = el(
+        'div',
+        'literal-paged-tail-empty',
+        `Empty exhausted continuation tail: no hits remain after this cursor (page ${state.page}). This does not prove a global no-match.`,
+      )
+    }
+  } else if (res.outcome === 'exhausted') {
+    terminal = el(
+      'div',
+      'literal-paged-end',
+      `End of results for this fixed snapshot (page ${state.page}, outcome exhausted); no next page cursor. ${state.returnedTotal} hits returned across manual pages (not a total).`,
+    )
+  } else if (res.outcome === 'budget_exhausted') {
+    const reason = res.budget_exhausted_reason ?? state.budgetReason ?? 'unknown'
+    terminal = el(
+      'div',
+      'literal-paged-budget-zero',
+      `Terminal budget_exhausted (${reason}) with 0 hits and no next cursor (page ${state.page}). ` +
+        'This is not a no-match result and does not prove the fixed search has no matches; the fixed server per-page budget ended this request. Do not loop-retry the same request or cursor.',
+    )
+  }
+  if (terminal) {
+    terminal.setAttribute('role', 'status')
+    terminal.tabIndex = -1
+    state.terminalEl = terminal
+    state.tailEl.appendChild(terminal)
+    if (buttonHadFocus) terminal.focus({ preventScroll: true })
+  } else if (buttonHadFocus) {
+    const empty = state.contentEl.querySelector<HTMLElement>(
+      '.literal-paged-empty',
+    )
+    if (empty) {
+      empty.tabIndex = -1
+      empty.focus({ preventScroll: true })
+    }
+  }
+}
+
+function applyLiteralPagedPage(
+  state: LiteralPagedSearchState,
+  res: LiteralPagedResponse,
+) {
+  state.page += 1
+  state.currentHits = res.hits.length
+  state.returnedTotal += res.hits.length
+  state.nextCursor = res.next_cursor
+  state.outcome = res.outcome
+  state.budgetReason = res.budget_exhausted_reason
+  resultFocusIndex = 0
+  renderLiteralPagedContent(state, res)
+  renderLiteralPagedTail(state, res)
+  updateLiteralPagedMeta(state)
+}
+
+function renderLiteralPagedFirstPage(
+  res: LiteralPagedResponse,
+  query: string,
+  pin: string,
+  limit: number,
+) {
+  const meta = el('div', 'meta literal-paged-meta')
+  const content = el('div', 'literal-paged-content')
+  const tail = el('div', 'literal-paged-tail')
+  const state: LiteralPagedSearchState = {
+    query,
+    pin,
+    limit,
+    page: 0,
+    returnedTotal: 0,
+    currentHits: 0,
+    nextCursor: null,
+    outcome: 'exhausted',
+    budgetReason: null,
+    consumedCursors: new Set<string>(),
+    loading: false,
+    pinUnavailable: false,
+    epoch: viewEpoch,
+    searchSeq: searchRequestSeq,
+    session: ++literalPagedSessionSeq,
+    metaEl: meta,
+    contentEl: content,
+    tailEl: tail,
+    moreButton: null,
+    errorEl: null,
+    terminalEl: null,
+  }
+  literalPagedState = state
+  resultsEl.replaceChildren(meta, content, tail)
+  applyLiteralPagedPage(state, res)
+}
+
+function literalPagedContextCurrent(state: LiteralPagedSearchState): boolean {
+  return (
+    literalPagedState === state &&
+    state.session === literalPagedSessionSeq &&
+    state.epoch === viewEpoch &&
+    state.searchSeq === searchRequestSeq &&
+    searchMode === 'literal-paged' &&
+    normalizeSearchMode(searchModeEl.value) === 'literal-paged' &&
+    searchQuery === state.query &&
+    searchPin === state.pin &&
+    searchLimit === state.limit &&
+    snapshotId === state.pin &&
+    viewPinnedSnapshotMatchesLoaded() &&
+    literalPagedCapability &&
+    selectedMount === null &&
+    pendingMountScope === null &&
+    unresolvedMountScope === null &&
+    searchInput.value === state.query &&
+    (literalPageLimitInputEl === null ||
+      literalPageLimitInputEl.value === String(state.limit))
+  )
+}
+
+function isCurrentLiteralPagedState(
+  state: LiteralPagedSearchState,
+  requestSeq: number,
+): boolean {
+  return (
+    literalPagedContextCurrent(state) &&
+    requestSeq === literalPagedRequestSeq
+  )
+}
+
+function showLiteralPagedNextError(
+  state: LiteralPagedSearchState,
+  error: unknown,
+) {
+  const status =
+    error instanceof SnapshotError
+      ? 409
+      : error instanceof ApiError
+        ? error.status
+        : 0
+  const code =
+    error instanceof SnapshotError
+      ? error.code || 'snapshot_mismatch'
+      : error instanceof ApiError
+        ? error.code || 'http_error'
+        : 'network_error'
+  const message = error instanceof Error ? error.message : String(error)
+  let text: string
+  if (code === 'literal_paged_response_mismatch') {
+    text =
+      `Next page rejected (502 ${code}): ${message}. ` +
+      `Keeping page ${state.page} displayed; this is not page ${state.page + 1}, the cursor was not advanced, and no fallback or automatic retry was performed.`
+  } else if (status === 409) {
+    text =
+      `Next page failed (409 ${code}): ${message}. ` +
+      `No fallback to CURRENT or another snapshot was performed (requested pin ${state.pin}). ` +
+      `Keeping page ${state.page} displayed; this is not page ${state.page + 1}.`
+  } else if (status === 400) {
+    text =
+      `Next page rejected (400 ${code}): ${message}. ` +
+      `Keeping page ${state.page} displayed; the cursor was not advanced and no automatic retry or fallback was performed.`
+  } else if (status === 503) {
+    text =
+      `Next page temporarily unavailable (503 ${code}): ${message}. ` +
+      `Keeping page ${state.page} displayed; retry manually, no automatic retry or fallback was performed.`
+  } else {
+    text =
+      `Next page failed (${status || 'network'} ${code}): ${message}. ` +
+      `Keeping page ${state.page} displayed; this is not page ${state.page + 1}, and no fallback was performed.`
+  }
+  let box = state.errorEl
+  if (!box) {
+    box = el('div', 'literal-paged-error literal-paged-next-error error')
+    state.errorEl = box
+  }
+  box.setAttribute('role', 'alert')
+  box.dataset.httpStatus = String(status)
+  box.dataset.errorCode = code
+  box.textContent = text
+  if (!box.parentElement) {
+    if (state.moreButton && state.moreButton.parentElement === state.tailEl) {
+      state.tailEl.insertBefore(box, state.moreButton)
+    } else {
+      state.tailEl.appendChild(box)
+    }
+  }
+}
+
+function setLiteralPagedNextIdle(state: LiteralPagedSearchState) {
+  const button = state.moreButton
+  if (!button) return
+  button.setAttribute('aria-busy', 'false')
+  if (state.pinUnavailable) {
+    button.setAttribute('aria-disabled', 'true')
+    button.textContent = 'Reload required'
+    return
+  }
+  button.setAttribute('aria-disabled', 'false')
+  const retry = state.errorEl !== null
+  button.textContent = retry ? 'Retry next page' : 'Next page'
+  button.setAttribute(
+    'aria-label',
+    retry
+      ? `Retry next page of Literal (paged) search results (page ${state.page + 1})`
+      : `Next page of Literal (paged) search results (page ${state.page + 1})`,
+  )
+}
+
+async function loadNextLiteralPagedPage() {
+  const state = literalPagedState
+  if (!state || state.loading || state.pinUnavailable) return
+  if (state.nextCursor === null) return
+  if (!literalPagedContextCurrent(state)) return
+  if (state.consumedCursors.has(state.nextCursor)) {
+    showLiteralPagedNextError(
+      state,
+      new ApiError(
+        'literal search next_cursor repeated an earlier consumed cursor',
+        502,
+        'literal_paged_response_mismatch',
+      ),
+    )
+    setLiteralPagedNextIdle(state)
+    return
+  }
+  const cursor = state.nextCursor
+  const query = state.query
+  const pin = state.pin
+  const limit = state.limit
+  const requestSeq = ++literalPagedRequestSeq
+  state.loading = true
+  clearLiteralPagedError(state)
+  const button = state.moreButton
+  if (button) {
+    // Keep the native button focusable; aria-disabled rejects duplicate
+    // activation without dropping keyboard focus to <body>.
+    button.setAttribute('aria-disabled', 'true')
+    button.setAttribute('aria-busy', 'true')
+    button.textContent = 'Loading…'
+  }
+  try {
+    const res = await fetchLiteralPagedPage(
+      query,
+      limit,
+      pin,
+      cursor,
+      state.consumedCursors,
+    )
+    if (!isCurrentLiteralPagedState(state, requestSeq)) return
+    state.loading = false
+    state.consumedCursors.add(cursor)
+    applyLiteralPagedPage(state, res)
+  } catch (error) {
+    if (!isCurrentLiteralPagedState(state, requestSeq)) return
+    state.loading = false
+    showLiteralPagedNextError(state, error)
+    if (isSnapshotError(error)) state.pinUnavailable = true
+    setLiteralPagedNextIdle(state)
+    if (isSnapshotError(error)) showSnapshotError(error)
+  }
+}
+
 function formatBytes(size: number | null | undefined): string {
   if (size == null) return ''
   if (size < 1024) return `${size} B`
@@ -9710,6 +10633,7 @@ async function showDirectory(path: string, record = true) {
   const epoch = ++viewEpoch
   ++detailEpoch
   invalidatePathPrefixSearch()
+  invalidateLiteralPagedSearch()
   currentPath = null
   currentEndLine = 0
   currentBlameTailKnown = false
@@ -11373,6 +12297,7 @@ async function openFile(
     epoch = ++viewEpoch
     detail = ++detailEpoch
     invalidatePathPrefixSearch()
+    invalidateLiteralPagedSearch()
     // Old content may still be on screen until the new file arrives; it must
     // not accept clicks that would use the new request's coordinates.
     currentPath = null
@@ -11434,6 +12359,7 @@ async function openFile(
       epoch = ++viewEpoch
       detail = ++detailEpoch
       invalidatePathPrefixSearch()
+      invalidateLiteralPagedSearch()
       currentPath = null
       currentFilePin = null
       currentEndLine = 0
@@ -24249,6 +25175,7 @@ async function applyUrlState(
   searchPending = null
   const navigationEpoch = viewEpoch
   invalidatePathPrefixSearch()
+  invalidateLiteralPagedSearch()
   invalidateSymbolPrefixLocation()
   invalidateTreeDescendantPanel()
   invalidateRelationshipsPanel()
@@ -24260,6 +25187,11 @@ async function applyUrlState(
   if (mode === 'symbol-qualified') {
     searchModeEl.value = mode
     syncSymbolQualifiedContainerInput()
+  }
+  if (mode === 'literal-paged') {
+    searchModeEl.value = mode
+    syncSymbolQualifiedContainerInput()
+    syncLiteralPagedUi()
   }
   // A scoped exact-basename URL is its own navigation intent. Clear stale
   // basename pending/unresolved tokens in every non-scoped-basename branch so
@@ -24482,6 +25414,10 @@ async function applyUrlState(
       appendMountModeIgnoredNote(state.mount, mode)
     }
   } else {
+    if (mode === 'literal-paged' && !literalPagedCapability) {
+      showLiteralPagedModeUnavailable('')
+      return
+    }
     invalidatePendingBasenameMountScope()
     invalidateUnresolvedBasenameMountScope()
     selectedBasenameMount = null
@@ -24534,6 +25470,16 @@ searchInput.addEventListener('compositionend', () => {
   scheduleSymbolPrefixSuggestions()
 })
 searchInput.addEventListener('input', (event) => {
+  if (normalizeSearchMode(searchModeEl.value) === 'literal-paged') {
+    const activeQuery =
+      literalPagedState?.query ?? activeLiteralPagedFirstPage?.query
+    if (activeQuery !== undefined && searchInput.value !== activeQuery) {
+      // A changed raw q immediately retires the old continuation session and
+      // drops stale first/next-page responses; the old rows stay visibly
+      // inactive until an explicit new submit.
+      invalidateLiteralPagedSearch()
+    }
+  }
   const composing = (event as InputEvent).isComposing === true
   if (composing || searchImeComposing) {
     invalidateBasenamePrefixSuggestions()
@@ -24748,6 +25694,26 @@ resultsEl.addEventListener('keydown', (event) => {
   }
 })
 
+literalPageLimitInputEl?.addEventListener('input', () => {
+  if (normalizeSearchMode(searchModeEl.value) !== 'literal-paged') return
+  setLiteralPageLimitError(null)
+  const activeLimit =
+    literalPagedState?.limit ?? activeLiteralPagedFirstPage?.limit
+  if (
+    activeLimit !== undefined &&
+    literalPageLimitInputEl.value !== String(activeLimit)
+  ) {
+    invalidateLiteralPagedSearch()
+  }
+})
+
+literalPageLimitInputEl?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    void doSearch()
+  }
+})
+
 searchModeEl.addEventListener('change', () => {
   // A search-mode change is a new view intent even when the draft is empty
   // (early return below): old file-find results/highlights must not linger,
@@ -24757,6 +25723,7 @@ searchModeEl.addEventListener('change', () => {
   invalidatePathPrefixSuggestions()
   invalidateSymbolPrefixSuggestions()
   invalidatePathPrefixSearch()
+  invalidateLiteralPagedSearch()
   invalidateSymbolPrefixLocation()
   const mode = normalizeSearchMode(searchModeEl.value)
   // An empty-draft mode change is not a committed search intent: the old

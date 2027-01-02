@@ -31,6 +31,7 @@ export default defineConfig({
     '**/xref-refs-keyboard-bounded-real.e2e.ts',
     '**/file-find-real.e2e.ts',
     '**/web-mount-search-real.e2e.ts',
+    '**/web-literal-paged-real.e2e.ts',
     '**/web-mount-history-real.e2e.ts',
     '**/web-mount-blame-real.e2e.ts',
     '**/web-mount-diff-real.e2e.ts',
