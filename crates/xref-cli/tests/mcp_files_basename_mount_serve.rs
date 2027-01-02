@@ -883,8 +883,8 @@ fn mcp_files_basename_mount_controlled_mock_local_old_server_and_typed_errors() 
     let listed = client.request("tools/list", json!({}));
     assert_eq!(
         listed["result"]["tools"].as_array().unwrap().len(),
-        28,
-        "existing tool inventory plus one new tool must be 28"
+        29,
+        "existing tool inventory plus two new tools must be 29"
     );
     let tool = listed["result"]["tools"]
         .as_array()
