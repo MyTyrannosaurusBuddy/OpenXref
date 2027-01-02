@@ -1183,6 +1183,11 @@ fn mcp_stdio_search_literal_real_git_ab_heavy_unicode_cursor_and_errors() {
     assert_eq!(page2["work"]["limit"], 13);
     assert_eq!(page2["hits"].as_array().unwrap().len(), 13);
     assert_eq!(page2["outcome"], "has_more");
+    assert_ne!(
+        page2["next_cursor"].as_str().unwrap(),
+        continuation_args["cursor"].as_str().unwrap(),
+        "a continuation page must advance past its input cursor"
+    );
     let replay = check_literal_parity(&mut client_b, &proxy_b, port_b, continuation_args.clone());
     assert_eq!(page2, replay, "cursor replay must be stateless and stable");
     all_dense_hits.extend(page2["hits"].as_array().unwrap().iter().cloned());
@@ -2314,6 +2319,8 @@ fn mcp_stdio_search_literal_response_binding_negative_matrix() {
     let base_budget = mock_literal_zero_budget("mock-pin", q, "matches_generated");
     let base_partial_budget = mock_literal_partial_budget("mock-pin", q, "matches_generated");
     let base_has_more = mock_literal_has_more("mock-pin", q, false);
+    let repeated_page_cursor =
+        forged_literal_cursor("mock-pin", q, "substring", false, (0, 0), (0, 1));
 
     let rejected: Vec<(&str, Value, Value, &str, Option<u16>)> = vec![
         (
@@ -2875,6 +2882,22 @@ fn mcp_stdio_search_literal_response_binding_negative_matrix() {
             "internal",
             None,
         ),
+        (
+            "continuation next_cursor identical to input cursor",
+            json!({
+                "snapshot_id": "mock-pin",
+                "q": q,
+                "limit": 1,
+                "cursor": repeated_page_cursor.clone()
+            }),
+            {
+                let mut bad = mock_literal_has_more("mock-pin", q, true);
+                bad["next_cursor"] = json!(repeated_page_cursor.clone());
+                bad
+            },
+            "internal",
+            None,
+        ),
     ];
     for (label, args, response, code, _status) in rejected {
         mock_assert_200_rejected(&mut client, &mock, &queue, label, args, response, code);
@@ -2901,6 +2924,37 @@ fn mcp_stdio_search_literal_response_binding_negative_matrix() {
     for (args, response) in positive_cases {
         mock_assert_success(&mut client, &mock, &queue, args, response);
     }
+
+    // Legal same-request replay is still accepted when the server returns the
+    // same advanced next_cursor (different from the input cursor) every time.
+    let input_cursor = forged_literal_cursor("mock-pin", q, "substring", false, (0, 0), (0, 1));
+    let advanced_cursor = forged_literal_cursor("mock-pin", q, "substring", false, (0, 1), (0, 2));
+    let replay_args = json!({
+        "snapshot_id": "mock-pin",
+        "q": q,
+        "limit": 1,
+        "cursor": input_cursor
+    });
+    let replay_response = mock_literal_response(
+        "mock-pin",
+        q,
+        MockLiteralResponseSpec {
+            limit: 1,
+            continuation: true,
+            hits: vec![mock_literal_hit()],
+            outcome: "has_more",
+            next_cursor: Some(&advanced_cursor),
+            budget_reason: None,
+        },
+    );
+    mock_assert_success(
+        &mut client,
+        &mock,
+        &queue,
+        replay_args.clone(),
+        replay_response.clone(),
+    );
+    mock_assert_success(&mut client, &mock, &queue, replay_args, replay_response);
 
     let _ = client.finish();
 }

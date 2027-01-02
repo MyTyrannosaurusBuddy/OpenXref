@@ -306,7 +306,9 @@ fallback/隐式 pin 或第二 GET。
 200 闭集 14 字段 #315 response 直接作为 `structuredContent`/`response`（无
 wrapper，text JSON 相等），validator 仅在 200 后 fail-closed 校验：pin 绑定
 （200 wrong pin → typed 409 `snapshot_mismatch` + re-pin hint）、effective limit
-（省略响应 100）、`continuation` 等于请求是否带 cursor、通过共享 legacy
+（省略响应 100）、`continuation` 等于请求是否带 cursor、续页成功时非空
+`next_cursor` 必须与本次输入 cursor 字节不同（重复返回输入 cursor 视为未前进
+成功，typed internal；输入仍 opaque 不解析，合法同请求重放仍允许）、通过共享 legacy
 `parse_query` 绑定 `literal`/`pattern_kind`/`case_sensitive`（不另造 evaluator、
 不提前取代 backend typed errors）、closed 9-field hits 的 UTF-8 path 顺序/
 非重叠半开 byte range/坐标边界/UTF-16 snippet highlight（同时保留 1-based

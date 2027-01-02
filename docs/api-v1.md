@@ -8911,7 +8911,9 @@ loopback 的 `localhost`），拒绝非 loopback、带 path/query/userinfo 的 U
     闭集 14 字段 #315 response 直接作为 `structuredContent`/`response`（无
     wrapper，text JSON 相等），仅在 200 后 fail-closed 校验 pin（200 wrong
     pin → typed 409 `snapshot_mismatch` + re-pin hint）、effective limit、
-    `continuation` 等于请求 cursor presence、通过共享 legacy `parse_query`
+    `continuation` 等于请求 cursor presence、续页成功 `next_cursor` 必须与
+    输入 cursor 字节不同（输入 opaque 不解析，合法重放允许；同值未前进成功
+    fail-closed typed internal）、通过共享 legacy `parse_query`
     绑定 `literal`/`pattern_kind`/`case_sensitive`（不另造 evaluator、不提前
     取代 backend typed errors）、closed 9-field hits 的 path UTF-8 顺序/
     非重叠半开 byte range/坐标与 snippet UTF-16 highlight 界限（明确

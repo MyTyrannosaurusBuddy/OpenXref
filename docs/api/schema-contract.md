@@ -3754,7 +3754,9 @@ strings) for backend typed errors; each structurally valid call sends exactly on
 GET with no preflight/retry/auto-pagination/re-pin/fallback. Its
 `structuredContent` directly equals the closed 14-field #315 response (no
 wrapper) and is validated fail-closed only after 200 (pin mismatch -> typed 409
-snapshot_mismatch, effective limit/continuation binding, shared legacy-parser
+snapshot_mismatch, effective limit/continuation binding, continuation
+next_cursor differing in bytes from the opaque input cursor (legal same-request
+replay still accepted), shared legacy-parser
 literal/kind/case binding, hit/coordinate/highlight/ordering/work/outcome/cursor
 invariants, empty continuation not global no-match, zero-hit budget terminal,
 old 404/legacy 200 never downgrade success, backend typed errors pass through).
