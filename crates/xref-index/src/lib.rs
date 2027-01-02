@@ -19,6 +19,7 @@ pub mod store;
 pub mod symbol_details;
 pub mod symbol_location;
 pub mod symbol_prefix;
+pub mod symbol_prefix_page;
 pub mod symbol_qualified;
 pub mod symbol_substring;
 pub mod symbol_substring_offline_router;
@@ -81,6 +82,11 @@ pub use symbol_location::{
 pub use symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
+};
+pub use symbol_prefix_page::{
+    SymbolPrefixPage, SymbolPrefixPageError, SymbolPrefixPageOutcome, SymbolPrefixPageRequest,
+    SymbolPrefixPageWork, MAX_SYMBOL_PREFIX_PAGE_CURSOR_BYTES, SYMBOL_PREFIX_PAGE_ALGORITHM,
+    SYMBOL_PREFIX_PAGE_CURSOR_VERSION,
 };
 pub use symbol_qualified::{
     SymbolQualifiedEntry, SymbolQualifiedOutcome, SymbolQualifiedQueryError,

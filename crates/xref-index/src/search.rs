@@ -45,6 +45,11 @@ pub use crate::symbol_prefix::{
     SymbolPrefixEntry, SymbolPrefixQueryError, SymbolPrefixTopKPage, SymbolPrefixTopKWork,
     DEFAULT_SYMBOL_PREFIX_LIMIT, MAX_SYMBOL_PREFIX_BYTES, MAX_SYMBOL_PREFIX_LIMIT,
 };
+pub use crate::symbol_prefix_page::{
+    SymbolPrefixPage, SymbolPrefixPageError, SymbolPrefixPageOutcome, SymbolPrefixPageRequest,
+    SymbolPrefixPageWork, MAX_SYMBOL_PREFIX_PAGE_CURSOR_BYTES, SYMBOL_PREFIX_PAGE_ALGORITHM,
+    SYMBOL_PREFIX_PAGE_CURSOR_VERSION,
+};
 pub use crate::symbol_qualified::{
     SymbolQualifiedEntry, SymbolQualifiedOutcome, SymbolQualifiedQueryError,
     SymbolQualifiedTopKPage, SymbolQualifiedTopKWork, DEFAULT_SYMBOL_QUALIFIED_LIMIT,
@@ -3504,6 +3509,72 @@ impl Searcher {
             truncated,
             work,
         })
+    }
+
+    /// Bounded fixed-snapshot resumable literal symbol-name prefix pages
+    /// (#318). This explicit library entry is separate from the #102
+    /// [`Self::symbol_name_prefix_top_k`] Top-K query and the legacy
+    /// `/symbols` offset/substring/qualified APIs; it does not change HTTP,
+    /// CLI, MCP, Web, context, retention/default serving, or the index
+    /// format/schema.
+    ///
+    /// `snapshot_id` is a required explicit pin and must equal this loaded
+    /// searcher's snapshot; a mismatch returns typed
+    /// [`SymbolPrefixPageError::SnapshotMismatch`] before any limit, prefix or
+    /// cursor validation and never switches to CURRENT or consults the
+    /// worktree. `prefix` has the same literal UTF-8 byte semantics and input
+    /// bounds as #102: non-empty, <=4096 bytes, no NUL, no trim/case-folding/
+    /// Unicode normalization, and `%`, `_`, `*` are ordinary characters.
+    /// `request.limit` defaults to 20 via [`SymbolPrefixPageRequest::default`]
+    /// and must be `1..=100`; invalid input is a typed error and is never
+    /// clamped.
+    ///
+    /// Results are keyset pages ordered by `name` UTF-8 bytes ascending and
+    /// `symbol_id` ascending, with equal names and distinct ids never
+    /// merged. Only stored identity fields are returned; no location is joined
+    /// or used to filter, and all existing symbol ids are preserved. A single
+    /// `limit + 1` lookahead decides `Truncated` vs `Exhausted`; there is no
+    /// total/exact count.
+    ///
+    /// Continuation is stateless: `next_cursor` is a bounded self-contained
+    /// opaque ASCII token bound to the cursor version, exact snapshot pin,
+    /// exact prefix, fixed sort descriptor and last `(name, symbol_id)` key.
+    /// It carries no server session/global cache and decodes its key through
+    /// one primary-key lookup in the pinned immutable snapshot, verifying both
+    /// the key name hash and prefix range. Corrupt/tampered, cross-pin,
+    /// cross-prefix and invalid-key tokens are typed errors and never silently
+    /// restart or re-pin. Replaying a legal token (same or changed valid page
+    /// size) continues strictly after the same key; page size is not bound in
+    /// the token and no automatic skipping occurs. First-page `Exhausted` with
+    /// no entries is a proven no-match for the fixed snapshot/prefix; an empty
+    /// continuation `Exhausted` tail only proves no remaining entries after
+    /// that key.
+    ///
+    /// Continuation uses two bounded `idx_symbols_name` seeks: first
+    /// `name = last_name AND id > last_id`, then only if needed
+    /// `name > last_name AND name < upper`, with independent hard caps whose
+    /// combined candidate rows never exceed `limit + 1`, no `OFFSET`/`LIKE`/
+    /// temporary sort/full scan, and real SQLite VM-step/row work reported
+    /// per segment in [`SymbolPrefixPageWork`].
+    pub fn symbol_name_prefix_page(
+        &self,
+        snapshot_id: &str,
+        prefix: &str,
+        request: SymbolPrefixPageRequest,
+    ) -> std::result::Result<SymbolPrefixPage, SymbolPrefixPageError> {
+        if snapshot_id != self.snapshot_id() {
+            return Err(SymbolPrefixPageError::SnapshotMismatch {
+                requested: snapshot_id.to_string(),
+                loaded: self.snapshot_id().to_string(),
+            });
+        }
+        crate::symbol_prefix_page::query_symbol_name_prefix_page(
+            self.store.conn(),
+            self.snapshot_id(),
+            prefix,
+            request.limit,
+            request.cursor.as_deref(),
+        )
     }
 
     /// Bounded fixed-snapshot literal symbol-name substring Top-K candidate

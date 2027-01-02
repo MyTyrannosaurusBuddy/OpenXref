@@ -120,7 +120,7 @@ fn storage_error(error: rusqlite::Error) -> SymbolPrefixQueryError {
     }
 }
 
-fn validate_symbol_prefix_limit(limit: usize) -> Result<(), SymbolPrefixQueryError> {
+pub(crate) fn validate_symbol_prefix_limit(limit: usize) -> Result<(), SymbolPrefixQueryError> {
     if !(1..=MAX_SYMBOL_PREFIX_LIMIT).contains(&limit) {
         return Err(SymbolPrefixQueryError::InvalidLimit {
             limit,
@@ -133,7 +133,7 @@ fn validate_symbol_prefix_limit(limit: usize) -> Result<(), SymbolPrefixQueryErr
 /// Literal prefix validation: non-empty, <= 4096 UTF-8 bytes, no NUL. There is
 /// no trimming or Unicode normalization, and `%`, `_`, `*` are ordinary
 /// characters (only the byte range predicate is used).
-fn validate_symbol_prefix(prefix: &str) -> Result<(), SymbolPrefixQueryError> {
+pub(crate) fn validate_symbol_prefix(prefix: &str) -> Result<(), SymbolPrefixQueryError> {
     if prefix.is_empty() {
         return Err(SymbolPrefixQueryError::InvalidPrefix {
             message: "symbol name prefix must not be empty".to_string(),
